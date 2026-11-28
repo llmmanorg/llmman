@@ -1791,11 +1791,12 @@ mod tests {
         assert!(declares_context_window("opencode"));
         assert!(declares_context_window("codex"));
         assert!(declares_context_window("OpenCode"), "matched case-blind");
-        // pi and omp write a window into their own model entries too,
-        // so they read the live one back rather than predict it from
+        // pi, omp and muse write a window into their own model entries
+        // too, so they read the live one back rather than predict it from
         // the trained context.
         assert!(declares_context_window("pi"));
         assert!(declares_context_window("omp"));
+        assert!(declares_context_window("muse"));
         assert!(declares_context_window("kimi"));
         assert!(declares_context_window("openclaw"));
         // claude is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS

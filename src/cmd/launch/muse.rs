@@ -102,13 +102,16 @@ fn muse_catalog(models: &ModelList) -> serde_json::Value {
         .entries()
         .iter()
         .map(|entry| {
+            let context_limit = entry.context_window.unwrap_or(MUSE_DEFAULT_LIMIT);
             serde_json::json!({
                 "model_id": entry.reference,
                 "provider_id": "meta",
                 "profile_id": "tbh",
                 "display_label": label(entry),
-                "context_limit": entry.context_window.unwrap_or(MUSE_DEFAULT_LIMIT),
-                "output_limit": entry.max_output.map_or(MUSE_DEFAULT_LIMIT, u64::from),
+                "context_limit": context_limit,
+                "output_limit": entry
+                    .max_output
+                    .map_or(MUSE_DEFAULT_LIMIT.min(context_limit), u64::from),
             })
         })
         .collect();
@@ -300,6 +303,11 @@ mod tests {
         }
         let unknown = muse_catalog(&ModelList::of(vec![ModelEntry::unlisted("m")]));
         assert_eq!(unknown[0]["context_limit"], MUSE_DEFAULT_LIMIT);
+        assert_eq!(unknown[0]["output_limit"], MUSE_DEFAULT_LIMIT);
+        let mut small_window = ModelEntry::unlisted("m");
+        small_window.context_window = Some(16_384);
+        let capped = muse_catalog(&ModelList::of(vec![small_window]));
+        assert_eq!(capped[0]["output_limit"], 16_384);
     }
 
     #[test]
