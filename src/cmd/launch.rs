@@ -438,7 +438,7 @@ fn stored_only_reason(integration: &str) -> Option<&'static str> {
 fn declares_context_window(integration: &str) -> bool {
     matches!(
         integration.to_lowercase().as_str(),
-        "claude" | "opencode" | "codex" | "pi" | "omp" | "kimi" | "openclaw" | "vibe"
+        "claude" | "opencode" | "codex" | "pi" | "omp" | "kimi" | "openclaw" | "vibe" | "muse"
     )
 }
 
@@ -1018,7 +1018,7 @@ fn launch(
         "grok" => grok::launch_grok(model, api_key, listed.as_ref(), models, extra_args),
         "docker-agent" => docker_agent::launch_docker_agent(model, api_key, models, extra_args),
         "vibe" => vibe::launch_vibe(model, api_key, context_window, models, extra_args),
-        "muse" => muse::launch_muse(model, api_key, effort, extra_args),
+        "muse" => muse::launch_muse(model, api_key, effort, models, extra_args),
         other => Err(unknown_integration(other)),
     }
 }
@@ -1893,8 +1893,8 @@ mod tests {
         assert!(!PROVIDER_NEEDS_DAEMON_KEY.contains(&"docker-agent"));
     }
 
-    /// Muse Code takes its key in `META_API_KEY` and writes no file, so
-    /// `--provider` and `--sandbox openshell` both work.
+    /// Muse Code takes its key in `META_API_KEY` and its settings with `-c`,
+    /// so `--provider` and `--sandbox openshell` both work.
     #[test]
     fn muse_is_an_env_configured_integration_provider_can_drive() {
         let entry = INTEGRATIONS

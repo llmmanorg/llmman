@@ -1,12 +1,12 @@
 //! `llmman launch muse` (and the `muse-code` alias): Meta's Muse Code.
 //!
 //! Muse Code's `meta` provider speaks the Responses API to its base URL.
-//! llmman sets that base URL to the daemon with `-c`, which lasts for the
-//! run only, and passes the daemon's key as `META_API_KEY`, so no file is
-//! written. The daemon also serves the catalog Muse Code fetches first
-//! (`cmd::serve::muse`).
+//! llmman sets that base URL to the daemon and the launch's models as its
+//! catalog with `-c`, which lasts for the run only, and the daemon's key in
+//! `META_API_KEY`, so no file is written.
 
 use super::common::{daemon_no_proxy_env, find_on_path_or_local_bin};
+use super::models::ModelList;
 use super::{exec_with_owned_env, has_forwarded_model_flag, server};
 
 /// Muse Code reads its `meta` provider's key from this ahead of a stored
@@ -42,6 +42,13 @@ const MUSE_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
+/// The most models the catalog lists: it goes on Muse Code's command line.
+const MUSE_MODEL_LIMIT: usize = 300;
+
+/// A catalog row's limit where llmman knows none. Muse Code ignores a
+/// `model_catalog` without context limits and fetches one instead.
+const MUSE_DEFAULT_LIMIT: u64 = 32_768;
+
 /// The subcommands a launch runs besides the interactive session. Any other
 /// is refused: most run no model or use the user's Meta account (`login`,
 /// `usage`).
@@ -59,20 +66,53 @@ pub(super) fn check_muse_args(extra_args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// Starts Muse Code on `model` at the daemon. `effort` is the `--variant`
-/// in Muse Code's spelling.
+/// Starts Muse Code on `model` at the daemon, offering `models`. `effort` is
+/// the `--variant` in Muse Code's spelling.
 pub(super) fn launch_muse(
     model: &str,
     api_key: &str,
     effort: Option<&str>,
+    models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
     let bin = find_on_path_or_local_bin("muse")
         .ok_or_else(|| anyhow::anyhow!("muse is not installed"))?;
     let server = server();
+    let models = models.limited(
+        "muse",
+        MUSE_MODEL_LIMIT,
+        "Muse Code takes its catalog on the command line",
+    );
+    let catalog = muse_catalog(&models);
     let mut env = vec![(MUSE_API_KEY_ENV, api_key.to_string())];
     env.extend(daemon_no_proxy_env(&server));
-    exec_with_owned_env(&bin, &muse_args(model, effort, &server, extra_args), &env)
+    exec_with_owned_env(
+        &bin,
+        &muse_args(model, effort, &server, &catalog, extra_args),
+        &env,
+    )
+}
+
+/// `models` as Muse Code's `model_catalog`, each row under the reference the
+/// daemon routes. Muse Code drops a row whose profile is not its session's,
+/// `tbh`.
+fn muse_catalog(models: &ModelList) -> serde_json::Value {
+    let label = models.display_namer();
+    let rows: Vec<serde_json::Value> = models
+        .entries()
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "model_id": entry.reference,
+                "provider_id": "meta",
+                "profile_id": "tbh",
+                "display_label": label(entry),
+                "context_limit": entry.context_window.unwrap_or(MUSE_DEFAULT_LIMIT),
+                "output_limit": entry.max_output.map_or(MUSE_DEFAULT_LIMIT, u64::from),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(rows)
 }
 
 /// `extra_args` with llmman's flags where Muse Code reads them: after
@@ -82,6 +122,7 @@ fn muse_args(
     model: &str,
     effort: Option<&str>,
     server: &str,
+    catalog: &serde_json::Value,
     extra_args: &[String],
 ) -> Vec<String> {
     let mut ours = Vec::new();
@@ -94,6 +135,10 @@ fn muse_args(
     // What `--base-url` sets, with the key sent as a bearer token.
     let endpoint = serde_json::json!({ "base_url": format!("{server}/v1"), "auth": "bearer" });
     ours.extend(["-c".to_string(), format!("endpoint_transport={endpoint}")]);
+    // A `provider` in the user's settings, such as `local`, would otherwise
+    // bypass the daemon.
+    ours.extend(["-c".to_string(), r#"provider="meta""#.to_string()]);
+    ours.extend(["-c".to_string(), format!("model_catalog={catalog}")]);
     // Muse Code sends telemetry to api.meta.ai whatever the base URL. With
     // it off, every request goes to the daemon.
     ours.extend(["-c".to_string(), "telemetry.enabled=false".to_string()]);
@@ -114,6 +159,7 @@ fn subcommand(extra_args: &[String]) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::models::ModelEntry;
     use super::*;
 
     const SERVER: &str = "http://127.0.0.1:11434";
@@ -131,8 +177,22 @@ mod tests {
             "-c",
             ENDPOINT,
             "-c",
+            r#"provider="meta""#,
+            "-c",
+            "model_catalog=[]",
+            "-c",
             "telemetry.enabled=false",
         ])
+    }
+
+    /// [`super::muse_args`] with an empty catalog.
+    fn muse_args(
+        model: &str,
+        effort: Option<&str>,
+        server: &str,
+        extra_args: &[String],
+    ) -> Vec<String> {
+        super::muse_args(model, effort, server, &serde_json::json!([]), extra_args)
     }
 
     #[test]
@@ -211,6 +271,49 @@ mod tests {
         assert!(!built
             .iter()
             .any(|a| a.contains("api_key") || a.contains("sk-")));
+    }
+
+    /// Rows keep the list's order and references, with both limits, the
+    /// default where unknown.
+    #[test]
+    fn the_catalog_lists_the_launch_models_with_both_limits() {
+        let mut local = ModelEntry::unlisted("docker.io/ai/qwen3.5:0.8b");
+        local.id = "qwen3.5:0.8b".into();
+        local.context_window = Some(65_536);
+        let mut hosted = ModelEntry::unlisted("llmman.provider/openai/gpt-5");
+        hosted.id = "gpt-5".into();
+        hosted.context_window = Some(400_000);
+        hosted.max_output = Some(128_000);
+        let catalog = muse_catalog(&ModelList::of(vec![local, hosted]));
+        let rows = catalog.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["model_id"], "docker.io/ai/qwen3.5:0.8b");
+        assert_eq!(rows[0]["display_label"], "qwen3.5:0.8b");
+        assert_eq!(rows[0]["context_limit"], 65_536);
+        assert_eq!(rows[0]["output_limit"], MUSE_DEFAULT_LIMIT);
+        assert_eq!(rows[1]["model_id"], "llmman.provider/openai/gpt-5");
+        assert_eq!(rows[1]["context_limit"], 400_000);
+        assert_eq!(rows[1]["output_limit"], 128_000);
+        for row in rows {
+            assert_eq!(row["provider_id"], "meta");
+            assert_eq!(row["profile_id"], "tbh");
+        }
+        let unknown = muse_catalog(&ModelList::of(vec![ModelEntry::unlisted("m")]));
+        assert_eq!(unknown[0]["context_limit"], MUSE_DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn the_catalog_goes_in_as_one_setting() {
+        let catalog = serde_json::json!([{ "model_id": "m" }]);
+        let built = super::muse_args("m", None, SERVER, &catalog, &[]);
+        let setting = built
+            .iter()
+            .find_map(|a| a.strip_prefix("model_catalog="))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(setting).unwrap(),
+            catalog
+        );
     }
 
     #[test]
