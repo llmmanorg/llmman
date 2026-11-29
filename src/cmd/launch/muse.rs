@@ -5,6 +5,8 @@
 //! catalog with `-c`, which lasts for the run only, and the daemon's key in
 //! `META_API_KEY`, so no file is written.
 
+use std::path::Path;
+
 use super::common::{daemon_no_proxy_env, find_on_path_or_local_bin};
 use super::models::ModelList;
 use super::{exec_with_owned_env, has_forwarded_model_flag, server};
@@ -42,8 +44,17 @@ const MUSE_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
-/// The most models the catalog lists: it goes on Muse Code's command line.
+/// The most models the catalog lists, fewer where they would not fit on
+/// Muse Code's command line.
 const MUSE_MODEL_LIMIT: usize = 300;
+
+/// The most UTF-16 units Windows takes in one command line (32,767, less its
+/// NUL).
+const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_766;
+
+/// The most bytes Linux takes in one argument (`MAX_ARG_STRLEN` with 4 KiB
+/// pages, less the argument's NUL).
+const LINUX_ARGUMENT_LIMIT: usize = 131_071;
 
 /// A catalog row's limit where llmman knows none. Muse Code ignores a
 /// `model_catalog` without context limits and fetches one instead.
@@ -78,19 +89,83 @@ pub(super) fn launch_muse(
     let bin = find_on_path_or_local_bin("muse")
         .ok_or_else(|| anyhow::anyhow!("muse is not installed"))?;
     let server = server();
-    let models = models.limited(
-        "muse",
-        MUSE_MODEL_LIMIT,
-        "Muse Code takes its catalog on the command line",
-    );
-    let catalog = muse_catalog(&models);
+    let args_with =
+        |catalog: &serde_json::Value| muse_args(model, effort, &server, catalog, extra_args);
+    let models = catalog_models(models, &bin, args_with, cfg!(windows));
     let mut env = vec![(MUSE_API_KEY_ENV, api_key.to_string())];
     env.extend(daemon_no_proxy_env(&server));
-    exec_with_owned_env(
-        &bin,
-        &muse_args(model, effort, &server, &catalog, extra_args),
-        &env,
+    exec_with_owned_env(&bin, &args_with(&muse_catalog(&models)), &env)
+}
+
+/// The first of `models`, at most [`MUSE_MODEL_LIMIT`], whose catalog fits on
+/// the command line `bin` and `args_with` make.
+fn catalog_models(
+    models: &ModelList,
+    bin: &Path,
+    args_with: impl Fn(&serde_json::Value) -> Vec<String>,
+    windows: bool,
+) -> ModelList {
+    let candidates = ModelList::of(
+        models
+            .entries()
+            .iter()
+            .take(MUSE_MODEL_LIMIT)
+            .cloned()
+            .collect(),
+    );
+    let room = catalog_room(bin, &args_with(&serde_json::json!([])), windows);
+    let fit = rows_fitting(&muse_catalog(&candidates), room, windows);
+    models.limited(
+        "muse",
+        fit,
+        "Muse Code takes its catalog on the command line",
     )
+}
+
+/// What the catalog's rows may take, given `args` with an empty catalog: on
+/// Windows what is left of the command line, elsewhere Linux's limit on one
+/// argument.
+fn catalog_room(bin: &Path, args: &[String], windows: bool) -> usize {
+    if windows {
+        WINDOWS_COMMAND_LINE_LIMIT.saturating_sub(windows_command_line_len(bin, args))
+    } else {
+        LINUX_ARGUMENT_LIMIT - "model_catalog=[]".len()
+    }
+}
+
+/// How many of `catalog`'s rows, in order, fit in `room`, and never fewer
+/// than one: the first is the launched model.
+fn rows_fitting(catalog: &serde_json::Value, room: usize, windows: bool) -> usize {
+    let mut used = 0;
+    let rows = catalog.as_array().map_or(&[][..], Vec::as_slice);
+    let fit = rows
+        .iter()
+        .take_while(|row| {
+            // And a comma, which only the last row lacks.
+            used += encoded_len(&row.to_string(), windows) + 1;
+            used <= room
+        })
+        .count();
+    fit.max(1)
+}
+
+/// The most the command line `bin` `args` takes on Windows, each argument
+/// quoted and followed by a space.
+fn windows_command_line_len(bin: &Path, args: &[String]) -> usize {
+    std::iter::once(bin.to_string_lossy().as_ref())
+        .chain(args.iter().map(String::as_str))
+        .map(|arg| encoded_len(arg, true) + 3)
+        .sum()
+}
+
+/// The most `text` takes on the command line: on Windows in UTF-16 units,
+/// with each `"` and `\` escaped; elsewhere in bytes.
+fn encoded_len(text: &str, windows: bool) -> usize {
+    if windows {
+        text.encode_utf16().count() + text.matches(['"', '\\']).count()
+    } else {
+        text.len()
+    }
 }
 
 /// `models` as Muse Code's `model_catalog`, each row under the reference the
@@ -308,6 +383,80 @@ mod tests {
         small_window.context_window = Some(16_384);
         let capped = muse_catalog(&ModelList::of(vec![small_window]));
         assert_eq!(capped[0]["output_limit"], 16_384);
+    }
+
+    /// `count` hosted models whose ids are `id_len` bytes long.
+    fn hosted(count: usize, id_len: usize) -> ModelList {
+        ModelList::of(
+            (0..count)
+                .map(|n| {
+                    let id = format!("{n:0id_len$}");
+                    let mut entry =
+                        ModelEntry::unlisted(&format!("llmman.provider/openrouter/{id}"));
+                    entry.id = id;
+                    entry
+                })
+                .collect(),
+        )
+    }
+
+    /// How many rows [`catalog_models`] keeps, and the arguments they make as
+    /// [`launch_muse`] passes them.
+    fn fitted(models: &ModelList, bin: &Path, windows: bool) -> (usize, Vec<String>) {
+        let args_with = |catalog: &serde_json::Value| {
+            super::muse_args("m", None, SERVER, catalog, &args(&["exec", "x"]))
+        };
+        let fitted = catalog_models(models, bin, args_with, windows);
+        let built = args_with(&muse_catalog(&fitted));
+        assert_eq!(
+            fitted.entries()[0],
+            models.entries()[0],
+            "the launched model leads"
+        );
+        (fitted.entries().len(), built)
+    }
+
+    #[test]
+    fn a_catalog_too_long_for_windows_is_cut_to_fit() {
+        let bin = Path::new(r"C:\Users\u\AppData\Local\Programs\muse\muse.exe");
+        let (rows, built) = fitted(&hosted(300, 40), bin, true);
+        assert!(rows < 300, "{rows}");
+        assert!(windows_command_line_len(bin, &built) <= WINDOWS_COMMAND_LINE_LIMIT);
+        // One row more would not have fit.
+        let catalog = muse_catalog(&hosted(rows + 1, 40));
+        let longer = super::muse_args("m", None, SERVER, &catalog, &args(&["exec", "x"]));
+        assert!(windows_command_line_len(bin, &longer) > WINDOWS_COMMAND_LINE_LIMIT);
+    }
+
+    #[test]
+    fn elsewhere_the_catalog_is_cut_to_fit_one_argument() {
+        let bin = Path::new("/home/u/.local/bin/muse");
+        assert_eq!(fitted(&hosted(300, 40), bin, false).0, 300);
+        let (rows, built) = fitted(&hosted(300, 400), bin, false);
+        assert!(rows < 300, "{rows}");
+        let catalog = built
+            .iter()
+            .find(|a| a.starts_with("model_catalog="))
+            .unwrap();
+        assert!(catalog.len() <= LINUX_ARGUMENT_LIMIT);
+    }
+
+    #[test]
+    fn the_launched_model_is_kept_whatever_the_room() {
+        let catalog = serde_json::json!([{ "model_id": "a" }, { "model_id": "b" }]);
+        assert_eq!(rows_fitting(&catalog, 0, false), 1);
+        assert_eq!(rows_fitting(&catalog, usize::MAX, true), 2);
+        let one_row = catalog[0].to_string().len() + 1;
+        assert_eq!(rows_fitting(&catalog, one_row, false), 1);
+        assert_eq!(rows_fitting(&catalog, one_row * 2, false), 2);
+    }
+
+    #[test]
+    fn an_argument_is_measured_as_its_platform_passes_it() {
+        assert_eq!(encoded_len(r#"a"b\"#, true), 6);
+        assert_eq!(encoded_len(r#"a"b\"#, false), 4);
+        assert_eq!(encoded_len("é", true), 1);
+        assert_eq!(encoded_len("é", false), 2);
     }
 
     #[test]
