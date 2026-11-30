@@ -87,11 +87,6 @@ const config: ExpoConfig = {
         // cannot be limited to private addresses and is allowed app-wide
         // (iOS limits it to local networks, above).
         android: { usesCleartextTraffic: true },
-        // iOS 27 requires the UIScene lifecycle: without it UIKit stops the
-        // app at launch. Expo's scene delegate hosts the React Native root
-        // view and forwards opened URLs to Linking.
-        // SDK 58's template has this built in; then the option goes.
-        ios: { enableSceneSupport: true },
       },
     ],
     // Generated video and sound play in the chat, in the foreground only;

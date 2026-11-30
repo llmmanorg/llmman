@@ -20,10 +20,10 @@ beforeEach(() => {
 
 const savedServer = { url: "http://10.0.0.77:17435", key: "bad-key" };
 
-function fill(address: string, key?: string) {
-  render(<ConnectForm onConnected={onConnected} />);
-  fireEvent.changeText(screen.getByLabelText("Address"), address);
-  if (key !== undefined) fireEvent.changeText(screen.getByLabelText("API key"), key);
+async function fill(address: string, key?: string) {
+  await render(<ConnectForm onConnected={onConnected} />);
+  await fireEvent.changeText(screen.getByLabelText("Address"), address);
+  if (key !== undefined) await fireEvent.changeText(screen.getByLabelText("API key"), key);
 }
 
 const onConnected = jest.fn();
@@ -31,8 +31,8 @@ beforeEach(() => onConnected.mockClear());
 
 it("never saves a known server's new key when the check fails", async () => {
   check.mockResolvedValue({ ok: false, field: "key", problem: "unauthorized", message: "rejected" });
-  fill(savedServer.url, savedServer.key);
-  fireEvent.press(screen.getByRole("button", { name: "Update server" }));
+  await fill(savedServer.url, savedServer.key);
+  await fireEvent.press(screen.getByRole("button", { name: "Update server" }));
   expect(await screen.findByText("Wrong API key")).toBeTruthy();
   expect(mockSave).not.toHaveBeenCalled();
   expect(onConnected).not.toHaveBeenCalled();
@@ -40,15 +40,15 @@ it("never saves a known server's new key when the check fails", async () => {
 
 it("says a key is needed when none was sent", async () => {
   check.mockResolvedValue({ ok: false, field: "key", problem: "unauthorized", message: "needs a key" });
-  fill(savedServer.url);
-  fireEvent.press(screen.getByRole("button", { name: "Update server" }));
+  await fill(savedServer.url);
+  await fireEvent.press(screen.getByRole("button", { name: "Update server" }));
   expect(await screen.findByText("API key needed")).toBeTruthy();
 });
 
 it("saves only what passed the check", async () => {
   check.mockResolvedValue({ ok: true, url: savedServer.url, key: "good", version: "0.1.0" });
-  fill(savedServer.url, "good");
-  fireEvent.press(screen.getByRole("button", { name: "Update server" }));
+  await fill(savedServer.url, "good");
+  await fireEvent.press(screen.getByRole("button", { name: "Update server" }));
   await waitFor(() => expect(onConnected).toHaveBeenCalled());
   expect(mockSave).toHaveBeenCalledWith({ url: savedServer.url, key: "good" });
 });

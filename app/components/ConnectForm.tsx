@@ -2,7 +2,7 @@
 // before anything is saved.
 
 import { useEffect, useRef, useState } from "react";
-import { StyleSheet, View, type TextInput } from "react-native";
+import { StyleSheet, View, type TextInputInstance } from "react-native";
 
 import { isAbort } from "@/api/client";
 import { normalizeServerUrl } from "@/api/serverUrl";
@@ -21,7 +21,7 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const abort = useRef<AbortController | null>(null);
-  const keyInput = useRef<TextInput>(null);
+  const keyInput = useRef<TextInputInstance>(null);
 
   useEffect(() => () => abort.current?.abort(), []);
 

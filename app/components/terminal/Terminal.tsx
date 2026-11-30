@@ -10,7 +10,8 @@ import { terminalHtml, toBase64 } from "./page";
 import { isWebUrl, type TerminalProps } from "./types";
 
 export function Terminal({ connect, colors, onExit, onState, onSender }: TerminalProps) {
-  const web = useRef<WebView>(null);
+  // WebView 14's default props type is `never`; name one.
+  const web = useRef<WebView<object>>(null);
   const socket = useRef<WebSocket | null>(null);
   // Built once: a new page would mean a new socket, and a new shell.
   const [html] = useState(() => terminalHtml(colors));
@@ -84,7 +85,7 @@ export function Terminal({ connect, colors, onExit, onState, onSender }: Termina
   };
 
   return (
-    <WebView
+    <WebView<object>
       ref={web}
       source={{ html }}
       originWhitelist={["*"]}

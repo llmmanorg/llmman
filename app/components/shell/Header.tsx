@@ -5,7 +5,15 @@ import { router, useNavigation } from "expo-router";
 import { DrawerActions } from "expo-router/react-navigation";
 import type { NativeStackHeaderItem, NativeStackNavigationOptions } from "expo-router/native-stack";
 import { type ReactNode, useRef } from "react";
-import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type ViewInstance,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Icon } from "@/components/Icon";
@@ -165,7 +173,7 @@ export function useChatStackOptions(): NativeStackNavigationOptions {
 export function ModelTitle({ conversation }: { conversation: string }) {
   const c = useTheme();
   const models = useModels();
-  const box = useRef<View>(null);
+  const box = useRef<ViewInstance>(null);
   const { conv } = useConversation(conversation);
   const model = conv?.model || "";
   // The friendly name (lib/modelName.ts), then the chat's thinking level.

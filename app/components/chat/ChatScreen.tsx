@@ -18,7 +18,9 @@ import {
   TextInput,
   View,
   type NativeSyntheticEvent,
-  type TextInputKeyPressEventData,
+  type TextInputInstance,
+  type TextInputKeyPressEvent,
+  type ViewInstance,
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -83,7 +85,7 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   const c = useTheme();
   const sizeKey = useTextSizeKey();
   const insets = useSafeAreaInsets();
-  const shell = useRef<View>(null);
+  const shell = useRef<ViewInstance>(null);
   const [top, setTop] = useState(0);
   const keyboardShown = useKeyboardShown();
   // Each part keeps to the safe area at the sides, with its own gap at least.
@@ -112,7 +114,7 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   const [images, setImages] = useState<string[]>([]);
   const [attaching, setAttaching] = useState(false);
   const [missing, setMissing] = useState(false);
-  const composer = useRef<TextInput>(null);
+  const composer = useRef<TextInputInstance>(null);
   const wide = useWide();
 
   useEffect(() => {
@@ -242,7 +244,7 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   // does when Settings says so, as in the web UI.
   const onKeyPress = (
     e: NativeSyntheticEvent<
-      TextInputKeyPressEventData & { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
+      TextInputKeyPressEvent["nativeEvent"] & { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
     >,
   ) => {
     const k = e.nativeEvent;

@@ -47,7 +47,7 @@ beforeEach(() => {
 test("a daemon that needs a token, with none here: explains and opens nothing", async () => {
   mockShell = { enabled: true, endpoint: true, tokenRequired: true };
   mockToken = undefined;
-  render(<Shell />);
+  await render(<Shell />);
   await act(async () => {});
   expect(screen.getByText("Open the shell link from llmman serve")).toBeTruthy();
   expect(screen.queryByText("terminal")).toBeNull();
@@ -57,7 +57,7 @@ test("a daemon that needs a token, with none here: explains and opens nothing", 
 test("a daemon older than the token: opens a shell without one", async () => {
   mockShell = { enabled: true, endpoint: true };
   mockToken = undefined;
-  render(<Shell />);
+  await render(<Shell />);
   await screen.findByText("terminal");
   expect(open).toHaveBeenCalledWith(URL, undefined, undefined);
 });
@@ -65,7 +65,7 @@ test("a daemon older than the token: opens a shell without one", async () => {
 test("a daemon older than the token is not offered one left in storage", async () => {
   mockShell = { enabled: true, endpoint: true };
   mockToken = "stale";
-  render(<Shell />);
+  await render(<Shell />);
   await screen.findByText("terminal");
   expect(open).toHaveBeenCalledWith(URL, undefined, undefined);
 });
@@ -73,7 +73,7 @@ test("a daemon older than the token is not offered one left in storage", async (
 test("a token is offered to the daemon that needs it", async () => {
   mockShell = { enabled: true, endpoint: true, tokenRequired: true };
   mockToken = "tok";
-  render(<Shell />);
+  await render(<Shell />);
   await screen.findByText("terminal");
   expect(open).toHaveBeenCalledWith(URL, undefined, "tok");
 });
@@ -81,13 +81,13 @@ test("a token is offered to the daemon that needs it", async () => {
 test("refused before attaching: a stale-token hint, and a new shell takes the newest token", async () => {
   mockShell = { enabled: true, endpoint: true, tokenRequired: true };
   mockToken = "old";
-  render(<Shell />);
+  await render(<Shell />);
   await screen.findByText("terminal");
   expect(open).toHaveBeenLastCalledWith(URL, undefined, "old");
-  act(() => mockTerminal!.onState("closed"));
+  await act(() => mockTerminal!.onState("closed"));
   expect(screen.getByText(/token file was deleted/)).toBeTruthy();
 
   mockToken = "new";
-  fireEvent.press(screen.getByText("Open a new shell"));
+  await fireEvent.press(screen.getByText("Open a new shell"));
   await waitFor(() => expect(open).toHaveBeenLastCalledWith(URL, undefined, "new"));
 });

@@ -184,7 +184,9 @@ async function licenseText(dir, pkg) {
 // serves them, and each script's comment naming one goes too.
 const packages = new Map();
 for (const path of (await files(out)).filter((f) => f.endsWith(".map"))) {
-  for (const source of JSON.parse(await readFile(path, "utf8")).sources) {
+  const map = JSON.parse(await readFile(path, "utf8"));
+  // Expo 58 writes indexed maps (sections).
+  for (const source of map.sources ?? map.sections.flatMap((s) => s.map.sources)) {
     const at = source.lastIndexOf("node_modules/");
     if (at < 0) continue;
     const parts = source.slice(at + "node_modules/".length).split("/");

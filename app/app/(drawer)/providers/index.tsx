@@ -136,7 +136,7 @@ export default function Providers() {
           <Text style={[styles.lead, { color: c.textMuted, paddingHorizontal: spacing.lg }]}>
             No provider matches.
           </Text>
-        ) : null
+        ) : undefined
       }
     />
   );
