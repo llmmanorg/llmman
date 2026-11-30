@@ -97,15 +97,22 @@ pub fn tls_ca_der() -> anyhow::Result<Vec<rustls::pki_types::CertificateDer<'sta
     read_tls_ca(|pem| Ok(CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?))
 }
 
-/// Whether the environment replaces the OS trust store: rustls-native-certs,
-/// and so reqwest's `rustls-tls-native-roots`, reads `SSL_CERT_FILE` /
-/// `SSL_CERT_DIR` in place of the platform's store when either is set
-/// (even empty). A client that must not take its trust from the
-/// environment turns the OS store off when this holds.
+/// Whether the environment replaces the OS trust store. A client that must
+/// not take its trust from the environment turns the OS store off when
+/// this holds.
 pub fn os_store_overridden_by_env() -> bool {
-    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
-        .iter()
-        .any(|var| std::env::var_os(var).is_some())
+    os_store_overridden_by(|var| std::env::var_os(var))
+}
+
+/// [`os_store_overridden_by_env`] over `env`, by rustls-native-certs'
+/// own rule (and so reqwest's `rustls-tls-native-roots`'): a set
+/// `SSL_CERT_FILE`, even empty, or an `SSL_CERT_DIR` naming at least one
+/// non-empty path is read in place of the platform's store; an
+/// `SSL_CERT_DIR` of only empty entries is ignored.
+fn os_store_overridden_by(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    env("SSL_CERT_FILE").is_some()
+        || env("SSL_CERT_DIR")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|p| !p.as_os_str().is_empty()))
 }
 
 /// Every root an outbound rustls connection trusts, for one reqwest does
@@ -204,6 +211,30 @@ pub(crate) mod tests {
         }
         assert_eq!(ws_protocol_key("chat"), None);
         assert_eq!(ws_protocol_key("llmman.bearer.%%%"), None);
+    }
+
+    #[test]
+    fn the_os_store_is_overridden_exactly_when_rustls_native_certs_would_substitute_it() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[], false),
+            (&[("SSL_CERT_FILE", "/etc/ca.pem")], true),
+            (&[("SSL_CERT_FILE", "")], true),
+            (&[("SSL_CERT_DIR", "/etc/certs")], true),
+            (&[("SSL_CERT_DIR", "")], false),
+            (&[("SSL_CERT_DIR", sep)], false),
+            (&[("SSL_CERT_DIR", &format!("{sep}/etc/certs"))], true),
+            (&[("SSL_CERT_FILE", ""), ("SSL_CERT_DIR", "")], true),
+            (&[("UNRELATED", "/etc/ca.pem")], false),
+        ];
+        for (vars, overridden) in cases {
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            };
+            assert_eq!(os_store_overridden_by(env), *overridden, "{vars:?}");
+        }
     }
 
     /// A self-signed CA's PEM and the key it signs with.
