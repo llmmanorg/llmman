@@ -115,9 +115,13 @@ impl ManagedInner {
 }
 
 /// Never inherit proxy/CA overrides or redirect delegated credentials.
+/// The OS trust store stays (a TLS-intercepting proxy such as Zscaler
+/// installs its root there) unless the environment substitutes its own
+/// through `SSL_CERT_FILE`/`SSL_CERT_DIR`; `LLMMAN_TLS_CA` is never added.
 fn upstream_client_builder(read_timeout: Option<std::time::Duration>) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .no_proxy()
+        .tls_built_in_native_certs(!crate::auth::os_store_overridden_by_env())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(30));
     match read_timeout {

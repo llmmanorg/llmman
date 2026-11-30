@@ -782,7 +782,10 @@ Encoded request bodies are rejected with 415; absent or case-insensitive
 llmman resolves the fixed provider hostname with the system resolver and
 verifies its TLS hostname; egress policy is the network layer's. A legacy
 `X-LLMMan-Upstream-IP` header is ignored. There is no caller-controlled URL.
-Redirects and environment proxy/CA overrides are not used.
+Redirects and environment proxy/CA overrides are not used: it trusts the
+bundled Mozilla roots and the OS store (where a TLS-intercepting proxy such as
+Zscaler installs its root), but drops the OS store whenever `SSL_CERT_FILE` or
+`SSL_CERT_DIR` would replace it, and never adds `LLMMAN_TLS_CA`.
 
 Provider extension headers pass through in both directions, including repeated
 values. Hop-by-hop headers, fields named by `Connection`, `Host`, internal

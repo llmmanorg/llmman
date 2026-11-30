@@ -97,6 +97,17 @@ pub fn tls_ca_der() -> anyhow::Result<Vec<rustls::pki_types::CertificateDer<'sta
     read_tls_ca(|pem| Ok(CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?))
 }
 
+/// Whether the environment replaces the OS trust store: rustls-native-certs,
+/// and so reqwest's `rustls-tls-native-roots`, reads `SSL_CERT_FILE` /
+/// `SSL_CERT_DIR` in place of the platform's store when either is set
+/// (even empty). A client that must not take its trust from the
+/// environment turns the OS store off when this holds.
+pub fn os_store_overridden_by_env() -> bool {
+    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some())
+}
+
 /// Every root an outbound rustls connection trusts, for one reqwest does
 /// not make: the bundled Mozilla roots and the OS store, as reqwest's own
 /// `rustls-tls` + `rustls-tls-native-roots` features load them, plus
@@ -169,7 +180,7 @@ pub fn ws_protocol_key(protocol: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -196,7 +207,7 @@ mod tests {
     }
 
     /// A self-signed CA's PEM and the key it signs with.
-    fn test_ca(name: &str) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    pub(crate) fn test_ca(name: &str) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -210,7 +221,7 @@ mod tests {
     /// An HTTPS server on loopback whose `localhost` certificate `ca`
     /// signs, as a TLS-intercepting proxy re-signs every site; returns
     /// its port. It answers each connection's first read with `200 ok`.
-    fn serve_signed_by(ca: &rcgen::Issuer<'_, rcgen::KeyPair>) -> u16 {
+    pub(crate) fn serve_signed_by(ca: &rcgen::Issuer<'_, rcgen::KeyPair>) -> u16 {
         use std::io::{Read, Write};
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
@@ -249,12 +260,38 @@ mod tests {
         port
     }
 
+    /// Runs the `#[ignore]`d test `child` (its path below the crate) in a
+    /// fresh process whose OS store is `store` alone, via `SSL_CERT_FILE`,
+    /// with `LLMMAN_TEST_TLS_PORT` and `LLMMAN_TEST_TLS_TRUSTED` set for it,
+    /// and asserts it ran and passed. A child process, since the
+    /// environment is process-wide.
+    pub(crate) fn run_child_with_os_store(child: &str, store: &str, port: u16, trusted: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), store).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", child, "--nocapture"])
+            .env("SSL_CERT_FILE", file.path())
+            .env_remove("SSL_CERT_DIR")
+            .env_remove("LLMMAN_TLS_CA")
+            .env("LLMMAN_TEST_TLS_PORT", port.to_string())
+            .env("LLMMAN_TEST_TLS_TRUSTED", if trusted { "1" } else { "0" })
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{child}, trusted={trusted}\n{stdout}\n{stderr}"
+        );
+    }
+
     /// A root that only the OS store holds — where Zscaler and its kind
     /// install theirs — is trusted by reqwest's clients and by
     /// [`root_store`]; a server signed by a CA it does not hold is not.
     /// `SSL_CERT_FILE` stands in for the OS store (rustls-native-certs
-    /// reads it in place of the platform's on every OS), in a child
-    /// process since the environment is process-wide.
+    /// reads it in place of the platform's on every OS).
     #[test]
     fn a_root_only_in_the_os_store_is_trusted() {
         let (intercepting_pem, intercepting) = test_ca("llmman test intercepting CA");
@@ -265,25 +302,7 @@ mod tests {
             module_path!().split_once("::").unwrap().1
         );
         for (store, trusted) in [(intercepting_pem, true), (unrelated_pem, false)] {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(file.path(), store).unwrap();
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", &child, "--nocapture"])
-                .env("SSL_CERT_FILE", file.path())
-                .env_remove("SSL_CERT_DIR")
-                .env_remove("LLMMAN_TLS_CA")
-                .env("LLMMAN_TEST_TLS_PORT", port.to_string())
-                .env("LLMMAN_TEST_TLS_TRUSTED", if trusted { "1" } else { "0" })
-                .output()
-                .unwrap();
-            let (stdout, stderr) = (
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "trusted={trusted}\n{stdout}\n{stderr}"
-            );
+            run_child_with_os_store(&child, &store, port, trusted);
         }
     }
 
