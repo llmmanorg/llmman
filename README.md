@@ -229,6 +229,37 @@ A `[verify]` trust policy turns that into an automatic check on every
 there is nothing to check against until you have said whom you trust.
 See [docs/verification.md](docs/verification.md).
 
+### Scan a model for hidden malware
+
+A signature says who published a model, not that the file is harmless:
+GGUF files on Hugging Face have carried PowerShell loaders in their chat
+templates, PEs appended after the last tensor, and payloads in padding.
+`llmman scan` reads a model's files without running or rendering anything and
+reports what looks like a hidden payload.
+
+```
+llmman scan gemma4                     # a model in the local store
+llmman scan ./model.Q4_K_M.gguf        # a file, or a directory
+llmman scan gemma4 --json              # the full report as JSON
+llmman scan gemma4 --fail-on medium    # exit 1 on a medium finding or worse
+```
+
+It checks chat templates (loaders, downloads, hidden directives, logic
+bombs that wake on a trigger phrase, Jinja injection gadgets), bytes after
+the last tensor and in alignment padding, appended ZIPs, zero-scale
+quantized blocks that carry data, safetensors structure, pickle opcodes,
+and executables, remote code or symlinks shipped next to the weights. Output
+is one block per finding with a stable ID, byte offset and an escaped
+excerpt. The exit status is 0 when nothing reaches `--fail-on` (default
+`high`) and 1 otherwise. Scan never pulls: a model not in the store fails
+with a pointer to `llmman pull`.
+
+These are static heuristics, not proof of safety. Hidden data in the weights
+themselves beyond zero-scale blocks (low-bit tricks in F16, F32 or in-use
+quantized values) is not detected, a new template obfuscation can evade the
+patterns, and there is no remote scan of a Hugging Face repository. See
+[docs/scan.md](docs/scan.md).
+
 ### Mount a model in Kubernetes
 
 `llmman-csi` is a CSI driver that mounts a ModelPack artifact into a pod,
@@ -542,4 +573,5 @@ in [docs/sandbox.md](docs/sandbox.md).
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
 | [docs/optimizers.md](docs/optimizers.md) | `launch --optimizer`: what `none`, `tk`, `cvmn` and `hdrm` do, what `tk` filters, and their limits |
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
+| [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |

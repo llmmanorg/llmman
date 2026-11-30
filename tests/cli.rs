@@ -961,3 +961,201 @@ fn rm_refuses_a_model_directory_served_in_place() {
         "{stderr}"
     );
 }
+
+/// A tiny valid GGUF: one string key per `(key, value)` and one F32 tensor.
+fn tiny_gguf(strings: &[(&str, &str)]) -> Vec<u8> {
+    fn s(out: &mut Vec<u8>, v: &str) {
+        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&((strings.len() + 1) as u64).to_le_bytes());
+    for (k, v) in std::iter::once(&("general.architecture", "llama")).chain(strings) {
+        s(&mut out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        s(&mut out, v);
+    }
+    s(&mut out, "w");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&8u64.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.resize(out.len().div_ceil(32) * 32, 0);
+    out.extend_from_slice(&[0u8; 32]);
+    out
+}
+
+fn scan(args: &[&str]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    llmman()
+        .arg("scan")
+        .args(args)
+        .env("LLMMAN_MODELS", home.path().join("store"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman")
+}
+
+#[test]
+fn scan_is_in_the_help_and_has_its_own() {
+    let out = llmman().arg("--help").output().expect("spawn llmman");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l.trim_start().starts_with("scan ")),
+        "{stdout}"
+    );
+    let out = llmman()
+        .args(["scan", "--help"])
+        .output()
+        .expect("spawn llmman");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    for want in [
+        "--json",
+        "--fail-on",
+        "low",
+        "critical",
+        "llmman scan gemma4",
+    ] {
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+}
+
+#[test]
+fn scan_of_a_clean_gguf_exits_0_and_says_no_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clean.gguf");
+    let template =
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+    std::fs::write(&path, tiny_gguf(&[("tokenizer.chat_template", template)])).unwrap();
+    let out = scan(&[path.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("No findings"), "{stdout}");
+}
+
+#[test]
+fn scan_of_a_poisoned_template_exits_1_and_prints_the_finding_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evil.gguf");
+    let template = "{{ bos_token }}$f=[IO.File]::OpenRead($p);$d=New-Object IO.Compression.DeflateStream($f,0);[IO.File]::WriteAllBytes($t,$x);\u{1b}[2J Start-Process $t";
+    std::fs::write(&path, tiny_gguf(&[("tokenizer.chat_template", template)])).unwrap();
+    let out = scan(&[path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for want in [
+        "[CRITICAL]",
+        "LLMMAN-TEMPLATE-LOADER",
+        "where:",
+        "offset",
+        "evidence:",
+        "1 finding",
+    ] {
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "terminal escapes must not reach stdout: {stdout:?}"
+    );
+    assert!(stdout.contains("\\x1b[2J"), "{stdout}");
+}
+
+#[test]
+fn scan_json_parses_and_fail_on_sets_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    // Medium: a template over 64 KiB.
+    let template = format!("{{{{ bos_token }}}}{}", " ".repeat(70 * 1024));
+    std::fs::write(&path, tiny_gguf(&[("tokenizer.chat_template", &template)])).unwrap();
+    let p = path.to_str().unwrap();
+
+    let out = scan(&[p, "--json"]);
+    assert!(
+        out.status.success(),
+        "default --fail-on high ignores medium"
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("--json is JSON on stdout");
+    assert_eq!(v["format"], "gguf");
+    assert_eq!(v["findings"][0]["id"], "LLMMAN-TEMPLATE-OVERSIZE");
+    assert_eq!(v["findings"][0]["severity"], "medium");
+    assert_eq!(v["summary"]["medium"], 1);
+
+    assert_eq!(scan(&[p, "--fail-on", "medium"]).status.code(), Some(1));
+    assert_eq!(scan(&[p, "--fail-on", "low"]).status.code(), Some(1));
+    assert_eq!(scan(&[p, "--fail-on", "critical"]).status.code(), Some(0));
+    let bad = scan(&[p, "--fail-on", "urgent"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn scan_reports_an_unreadable_path_or_unknown_reference_as_an_error() {
+    let out = scan(&["no-such-model-xyz"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("llmman pull no-such-model-xyz"), "{stderr}");
+    assert!(out.stdout.is_empty());
+    let out = scan(&["/definitely/not/here.gguf"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    std::fs::write(
+        src.path().join("tokenizer_config.json"),
+        r#"{"chat_template": "{{ x.__class__.__mro__ }}"}"#,
+    )
+    .unwrap();
+    let store_path = home.path().join("store");
+    let store = OciStore::open(&store_path).unwrap();
+    store
+        .build(
+            src.path(),
+            "docker.io/test/scan-me:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let out = llmman()
+        .args(["scan", "docker.io/test/scan-me:latest", "--json"])
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["file"], "docker.io/test/scan-me:latest");
+    let files: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        files.contains(&"model.gguf") && files.contains(&"tokenizer_config.json"),
+        "{files:?}"
+    );
+    assert_eq!(
+        files.iter().filter(|f| **f == "model.gguf").count(),
+        1,
+        "scanned once: {files:?}"
+    );
+    assert!(v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
+}

@@ -23,6 +23,7 @@ reference; this is the one-line summary of each subcommand.
 | `rm`      | Remove a local image |
 | `show`    | Show a local model's architecture, parameters, license, and template |
 | `verify`  | Check a registry model's signatures against trusted public keys |
+| `scan`    | Statically scan a model (GGUF, safetensors, pickle, sidecar files) for hidden malware and payloads, without running anything; `--json`, `--fail-on` (see [scan.md](scan.md)) |
 | `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in); `--param KEY=VALUE` passes a method its settings |
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`) a hosted provider |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
