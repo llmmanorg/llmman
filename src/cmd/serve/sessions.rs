@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context};
+use anyhow::ensure;
 
 use crate::providers::SESSION_TOKEN_PREFIX as TOKEN_PREFIX;
 
@@ -143,9 +143,10 @@ pub(super) fn open(keys: HashMap<String, String>) -> anyhow::Result<String> {
             "a session key must be one line that is neither a session token nor a placeholder"
         );
     }
-    let mut random = [0u8; 24];
-    getrandom::getrandom(&mut random).context("no randomness for a session token")?;
-    let token = format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", hex::encode(random));
+    let token = format!(
+        "{TOKEN_PREFIX}{}{TOKEN_SUFFIX}",
+        crate::auth::random_hex(24)?
+    );
     sessions().open(token.clone(), keys, Instant::now())?;
     Ok(token)
 }

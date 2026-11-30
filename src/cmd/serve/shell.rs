@@ -74,10 +74,7 @@ fn is_token(s: &str) -> bool {
 
 /// URL-safe base64, which a subprotocol and a URL fragment carry as is.
 pub(super) fn new_token() -> anyhow::Result<String> {
-    use base64::Engine as _;
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("shell token: {e}"))?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    crate::logins::pkce::random_token(32)
 }
 
 /// Who may open a shell, fixed at startup.
