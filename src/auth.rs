@@ -105,6 +105,18 @@ pub fn trusted_client() -> anyhow::Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
+/// Fills `buf` from the OS's random source.
+pub fn fill_random(buf: &mut [u8]) -> anyhow::Result<()> {
+    getrandom::fill(buf).map_err(|e| anyhow::anyhow!("no randomness: {e}"))
+}
+
+/// `n` random bytes, hex-encoded.
+pub fn random_hex(n: usize) -> anyhow::Result<String> {
+    let mut bytes = vec![0u8; n];
+    fill_random(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
 /// The WebSocket subprotocol a browser presents its key in, since it
 /// cannot set `Authorization` on an upgrade: `llmman.bearer.` plus the
 /// key base64url-encoded unpadded, as `kubectl exec` does. The server
@@ -133,6 +145,14 @@ pub fn ws_protocol_key(protocol: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_hex_is_n_fresh_bytes_of_lowercase_hex() {
+        let (a, b) = (random_hex(16).unwrap(), random_hex(16).unwrap());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn the_ws_protocol_round_trips_any_key() {

@@ -214,9 +214,10 @@ printf '{"ServerURL":"%s","Username":"hubuser","Secret":"%s"}' "$server" "$secre
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	// credHelpers puts only "index.docker.io" on the helper, so the OAuth keys
-	// must be looked up in the store that returned the candidate.
-	for _, config := range []string{`{"credsStore":"fake"}`, `{"credHelpers":{"index.docker.io":"fake"}}`} {
+	// credHelpers puts only the Hub key on the helper (docker/cli maps
+	// "index.docker.io" to it), so the OAuth keys must be looked up in the
+	// store that returned the candidate.
+	for _, config := range []string{`{"credsStore":"fake"}`, `{"credHelpers":{"https://index.docker.io/v1/":"fake"}}`} {
 		dir := isolatedDockerConfigDir(t)
 		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600); err != nil {
 			t.Fatal(err)

@@ -27,7 +27,7 @@ fn b64(bytes: &[u8]) -> String {
 /// `n` random bytes, base64url.
 pub fn random_token(n: usize) -> anyhow::Result<String> {
     let mut bytes = vec![0u8; n];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow!("no randomness: {e}"))?;
+    crate::auth::fill_random(&mut bytes)?;
     Ok(b64(&bytes))
 }
 

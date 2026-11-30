@@ -646,15 +646,14 @@ impl TokenService {
         let sub = nonblank(&self.subject).map_or_else(|| iss.clone(), str::to_string);
         let now_s = ctx.now / 1000;
         let lifetime = self.lifetime_secs.unwrap_or(ASSERTION_LIFETIME_SECS).max(1);
-        let mut jti = [0u8; 16];
-        getrandom::getrandom(&mut jti).map_err(|e| anyhow!("no randomness: {e}"))?;
+        let jti = crate::auth::random_hex(16)?;
         let claims = json!({
             "iss": iss,
             "sub": sub,
             "aud": nonblank(&self.audience).unwrap_or(token_url),
             "iat": now_s,
             "exp": now_s + lifetime,
-            "jti": hex::encode(jti),
+            "jti": jti,
         });
         key.sign_jwt(nonblank(&self.key_id), &claims)
     }

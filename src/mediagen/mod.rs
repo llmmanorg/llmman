@@ -989,7 +989,7 @@ pub(super) fn dump(name: &str, data: &[f32]) {
 
 pub(super) fn rand_seed() -> u32 {
     let mut b = [0u8; 4];
-    if getrandom::getrandom(&mut b).is_ok() {
+    if crate::auth::fill_random(&mut b).is_ok() {
         return u32::from_le_bytes(b);
     }
     std::time::SystemTime::now()
