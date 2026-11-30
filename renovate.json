@@ -1,9 +1,14 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Renovate only opens PRs that fix security vulnerabilities, driven by GitHub Dependabot alerts.",
+    "To restrict these to critical CVEs, set a Dependabot auto-triage rule that dismisses low, moderate and high severity alerts."
+  ],
   "extends": [
     "config:recommended",
-    "group:all"
+    "security:only-security-updates"
   ],
+  "osvVulnerabilityAlerts": false,
   "ignoreDeps": [
     "go.podman.io/common",
     "go.podman.io/image/v5"
