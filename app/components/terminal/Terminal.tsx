@@ -10,7 +10,7 @@ import { terminalHtml, toBase64 } from "./page";
 import { isWebUrl, type TerminalProps } from "./types";
 
 export function Terminal({ connect, colors, onExit, onState, onSender }: TerminalProps) {
-  // react-native-webview 14 declares WebView<P = undefined>, whose props are `never`: name P.
+  // WebView 14's default props type is `never`; name one.
   const web = useRef<WebView<object>>(null);
   const socket = useRef<WebSocket | null>(null);
   // Built once: a new page would mean a new socket, and a new shell.

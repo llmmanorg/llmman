@@ -176,7 +176,7 @@ it("watches the same pull again when the app comes back after the OS dropped it"
       : response('{"status":"pulling","total":100,"completed":100}\n{"status":"success"}\n');
   });
   const { result } = await mounted();
-  // Both inside one act: the drop must land with the app already in the background.
+  // One act: the drop must find the app already in the background.
   await act(() => {
     void result.current.startPull(REF);
     setAppState("background");

@@ -89,13 +89,13 @@
       "allowedVersions": "<3.0.0"
     },
     {
-      "description": "Expo SDK 58 bundles react-native 0.88; @react-native/jest-preset peer-pins to the same minor; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 bundles react-native 0.88; @react-native/jest-preset pins the same minor; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react-native", "@react-native/jest-preset"],
       "allowedVersions": "<0.89.0"
     },
     {
-      "description": "Expo SDK 59 bundles a newer react-native and native module set; hold the SDK at 58 until it is upgraded with expo install --fix",
+      "description": "Hold Expo at SDK 58 until the SDK 59 upgrade",
       "matchManagers": ["npm"],
       "matchPackageNames": ["expo", "expo-*", "@expo/metro-runtime", "jest-expo", "eslint-config-expo"],
       "allowedVersions": "<59.0.0"
@@ -151,37 +151,37 @@
       "allowedVersions": "<1.11.0"
     },
     {
-      "description": "Expo SDK 58 pins react at 19.3.0; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins react at 19.3.0; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react", "react-dom"],
       "allowedVersions": "<=19.3.0"
     },
     {
-      "description": "Expo SDK 58 bundledNativeModules pins webview at 14.0.1; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins react-native-webview at 14.0.1; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react-native-webview"],
       "allowedVersions": "<=14.0.1"
     },
     {
-      "description": "Expo SDK 58 bundledNativeModules pins keyboard-controller at 1.22.7; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins keyboard-controller at 1.22.7; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react-native-keyboard-controller"],
       "allowedVersions": "<=1.22.7"
     },
     {
-      "description": "Expo SDK 58 bundledNativeModules pins screens at ~4.30.1; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins react-native-screens at ~4.30.1; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react-native-screens"],
       "allowedVersions": "~4.30.1"
     },
     {
-      "description": "Expo SDK 58 bundledNativeModules pins safe-area-context at ~5.11.1; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins safe-area-context at ~5.11.1; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["react-native-safe-area-context"],
       "allowedVersions": "~5.11.1"
     },
     {
-      "description": "Expo SDK 58 pins react at 19.3.0; @types/react must match; remove when the Expo SDK 59 block is lifted",
+      "description": "Expo SDK 58 pins react at 19.3.0; @types/react must match; lift with the SDK 59 block",
       "matchManagers": ["npm"],
       "matchPackageNames": ["@types/react"],
       "allowedVersions": "~19.3.0"
