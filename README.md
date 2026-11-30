@@ -237,10 +237,15 @@ PEs after the last tensor. `llmman scan` reads a model's files without running
 anything and reports what looks like a hidden payload.
 
 ```
-llmman scan gemma4                     # a model in the local store
+llmman scan gemma4                     # pulled first if not in the store
+llmman scan gemma4 --no-pull           # fail instead of pulling
 llmman scan ./model.Q4_K_M.gguf        # a file, or a directory
 llmman scan gemma4 --json --fail-on medium
 ```
+
+A stored reference is scanned as it is (no signature check; scan is not a
+policy gate). One that is not stored is pulled under the `[verify]` policy;
+`--no-pull` fails instead. Pulling only fetches bytes; nothing is run.
 
 It checks chat templates, bytes after the last tensor and in padding,
 appended ZIPs, zero-scale quantized blocks, safetensors structure, pickle

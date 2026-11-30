@@ -47,9 +47,11 @@ enum Commands {
     /// running anything
     ///
     /// MODEL is a .gguf or .safetensors file, a model directory (scanned
-    /// recursively), or a model in the local store, resolved as `llmman show`
-    /// does; scan never pulls. Checks poisoned chat templates, bytes after the
-    /// last tensor, data hidden in padding and zero-scale quantized blocks,
+    /// recursively), or a model reference, resolved as `llmman show` does. A
+    /// stored reference is scanned as it is (no signature check); an absent one
+    /// is pulled under the `[verify]` policy unless `--no-pull`. Checks
+    /// poisoned chat templates, bytes after the last tensor, data hidden in
+    /// padding and zero-scale quantized blocks,
     /// appended ZIPs, pickle payloads and executables or remote code shipped
     /// next to the weights. It is a set of static heuristics, not proof that a
     /// model is safe.

@@ -2,19 +2,25 @@
 
 `llmman scan MODEL` reads a model's files without executing, rendering or
 loading anything and reports what looks like a supply-chain payload. It needs
-no daemon and no network.
+no daemon; the scan itself reads local files only.
 
 ```
-llmman scan gemma4                       # a model in the local store
+llmman scan gemma4                       # a model, pulled first if not stored
+llmman scan gemma4 --no-pull             # fail instead of pulling
 llmman scan ./models/model.Q4_K_M.gguf   # one file
 llmman scan ./checkout --json            # a directory, recursively, as JSON
 llmman scan gemma4 --fail-on medium      # stricter exit status
 ```
 
-`MODEL` is an existing path or a reference resolved in the local store as
-`llmman show` resolves it; scan never pulls. A stored model is scanned as the
-directory of all its layers plus the files the server would load, taken from
-the one manifest the reference named when the scan began.
+`MODEL` is an existing path or a reference resolved as `llmman show` resolves
+it. A path is never pulled. A reference already in the local store is scanned
+as it is: no signature check, since scan is not a policy gate. A reference not
+in the store is pulled first under the `[verify]` policy, like `llmman pull`
+(no daemon; progress on stderr only, so `--json` stays valid), and `--no-pull`
+fails instead. Pulling only fetches bytes; nothing is executed or loaded. A
+stored model is scanned as the directory of all its layers plus the files the
+server would load, taken from the one manifest the reference named once the
+pull is done.
 
 `--json` prints the report on stdout (`file`, `format`, `files`, `findings`,
 `summary`); a finding has `id`, `severity`, `title`, `detail`, `file` and, when
