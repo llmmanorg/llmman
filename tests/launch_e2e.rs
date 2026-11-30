@@ -2530,7 +2530,7 @@ fn launch_muse_with_model() {
     // Muse Code's reminder agents keep `exec` open until each makes a tool
     // call, which the test model does not reliably do. `launch muse` leaves
     // them as the user has them.
-    launch_and_assert("muse", &["exec", "--disable-reminders", PROMPT]);
+    launch_and_assert_strict("muse", &["exec", "--disable-reminders", PROMPT]);
 }
 
 /// goose exits 0 even when no request reached a model — verified against
