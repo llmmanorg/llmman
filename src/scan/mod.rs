@@ -68,7 +68,7 @@ impl Progress {
     }
 }
 
-/// A file's identity apart from its path: device and inode, else canonical path.
+/// A file's identity apart from its path: device and inode, else canonical path (so a hardlink is scanned again off unix).
 #[derive(PartialEq)]
 struct FileId(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
 
@@ -694,13 +694,16 @@ mod tests {
         assert_eq!(r.summary.files, 2);
         assert_eq!(ids(&r), ["LLMMAN-IOC-OLLIE"]);
 
-        let link = d.path().join("b/same.dat");
-        fs::hard_link(&weights, &link).unwrap();
-        let r = scan_path(&model, "m", &[link], &Options::default()).unwrap();
-        assert_eq!(
-            r.summary.files, 1,
-            "a hardlink of a scanned file is the same file"
-        );
+        #[cfg(unix)]
+        {
+            let link = d.path().join("b/same.dat");
+            fs::hard_link(&weights, &link).unwrap();
+            let r = scan_path(&model, "m", &[link], &Options::default()).unwrap();
+            assert_eq!(
+                r.summary.files, 1,
+                "a hardlink of a scanned file is the same file"
+            );
+        }
 
         // A file below the depth limit is not walked, so an extra naming it is scanned.
         let mut deep = d.path().join("a");
