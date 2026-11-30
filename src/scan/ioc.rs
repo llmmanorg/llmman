@@ -1,6 +1,4 @@
-//! Indicators of compromise, in one table shared by every check that looks
-//! for them: chat templates, metadata strings, trailing data, decompressed
-//! payloads and sidecar files.
+//! Indicators of compromise in one table, and a streaming matcher.
 
 use std::sync::OnceLock;
 
@@ -8,69 +6,77 @@ use regex::bytes::Regex;
 
 use super::report::{Finding, Severity};
 
-/// One indicator: a name for reports and a byte regex. Every pattern is a
-/// plain ASCII literal except that a path separator matches `\`, `\\` or `/`
-/// (JSON-escaped and POSIX spellings of the same path), and the fodhelper
-/// registry path matches with or without its backslashes.
+/// A name and a byte regex. Path separators match 1 to 8 of `\` or `/`
+/// (JSON-escaped and POSIX spellings), so every match has a bounded width.
 pub struct Ioc {
     pub name: &'static str,
     pub pattern: &'static str,
 }
 
-/// The "olliE" implant, as published in the Malspark write-up "GGUF LLM
-/// Models with Hidden Malware on Hugging Face Reached 2400+ Victims"
-/// (Malspark, 2026-11-26/27). All matching is case-sensitive.
+const fn ioc(name: &'static str, pattern: &'static str) -> Ioc {
+    Ioc { name, pattern }
+}
+
+/// The "olliE" implant, as published by Malspark (2026-11-26/27); case-sensitive.
+#[rustfmt::skip]
 pub const OLLIE_IOCS: &[Ioc] = &[
-    Ioc {
-        name: "implant seed olliE-rx0-seed-2026-paris-intakelight",
-        pattern: r"olliE-rx0-seed-2026-paris-intakelight",
-    },
-    Ioc {
-        name: "implant agent string \"agent\":\"olliE/",
-        pattern: r#""agent":"olliE/"#,
-    },
-    Ioc {
-        name: "implant log path \\AppData\\Roaming\\ollie\\rat.log",
-        pattern: r"[\\/]+AppData[\\/]+Roaming[\\/]+ollie[\\/]+rat\.log",
-    },
-    Ioc {
-        name: "implant config path /.config/ollie/rat.conf",
-        pattern: r"[\\/]+\.config[\\/]+ollie[\\/]+rat\.conf",
-    },
-    Ioc {
-        name: "implant webcam capture ollie_cam.bmp",
-        pattern: r"ollie_cam\.bmp",
-    },
-    Ioc {
-        name: "implant proxy list C:/Users/MoH/socks.txt",
-        pattern: r"C:[\\/]+Users[\\/]+MoH[\\/]+socks\.txt",
-    },
-    Ioc {
-        name: "Phantom wallet extension id bfnaelmomeimhlpmgjnjophhpkkoljpa",
-        pattern: r"bfnaelmomeimhlpmgjnjophhpkkoljpa",
-    },
-    Ioc {
-        name: "MetaMask extension id nkbihfbeogaeaoehlefnkodbefgpgknn",
-        pattern: r"nkbihfbeogaeaoehlefnkodbefgpgknn",
-    },
-    Ioc {
-        name: "implant plugin command rat_plugin_command",
-        pattern: r"rat_plugin_command",
-    },
-    Ioc {
-        name: "fodhelper UAC bypass key Software\\Classes\\ms-settings\\Shell\\Open\\command",
-        pattern: r"Software[\\/]*Classes[\\/]*ms-settings[\\/]*Shell[\\/]*Open[\\/]*command",
-    },
-    Ioc {
-        name: "implant host technoarteng.com",
-        pattern: r"technoarteng\.com",
-    },
+    ioc("implant seed olliE-rx0-seed-2026-paris-intakelight", r"olliE-rx0-seed-2026-paris-intakelight"),
+    ioc("implant agent string \"agent\":\"olliE/", r#""agent":"olliE/"#),
+    ioc("implant log path \\AppData\\Roaming\\ollie\\rat.log", r"[\\/]{1,8}AppData[\\/]{1,8}Roaming[\\/]{1,8}ollie[\\/]{1,8}rat\.log"),
+    ioc("implant config path /.config/ollie/rat.conf", r"[\\/]{1,8}\.config[\\/]{1,8}ollie[\\/]{1,8}rat\.conf"),
+    ioc("implant webcam capture ollie_cam.bmp", r"ollie_cam\.bmp"),
+    ioc("implant proxy list C:/Users/MoH/socks.txt", r"C:[\\/]{1,8}Users[\\/]{1,8}MoH[\\/]{1,8}socks\.txt"),
+    ioc("Phantom wallet extension id bfnaelmomeimhlpmgjnjophhpkkoljpa", r"bfnaelmomeimhlpmgjnjophhpkkoljpa"),
+    ioc("MetaMask extension id nkbihfbeogaeaoehlefnkodbefgpgknn", r"nkbihfbeogaeaoehlefnkodbefgpgknn"),
+    ioc("implant plugin command rat_plugin_command", r"rat_plugin_command"),
+    ioc("fodhelper UAC bypass key Software\\Classes\\ms-settings\\Shell\\Open\\command", r"Software[\\/]{0,8}Classes[\\/]{0,8}ms-settings[\\/]{0,8}Shell[\\/]{0,8}Open[\\/]{0,8}command"),
+    ioc("implant host technoarteng.com", r"technoarteng\.com"),
 ];
+
+/// The widest match of `pattern` (`{a,b}` counts `b`); an unbounded repeat panics.
+fn max_width(pattern: &str) -> usize {
+    let (mut width, mut chars) = (0, pattern.chars().peekable());
+    while let Some(c) = chars.next() {
+        let mut unit = 1;
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' => {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        ']' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        match chars.peek() {
+            Some('*' | '+') => panic!("unbounded repeat in {pattern}"),
+            Some('{') => {
+                let rep: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                unit = rep
+                    .rsplit([',', '{'])
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1);
+            }
+            _ => {}
+        }
+        width += unit;
+    }
+    width
+}
 
 struct Compiled {
     combined: Regex,
     each: Vec<Regex>,
-    max_len: usize,
+    /// Bytes kept between reads: the widest match of any pattern.
+    carry: usize,
 }
 
 fn compiled() -> &'static Compiled {
@@ -87,13 +93,15 @@ fn compiled() -> &'static Compiled {
                 .iter()
                 .map(|i| Regex::new(&format!("^(?-u:{})$", i.pattern)).expect("IOC compiles"))
                 .collect(),
-            // Longest literal, with room for the doubled separators.
-            max_len: 128,
+            carry: OLLIE_IOCS
+                .iter()
+                .map(|i| max_width(i.pattern))
+                .max()
+                .unwrap_or(0),
         }
     })
 }
 
-/// One IOC occurrence: which table entry and where.
 #[derive(Debug, Clone)]
 pub struct IocHit {
     pub name: &'static str,
@@ -102,23 +110,16 @@ pub struct IocHit {
     pub text: Vec<u8>,
 }
 
-fn identify(matched: &[u8]) -> &'static str {
-    let c = compiled();
-    for (i, re) in c.each.iter().enumerate() {
-        if re.is_match(matched) {
-            return OLLIE_IOCS[i].name;
-        }
-    }
-    "ollie implant indicator"
-}
-
-/// Finds IOCs in `data`, offsets relative to `base`.
 pub fn find_iocs(data: &[u8], base: u64) -> Vec<IocHit> {
-    compiled()
-        .combined
+    let c = compiled();
+    c.combined
         .find_iter(data)
         .map(|m| IocHit {
-            name: identify(m.as_bytes()),
+            name: c
+                .each
+                .iter()
+                .position(|re| re.is_match(m.as_bytes()))
+                .map_or("ollie implant indicator", |i| OLLIE_IOCS[i].name),
             offset: base + m.start() as u64,
             length: m.len() as u64,
             text: m.as_bytes().to_vec(),
@@ -126,20 +127,16 @@ pub fn find_iocs(data: &[u8], base: u64) -> Vec<IocHit> {
         .collect()
 }
 
-/// Streaming IOC search: feed consecutive chunks and every occurrence is
-/// reported once, including those that straddle a chunk boundary.
+/// Streaming IOC search over consecutive chunks; straddling matches are found once.
 pub struct IocScanner {
     carry: Vec<u8>,
-    /// Absolute offset of `carry[0]`.
     carry_base: u64,
     pub hits: Vec<IocHit>,
 }
 
-/// Hits kept per scanner: one file cannot make the report unbounded.
 const MAX_HITS: usize = 64;
 
 impl IocScanner {
-    /// A scanner whose first chunk starts at absolute offset `base`.
     pub fn new(base: u64) -> Self {
         IocScanner {
             carry: Vec::new(),
@@ -149,48 +146,43 @@ impl IocScanner {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
-        let keep = compiled().max_len;
         let prior_carry = self.carry.len();
         let mut window = std::mem::take(&mut self.carry);
         window.extend_from_slice(chunk);
         for hit in find_iocs(&window, self.carry_base) {
             // A hit wholly inside the carried bytes was reported last round.
-            let end_in_window = (hit.offset - self.carry_base) as usize + hit.length as usize;
-            if end_in_window <= prior_carry {
-                continue;
-            }
-            if self.hits.len() < MAX_HITS {
+            let end = (hit.offset - self.carry_base) as usize + hit.length as usize;
+            if end > prior_carry && self.hits.len() < MAX_HITS {
                 self.hits.push(hit);
             }
         }
-        let cut = window.len().saturating_sub(keep);
+        let cut = window.len().saturating_sub(compiled().carry);
         self.carry_base += cut as u64;
         window.drain(..cut);
         self.carry = window;
     }
 }
 
-/// The finding for `hits`, if any: critical, anchored at the first one.
-pub fn finding_for(hits: &[IocHit], where_: &str, base_offset: Option<u64>) -> Option<Finding> {
+pub fn finding_for(hits: &[IocHit], where_: &str) -> Option<Finding> {
     let first = hits.first()?;
     let mut names: Vec<&str> = hits.iter().map(|h| h.name).collect();
     names.sort_unstable();
     names.dedup();
-    let mut f = Finding::new(
-        "LLMMAN-IOC-OLLIE",
-        Severity::Critical,
-        "Known malware indicator (olliE implant)",
-        format!(
-            "{where_} contains {} known indicator{} of the olliE implant reported by Malspark: {}.",
-            names.len(),
-            if names.len() == 1 { "" } else { "s" },
-            names.join("; ")
-        ),
+    Some(
+        Finding::new(
+            "LLMMAN-IOC-OLLIE",
+            Severity::Critical,
+            "Known malware indicator (olliE implant)",
+            format!(
+                "{where_} contains {} known indicator{} of the olliE implant reported by Malspark: {}.",
+                names.len(),
+                if names.len() == 1 { "" } else { "s" },
+                names.join("; ")
+            ),
+        )
+        .with_evidence(&first.text)
+        .at(first.offset, first.length),
     )
-    .with_evidence(&first.text);
-    f.offset = Some(base_offset.unwrap_or(0) + first.offset);
-    f.length = Some(first.length);
-    Some(f)
 }
 
 #[cfg(test)]
@@ -248,5 +240,47 @@ mod tests {
             assert_eq!(s.hits.len(), 1, "chunk {chunk}");
             assert_eq!(s.hits[0].offset, 1100, "chunk {chunk}");
         }
+    }
+
+    #[test]
+    fn every_ioc_is_found_when_a_read_splits_it_at_any_byte() {
+        let widest = |s: &str| {
+            s.replace('\\', &"\\".repeat(8))
+                .replace('/', &"/".repeat(8))
+        };
+        let samples = [
+            "olliE-rx0-seed-2026-paris-intakelight".to_string(),
+            r#""agent":"olliE/"#.to_string(),
+            widest(r"\AppData\Roaming\ollie\rat.log"),
+            widest("/.config/ollie/rat.conf"),
+            "ollie_cam.bmp".to_string(),
+            widest("C:/Users/MoH/socks.txt"),
+            "bfnaelmomeimhlpmgjnjophhpkkoljpa".to_string(),
+            "nkbihfbeogaeaoehlefnkodbefgpgknn".to_string(),
+            "rat_plugin_command".to_string(),
+            widest(r"Software\Classes\ms-settings\Shell\Open\command"),
+            "technoarteng.com".to_string(),
+        ];
+        assert_eq!(samples.len(), OLLIE_IOCS.len());
+        assert!(samples.iter().all(|s| s.len() <= compiled().carry));
+        for sample in &samples {
+            let mut data = vec![b'.'; 300];
+            data.extend_from_slice(sample.as_bytes());
+            data.extend_from_slice(&[b'.'; 300]);
+            for split in 0..=data.len() {
+                let mut s = IocScanner::new(0);
+                s.feed(&data[..split]);
+                s.feed(&data[split..]);
+                assert_eq!(s.hits.len(), 1, "{sample:?} split at {split}");
+                assert_eq!(s.hits[0].length as usize, sample.len(), "{sample:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn widths_are_derived_from_the_patterns() {
+        assert_eq!(max_width(r"ab\.c"), 4);
+        assert_eq!(max_width(r"[\\/]{1,8}x"), 9);
+        assert_eq!(max_width(r"a{0,3}"), 3);
     }
 }

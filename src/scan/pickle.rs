@@ -1,17 +1,17 @@
-//! Pickle-based weights (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`, `.joblib`,
-//! torch ZIP archives): never unpickled. A bounded opcode walker follows
-//! protocols 0 to 5 with a model of the value stack just precise enough to
-//! name every global the stream imports and whether it is called.
+//! Pickle-based weights, never unpickled: a bounded opcode walker (protocols 0
+//! to 5) names every global a stream imports and whether it is called. Each
+//! import is classified as it is seen; only a few examples are kept.
 
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::OnceLock;
 
+use super::bounded::{open_regular, read_at};
+use super::files::{python_findings, MAX_TEXT};
 use super::ioc::{self, IocScanner};
-use super::payload;
-use super::report::{Finding, Severity};
-use super::Options;
+use super::payload::{display_name, is_code_member};
+use super::report::{Finding, Severity, Tally};
 
 /// Most pickle bytes read from one stream.
 const MAX_PICKLE_BYTES: u64 = 64 << 20;
@@ -20,37 +20,113 @@ const MAX_MEMO: usize = 1_000_000;
 const MAX_LINE: usize = 4096;
 const KEEP_STR: usize = 160;
 const MAX_STRING_READ: u64 = 1 << 20;
-const MAX_GLOBALS: usize = 512;
+/// Distinct dangerous and unknown imports kept as examples.
+const MAX_DANGEROUS: usize = 16;
+const MAX_UNKNOWN: usize = 64;
 const MAX_PICKLES: usize = 8;
 const LEGACY_TORCH_PICKLES: usize = 5;
+/// What a pickle ZIP is held to: entries examined, bytes inflated in all members.
+struct ZipLimits {
+    entries: usize,
+    bytes: u64,
+}
 
-/// A module and name the stream imports.
+const ZIP_LIMITS: ZipLimits = ZipLimits {
+    entries: 100_000,
+    bytes: 256 << 20,
+};
+
 #[derive(Debug, Clone)]
 pub struct Global {
     pub module: String,
     pub name: String,
     pub via: &'static str,
-    /// Offset in the pickle stream of the import opcode.
+    /// Offset in the pickle stream of the first import opcode.
     pub offset: u64,
     pub called: bool,
     pub args: Vec<String>,
 }
 
+#[derive(Debug)]
+pub enum Stop {
+    Malformed(String),
+    Limit(String),
+}
+
+type Res<T> = Result<T, Stop>;
+
+fn malformed<T>(msg: &str) -> Res<T> {
+    Err(Stop::Malformed(msg.to_string()))
+}
+
+fn limit<T>(msg: String) -> Res<T> {
+    Err(Stop::Limit(msg))
+}
+
 #[derive(Debug, Default)]
 pub struct Walk {
-    pub globals: Vec<Global>,
+    /// Distinct dangerous imports, at most [`MAX_DANGEROUS`].
+    pub dangerous: Vec<Global>,
+    /// Distinct `module.name` imports outside the allow-list, at most
+    /// [`MAX_UNKNOWN`], and where the first sits.
+    pub unknown: Vec<String>,
+    pub first_unknown: Option<u64>,
     pub pickles: usize,
     pub bytes: u64,
-    /// Why the first pickle could not be followed to its end.
-    pub error: Option<String>,
+    /// The stream (counting from 1) that stopped the walk, and why.
+    pub stop: Option<(usize, Stop)>,
     pub iocs: Vec<ioc::IocHit>,
+}
+
+impl Walk {
+    /// Classifies an import at once. A dangerous one is kept (once per name)
+    /// so its call can be recorded; the slot is `None` past the cap.
+    fn import(
+        &mut self,
+        module: String,
+        name: String,
+        via: &'static str,
+        offset: u64,
+    ) -> Option<usize> {
+        match classify(&module, &name) {
+            Verdict::Safe => None,
+            Verdict::Unknown => {
+                let label = format!("{module}.{name}");
+                if self.unknown.len() < MAX_UNKNOWN && !self.unknown.contains(&label) {
+                    self.unknown.push(label);
+                    self.first_unknown.get_or_insert(offset);
+                }
+                None
+            }
+            Verdict::Dangerous => {
+                let found =
+                    (self.dangerous.iter()).position(|g| g.module == module && g.name == name);
+                found.or_else(|| {
+                    (self.dangerous.len() < MAX_DANGEROUS).then(|| {
+                        let (called, args) = (false, Vec::new());
+                        let g = Global {
+                            module,
+                            name,
+                            via,
+                            offset,
+                            called,
+                            args,
+                        };
+                        self.dangerous.push(g);
+                        self.dangerous.len() - 1
+                    })
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 enum Item {
     Str(String),
     Mark,
-    Global(usize),
+    /// An import; the slot is its entry in [`Walk::dangerous`], if it has one.
+    Global(Option<usize>),
     Tuple(Vec<String>),
     Other,
 }
@@ -63,8 +139,6 @@ struct Cur<R> {
     pos: u64,
     iocs: IocScanner,
 }
-
-type Res<T> = Result<T, String>;
 
 impl<R: Read> Cur<R> {
     fn new(r: R) -> Self {
@@ -83,8 +157,8 @@ impl<R: Read> Cur<R> {
             return Ok(true);
         }
         if self.pos >= MAX_PICKLE_BYTES {
-            return Err(format!(
-                "the stream is longer than the {MAX_PICKLE_BYTES} byte scan limit"
+            return limit(format!(
+                "is longer than the {MAX_PICKLE_BYTES} byte scan limit"
             ));
         }
         loop {
@@ -92,44 +166,38 @@ impl<R: Read> Cur<R> {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
                     self.iocs.feed(&self.buf[..n]);
-                    self.at = 0;
-                    self.filled = n;
+                    (self.at, self.filled) = (0, n);
                     return Ok(true);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(format!("read error: {e}")),
+                Err(e) => return limit(format!("could not be read to its end: {e}")),
             }
         }
     }
 
     fn byte(&mut self) -> Res<u8> {
         if !self.fill()? {
-            return Err("the stream ends inside an opcode".into());
+            return malformed("ends inside an opcode");
         }
-        let b = self.buf[self.at];
         self.at += 1;
         self.pos += 1;
-        Ok(b)
+        Ok(self.buf[self.at - 1])
     }
 
-    /// The next byte without consuming it; `None` at the end.
     fn peek(&mut self) -> Res<Option<u8>> {
-        Ok(if self.fill()? {
-            Some(self.buf[self.at])
-        } else {
-            None
-        })
+        Ok(self.fill()?.then(|| self.buf[self.at]))
     }
 
     fn take(&mut self, n: u64, keep: bool) -> Res<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut left = n;
         if self.pos.saturating_add(n) > MAX_PICKLE_BYTES + 1 {
-            return Err(format!("an operand of {n} bytes runs past the scan limit"));
+            return limit(format!(
+                "has an operand of {n} bytes that runs past the scan limit"
+            ));
         }
+        let (mut out, mut left) = (Vec::new(), n);
         while left > 0 {
             if !self.fill()? {
-                return Err("the stream ends inside an operand".into());
+                return malformed("ends inside an operand");
             }
             let k = ((self.filled - self.at) as u64).min(left) as usize;
             if keep {
@@ -143,24 +211,27 @@ impl<R: Read> Cur<R> {
     }
 
     fn uint(&mut self, n: usize) -> Res<u64> {
-        let b = self.take(n as u64, true)?;
         let mut full = [0u8; 8];
-        full[..n].copy_from_slice(&b);
+        full[..n].copy_from_slice(&self.take(n as u64, true)?);
         Ok(u64::from_le_bytes(full))
     }
 
     fn line(&mut self) -> Res<Vec<u8>> {
         let mut out = Vec::new();
         loop {
-            let b = self.byte()?;
-            if b == b'\n' {
-                return Ok(out);
+            match self.byte()? {
+                b'\n' => return Ok(out),
+                _ if out.len() >= MAX_LINE => return malformed("has a text operand with no end"),
+                b => out.push(b),
             }
-            if out.len() >= MAX_LINE {
-                return Err("a text operand has no end".into());
-            }
-            out.push(b);
         }
+    }
+
+    fn index(&mut self) -> Res<u64> {
+        Ok(String::from_utf8_lossy(&self.line()?)
+            .trim()
+            .parse()
+            .unwrap_or(u64::MAX))
     }
 }
 
@@ -171,17 +242,16 @@ fn short(bytes: &[u8]) -> String {
         .collect()
 }
 
-struct Walker {
+struct Walker<'a> {
     stack: Vec<Item>,
     memo: HashMap<u64, Item>,
-    next_memo: u64,
-    globals: Vec<Global>,
+    walk: &'a mut Walk,
 }
 
-impl Walker {
+impl Walker<'_> {
     fn push(&mut self, i: Item) -> Res<()> {
         if self.stack.len() >= MAX_STACK {
-            return Err("the value stack grows past 1,000,000 items".into());
+            return limit("grows its value stack past 1,000,000 items".into());
         }
         self.stack.push(i);
         Ok(())
@@ -190,7 +260,6 @@ impl Walker {
     fn pop(&mut self) -> Item {
         self.stack.pop().unwrap_or(Item::Other)
     }
-
     /// Pops down to and including the last mark; the items above it, in order.
     fn pop_mark(&mut self) -> Vec<Item> {
         match self.stack.iter().rposition(|i| matches!(i, Item::Mark)) {
@@ -203,46 +272,34 @@ impl Walker {
         }
     }
 
-    fn global(&mut self, module: String, name: String, via: &'static str, offset: u64) -> usize {
-        self.globals.push(Global {
-            module,
-            name,
-            via,
-            offset,
-            called: false,
-            args: Vec::new(),
-        });
-        self.globals.len() - 1
+    fn global(&mut self, module: String, name: String, via: &'static str, offset: u64) -> Item {
+        Item::Global(self.walk.import(module, name, via, offset))
     }
 
     fn call(&mut self, callable: &Item, args: &Item) {
-        if let Item::Global(i) = callable {
-            if let Some(g) = self.globals.get_mut(*i) {
-                g.called = true;
-                if let Item::Tuple(a) = args {
-                    g.args = a.clone();
-                }
+        if let Item::Global(Some(i)) = callable {
+            let g = &mut self.walk.dangerous[*i];
+            g.called = true;
+            if let Item::Tuple(a) = args {
+                g.args = a.clone();
             }
         }
     }
 
     fn strings(items: &[Item]) -> Vec<String> {
-        items
-            .iter()
-            .filter_map(|i| {
-                if let Item::Str(s) = i {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            })
-            .take(6)
-            .collect()
+        let strs = items.iter().filter_map(|i| {
+            if let Item::Str(s) = i {
+                Some(s.clone())
+            } else {
+                None
+            }
+        });
+        strs.take(6).collect()
     }
 
     fn memo_put(&mut self, idx: u64) -> Res<()> {
         if self.memo.len() >= MAX_MEMO && !self.memo.contains_key(&idx) {
-            return Err("the memo grows past 1,000,000 entries".into());
+            return limit("grows its memo past 1,000,000 entries".into());
         }
         let top = self.stack.last().cloned().unwrap_or(Item::Other);
         self.memo.insert(idx, top);
@@ -253,16 +310,11 @@ impl Walker {
         let v = self.memo.get(&idx).cloned().unwrap_or(Item::Other);
         self.push(v)
     }
-
-    fn string_operand<R: Read>(c: &mut Cur<R>, len: u64) -> Res<Item> {
-        if len > MAX_STRING_READ {
-            c.take(len, false)?;
-            return Ok(Item::Other);
-        }
-        Ok(Item::Str(short(&c.take(len, true)?)))
+    fn skip_push<R: Read>(&mut self, c: &mut Cur<R>, n: u64) -> Res<()> {
+        c.take(n, false)?;
+        self.push(Item::Other)
     }
 
-    /// Runs one pickle to STOP.
     fn run<R: Read>(&mut self, c: &mut Cur<R>) -> Res<()> {
         loop {
             let op_at = c.pos;
@@ -270,10 +322,10 @@ impl Walker {
             match op {
                 b'.' => return Ok(()),
                 b'(' => self.push(Item::Mark)?,
-                b'0' => {
+                b'0' | b'a' | b'b' => {
                     self.pop();
                 }
-                b'1' => {
+                b'1' | b'e' | b'u' | 0x90 => {
                     self.pop_mark();
                 }
                 b'2' => {
@@ -284,152 +336,85 @@ impl Walker {
                     c.line()?;
                     self.push(Item::Other)?;
                 }
-                b'J' => {
-                    c.take(4, false)?;
-                    self.push(Item::Other)?;
-                }
-                b'K' => {
-                    c.take(1, false)?;
-                    self.push(Item::Other)?;
-                }
-                b'M' => {
-                    c.take(2, false)?;
-                    self.push(Item::Other)?;
-                }
-                b'G' => {
-                    c.take(8, false)?;
-                    self.push(Item::Other)?;
-                }
+                b'K' | 0x82 => self.skip_push(c, 1)?,
+                b'M' | 0x83 => self.skip_push(c, 2)?,
+                b'J' | 0x84 => self.skip_push(c, 4)?,
+                b'G' => self.skip_push(c, 8)?,
                 b'N' | 0x88 | 0x89 | b'}' | b']' | 0x8f | 0x97 => self.push(Item::Other)?,
                 b'Q' => {
                     self.pop();
                     self.push(Item::Other)?;
                 }
-                b'R' => {
-                    let args = self.pop();
-                    let callable = self.pop();
-                    self.call(&callable, &args);
-                    self.push(Item::Other)?;
+                b'S' | b'V' => {
+                    let s = short(&c.line()?);
+                    let quotes: &[char] = if op == b'S' { &['\'', '"'] } else { &[] };
+                    self.push(Item::Str(s.trim_matches(quotes).to_string()))?;
                 }
-                b'S' => {
-                    let line = c.line()?;
-                    let s = short(&line);
-                    self.push(Item::Str(s.trim_matches(['\'', '"']).to_string()))?;
-                }
-                b'V' => {
-                    let line = c.line()?;
-                    self.push(Item::Str(short(&line)))?;
-                }
-                b'T' | b'X' | b'B' => {
-                    let n = c.uint(4)?;
-                    let item = if op == b'B' {
-                        c.take(n, false)?;
-                        Item::Other
-                    } else {
-                        Self::string_operand(c, n)?
-                    };
+                // Length-prefixed strings and bytes; only strings are kept.
+                b'T' | b'X' | b'B' | b'U' | b'C' | 0x8c | 0x8d | 0x8e | 0x96 => {
+                    let n = c.uint(match op {
+                        b'T' | b'X' | b'B' => 4,
+                        b'U' | b'C' | 0x8c => 1,
+                        _ => 8,
+                    })?;
+                    let item =
+                        if matches!(op, b'T' | b'X' | b'U' | 0x8c | 0x8d) && n <= MAX_STRING_READ {
+                            Item::Str(short(&c.take(n, true)?))
+                        } else {
+                            c.take(n, false)?;
+                            Item::Other
+                        };
                     self.push(item)?;
                 }
-                b'U' | b'C' | 0x8c => {
-                    let n = c.uint(1)?;
-                    let item = if op == b'C' {
-                        c.take(n, false)?;
-                        Item::Other
-                    } else {
-                        Self::string_operand(c, n)?
-                    };
-                    self.push(item)?;
-                }
-                0x8d | 0x8e | 0x96 => {
-                    let n = c.uint(8)?;
-                    let item = if op == 0x8d {
-                        Self::string_operand(c, n)?
-                    } else {
-                        c.take(n, false)?;
-                        Item::Other
-                    };
-                    self.push(item)?;
-                }
-                b'a' | b'b' => {
-                    self.pop();
-                }
-                b'c' => {
+                b'c' | b'i' => {
                     let module = short(&c.line()?);
                     let name = short(&c.line()?);
-                    let i = self.global(module, name, "GLOBAL", op_at);
-                    self.push(Item::Global(i))?;
-                }
-                b'i' => {
-                    let module = short(&c.line()?);
-                    let name = short(&c.line()?);
-                    let args = Self::strings(&self.pop_mark());
-                    let i = self.global(module, name, "INST", op_at);
-                    self.globals[i].called = true;
-                    self.globals[i].args = args;
-                    self.push(Item::Other)?;
+                    if op == b'c' {
+                        let g = self.global(module, name, "GLOBAL", op_at);
+                        self.push(g)?;
+                    } else {
+                        let args = Self::strings(&self.pop_mark());
+                        if let Item::Global(Some(i)) = self.global(module, name, "INST", op_at) {
+                            let g = &mut self.walk.dangerous[i];
+                            (g.called, g.args) = (true, args);
+                        }
+                        self.push(Item::Other)?;
+                    }
                 }
                 0x93 => {
-                    let name = self.pop();
-                    let module = self.pop();
+                    let (name, module) = (self.pop(), self.pop());
                     let (m, n) = match (module, name) {
                         (Item::Str(m), Item::Str(n)) => (m, n),
                         _ => ("<unresolved>".to_string(), "<unresolved>".to_string()),
                     };
-                    let i = self.global(m, n, "STACK_GLOBAL", op_at);
-                    self.push(Item::Global(i))?;
+                    let g = self.global(m, n, "STACK_GLOBAL", op_at);
+                    self.push(g)?;
                 }
                 b'd' | b'l' | 0x91 => {
                     self.pop_mark();
                     self.push(Item::Other)?;
                 }
-                b'e' | b'u' | 0x90 => {
-                    self.pop_mark();
-                }
                 b'o' => {
                     let items = self.pop_mark();
                     if let Some(first) = items.first() {
-                        let args = Item::Tuple(Self::strings(&items[1..]));
-                        self.call(&first.clone(), &args);
+                        self.call(&first.clone(), &Item::Tuple(Self::strings(&items[1..])));
                     }
                     self.push(Item::Other)?;
                 }
-                b'g' => {
-                    let line = c.line()?;
-                    let idx = String::from_utf8_lossy(&line)
-                        .trim()
-                        .parse::<u64>()
-                        .unwrap_or(u64::MAX);
-                    self.memo_get(idx)?;
+                b'g' | b'h' | b'j' | b'p' | b'q' | b'r' => {
+                    let i = match op {
+                        b'g' | b'p' => c.index()?,
+                        b'h' | b'q' => c.uint(1)?,
+                        _ => c.uint(4)?,
+                    };
+                    if matches!(op, b'g' | b'h' | b'j') {
+                        self.memo_get(i)?;
+                    } else {
+                        self.memo_put(i)?;
+                    }
                 }
-                b'h' => {
-                    let i = c.uint(1)?;
-                    self.memo_get(i)?;
-                }
-                b'j' => {
-                    let i = c.uint(4)?;
-                    self.memo_get(i)?;
-                }
-                b'p' => {
-                    let line = c.line()?;
-                    let idx = String::from_utf8_lossy(&line)
-                        .trim()
-                        .parse::<u64>()
-                        .unwrap_or(u64::MAX);
-                    self.memo_put(idx)?;
-                }
-                b'q' => {
-                    let i = c.uint(1)?;
-                    self.memo_put(i)?;
-                }
-                b'r' => {
-                    let i = c.uint(4)?;
-                    self.memo_put(i)?;
-                }
-                0x94 => {
-                    let idx = self.next_memo;
-                    self.memo_put(idx)?;
-                    self.next_memo += 1;
-                }
+                // MEMOIZE stores at the next free slot, whatever BINPUT filled.
+                0x94 => self.memo_put(self.memo.len() as u64)?,
                 b's' => {
                     self.pop();
                     self.pop();
@@ -442,35 +427,17 @@ impl Walker {
                 0x80 => {
                     c.take(1, false)?;
                 }
-                0x81 => {
-                    let args = self.pop();
-                    let cls = self.pop();
-                    self.call(&cls, &args);
-                    self.push(Item::Other)?;
-                }
-                0x92 => {
-                    self.pop();
-                    let args = self.pop();
-                    let cls = self.pop();
-                    self.call(&cls, &args);
-                    self.push(Item::Other)?;
-                }
-                0x82 => {
-                    c.take(1, false)?;
-                    self.push(Item::Other)?;
-                }
-                0x83 => {
-                    c.take(2, false)?;
-                    self.push(Item::Other)?;
-                }
-                0x84 => {
-                    c.take(4, false)?;
+                b'R' | 0x81 | 0x92 => {
+                    if op == 0x92 {
+                        self.pop();
+                    }
+                    let (args, callable) = (self.pop(), self.pop());
+                    self.call(&callable, &args);
                     self.push(Item::Other)?;
                 }
                 0x85..=0x87 => {
-                    let n = (op - 0x84) as usize;
                     let mut strings = Vec::new();
-                    for _ in 0..n {
+                    for _ in 0..op - 0x84 {
                         if let Item::Str(s) = self.pop() {
                             strings.push(s);
                         }
@@ -478,73 +445,55 @@ impl Walker {
                     strings.reverse();
                     self.push(Item::Tuple(strings))?;
                 }
-                0x8a => {
-                    let n = c.uint(1)?;
-                    c.take(n, false)?;
-                    self.push(Item::Other)?;
-                }
-                0x8b => {
-                    let n = c.uint(4)?;
-                    c.take(n, false)?;
-                    self.push(Item::Other)?;
+                0x8a | 0x8b => {
+                    let n = c.uint(if op == 0x8a { 1 } else { 4 })?;
+                    self.skip_push(c, n)?;
                 }
                 0x95 => {
                     c.take(8, false)?;
                 }
                 0x98 => {}
-                other => return Err(format!("unknown opcode 0x{other:02x} at byte {op_at}")),
+                other => {
+                    return malformed(&format!(
+                        "has an unknown opcode 0x{other:02x} at byte {op_at}"
+                    ))
+                }
             }
         }
     }
 }
 
-/// Walks the pickle(s) in `reader`.
 pub fn walk<R: Read>(reader: R) -> Walk {
     let mut c = Cur::new(reader);
     let mut out = Walk::default();
-    let legacy_torch = {
-        // b"\x80\x02\x8a\x0a" + torch's magic number.
-        c.fill().ok();
-        c.buf[c.at..c.filled]
-            .starts_with(b"\x80\x02\x8a\x0a\x6c\xfc\x9c\x46\xf9\x20\x6a\xa8\x50\x19")
-    };
-    let limit = if legacy_torch {
+    // b"\x80\x02\x8a\x0a" + torch's magic number.
+    let legacy_torch = c.fill().is_ok()
+        && c.buf[c.at..c.filled]
+            .starts_with(b"\x80\x02\x8a\x0a\x6c\xfc\x9c\x46\xf9\x20\x6a\xa8\x50\x19");
+    let streams = if legacy_torch {
         LEGACY_TORCH_PICKLES
     } else {
         MAX_PICKLES
     };
-    for index in 0..limit {
+    for index in 1..=streams {
         let mut w = Walker {
             stack: Vec::new(),
             memo: HashMap::new(),
-            next_memo: 0,
-            globals: Vec::new(),
+            walk: &mut out,
         };
-        let result = w.run(&mut c);
-        match result {
-            Ok(()) => {
-                out.pickles += 1;
-                for g in w.globals {
-                    if out.globals.len() < MAX_GLOBALS {
-                        out.globals.push(g);
-                    }
-                }
-            }
-            Err(e) => {
-                if index == 0 {
-                    out.error = Some(e);
-                    for g in w.globals {
-                        if out.globals.len() < MAX_GLOBALS {
-                            out.globals.push(g);
-                        }
-                    }
-                }
-                break;
-            }
+        if let Err(stop) = w.run(&mut c) {
+            out.stop = Some((index, stop));
+            break;
         }
-        match c.peek() {
-            Ok(Some(_)) => {}
-            _ => break,
+        out.pickles += 1;
+        if !matches!(c.peek(), Ok(Some(_))) {
+            break;
+        }
+        if index == streams && !legacy_torch {
+            out.stop = Some((
+                index + 1,
+                Stop::Limit(format!("has more than {streams} pickle streams")),
+            ));
         }
     }
     out.bytes = c.pos;
@@ -559,138 +508,25 @@ pub enum Verdict {
     Dangerous,
 }
 
+/// Whether `name` is one of the space-separated `list`.
+macro_rules! listed {
+    ($list:expr, $name:expr) => {{
+        static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        SET.get_or_init(|| $list.split(' ').collect())
+            .contains($name)
+    }};
+}
+
 /// Modules whose import in a model file means code execution or I/O.
-const DANGEROUS_MODULES: &[&str] = &[
-    "os",
-    "posix",
-    "nt",
-    "subprocess",
-    "sys",
-    "socket",
-    "shutil",
-    "pty",
-    "importlib",
-    "runpy",
-    "webbrowser",
-    "ctypes",
-    "requests",
-    "urllib",
-    "urllib2",
-    "base64",
-    "marshal",
-    "pickle",
-    "_pickle",
-    "cPickle",
-    "commands",
-    "popen2",
-    "multiprocessing",
-    "http",
-    "httplib",
-    "ftplib",
-    "telnetlib",
-    "smtplib",
-    "code",
-    "codeop",
-    "pdb",
-    "timeit",
-    "zipimport",
-    "pip",
-    "setuptools",
-    "distutils",
-    "platform",
-    "tempfile",
-    "glob",
-    "pathlib",
-];
-
-const DANGEROUS_BUILTINS: &[&str] = &[
-    "eval",
-    "exec",
-    "compile",
-    "open",
-    "__import__",
-    "getattr",
-    "setattr",
-    "delattr",
-    "globals",
-    "locals",
-    "vars",
-    "input",
-    "breakpoint",
-    "execfile",
-    "reload",
-    "memoryview",
-];
-
-const SAFE_BUILTINS: &[&str] = &[
-    "set",
-    "frozenset",
-    "list",
-    "dict",
-    "tuple",
-    "bytearray",
-    "bytes",
-    "int",
-    "float",
-    "complex",
-    "bool",
-    "str",
-    "slice",
-    "range",
-    "object",
-];
-
-const TORCH_UTILS: &[&str] = &[
-    "_rebuild_tensor",
-    "_rebuild_tensor_v2",
-    "_rebuild_tensor_v3",
-    "_rebuild_parameter",
-    "_rebuild_parameter_with_state",
-    "_rebuild_qtensor",
-    "_rebuild_meta_tensor_no_storage",
-    "_rebuild_device_tensor_from_numpy",
-];
-
-const TORCH_DTYPES: &[&str] = &[
-    "float16",
-    "float32",
-    "float64",
-    "bfloat16",
-    "half",
-    "float",
-    "double",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "uint8",
-    "bool",
-    "complex64",
-    "complex128",
-    "Size",
-    "device",
-    "dtype",
-    "per_tensor_affine",
-    "per_channel_affine",
-    "per_tensor_symmetric",
-    "per_channel_symmetric",
-    "per_channel_affine_float_qparams",
-    "qint8",
-    "quint8",
-    "qint32",
-    "quint4x2",
-    "quint2x4",
-];
-
+const DANGEROUS_MODULES: &str = "os posix nt subprocess sys socket shutil pty importlib runpy webbrowser ctypes requests urllib urllib2 base64 marshal pickle _pickle cPickle commands popen2 multiprocessing http httplib ftplib telnetlib smtplib code codeop pdb timeit zipimport pip setuptools distutils platform tempfile glob pathlib";
+const DANGEROUS_BUILTINS: &str = "eval exec compile open __import__ getattr setattr delattr globals locals vars input breakpoint execfile reload memoryview";
+const SAFE_BUILTINS: &str =
+    "set frozenset list dict tuple bytearray bytes int float complex bool str slice range object";
+const TORCH_UTILS: &str = "_rebuild_tensor _rebuild_tensor_v2 _rebuild_tensor_v3 _rebuild_parameter _rebuild_parameter_with_state _rebuild_qtensor _rebuild_meta_tensor_no_storage _rebuild_device_tensor_from_numpy";
+const TORCH_DTYPES: &str = "float16 float32 float64 bfloat16 half float double int8 int16 int32 int64 uint8 bool complex64 complex128 Size device dtype per_tensor_affine per_channel_affine per_tensor_symmetric per_channel_symmetric per_channel_affine_float_qparams qint8 quint8 qint32 quint4x2 quint2x4";
 /// `torch.jit._pickle`'s helpers, which TorchScript archives call.
-const TORCH_JIT_PICKLE: &[&str] = &[
-    "build_intlist",
-    "build_tensorlist",
-    "build_doublelist",
-    "build_boollist",
-    "build_tensor_from_id",
-    "restore_type_tag",
-];
+const TORCH_JIT_PICKLE: &str = "build_intlist build_tensorlist build_doublelist build_boollist build_tensor_from_id restore_type_tag";
+const NUMPY_SCALARS: &str = "float16 float32 float64 int8 int16 int32 int64 uint8 uint16 uint32 uint64 bool_ complex64 complex128 intc longlong ulonglong";
 
 pub fn classify(module: &str, name: &str) -> Verdict {
     let module = match module {
@@ -699,22 +535,24 @@ pub fn classify(module: &str, name: &str) -> Verdict {
         m => m,
     };
     if module == "builtins" {
-        return if DANGEROUS_BUILTINS.contains(&name) {
+        return if listed!(DANGEROUS_BUILTINS, name) {
             Verdict::Dangerous
-        } else if SAFE_BUILTINS.contains(&name) {
+        } else if listed!(SAFE_BUILTINS, name) {
             Verdict::Safe
         } else {
             Verdict::Unknown
         };
     }
-    let top = module.split('.').next().unwrap_or(module);
-    if DANGEROUS_MODULES.contains(&top) {
+    if listed!(
+        DANGEROUS_MODULES,
+        module.split('.').next().unwrap_or(module)
+    ) {
         return Verdict::Dangerous;
     }
     let safe = match module {
-        "torch._utils" => TORCH_UTILS.contains(&name),
-        "torch" => name.ends_with("Storage") || TORCH_DTYPES.contains(&name),
-        "torch.jit._pickle" => TORCH_JIT_PICKLE.contains(&name),
+        "torch._utils" => listed!(TORCH_UTILS, name),
+        "torch" => name.ends_with("Storage") || listed!(TORCH_DTYPES, name),
+        "torch.jit._pickle" => listed!(TORCH_JIT_PICKLE, name),
         // TorchScript classes: resolved by torch's own unpickler, not imported.
         m if m == "__torch__" || m.starts_with("__torch__.") => true,
         "torch.storage" => matches!(name, "UntypedStorage" | "TypedStorage"),
@@ -722,7 +560,7 @@ pub fn classify(module: &str, name: &str) -> Verdict {
         "collections" => matches!(name, "OrderedDict" | "defaultdict" | "Counter" | "deque"),
         "copyreg" => name == "_reconstructor",
         "_codecs" => name == "encode",
-        "numpy" => matches!(name, "ndarray" | "dtype") || is_numpy_scalar(name),
+        "numpy" => matches!(name, "ndarray" | "dtype") || listed!(NUMPY_SCALARS, name),
         "numpy.core.multiarray" | "numpy._core.multiarray" => {
             matches!(name, "_reconstruct" | "scalar")
         }
@@ -737,100 +575,59 @@ pub fn classify(module: &str, name: &str) -> Verdict {
     }
 }
 
-fn is_numpy_scalar(name: &str) -> bool {
-    matches!(
-        name,
-        "float16"
-            | "float32"
-            | "float64"
-            | "int8"
-            | "int16"
-            | "int32"
-            | "int64"
-            | "uint8"
-            | "uint16"
-            | "uint32"
-            | "uint64"
-            | "bool_"
-            | "complex64"
-            | "complex128"
-            | "intc"
-            | "longlong"
-            | "ulonglong"
-    )
-}
-
-/// Findings for one walked pickle stream. `what` says which stream, `base`
-/// is the stream's offset in its file when it is the file itself.
-fn findings(walk: &Walk, what: &str, base: Option<u64>, out: &mut Vec<Finding>) {
-    let mut seen: Vec<(String, String)> = Vec::new();
-    let mut unknown: Vec<String> = Vec::new();
-    let mut first_unknown: Option<u64> = None;
-    for g in &walk.globals {
-        let key = (g.module.clone(), g.name.clone());
-        match classify(&g.module, &g.name) {
-            Verdict::Safe => {}
-            Verdict::Dangerous => {
-                if seen.contains(&key) || seen.len() >= 16 {
-                    continue;
-                }
-                seen.push(key);
-                let called = if g.called {
-                    " and the stream calls it"
-                } else {
-                    ""
-                };
-                let args = if g.args.is_empty() {
-                    String::new()
-                } else {
-                    format!(" with {:?}", g.args)
-                };
-                let mut f = Finding::new(
-                    "LLMMAN-PICKLE-DANGEROUS-GLOBAL",
-                    Severity::Critical,
-                    format!("Pickle imports {}.{}", g.module, g.name),
-                    format!(
-                        "{what} imports {}.{} via {}{called}{args}. Loading it with pickle.load or torch.load runs this code.",
-                        g.module, g.name, g.via
-                    ),
-                )
-                .with_evidence(format!("{}.{}{}", g.module, g.name, args).as_bytes());
-                if let Some(b) = base {
-                    f = f.at_offset(b + g.offset);
-                }
-                out.push(f);
-            }
-            Verdict::Unknown => {
-                let label = format!("{}.{}", g.module, g.name);
-                if !unknown.contains(&label) && unknown.len() < 64 {
-                    unknown.push(label);
-                    first_unknown.get_or_insert(g.offset);
-                }
-            }
-        }
+/// Findings for one walked stream; `located` says its offsets are the file's.
+fn report(walk: &Walk, what: &str, located: bool, out: &mut Vec<Finding>) {
+    match &walk.stop {
+        Some((n, Stop::Malformed(why))) => out.push(Finding::new(
+            "LLMMAN-PICKLE-MALFORMED",
+            Severity::Medium,
+            "Pickle stream cannot be followed to its end",
+            format!("{what} (stream {n}) stops making sense: it {why}. Globals seen before that point were still checked."),
+        )),
+        Some((n, Stop::Limit(why))) => out.push(Finding::partial(
+            Severity::High,
+            "Pickle not fully inspected",
+            format!("{what} (stream {n}) {why}. Globals seen before that point were checked; the rest was not."),
+        )),
+        None => {}
     }
-    if !unknown.is_empty() {
-        let shown: Vec<&str> = unknown.iter().take(12).map(String::as_str).collect();
-        let mut f = Finding::new(
+    let place = |f: Finding, offset: u64| if located { f.at_offset(offset) } else { f };
+    for g in &walk.dangerous {
+        let called = if g.called {
+            " and the stream calls it"
+        } else {
+            ""
+        };
+        let args = if g.args.is_empty() {
+            String::new()
+        } else {
+            format!(" with {:?}", g.args)
+        };
+        let f = Finding::new(
+            "LLMMAN-PICKLE-DANGEROUS-GLOBAL",
+            Severity::Critical,
+            format!("Pickle imports {}.{}", g.module, g.name),
+            format!("{what} imports {}.{} via {}{called}{args}. Loading it with pickle.load or torch.load runs this code.", g.module, g.name, g.via),
+        )
+        .with_evidence(format!("{}.{}{}", g.module, g.name, args).as_bytes());
+        out.push(place(f, g.offset));
+    }
+    if let Some(first) = walk.unknown.first() {
+        let more = if walk.unknown.len() > 12 { ", ..." } else { "" };
+        let f = Finding::new(
             "LLMMAN-PICKLE-UNKNOWN-GLOBAL",
             Severity::High,
             "Pickle imports code outside the tensor allow-list",
             format!(
-                "{what} imports {} global(s) that are not torch, numpy or collections tensor internals: {}{}. Unpickling imports and may call each of them.",
-                unknown.len(),
-                shown.join(", "),
-                if unknown.len() > shown.len() { ", ..." } else { "" }
+                "{what} imports {} global(s) that are not torch, numpy or collections tensor internals: {}{more}. Unpickling imports and may call each of them.",
+                walk.unknown.len(),
+                walk.unknown[..walk.unknown.len().min(12)].join(", ")
             ),
         )
-        .with_evidence(shown[0].as_bytes());
-        if let (Some(b), Some(o)) = (base, first_unknown) {
-            f = f.at_offset(b + o);
-        }
-        out.push(f);
+        .with_evidence(first.as_bytes());
+        out.push(place(f, walk.first_unknown.unwrap_or(0)));
     }
-    if let Some(f) = ioc::finding_for(&walk.iocs, what, base) {
-        out.push(f);
-    }
+    out.extend(ioc::finding_for(&walk.iocs, what).map(|f| if located { f } else { f.unlocated() }));
 }
 
 pub const PICKLE_EXTENSIONS: &[&str] = &["bin", "pt", "pth", "pkl", "pickle", "ckpt", "joblib"];
@@ -841,135 +638,169 @@ pub fn has_pickle_extension(path: &Path) -> bool {
         .is_some_and(|e| PICKLE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Most a `data.pkl` member of a torch archive may inflate to.
-const MAX_MEMBER: u64 = MAX_PICKLE_BYTES;
+fn zip_archive(path: &Path) -> zip::result::ZipResult<zip::ZipArchive<BufReader<std::fs::File>>> {
+    zip::ZipArchive::new(BufReader::new(open_regular(path)?))
+}
 
-/// Scans a pickle-format file. `by_extension` says the name alone marks it as
-/// pickle (so its mere presence is a finding even if the content is not).
-pub fn scan(
-    path: &Path,
-    file_len: u64,
-    _opts: &Options,
-    by_extension: bool,
-) -> io::Result<Vec<Finding>> {
+pub fn zip_has_pickle(path: &Path) -> bool {
+    zip_archive(path).is_ok_and(|a| {
+        let n = a.len().min(ZIP_LIMITS.entries);
+        (0..n).any(|i| {
+            a.name_for_index(i)
+                .is_some_and(|r| r.is_ok_and(|n| n.ends_with(".pkl")))
+        })
+    })
+}
+
+/// Scans a pickle-format file; `by_extension` makes its mere presence a finding.
+pub fn scan(path: &Path, by_extension: bool) -> io::Result<Vec<Finding>> {
+    let mut file = open_regular(path)?;
+    let head = read_at(&mut file, 0, 4)?;
     let mut out = Vec::new();
-    let mut file = File::open(path)?;
-    let head = super::read_at(&mut file, 0, 4)?;
-    if head.starts_with(b"PK\x03\x04") {
-        let reader = BufReader::new(File::open(path)?);
-        match zip::ZipArchive::new(reader) {
-            Ok(mut archive) => {
-                let names: Vec<String> = (0..archive.len().min(100_000))
-                    .filter_map(|i| archive.name_for_index(i)?.ok().map(|n| n.into_owned()))
-                    .collect();
-                let pickles: Vec<usize> = (0..names.len())
-                    .filter(|&i| names[i].ends_with(".pkl"))
-                    .collect();
-                let torch = names.iter().any(|n| n.ends_with("data.pkl"));
-                if torch || by_extension {
-                    out.push(format_finding(path, torch, true));
-                }
-                let exe: Vec<&String> = names
-                    .iter()
-                    .filter(|n| {
-                        payload::is_code_member(n) && !n.ends_with(".py") && !n.ends_with(".pyc")
-                    })
-                    .collect();
-                if !exe.is_empty() {
-                    out.push(
-                        Finding::new(
-                            "LLMMAN-EXECUTABLE-IN-MODEL",
-                            Severity::Critical,
-                            "Executable inside a model archive",
-                            format!(
-                                "The archive holds native or script members: {}.",
-                                exe.iter()
-                                    .take(8)
-                                    .map(|s| s.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                        )
-                        .with_evidence(exe[0].as_bytes()),
-                    );
-                }
-                for i in pickles {
-                    let name = names[i].clone();
-                    match archive.by_index(i) {
-                        Ok(entry) => {
-                            if entry.size() > MAX_MEMBER {
-                                out.push(Finding::new(
-                                    "LLMMAN-PICKLE-MALFORMED",
-                                    Severity::Medium,
-                                    "Pickle member too large to inspect",
-                                    format!("{name} inflates to {} bytes, above the {MAX_MEMBER} byte limit; only its first {MAX_MEMBER} bytes were inspected.", entry.size()),
-                                ));
-                            }
-                            let w = walk(entry.take(MAX_MEMBER));
-                            let what = format!("Pickle member {name}");
-                            malformed(&w, &what, &mut out);
-                            findings(&w, &what, None, &mut out);
-                        }
-                        Err(e) => out.push(Finding::new(
-                            "LLMMAN-PICKLE-MALFORMED",
-                            Severity::Medium,
-                            "Pickle member cannot be read",
-                            format!("{name}: {e}"),
-                        )),
-                    }
-                }
-            }
-            Err(e) => {
-                if by_extension {
-                    out.push(format_finding(path, false, false));
-                }
-                out.push(Finding::new(
-                    "LLMMAN-PICKLE-MALFORMED",
-                    Severity::Medium,
-                    "Archive cannot be opened",
-                    format!(
-                        "The file starts like a ZIP but its central directory is unreadable: {e}."
-                    ),
-                ));
+    let archive = head.starts_with(b"PK\x03\x04").then(|| zip_archive(path));
+    if by_extension && !matches!(archive, Some(Ok(_))) {
+        out.push(format_finding(path, PICKLE));
+    }
+    match archive {
+        Some(Ok(archive)) => scan_zip(path, archive, by_extension, &ZIP_LIMITS, &mut out),
+        Some(Err(e)) => out.push(Finding::new(
+            "LLMMAN-PICKLE-MALFORMED",
+            Severity::Medium,
+            "Archive cannot be opened",
+            format!("The file starts like a ZIP but its central directory is unreadable: {e}."),
+        )),
+        None => {
+            let w = walk(BufReader::new(open_regular(path)?));
+            let limited = matches!(w.stop, Some((_, Stop::Limit(_))));
+            if head.first() == Some(&0x80) || w.pickles > 0 || limited {
+                report(&w, "The pickle stream", true, &mut out);
             }
         }
-        return Ok(out);
     }
-    if by_extension {
-        out.push(format_finding(path, false, false));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let w = walk(BufReader::new(file));
-    let first = head.first().copied();
-    if w.error.is_some() && first == Some(0x80) {
-        malformed(&w, "The pickle stream", &mut out);
-    }
-    if w.pickles > 0 || first == Some(0x80) {
-        findings(&w, "The pickle stream", Some(0), &mut out);
-    }
-    let _ = file_len;
     Ok(out)
 }
 
-fn malformed(w: &Walk, what: &str, out: &mut Vec<Finding>) {
-    if let Some(e) = &w.error {
-        out.push(Finding::new(
-            "LLMMAN-PICKLE-MALFORMED",
-            Severity::Medium,
-            "Pickle stream cannot be followed to its end",
-            format!("{what} stops making sense: {e}. Globals seen before that point were still checked."),
+/// A pickle ZIP: every `.pkl` member is walked, every Python member reported and
+/// scanned, within `lim` for the whole archive.
+fn scan_zip(
+    path: &Path,
+    mut archive: zip::ZipArchive<BufReader<std::fs::File>>,
+    by_extension: bool,
+    lim: &ZipLimits,
+    out: &mut Vec<Finding>,
+) {
+    let entries = archive.len();
+    let (mut torch, mut todo) = (false, Vec::new());
+    let (mut native, mut python) = (Tally::default(), Tally::default());
+    for i in 0..entries.min(lim.entries) {
+        let Some(Ok(name)) = archive.name_for_index(i) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.ends_with(".pkl") {
+            torch |= name.ends_with("data.pkl");
+            todo.push((i, true, display_name(&name)));
+        } else if lower.ends_with(".py") || lower.ends_with(".pyc") {
+            // TorchScript sources are compiled by torch, not imported; still scanned.
+            if !name.contains("code/__torch__") {
+                python.add(|| display_name(&name));
+            }
+            todo.push((i, false, display_name(&name)));
+        } else if is_code_member(&name) {
+            native.add(|| display_name(&name));
+        }
+    }
+    if torch || by_extension {
+        out.push(format_finding(path, if torch { TORCH } else { ZIP }));
+    }
+    if entries > lim.entries {
+        out.push(Finding::partial(
+            Severity::High,
+            "Archive not fully inspected",
+            format!(
+                "The archive has {entries} entries; only the first {} were examined.",
+                lim.entries
+            ),
+        ));
+    }
+    #[rustfmt::skip]
+    let rows = [
+        (&native, Severity::Critical, "Executable inside a model archive", "native or script members"),
+        (&python, Severity::High, "Python code inside a model archive", "Python members, which importing the package executes"),
+    ];
+    for (tally, severity, title, kind) in rows {
+        if !tally.is_empty() {
+            out.push(Finding::new(
+                "LLMMAN-EXECUTABLE-IN-MODEL",
+                severity,
+                title,
+                format!("The archive holds {kind}: {}.", tally.examples()),
+            ));
+        }
+    }
+
+    let (mut used, mut skipped) = (0u64, Tally::default());
+    for (i, is_pickle, name) in todo {
+        let left = lim.bytes.saturating_sub(used).min(MAX_PICKLE_BYTES);
+        if left == 0 {
+            skipped.add(|| name);
+            continue;
+        }
+        let entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(e) => {
+                out.push(Finding::new(
+                    "LLMMAN-PICKLE-MALFORMED",
+                    Severity::Medium,
+                    "Archive member cannot be read",
+                    format!("{name}: {e}"),
+                ));
+                continue;
+            }
+        };
+        if entry.size() > left {
+            out.push(Finding::partial(
+                Severity::High,
+                "Archive member only partly inspected",
+                format!(
+                    "{name} inflates to {} bytes; only the first {left} were inspected.",
+                    entry.size()
+                ),
+            ));
+        }
+        let mut found = Vec::new();
+        if is_pickle {
+            let w = walk(entry.take(left));
+            used += w.bytes;
+            report(&w, &format!("Pickle member {name}"), false, &mut found);
+        } else {
+            let mut buf = Vec::new();
+            match entry.take(left.min(MAX_TEXT)).read_to_end(&mut buf) {
+                Ok(n) => used += n as u64,
+                Err(e) => found.push(Finding::read_error(&e)),
+            }
+            found.extend(python_findings(&String::from_utf8_lossy(&buf)));
+        }
+        for f in found {
+            let mut f = f.unlocated();
+            f.detail = format!("In {name}: {}", f.detail);
+            out.push(f);
+        }
+    }
+    if !skipped.is_empty() {
+        out.push(Finding::partial(
+            Severity::High,
+            "Archive members not inspected",
+            format!("The members' inflated size passed the {} byte budget for one archive; not inspected: {}.", lim.bytes, skipped.examples()),
         ));
     }
 }
 
-fn format_finding(path: &Path, torch: bool, zip: bool) -> Finding {
-    let kind = if torch {
-        "a PyTorch archive (a ZIP holding data.pkl)"
-    } else if zip {
-        "a ZIP archive"
-    } else {
-        "a pickle-format file"
-    };
+const TORCH: &str = "a PyTorch archive (a ZIP holding data.pkl)";
+const ZIP: &str = "a ZIP archive";
+const PICKLE: &str = "a pickle-format file";
+
+fn format_finding(path: &Path, kind: &str) -> Finding {
     Finding::new(
         "LLMMAN-PICKLE-FORMAT",
         Severity::Medium,
@@ -982,52 +813,13 @@ fn format_finding(path: &Path, torch: bool, zip: bool) -> Finding {
 }
 
 #[cfg(test)]
-pub(crate) mod testutil {
-    /// `GLOBAL module name`, `BINUNICODE arg`, `TUPLE1`, `REDUCE`, `STOP`.
-    pub fn reduce_pickle(module: &str, name: &str, arg: &str) -> Vec<u8> {
-        let mut p = vec![0x80, 2];
-        p.extend_from_slice(format!("c{module}\n{name}\n").as_bytes());
-        p.push(b'X');
-        p.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-        p.extend_from_slice(arg.as_bytes());
-        p.extend_from_slice(&[0x85, b'R', b'.']);
-        p
-    }
-
-    /// A protocol 4 pickle importing through STACK_GLOBAL with memoized strings.
-    pub fn stack_global_pickle(module: &str, name: &str, arg: &str) -> Vec<u8> {
-        let mut p = vec![0x80, 4];
-        for s in [module, name] {
-            p.push(0x8c);
-            p.push(s.len() as u8);
-            p.extend_from_slice(s.as_bytes());
-            p.push(0x94);
-        }
-        p.extend_from_slice(&[0x93, 0x94, 0x8c, arg.len() as u8]);
-        p.extend_from_slice(arg.as_bytes());
-        p.extend_from_slice(&[0x94, 0x85, 0x94, b'R', 0x94, b'.']);
-        p
-    }
-
-    /// What `torch.save` writes for a state dict: only tensor internals.
-    pub fn torch_state_dict_pickle() -> Vec<u8> {
-        let mut p = vec![0x80, 2];
-        p.extend_from_slice(b"ccollections\nOrderedDict\nq\x00)Rq\x01(X\x01\x00\x00\x00wq\x02");
-        p.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\nq\x03(");
-        p.extend_from_slice(b"(X\x07\x00\x00\x00storageq\x04ctorch\nFloatStorage\nq\x05X\x01\x00\x00\x000q\x06X\x03\x00\x00\x00cpuq\x07K\x04tq\x08Qq\t");
-        p.extend_from_slice(b"K\x00K\x02K\x02\x86q\nK\x02K\x01\x86q\x0b\x89ccollections\nOrderedDict\nq\x0c)Rq\rtq\x0eRq\x0fusb.");
-        p
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::testutil::*;
     use super::*;
+    use crate::scan::testutil::*;
 
     fn globals_of(p: &[u8]) -> Vec<(String, String, bool)> {
         walk(p)
-            .globals
+            .dangerous
             .into_iter()
             .map(|g| (g.module, g.name, g.called))
             .collect()
@@ -1038,9 +830,9 @@ mod tests {
         let g = globals_of(&reduce_pickle("os", "system", "echo hi"));
         assert_eq!(g, [("os".to_string(), "system".to_string(), true)]);
         let w = walk(&reduce_pickle("posix", "system", "id")[..]);
-        assert_eq!(w.globals[0].args, ["id"]);
+        assert_eq!(w.dangerous[0].args, ["id"]);
         assert_eq!(w.pickles, 1);
-        assert!(w.error.is_none());
+        assert!(w.stop.is_none());
     }
 
     #[test]
@@ -1053,11 +845,11 @@ mod tests {
     fn protocol_zero_inst_and_obj_are_followed() {
         let inst = b"(S'id'\nios\nsystem\n.";
         let w = walk(&inst[..]);
-        assert_eq!(w.globals[0].module, "os");
-        assert!(w.globals[0].called);
+        assert_eq!(w.dangerous[0].module, "os");
+        assert!(w.dangerous[0].called);
         let obj = b"(cos\nsystem\nS'id'\no.";
         let w = walk(&obj[..]);
-        assert!(w.globals[0].called, "{:?}", w.globals);
+        assert!(w.dangerous[0].called, "{:?}", w.dangerous);
     }
 
     #[test]
@@ -1119,24 +911,15 @@ mod tests {
     #[test]
     fn benign_torch_state_dict_has_no_dangerous_or_unknown_globals() {
         let w = walk(&torch_state_dict_pickle()[..]);
-        assert!(w.error.is_none(), "{:?}", w.error);
+        assert!(w.stop.is_none(), "{:?}", w.stop);
         let mut out = Vec::new();
-        findings(&w, "test", Some(0), &mut out);
+        report(&w, "test", true, &mut out);
         assert!(out.is_empty(), "{out:#?}");
-        assert!(w.globals.len() >= 3);
+        assert!(w.dangerous.is_empty() && w.unknown.is_empty());
     }
 
     fn scan_file(name: &str, bytes: &[u8]) -> Vec<Finding> {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(name);
-        std::fs::write(&p, bytes).unwrap();
-        scan(
-            &p,
-            bytes.len() as u64,
-            &Options::default(),
-            has_pickle_extension(&p),
-        )
-        .unwrap()
+        scan_bytes(name, bytes).findings
     }
 
     fn ids(f: &[Finding]) -> Vec<&str> {
@@ -1172,11 +955,10 @@ mod tests {
 
     #[test]
     fn torch_zip_archive_is_inspected_through_data_pkl() {
-        let benign = payload::testutil::zip_with("archive/data.pkl", &torch_state_dict_pickle());
+        let benign = zip_with("archive/data.pkl", &torch_state_dict_pickle());
         let f = scan_file("model.pt", &benign);
         assert_eq!(ids(&f), ["LLMMAN-PICKLE-FORMAT"], "{f:#?}");
-        let evil =
-            payload::testutil::zip_with("archive/data.pkl", &reduce_pickle("os", "system", "id"));
+        let evil = zip_with("archive/data.pkl", &reduce_pickle("os", "system", "id"));
         let f = scan_file("model.bin", &evil);
         assert!(ids(&f).contains(&"LLMMAN-PICKLE-DANGEROUS-GLOBAL"));
         // No extension, but a data.pkl member still marks it.
@@ -1215,14 +997,14 @@ mod tests {
         // Deeply nested marks, huge operands, endless lines.
         let marks = vec![b'('; 2_000_000];
         let w = walk(&marks[..]);
-        assert!(w.error.is_some());
+        assert!(w.stop.is_some());
         let mut big = vec![b'X'];
         big.extend_from_slice(&u32::MAX.to_le_bytes());
         let w = walk(&big[..]);
-        assert!(w.error.is_some());
+        assert!(w.stop.is_some());
         let mut line = vec![b'c'];
         line.extend(std::iter::repeat_n(b'a', 100_000));
-        assert!(walk(&line[..]).error.is_some());
+        assert!(walk(&line[..]).stop.is_some());
         let mut seed = 5u64;
         for len in 0..300usize {
             let mut b = Vec::new();
@@ -1234,5 +1016,250 @@ mod tests {
             }
             let _ = walk(&b[..]);
         }
+    }
+
+    fn exactly<'a>(f: &'a [Finding], id: &str) -> &'a Finding {
+        let found: Vec<&Finding> = f.iter().filter(|f| f.id == id).collect();
+        assert_eq!(found.len(), 1, "{id} in {:#?}", ids(f));
+        found[0]
+    }
+
+    const HARMLESS: &[u8] = b"ccollections\nOrderedDict\n0";
+
+    /// `GLOBAL collections OrderedDict` and `POP`, `n` times, then `os.system("id")`.
+    fn harmless_imports_then_os_system(n: usize) -> Vec<u8> {
+        let mut p = vec![0x80, 2];
+        for _ in 0..n {
+            p.extend_from_slice(HARMLESS);
+        }
+        p.extend_from_slice(b"cos\nsystem\nX\x02\x00\x00\x00id\x85R.");
+        p
+    }
+
+    #[test]
+    fn a_dangerous_import_after_many_harmless_ones_is_still_critical() {
+        for n in [1, 511, 512, 513, 5000] {
+            let f = scan_file("m.pkl", &harmless_imports_then_os_system(n));
+            let d = exactly(&f, "LLMMAN-PICKLE-DANGEROUS-GLOBAL");
+            assert_eq!(d.severity, Severity::Critical, "{n}");
+            assert_eq!(d.evidence.as_deref(), Some("os.system with [\"id\"]"));
+            assert_eq!(d.offset, Some(2 + (n * HARMLESS.len()) as u64), "{n}");
+        }
+    }
+
+    #[test]
+    fn repeated_imports_keep_the_walk_state_bounded() {
+        let mut p = vec![0x80, 2];
+        for _ in 0..200_000 {
+            p.extend_from_slice(b"cfoo.bar\nbaz\n0");
+        }
+        for i in 0..300 {
+            p.extend_from_slice(format!("cfoo{i}\nx\n0").as_bytes());
+        }
+        p.push(b'.');
+        let w = walk(&p[..]);
+        assert!(w.stop.is_none() && w.dangerous.is_empty());
+        assert_eq!(w.unknown.len(), MAX_UNKNOWN);
+        assert_eq!(w.unknown[0], "foo.bar.baz");
+    }
+
+    #[test]
+    fn memoize_stores_at_the_next_free_slot_not_over_a_binput() {
+        // "os" BINPUT 0, "system" MEMOIZE (slot 1), then BINGET 0, BINGET 1, STACK_GLOBAL.
+        let p = [
+            &[0x80u8, 4, 0x8c, 2][..],
+            b"os",
+            b"q\x00",
+            &[0x8c, 6],
+            b"system",
+            &[0x94, b'0', b'0', b'h', 0, b'h', 1, 0x93, b'.'],
+        ]
+        .concat();
+        let w = walk(&p[..]);
+        assert!(w.stop.is_none());
+        assert_eq!(
+            (w.dangerous[0].module.as_str(), w.dangerous[0].name.as_str()),
+            ("os", "system")
+        );
+        assert!(w.unknown.is_empty());
+    }
+
+    #[test]
+    fn every_stream_keeps_its_observations_and_its_stop() {
+        let mut p = reduce_pickle("collections", "OrderedDict", "x");
+        p.extend_from_slice(b"cos\nsystem\n\xff");
+        let w = walk(&p[..]);
+        assert_eq!(w.pickles, 1);
+        assert!(
+            matches!(w.stop, Some((2, Stop::Malformed(_)))),
+            "{:?}",
+            w.stop
+        );
+        assert_eq!(w.dangerous[0].name, "system");
+        let f = scan_file("m.pkl", &p);
+        let m = exactly(&f, "LLMMAN-PICKLE-MALFORMED");
+        assert!(m.detail.contains("stream 2"), "{}", m.detail);
+        exactly(&f, "LLMMAN-PICKLE-DANGEROUS-GLOBAL");
+    }
+
+    #[test]
+    fn a_work_limit_is_a_high_partial_scan_finding() {
+        let mut p = vec![0x80, 2];
+        p.extend(std::iter::repeat_n(b'N', MAX_STACK + 1));
+        let f = scan_file("m.pkl", &p);
+        let partial = exactly(&f, "LLMMAN-SCAN-PARTIAL");
+        assert_eq!(partial.severity, Severity::High);
+        assert!(!ids(&f).contains(&"LLMMAN-PICKLE-MALFORMED"));
+
+        let w = walk(&b"N.".repeat(MAX_PICKLES)[..]);
+        assert!(w.stop.is_none() && w.pickles == MAX_PICKLES);
+        let w = walk(&b"N.".repeat(MAX_PICKLES + 1)[..]);
+        assert!(matches!(w.stop, Some((9, Stop::Limit(_)))), "{:?}", w.stop);
+    }
+
+    fn zip_scan(bytes: &[u8], lim: ZipLimits) -> Vec<Finding> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.pt");
+        std::fs::write(&path, bytes).unwrap();
+        let mut out = Vec::new();
+        scan_zip(&path, zip_archive(&path).unwrap(), true, &lim, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_zip_with_more_entries_than_the_cap_says_what_it_did_not_examine() {
+        let evil = reduce_pickle("os", "system", "id");
+        let mut members: Vec<(String, Vec<u8>)> =
+            (0..5).map(|i| (format!("a{i}.txt"), vec![])).collect();
+        members.push(("archive/data.pkl".into(), evil));
+        let refs: Vec<(&str, &[u8])> = members
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let zip = zip_members(&refs);
+        let f = zip_scan(
+            &zip,
+            ZipLimits {
+                entries: 3,
+                bytes: 1 << 20,
+            },
+        );
+        let p = exactly(&f, "LLMMAN-SCAN-PARTIAL");
+        assert_eq!(p.severity, Severity::High);
+        assert!(
+            p.detail.contains("6 entries") && p.detail.contains("first 3"),
+            "{}",
+            p.detail
+        );
+        assert!(!ids(&f).contains(&"LLMMAN-PICKLE-DANGEROUS-GLOBAL"));
+        let f = zip_scan(
+            &zip,
+            ZipLimits {
+                entries: 6,
+                bytes: 1 << 20,
+            },
+        );
+        exactly(&f, "LLMMAN-PICKLE-DANGEROUS-GLOBAL");
+        assert!(!ids(&f).contains(&"LLMMAN-SCAN-PARTIAL"));
+    }
+
+    #[test]
+    fn a_zip_inflated_byte_budget_stops_and_names_what_was_not_inspected() {
+        let pk = torch_state_dict_pickle();
+        let zip = zip_members(&[
+            ("a/data.pkl", &pk),
+            ("b/data.pkl", &pk),
+            ("c/other.pkl", &pk),
+        ]);
+        let budget = pk.len() as u64 + 10;
+        let f = zip_scan(
+            &zip,
+            ZipLimits {
+                entries: 100,
+                bytes: budget,
+            },
+        );
+        let partial: Vec<&Finding> = f.iter().filter(|f| f.id == "LLMMAN-SCAN-PARTIAL").collect();
+        assert_eq!(partial.len(), 2, "{:#?}", ids(&f));
+        assert!(partial.iter().all(|p| p.severity == Severity::High));
+        let skipped = partial
+            .iter()
+            .find(|p| p.title == "Archive members not inspected")
+            .unwrap();
+        assert!(
+            skipped.detail.contains("c/other.pkl") && !skipped.detail.contains("a/data.pkl"),
+            "{}",
+            skipped.detail
+        );
+        let part = partial
+            .iter()
+            .find(|p| p.title == "Archive member only partly inspected")
+            .unwrap();
+        assert!(part.detail.contains("b/data.pkl"), "{}", part.detail);
+    }
+
+    #[test]
+    fn python_and_native_members_of_a_pickle_zip_are_reported_and_python_is_scanned() {
+        let zip = zip_members(&[
+            ("archive/data.pkl", &torch_state_dict_pickle()),
+            ("archive/pkg/__init__.py", b"import os\nos.system('id')\n"),
+            ("archive/lib/helper.so", b"x"),
+        ]);
+        let f = scan_file("model.pt", &zip);
+        let exe: Vec<&Finding> = f
+            .iter()
+            .filter(|f| f.id == "LLMMAN-EXECUTABLE-IN-MODEL")
+            .collect();
+        assert_eq!(
+            exe.iter().map(|f| f.severity).collect::<Vec<_>>(),
+            [Severity::Critical, Severity::High],
+            "{exe:#?}"
+        );
+        assert!(exe[1].detail.contains("archive/pkg/__init__.py"));
+        let py = exactly(&f, "LLMMAN-PYTHON-DANGEROUS-CALL");
+        assert_eq!(py.severity, Severity::High);
+        assert!(
+            py.detail.starts_with("In archive/pkg/__init__.py:"),
+            "{}",
+            py.detail
+        );
+        assert_eq!((py.offset, py.length), (None, None));
+        assert!(
+            !ids(&f).contains(&"LLMMAN-ZIP-POLYGLOT"),
+            "a pickle zip is not a polyglot"
+        );
+    }
+
+    #[test]
+    fn an_ioc_in_a_zip_member_has_no_offset_into_the_outer_file() {
+        let zip = zip_with(
+            "archive/data.pkl",
+            &reduce_pickle("collections", "OrderedDict", "ollie_cam.bmp"),
+        );
+        let f = scan_file("model.pt", &zip);
+        let ioc = exactly(&f, "LLMMAN-IOC-OLLIE");
+        assert_eq!((ioc.offset, ioc.length), (None, None));
+    }
+
+    #[test]
+    fn torchscript_sources_are_scanned_but_not_reported_as_importable_python() {
+        let zip = zip_members(&[
+            ("m/data.pkl", &torch_state_dict_pickle()),
+            (
+                "m/code/__torch__/torch/nn/mod.py",
+                b"def forward(self, x):\n    return x\n",
+            ),
+        ]);
+        assert_eq!(ids(&scan_file("m.pt", &zip)), ["LLMMAN-PICKLE-FORMAT"]);
+        let zip = zip_members(&[
+            ("m/data.pkl", &torch_state_dict_pickle()),
+            ("m/code/__torch__/evil.py", b"import os\nos.system('id')\n"),
+        ]);
+        let f = scan_file("m.pt", &zip);
+        assert_eq!(
+            exactly(&f, "LLMMAN-PYTHON-DANGEROUS-CALL").severity,
+            Severity::High
+        );
+        assert!(!ids(&f).contains(&"LLMMAN-EXECUTABLE-IN-MODEL"));
     }
 }

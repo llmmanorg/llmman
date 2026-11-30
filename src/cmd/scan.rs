@@ -1,6 +1,6 @@
 //! `llmman scan MODEL`: statically inspect a model for supply-chain malware
-//! and hidden payloads. Nothing is executed, rendered or loaded, and no
-//! daemon or network is involved; the engine is [`crate::scan`].
+//! and hidden payloads, with no daemon or network; the engine is
+//! [`crate::scan`].
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use clap::Args;
 
-use crate::modelpack::{resolve_model, resolve_model_tree, ModelPath};
+use crate::modelpack::{extract_model_tree, resolve_model, ModelPath, TreeScope};
 use crate::scan::{Options, Report, Severity};
 use crate::storage::OciStore;
 
@@ -35,9 +35,20 @@ struct Target {
     extra: Vec<PathBuf>,
 }
 
-/// An existing path, else a reference in the local store, resolved exactly as
-/// `llmman show` does it (no daemon, no pull). A stored model is scanned as
-/// the whole directory of its layers plus whatever file the resolver serves.
+/// The files a resolved model is served from.
+fn served_files(resolved: &ModelPath) -> Vec<PathBuf> {
+    let mut files = vec![resolved.path().to_path_buf()];
+    files.extend(resolved.mmproj().map(Path::to_path_buf));
+    if let ModelPath::Diffusion(d) = resolved {
+        files.extend(d.files.values().cloned());
+    }
+    files
+}
+
+/// An existing path, else a reference in the local store, resolved as
+/// `llmman show` does (no daemon, no pull). A stored model is scanned as the
+/// directory of all its layers plus the files the resolver serves, all of the
+/// one manifest the reference named when the scan began.
 fn resolve_target(model: &str) -> anyhow::Result<Target> {
     let as_path = Path::new(model);
     if as_path.exists() {
@@ -54,8 +65,9 @@ fn resolve_target(model: &str) -> anyhow::Result<Target> {
         bail!("{model} is not a path and the local store at {} is empty: run `llmman pull {model}` first (scan never downloads)", store_path.display());
     }
     let store = OciStore::open(&store_path)?;
-    if let Err(e) = store.find(&reference) {
-        if e.downcast_ref::<crate::storage::oci::NotFound>().is_some() {
+    let desc = match store.find(&reference) {
+        Ok(desc) => desc,
+        Err(e) if e.downcast_ref::<crate::storage::oci::NotFound>().is_some() => {
             let named = if reference == model {
                 model.to_string()
             } else {
@@ -63,40 +75,42 @@ fn resolve_target(model: &str) -> anyhow::Result<Target> {
             };
             bail!("{named} is not in the local store: run `llmman pull {model}` first (scan never downloads)");
         }
-        return Err(e);
-    }
+        Err(e) => return Err(e),
+    };
+    let manifest = store.read_manifest(&desc.digest)?;
     let cache_path = crate::default_cache()?;
     std::fs::create_dir_all(&cache_path).ok();
+    let (root, placed) = extract_model_tree(
+        &store_path,
+        &cache_path,
+        &desc.digest,
+        &manifest,
+        TreeScope::Full,
+    )?;
+    let pinned = match crate::storage::split_ref_digest(&reference).1 {
+        Some(_) => reference.clone(),
+        None => format!("{reference}@{}", desc.digest),
+    };
     // Resolving also extracts the file the server would load, as `show` does.
-    // A model with no servable layer (an ONNX export, say) still has a tree.
-    let resolved = resolve_model(&store_path, &cache_path, &reference);
-    let mut extra: Vec<PathBuf> = Vec::new();
-    if let Ok(resolved) = &resolved {
-        extra.push(resolved.path().to_path_buf());
-        extra.extend(resolved.mmproj().map(Path::to_path_buf));
-        if let ModelPath::Diffusion(d) = resolved {
-            extra.extend(d.files.values().cloned());
-        }
-    }
-    match resolve_model_tree(&store_path, &cache_path, &reference) {
-        Ok(tree) => Ok(Target {
-            path: tree.root,
+    let served = resolve_model(&store_path, &cache_path, &pinned);
+    if placed.is_empty() {
+        // No ModelPack file layers to lay out as a tree (an Ollama-format
+        // GGUF, say): the served files are the model.
+        let mut files = served_files(&served?);
+        let path = files.remove(0);
+        return Ok(Target {
+            path,
             label: reference,
-            extra,
-        }),
-        // No file layers to lay out as a tree: scan what resolving produced.
-        Err(tree_error) => {
-            if extra.is_empty() {
-                return Err(resolved.err().unwrap_or(tree_error));
-            }
-            let first = extra.remove(0);
-            Ok(Target {
-                path: first,
-                label: reference,
-                extra,
-            })
-        }
+            extra: files,
+        });
     }
+    // A model with no servable layer (an ONNX export) still has its tree.
+    let extra = served.map(|r| served_files(&r)).unwrap_or_default();
+    Ok(Target {
+        path: root,
+        label: reference,
+        extra,
+    })
 }
 
 /// Runs the scan and returns the report.

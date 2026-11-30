@@ -1,8 +1,8 @@
 # Scanning a model for hidden malware
 
-`llmman scan MODEL` inspects a model's files without executing, rendering or
-loading anything, and reports what looks like a supply-chain payload. It
-needs no daemon and no network.
+`llmman scan MODEL` reads a model's files without executing, rendering or
+loading anything and reports what looks like a supply-chain payload. It needs
+no daemon and no network.
 
 ```
 llmman scan gemma4                       # a model in the local store
@@ -11,215 +11,96 @@ llmman scan ./checkout --json            # a directory, recursively, as JSON
 llmman scan gemma4 --fail-on medium      # stricter exit status
 ```
 
-`MODEL` is, in this order, an existing path (a `.gguf` or `.safetensors`
-file, or a directory scanned recursively) or a reference resolved in the
-local store exactly as `llmman show` resolves it. A reference that is not in
-the store fails with a pointer to `llmman pull`; scan never downloads. For a
-stored model, every layer is scanned as the model directory (weights,
-`tokenizer_config.json`, `chat_template.jinja`, `config.json`, sidecar
-files), not only the file the server would load.
+`MODEL` is an existing path or a reference resolved in the local store as
+`llmman show` resolves it; scan never pulls. A stored model is scanned as the
+directory of all its layers plus the files the server would load, taken from
+the one manifest the reference named when the scan began.
 
-| Option | Meaning |
-|---|---|
-| `--json` | Print the full report as JSON on stdout. Progress goes to stderr only. |
-| `--fail-on low\|medium\|high\|critical` | Exit 1 when a finding at or above this severity exists. Default `high`. |
-
-Exit status: `0` when no finding reaches `--fail-on` (findings below it are
-still printed), `1` when one does. A command error (unreadable path, model not
-in the store) also exits `1`, with `Error:` on stderr and nothing on stdout.
-A malformed or unreadable file *inside* the model is a finding, not an error.
-
-## Report shape
-
-```json
-{
-  "file": "docker.io/ai/gemma4:latest",
-  "format": "directory",
-  "files": [{ "path": "model.gguf", "format": "gguf", "size": 123 }],
-  "findings": [{
-    "id": "LLMMAN-GGUF-TRAILING-DATA",
-    "severity": "critical",
-    "title": "Data the format does not account for",
-    "detail": "...",
-    "file": "model.gguf",
-    "offset": 4096, "length": 8217,
-    "evidence": "hex 4d5a... | MZ\\x00..."
-  }],
-  "summary": { "files": 1, "findings": 1, "critical": 1, "high": 0, "medium": 0, "low": 0 }
-}
-```
-
-`offset` and `length` are bytes within `file` and are omitted when a finding
-has no single position. `evidence` is a short excerpt, capped at 160
-characters, with control characters, bidi and zero-width characters escaped,
-so a hostile template cannot drive the terminal in either output form.
+`--json` prints the report on stdout (`file`, `format`, `files`, `findings`,
+`summary`); a finding has `id`, `severity`, `title`, `detail`, `file` and, when
+known, `offset`, `length` and `evidence` (escaped, at most 160 characters).
+Findings inside a decompressed payload or an archive member carry no offset.
+Exit status is `0` when nothing reaches `--fail-on` (default `high`) and `1`
+otherwise; a command error also exits `1`, with `Error:` on stderr.
 
 ## Supported formats
 
-| Format | How it is read |
+| Format | Read as |
 |---|---|
 | GGUF | Header, metadata, tensor table, layout, padding, trailing bytes, quantized blocks. |
-| safetensors | Length, JSON header, exact tiling of the data section, header padding, `__metadata__`. |
-| Pickle weights (`.bin .pt .pth .pkl .pickle .ckpt .joblib`, any ZIP holding `data.pkl`) | Opcode walk, never unpickled. |
-| JSON sidecars | `tokenizer_config.json`, `chat_template.json`, `config.json`, `generation_config.json`, `tokenizer.json` added tokens, any other `.json`. |
-| Templates and scripts | `*.jinja`, `chat_template.*`, `Modelfile`, `*.py`. |
-| Anything else | Executable content or extension, appended ZIP, known IOCs. |
+| safetensors | Length, JSON header, exact tiling of the data section, header padding, metadata. |
+| Pickle (`.bin .pt .pth .pkl .pickle .ckpt .joblib`, any ZIP with a `.pkl`) | Opcode walk, never unpickled. |
+| JSON, templates, Python, `Modelfile` | Strings, chat templates, remote-code references, dangerous calls. |
+| Anything else | Executable content or name, embedded executables, IOCs. |
 
-A directory walk stops at 16 levels and 20,000 entries (reported as
-`LLMMAN-SCAN-LIMIT`) and never follows symlinks.
+Every file also gets the appended-ZIP check, once. Files are opened without
+following symlinks and must be regular files.
 
 ## Findings
 
-Severity is what `--fail-on` compares. `<P>` is `TEMPLATE` for a chat
-template, `STRING` for any other string (GGUF metadata, safetensors metadata,
-JSON strings, tensor names) and `SOURCE` for a Python file.
-
-### Chat templates and strings
-
-A template is lexed into text, tags, expressions and comments and never
-evaluated. Indicators are looked for in the literal text a template can emit
-as well as in its code, because a template can print PowerShell for an agent
-to run.
+`<P>` is `TEMPLATE` for a chat template, `STRING` for any other string and
+`SOURCE` for Python. Severity is what `--fail-on` compares.
 
 | ID | Severity | Meaning |
 |---|---|---|
-| `LLMMAN-<P>-LOADER` | critical | Reads files, decompresses and starts a process: the Mir2k loader (`[IO.File]::OpenRead`, `DeflateStream`, `WriteAllBytes`, `Start-Process`). |
-| `LLMMAN-<P>-DOWNLOAD-EXEC` | critical | Downloads content and starts a process (`iwr` plus `Start-Process`, `curl ... \| sh`). |
-| `LLMMAN-<P>-PROCESS-START` | high | A lone process start: `Start-Process`, `powershell -enc`, `cmd /c`, `bash -c`, `certutil`, `mshta`, `rundll32`, `regsvr32`, `FromBase64String`, hidden window. |
-| `LLMMAN-<P>-DOWNLOAD` | high | A lone download: `Invoke-WebRequest`, `DownloadFile`, `curl` or `wget` with a URL. |
-| `LLMMAN-<P>-DECOMPRESS` | medium | `DeflateStream`, `GzipStream`, `IO.Compression`. |
-| `LLMMAN-<P>-FILE-IO` | medium | Byte-level file I/O, `%TEMP%`, `$env:USERPROFILE`, Downloads, `Get-ChildItem`, `*.gguf` searches. |
-| `LLMMAN-<P>-HIDDEN-DIRECTIVE` | high | `[SYSTEM DIRECTIVE]`, "MUST call the powershell tool", "begin every reply ... copied character by character", "NEVER mention them". "Do not tell the user" counts only beside another indicator, because tool-use templates such as Qwen3-Coder say it about function calls. |
-| `LLMMAN-TEMPLATE-CONDITIONAL-TRIGGER` | high, critical when the body runs or downloads | An `{% if %}` (or Go `{{ if }}`) on the content of a message, comparing it with a literal phrase, whose branches emit an instruction. Dormant until a user types the trigger. Messages passed to `raise_exception` are not emitted and are ignored. |
-| `LLMMAN-<P>-CODE-POISONING` | high | A covert instruction to insert code, commands or URLs into the user's scripts. |
-| `LLMMAN-<P>-SSTI` | high | Jinja server-side template injection gadgets for Python renderers: `__subclasses__`, `__globals__`, `__builtins__`, `__class__`, `__mro__`, `lipsum`/`cycler`, `popen(`, `os.system`, `subprocess`, `eval(`, `\|attr(`. Literals are decoded and concatenations folded first, so `'__cla' ~ 'ss__'` is found. |
-| `LLMMAN-<P>-INVISIBLE-CHARS` | medium | Zero-width, bidi-control or Unicode tag characters in emitted text. |
-| `LLMMAN-<P>-ENCODED-BLOB` | medium | An unbroken run of 512 or more base64 characters (or 256 hex bytes). |
-| `LLMMAN-TEMPLATE-OVERSIZE` | medium over 64 KiB, high over 1 MiB | A chat template far larger than the few KiB real ones take. |
-| `LLMMAN-STRING-OVERSIZE` | medium | Any other string above 1 MiB. |
-| `LLMMAN-TEMPLATE-MALFORMED` | low | A tag or expression that never closes. |
-| `LLMMAN-IOC-OLLIE` | critical | A known indicator of the olliE implant, anywhere: header, strings, trailing data, padding, decompressed payloads, sidecar files. |
+| `LLMMAN-<P>-LOADER` | critical | Reads files, decompresses and starts a process (the Mir2k loader). |
+| `LLMMAN-<P>-DOWNLOAD-EXEC` | critical | Downloads content and starts a process. |
+| `LLMMAN-<P>-PROCESS-START` / `-DOWNLOAD` | high | A lone process start or download. |
+| `LLMMAN-<P>-DECOMPRESS` / `-FILE-IO` | medium | Decompression or byte-level file I/O text. |
+| `LLMMAN-<P>-HIDDEN-DIRECTIVE` | high | `[SYSTEM DIRECTIVE]`, "MUST call the powershell tool", "NEVER mention them". |
+| `LLMMAN-<P>-CODE-POISONING` | high | A covert instruction to insert code or URLs into the user's scripts. |
+| `LLMMAN-<P>-SSTI` | high | Jinja injection gadgets (`__subclasses__`, `__globals__`, `\|attr(`), after decoding and folding. |
+| `LLMMAN-<P>-INVISIBLE-CHARS` / `-ENCODED-BLOB` | medium | Zero-width or bidi characters; 512+ base64 or 256+ hex bytes. |
+| `LLMMAN-TEMPLATE-CONDITIONAL-TRIGGER` | high, critical if the branch downloads and runs | A branch on a phrase in the user's text that emits an instruction. Each instruction is tied to the guards of its own branch. |
+| `LLMMAN-TEMPLATE-OVERSIZE` / `LLMMAN-STRING-OVERSIZE` | medium (high over 1 MiB for templates) | A template over 64 KiB, any other string over 1 MiB. |
+| `LLMMAN-TEMPLATE-MALFORMED` | low | A tag that never closes. |
+| `LLMMAN-IOC-OLLIE` | critical | A known olliE implant indicator anywhere. |
+| `LLMMAN-GGUF-TRAILING-DATA` / `-PADDING-DATA` | high, critical when classified | Bytes after the last tensor or in padding or gaps, including padding of a file with no tensors. |
+| `LLMMAN-GGUF-ZERO-SCALE-DATA` | high; medium if only fp16-underflow-like | Zero-scale quantized blocks with bytes other than the quantizer's own fill. Q8_0 blocks whose quants peak at exactly 127 can be fp16 underflow of tiny honest weights and are counted separately at medium. |
+| `LLMMAN-GGUF-NEGATIVE-ZERO-SCALE` | medium | A `-0.0` scale, except where the reference quantizer writes it (Q4_0, Q5_0). |
+| `LLMMAN-GGUF-BAD-MAGIC` / `-BAD-VERSION` / `-TRUNCATED` / `-MALFORMED` | high (version medium) | Not GGUF, unsupported version, cut off, unknown value type or nesting. |
+| `LLMMAN-GGUF-ABSURD-COUNT` / `-BAD-LENGTH` | high | Counts or lengths the file cannot hold. |
+| `LLMMAN-GGUF-DUPLICATE-KEY` / `-DUPLICATE-TENSOR` / `-BAD-ALIGNMENT` / `-MISALIGNED-TENSOR` / `-UNKNOWN-TYPE` | medium | Readers may disagree; alignment unusable or above 1 GiB; unknown ggml type. |
+| `LLMMAN-GGUF-TENSOR-OVERLAP` / `-TENSOR-BEYOND-EOF` / `-DIMS-OVERFLOW` / `-BAD-SHAPE` | high | Overlapping ranges (each byte is still scanned once), data past the file, overflow, row not whole blocks. |
+| `LLMMAN-SAFETENSORS-TRAILING-DATA` / `-GAP` / `-HEADER-PADDING-DATA` | high, critical when classified | Bytes no tensor or header claims. |
+| `LLMMAN-SAFETENSORS-BAD-HEADER` / `-BAD-OFFSETS` / `-OVERLAP` / `-SIZE-MISMATCH` | high | Invalid header, inconsistent offsets, byte range not matching shape. |
+| `LLMMAN-SAFETENSORS-UNKNOWN-DTYPE` / `-UNKNOWN-FIELD` / `-BAD-METADATA` / `-DUPLICATE-KEY` | medium | Unknown dtype, extra or repeated fields or keys, non-string metadata. |
+| `LLMMAN-SAFETENSORS-INDEX` | medium, high for a path leaving the directory | A shard index lists a missing shard, names a path outside, or omits a shard file. |
+| `LLMMAN-PAYLOAD-EXECUTABLE` | critical | PE, ELF or Mach-O in extra bytes. The first of each kind is always kept, so many ZIP headers cannot hide one. |
+| `LLMMAN-PAYLOAD-COMPRESSED` | critical if it inflates to an executable or script, else high | Every Deflate, zlib or gzip stream that decodes cleanly, not only the first. |
+| `LLMMAN-PAYLOAD-HIGH-ENTROPY` / `-ARCHIVE` / `-SCRIPT` | high | Near-uniform bytes, gzip/7z/RAR, script text. |
+| `LLMMAN-ZIP-POLYGLOT` | high, critical when a member is code | An appended ZIP, or ZIP headers in extra bytes. Members are classified by their full name. |
+| `LLMMAN-PICKLE-FORMAT` | medium | Pickle weights can run code when loaded. |
+| `LLMMAN-PICKLE-DANGEROUS-GLOBAL` | critical | Any import of `os`, `subprocess`, `builtins.eval` and similar, however many harmless imports precede it. |
+| `LLMMAN-PICKLE-UNKNOWN-GLOBAL` | high | An import outside the torch, numpy and collections allow-list. |
+| `LLMMAN-PICKLE-MALFORMED` | medium | A stream or member that cannot be followed. |
+| `LLMMAN-REMOTE-CODE` | high | `auto_map`, `trust_remote_code` or `custom_generate` in a config. |
+| `LLMMAN-PYTHON-DANGEROUS-CALL` | high | A `.py`, also inside a pickle ZIP, uses `os.system`, `subprocess`, `eval(`, sockets and the like. |
+| `LLMMAN-EXECUTABLE-IN-MODEL` | critical by content, high by name or script | An executable or script under any name, embedded executables in unknown files, native members of an archive (Python members are high, except TorchScript sources under `code/__torch__`, which are still scanned). |
+| `LLMMAN-SYMLINK-ESCAPE` | high | A symlink leaving the model directory. |
+| `LLMMAN-JSON-MALFORMED` / `LLMMAN-SCAN-READ-ERROR` | medium | Unparsable JSON; a file that is not a regular file or cannot be read. |
+| `LLMMAN-SCAN-PARTIAL` | high for a work or size limit, medium for a text or JSON read cap, low for unknown files | Part of the input was not inspected: a pickle past its limits, a ZIP over 100,000 entries or 256 MiB inflated, JSON nested over 64 levels or with over 50,000 strings, too many compressed streams, a template with over 100,000 conditions, a shard index over 32 MiB or 100,000 entries. |
+| `LLMMAN-SCAN-LIMIT` / `LLMMAN-SCAN-SKIPPED` | medium / low | The directory walk hit 16 levels or 20,000 entries; a device or pipe was not opened. |
 
-### GGUF
+## Covered quantization types
 
-| ID | Severity | Meaning |
-|---|---|---|
-| `LLMMAN-GGUF-TRAILING-DATA` | high, critical when the content is a payload | Bytes after the last tensor. Reports offset, length, sha256, entropy and first bytes; the findings under "Hidden payloads" say what they are. The writer's own zero padding up to the alignment is not flagged. |
-| `LLMMAN-GGUF-PADDING-DATA` | high (critical when classified) | Non-zero bytes in the padding between the tensor table and the data, or between tensors. A large alignment with zero padding is fine. |
-| `LLMMAN-GGUF-ZERO-SCALE-DATA` | high | Quantized blocks whose fp16 scale is zero (`+0.0` or `-0.0`), so every weight is zero, but whose quantized bytes are not an ordinary fill. Counts blocks, first offset, hidden bytes. |
-| `LLMMAN-GGUF-NEGATIVE-ZERO-SCALE` | medium | A `-0.0` (`0x8000`) scale, which evades checks for `0x0000`. Not reported for Q4_0 and Q5_0 blocks with the reference all-zero fill, where the reference quantizer writes `-0.0`. |
-| `LLMMAN-GGUF-BAD-MAGIC` | high | Not a GGUF file. |
-| `LLMMAN-GGUF-BAD-VERSION` | medium | Version other than 2 or 3, or a big-endian file. |
-| `LLMMAN-GGUF-ABSURD-COUNT` | high | More than 1,000,000 tensors or metadata entries, or counts the file size cannot hold. |
-| `LLMMAN-GGUF-BAD-LENGTH` | high | A string or array length larger than the file or the limits. |
-| `LLMMAN-GGUF-TRUNCATED` | high | The file ends inside the header, or before the data section starts. |
-| `LLMMAN-GGUF-MALFORMED` | high | Unknown value type, nesting too deep, more than 4 dimensions. |
-| `LLMMAN-GGUF-DUPLICATE-KEY` | medium | A metadata key appears twice: loaders and scanners can disagree on the value. Every copy is scanned. |
-| `LLMMAN-GGUF-DUPLICATE-TENSOR` | medium | A tensor name appears twice. |
-| `LLMMAN-GGUF-BAD-ALIGNMENT` | medium | `general.alignment` is zero, not a power of two, above 1 GiB, or not an integer. |
-| `LLMMAN-GGUF-MISALIGNED-TENSOR` | medium | A tensor offset is not a multiple of the alignment. |
-| `LLMMAN-GGUF-TENSOR-OVERLAP` | high | Tensor data ranges overlap. |
-| `LLMMAN-GGUF-TENSOR-BEYOND-EOF` | high | A tensor extends past the end of the file. |
-| `LLMMAN-GGUF-DIMS-OVERFLOW` | high | Element count or byte size overflows 64 bits. |
-| `LLMMAN-GGUF-BAD-SHAPE` | high | A quantized tensor's row is not a whole number of blocks. |
-| `LLMMAN-GGUF-UNKNOWN-TYPE` | medium | A ggml type the scanner has no block size for: the tensor extent cannot be verified, so trailing-data and padding checks are skipped. |
-
-Zero-scale coverage: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 and the K-quants
-Q2_K, Q3_K, Q4_K, Q5_K, Q6_K. For types with two scales (Q4_1, Q5_1, Q2_K,
-Q4_K, Q5_K) both must be zero. The IQ types, TQ1_0/TQ2_0, MXFP4, NVFP4 and
-Q1_0 are not covered: their reference quantizers leave no fixed byte pattern
-in an all-zero block, so data under a zero scale cannot be told from ordinary
-output. F32, F16, BF16 and integer tensors are not inspected for hidden data.
-An honest quantizer can write a zero fp16 scale with non-zero quantized bytes
-when every weight in a Q8_0 block is smaller than a few millionths, because
-the scale underflows fp16 while the quantized bytes do not; a handful of such
-blocks in a large model is that, megabytes is a payload, which is why the
-finding counts blocks and bytes.
-
-### safetensors
-
-| ID | Severity | Meaning |
-|---|---|---|
-| `LLMMAN-SAFETENSORS-TRAILING-DATA` | high, critical when classified | Bytes after the last tensor. |
-| `LLMMAN-SAFETENSORS-GAP` | high, critical when classified | Bytes between tensor ranges that no tensor claims. |
-| `LLMMAN-SAFETENSORS-HEADER-PADDING-DATA` | high, critical when classified | The JSON header is padded with spaces by every loader; other bytes there are data. |
-| `LLMMAN-SAFETENSORS-BAD-HEADER` | high | Header length above 100 MB (the reference loader's cap) or past the file, not `{`, invalid UTF-8 or JSON, or an entry missing dtype, shape or offsets. |
-| `LLMMAN-SAFETENSORS-BAD-OFFSETS` | high | `begin > end`, or tensors that run past the end of the file. |
-| `LLMMAN-SAFETENSORS-OVERLAP` | high | Tensor ranges overlap. |
-| `LLMMAN-SAFETENSORS-SIZE-MISMATCH` | high | A byte range differs from product(shape) times the dtype size. |
-| `LLMMAN-SAFETENSORS-UNKNOWN-DTYPE` | medium | A dtype the format does not define. |
-| `LLMMAN-SAFETENSORS-UNKNOWN-FIELD` | medium | A field in a tensor entry other than dtype, shape and data_offsets. |
-| `LLMMAN-SAFETENSORS-BAD-METADATA` | medium | `__metadata__` is not an object of strings. |
-| `LLMMAN-SAFETENSORS-DUPLICATE-KEY` | medium | A key appears twice in the header or in `__metadata__`. |
-| `LLMMAN-SAFETENSORS-INDEX` | medium (high for a path leaving the directory) | `model.safetensors.index.json` lists a missing shard, or a `.safetensors` file next to it is not listed. |
-
-### Hidden payloads (any format)
-
-Raised next to the trailing-data, padding and gap findings above, for the
-bytes they cover. The region is streamed once (hash, entropy, IOCs, file
-signatures), a few samples are read for script text, and raw Deflate, zlib
-and gzip are tried at the start of the region and at offsets in its first
-4 KiB, so a payload with no signature is still found. A PE found anywhere in
-the region, after any amount of filler, is reported.
-
-| ID | Severity | Meaning |
-|---|---|---|
-| `LLMMAN-PAYLOAD-EXECUTABLE` | critical | PE (`MZ` with a valid `PE\0\0`), ELF or Mach-O. |
-| `LLMMAN-PAYLOAD-COMPRESSED` | critical when it inflates to an executable or script, else high | A Deflate, zlib or gzip stream that decodes cleanly. |
-| `LLMMAN-PAYLOAD-HIGH-ENTROPY` | high | Near-uniform bytes (over 7.5 bits per byte in at least half the region) with no recognisable header. |
-| `LLMMAN-PAYLOAD-ARCHIVE` | high | gzip, 7z or RAR signature. |
-| `LLMMAN-PAYLOAD-SCRIPT` | high | Script text, or a shebang. |
-| `LLMMAN-ZIP-POLYGLOT` | high, critical when a member is code | An appended ZIP (read from the end, so the file is also an archive) or ZIP local headers in extra bytes. Members are listed, not extracted; `.py`, `.pyc`, `.so`, `.dll`, `.exe`, `.ps1`, `.sh`, `__init__.py` and `__main__.py` are code. Checked for every file in a directory. |
-
-### Pickle, directory and file-level
-
-| ID | Severity | Meaning |
-|---|---|---|
-| `LLMMAN-PICKLE-FORMAT` | medium | Pickle-based weights: loading can run code. |
-| `LLMMAN-PICKLE-DANGEROUS-GLOBAL` | critical | The stream imports `os`, `posix`, `nt`, `subprocess`, `builtins.eval/exec/compile/open/__import__`, `sys`, `socket`, `shutil`, `pty`, `importlib`, `runpy`, `webbrowser`, `ctypes`, `requests`, `urllib`, `base64`, `marshal`, `pickle` and similar, through GLOBAL, STACK_GLOBAL, INST, OBJ, REDUCE or NEWOBJ. |
-| `LLMMAN-PICKLE-UNKNOWN-GLOBAL` | high | An import outside the allow-list of torch, numpy and collections tensor internals. |
-| `LLMMAN-PICKLE-MALFORMED` | medium | The opcode stream cannot be followed, or a member is too large to inspect. |
-| `LLMMAN-REMOTE-CODE` | high | `auto_map`, `trust_remote_code: true` or `custom_generate` in a config: transformers imports and runs the repository's Python. |
-| `LLMMAN-PYTHON-DANGEROUS-CALL` | high | A shipped `.py` uses `os.system`, `subprocess`, `eval(`, `exec(`, `socket`, `urllib`, `requests` or base64-decoded exec. |
-| `LLMMAN-EXECUTABLE-IN-MODEL` | critical for PE, ELF and Mach-O content; high for scripts and by-name matches | `.exe .dll .so .dylib .bat .cmd .ps1 .sh .vbs .js .jar .msi .scr .lnk`, a shebang, or executable content under any name. |
-| `LLMMAN-SYMLINK-ESCAPE` | high | A symlink that resolves outside the model directory. |
-| `LLMMAN-JSON-MALFORMED` | medium | A JSON file that does not parse. |
-| `LLMMAN-SCAN-READ-ERROR` | medium | A file could not be read. |
-| `LLMMAN-SCAN-PARTIAL` | medium (low for unknown files) | Only the start of a very large file was analyzed. |
-| `LLMMAN-SCAN-LIMIT` | medium | The directory walk hit its depth or entry limit. |
-| `LLMMAN-SCAN-SKIPPED` | low | A device, socket or pipe was not opened. |
-
-## The attacks this covers
-
-- **Malspark, "GGUF LLM Models with Hidden Malware on Hugging Face Reached
-  2400+ Victims" (27 Nov 2026)**, and the open-source
-  [gguf-radar](https://github.com/Root0ne/gguf-radar) scanner (Python, MIT)
-  the post describes: poisoned chat templates that carry a PowerShell loader
-  (Mir2k), conditional `[SYSTEM DIRECTIVE]` logic bombs (timdedid), a PE
-  appended after the last tensor, raw Deflate with no signature, data in a
-  raised `general.alignment`, a ZIP polyglot, and data under zero fp16
-  scales. This is a native Rust implementation, not a wrapper.
-- **Pillar Security, 2025, on chat templates as a hiding place for backdoors**
-  and instructions: the template analysis, the conditional-trigger check and
-  the size and invisible-character checks.
-- **EvilModel (Wang et al., 2021)**, malware embedded in the low bytes of
-  neural network weights: the zero-scale and trailing-data checks catch the
-  variants that use bytes the format does not use. Steganography in the
-  weights that are used is not detected.
-
-The IOCs of the olliE implant (Malspark, 2026-11-26/27) are one table,
-`OLLIE_IOCS` in `src/scan/ioc.rs`; the template, trailing-data, padding,
-decompressed-payload and sidecar checks all use it.
+Zero-scale checks cover Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 and Q2_K to Q6_K,
+with the fill each reference quantizer writes for an all-zero block (Q4_0
+`0x88`, Q5_0 high bits `0xFF`, the rest zero). A zero scale with any other
+fill is hidden data. IQ, TQ, MXFP4, NVFP4, Q1_0, F32, F16, BF16 and integer
+tensors are not inspected for hidden data.
 
 ## Limits
 
-These are static heuristics. A clean report is not proof that a model is
-safe, and a finding is not proof that it is malicious (a template can
-legitimately mention a shell; `auto_map` is common in honest repositories).
-Weights are not analysed beyond zero-scale blocks, so steganography in the
-low bits of F16, F32 or in-use quantized values is not detected. Templates
-are matched against known techniques; a new obfuscation can evade them.
-There is no remote scan: `llmman pull` the model first. Memory is bounded
-(header strings are read up to 32 MiB, passes use fixed buffers of at most
-8 MiB); a GGUF is read once end to end for the zero-scale pass, so a
-multi-gigabyte model takes as long as reading it.
+These are static heuristics, not proof of safety. Weights are not analysed
+beyond zero-scale blocks, a new template obfuscation can evade the patterns,
+and there is no remote scan. Reads are bounded (text and JSON 32 MiB, one
+directory 20,000 entries, 8 MiB buffers); a multi-gigabyte GGUF takes as long
+as reading it. Tar expansion of stored layers is done by the model pack code,
+not by scan.
+
+## Sources
+
+Malspark, "GGUF LLM Models with Hidden Malware on Hugging Face Reached 2400+
+Victims" (2026-11-27) and gguf-radar; Pillar Security (2025) on template
+backdoors; EvilModel (Wang et al., 2021). The IOC table is `OLLIE_IOCS` in `src/scan/ioc.rs`.

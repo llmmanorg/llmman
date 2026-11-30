@@ -1,23 +1,19 @@
-//! GGUF scan: structure, strings, layout and a streaming pass over the
-//! quantized tensors.
-//!
-//! The header is parsed with a bounded reader of its own (rather than
-//! [`crate::gguf`], which keeps neither offsets, duplicate keys nor raw
-//! lengths) that never allocates from a file-controlled size without a cap and
-//! records a finding instead of failing.
+//! GGUF scan: structure, strings, layout and a pass over the quantized tensors.
+//! The header has its own bounded parser because [`crate::gguf`] keeps no
+//! offsets, duplicate keys or raw lengths; it records a finding instead of failing.
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::bounded::{for_chunks, open_regular, read_at};
 use super::ggml::{self, SizeError};
 use super::ioc::{self, IocScanner};
 use super::payload;
-use super::report::{Finding, Severity};
+use super::report::{hash_of, Finding, Severity, Tally};
 use super::template::{self, Origin};
-use super::{read_at, Options, Progress};
+use super::{Options, Progress};
 
 const MAX_COUNT: u64 = 1_000_000;
 const MAX_KEY: u64 = 65_535;
@@ -28,9 +24,6 @@ const MAX_DEPTH: u32 = 4;
 const DEFAULT_ALIGNMENT: u64 = 32;
 const MAX_ALIGNMENT: u64 = 1 << 30;
 const PASS_BUFFER: usize = 8 << 20;
-/// Findings of one kind list this many examples.
-const EXAMPLES: usize = 5;
-/// Gaps with data in them that get a full classification.
 const MAX_CLASSIFIED_GAPS: usize = 4;
 const MAX_GAPS: usize = 1_000_000;
 
@@ -62,24 +55,34 @@ struct Parser {
     out: Vec<Finding>,
     keys: HashSet<u64>,
     alignment: Option<Result<i128, u32>>,
-    duplicate_keys: Vec<(String, u64)>,
+    duplicate_keys: Tally,
+    first_duplicate: u64,
 }
 
-fn hash_of(bytes: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-fn is_template_key(key: &str) -> bool {
-    key.contains("chat_template")
+/// Bytes of a fixed-size metadata value type; `None` for strings, arrays, unknown.
+fn fixed_size(ty: u32) -> Option<u64> {
+    match ty {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
 }
 
 impl Parser {
-    fn fail(&mut self, id: &str, title: &str, detail: String) -> Stop {
+    fn fail_at(&mut self, id: &str, title: &str, detail: String, at: u64) -> Stop {
         self.out
-            .push(Finding::new(id, Severity::High, title, detail).at_offset(self.pos));
+            .push(Finding::new(id, Severity::High, title, detail).at_offset(at));
         Stop::Done
+    }
+
+    fn fail(&mut self, id: &str, title: &str, detail: String) -> Stop {
+        self.fail_at(id, title, detail, self.pos)
+    }
+
+    fn remaining(&self) -> u64 {
+        self.len - self.pos
     }
 
     fn truncated(&mut self, what: &str) -> Stop {
@@ -89,10 +92,6 @@ impl Parser {
             "GGUF file is truncated",
             format!("The file ends inside {what}: byte {pos} of {len}."),
         )
-    }
-
-    fn remaining(&self) -> u64 {
-        self.len - self.pos
     }
 
     fn take(&mut self, buf: &mut [u8], what: &str) -> Pr<()> {
@@ -125,25 +124,21 @@ impl Parser {
         Ok(u64::from_le_bytes(b))
     }
 
-    /// A length-prefixed string's length, checked against the file.
     fn string_len(&mut self, what: &str, cap: Option<u64>) -> Pr<u64> {
         let at = self.pos;
         let len = self.u64(what)?;
         if len > self.remaining() || cap.is_some_and(|c| len > c) {
-            self.out.push(
-                Finding::new(
-                    "LLMMAN-GGUF-BAD-LENGTH",
-                    Severity::High,
-                    "String length larger than the file allows",
-                    format!(
-                        "{what} claims {len} bytes with {} left in the file{}.",
-                        self.remaining(),
-                        cap.map(|c| format!(" (limit {c})")).unwrap_or_default()
-                    ),
-                )
-                .at_offset(at),
+            let detail = format!(
+                "{what} claims {len} bytes with {} left in the file{}.",
+                self.remaining(),
+                cap.map(|c| format!(" (limit {c})")).unwrap_or_default()
             );
-            return Err(Stop::Done);
+            return Err(self.fail_at(
+                "LLMMAN-GGUF-BAD-LENGTH",
+                "String length larger than the file allows",
+                detail,
+                at,
+            ));
         }
         Ok(len)
     }
@@ -152,95 +147,85 @@ impl Parser {
         let len = self.string_len("a metadata key length", Some(MAX_KEY))?;
         let mut buf = vec![0u8; len as usize];
         self.take(&mut buf, "a metadata key")?;
-        let hash = hash_of(&buf);
         let key = String::from_utf8_lossy(&buf).into_owned();
-        if !self.keys.insert(hash) {
-            let at = self.pos;
-            self.duplicate_keys.push((key.clone(), at));
+        if !self.keys.insert(hash_of(&buf)) {
+            if self.duplicate_keys.is_empty() {
+                self.first_duplicate = self.pos;
+            }
+            self.duplicate_keys.add(|| key.clone());
         }
         Ok(key)
     }
-
-    /// A string value: analyzed (the first [`STRING_READ_CAP`] bytes) and
-    /// skipped past.
+    /// Analyzes the first [`STRING_READ_CAP`] bytes of a string value, skips the rest.
     fn string_value(&mut self, key: &str) -> Pr<()> {
-        let len = self.string_len(&format!("the value of {key}"), None)?;
+        let what = format!("the value of {key}");
+        let len = self.string_len(&what, None)?;
         let start = self.pos;
         let take = len.min(STRING_READ_CAP);
         let mut buf = vec![0u8; take as usize];
-        self.take(&mut buf, &format!("the value of {key}"))?;
-        self.skip(len - take, &format!("the value of {key}"))?;
+        self.take(&mut buf, &what)?;
+        self.skip(len - take, &what)?;
         self.analyze_string(key, start, len, &buf);
         Ok(())
     }
 
     fn analyze_string(&mut self, key: &str, start: u64, len: u64, bytes: &[u8]) {
-        let origin = if is_template_key(key) {
-            Origin::Template
-        } else {
-            Origin::Text
-        };
-        let what = format!("GGUF key {key}");
-        self.out
-            .extend(template::oversize_finding(origin, len, &what, Some(start)));
-        if bytes.is_empty() {
-            return;
-        }
         let text = String::from_utf8_lossy(bytes);
-        self.out
-            .extend(template::analyze(&text, origin, Some(start), &what));
+        let (origin, what) = (Origin::for_key(key), format!("GGUF key {key}"));
+        self.out.extend(template::string_findings(
+            origin,
+            len,
+            &text,
+            Some(start),
+            &what,
+        ));
     }
 
     fn array(&mut self, key: &str, depth: u32) -> Pr<()> {
         let elem_ty = self.u32("an array header")?;
         let count = self.u64("an array header")?;
         let min_size = match elem_ty {
-            0 | 1 | 7 => 1,
-            2 | 3 => 2,
-            4..=6 => 4,
-            10..=12 => 8,
             8 => 8,
             9 => 12,
-            other => {
-                return Err(self.fail(
+            t => fixed_size(t).ok_or_else(|| {
+                self.fail(
                     "LLMMAN-GGUF-MALFORMED",
                     "Unknown metadata value type",
-                    format!("Array {key} has element type {other}."),
-                ));
-            }
+                    format!("Array {key} has element type {t}."),
+                )
+            })?,
         };
         if count
             .checked_mul(min_size)
             .is_none_or(|t| t > self.remaining())
         {
-            let (rem, at) = (self.remaining(), self.pos);
-            self.out.push(
-                Finding::new(
-                    "LLMMAN-GGUF-BAD-LENGTH",
-                    Severity::High,
-                    "Array length larger than the file allows",
-                    format!("Array {key} claims {count} elements of at least {min_size} byte(s) with {rem} bytes left."),
-                )
-                .at_offset(at),
+            let detail = format!(
+                "Array {key} claims {count} elements of at least {min_size} byte(s) with {} bytes left.",
+                self.remaining()
             );
-            return Err(Stop::Done);
+            return Err(self.fail(
+                "LLMMAN-GGUF-BAD-LENGTH",
+                "Array length larger than the file allows",
+                detail,
+            ));
         }
         match elem_ty {
             8 => {
                 let analyze = count <= MAX_ANALYZED_ARRAY;
+                let what = format!("an element of {key}");
                 let mut oversize: Option<(u64, u64)> = None;
                 for _ in 0..count {
-                    let len = self.string_len(&format!("an element of {key}"), None)?;
+                    let len = self.string_len(&what, None)?;
                     let start = self.pos;
                     if analyze && len <= ELEMENT_ANALYZE_CAP {
                         let mut buf = vec![0u8; len as usize];
-                        self.take(&mut buf, &format!("an element of {key}"))?;
+                        self.take(&mut buf, &what)?;
                         self.analyze_string(key, start, len, &buf);
                     } else {
                         if len > template::STRING_OVERSIZE_BYTES && oversize.is_none() {
                             oversize = Some((start, len));
                         }
-                        self.skip(len, &format!("an element of {key}"))?;
+                        self.skip(len, &what)?;
                     }
                 }
                 if let Some((start, len)) = oversize {
@@ -257,76 +242,49 @@ impl Parser {
             }
             9 => {
                 if depth + 1 > MAX_DEPTH {
+                    let detail = format!("Array {key} nests arrays more than {MAX_DEPTH} deep.");
                     return Err(self.fail(
                         "LLMMAN-GGUF-MALFORMED",
                         "Metadata nested too deeply",
-                        format!("Array {key} nests arrays more than {MAX_DEPTH} deep."),
+                        detail,
                     ));
                 }
                 for _ in 0..count {
                     self.array(key, depth + 1)?;
                 }
             }
-            fixed => {
-                let size = match fixed {
-                    0 | 1 | 7 => 1,
-                    2 | 3 => 2,
-                    4..=6 => 4,
-                    _ => 8,
-                };
-                self.skip(count * size, &format!("array {key}"))?;
-            }
+            _ => self.skip(count * min_size, &format!("array {key}"))?,
         }
         Ok(())
     }
-
-    /// Reads one value; integers come back so `general.alignment` can use them.
+    /// Reads one value; integers come back for `general.alignment`.
     fn value(&mut self, key: &str, ty: u32) -> Pr<Option<i128>> {
-        let mut b = [0u8; 8];
-        let what = format!("the value of {key}");
-        let int = |bytes: &[u8], signed: bool| -> i128 {
-            let mut full = [0u8; 16];
-            full[..bytes.len()].copy_from_slice(bytes);
-            let v = u128::from_le_bytes(full);
-            if signed && bytes.last().is_some_and(|&t| t & 0x80 != 0) {
-                (v | (u128::MAX << (bytes.len() * 8))) as i128
-            } else {
-                v as i128
-            }
-        };
         match ty {
-            0 | 1 | 7 => {
-                self.take(&mut b[..1], &what)?;
-                Ok((ty != 7).then(|| int(&b[..1], ty == 1)))
-            }
-            2 | 3 => {
-                self.take(&mut b[..2], &what)?;
-                Ok(Some(int(&b[..2], ty == 3)))
-            }
-            4 | 5 => {
-                self.take(&mut b[..4], &what)?;
-                Ok(Some(int(&b[..4], ty == 5)))
-            }
-            6 => {
-                self.take(&mut b[..4], &what)?;
-                Ok(None)
-            }
-            10 | 11 => {
-                self.take(&mut b, &what)?;
-                Ok(Some(int(&b, ty == 11)))
-            }
-            12 => {
-                self.take(&mut b, &what)?;
-                Ok(None)
-            }
-            8 => self.string_value(key).map(|()| None),
-            9 => self.array(key, 0).map(|()| None),
-            other => Err(self.fail(
+            8 => return self.string_value(key).map(|()| None),
+            9 => return self.array(key, 0).map(|()| None),
+            _ => {}
+        }
+        let Some(size) = fixed_size(ty) else {
+            let detail = format!("{key} has value type {ty}.");
+            return Err(self.fail(
                 "LLMMAN-GGUF-MALFORMED",
                 "Unknown metadata value type",
-                format!("{key} has value type {other}."),
-            )),
+                detail,
+            ));
+        };
+        let mut b = [0u8; 8];
+        self.take(&mut b[..size as usize], &format!("the value of {key}"))?;
+        if matches!(ty, 6 | 7 | 12) {
+            return Ok(None);
         }
+        let signed = matches!(ty, 1 | 3 | 5 | 11);
+        let v = u64::from_le_bytes(b) as i128;
+        let bits = size * 8;
+        Ok(Some(if signed && v >> (bits - 1) & 1 == 1 {
+            v - (1 << bits)
+        } else {
+            v
+        }))
     }
 }
 
@@ -334,45 +292,21 @@ fn align_up(x: u64, a: u64) -> Option<u64> {
     x.checked_add(a - 1).map(|v| v & !(a - 1))
 }
 
-fn examples(items: &[String]) -> String {
-    let shown: Vec<&str> = items.iter().take(EXAMPLES).map(String::as_str).collect();
-    format!(
-        "{}{}",
-        shown.join(", "),
-        if items.len() > shown.len() {
-            ", ..."
-        } else {
-            ""
-        }
-    )
-}
-
-/// Scans the GGUF file at `path`.
-pub fn scan(path: &Path, file_len: u64, opts: &Options) -> io::Result<Vec<Finding>> {
-    let mut file = File::open(path)?;
-    let mut out = Vec::new();
-
-    let mut magic = [0u8; 4];
-    let got = {
-        let mut f = &file;
-        f.read(&mut magic)?
-    };
-    if got < 4 || &magic != b"GGUF" {
-        out.push(
-            Finding::new(
-                "LLMMAN-GGUF-BAD-MAGIC",
-                Severity::High,
-                "Not a GGUF file",
-                "The file is named or used as a GGUF model but does not start with the GGUF magic; a loader would reject it, and something else may be inside.".to_string(),
-            )
-            .at(0, got.min(4) as u64)
-            .with_evidence(&magic[..got.min(4)]),
-        );
-        tail_checks(&mut file, file_len, &mut out)?;
-        return Ok(out);
+/// Scans the GGUF file at `path`; `has_zip`: a ZIP at its end is reported elsewhere.
+pub fn scan(path: &Path, file_len: u64, opts: &Options, has_zip: bool) -> io::Result<Vec<Finding>> {
+    let mut file = open_regular(path)?;
+    let magic = read_at(&mut file, 0, 4)?;
+    if magic != b"GGUF" {
+        return Ok(vec![Finding::new(
+            "LLMMAN-GGUF-BAD-MAGIC",
+            Severity::High,
+            "Not a GGUF file",
+            "The file is named or used as a GGUF model but does not start with the GGUF magic; a loader would reject it, and something else may be inside.",
+        )
+        .at(0, magic.len() as u64)
+        .with_evidence(&magic)]);
     }
-
-    file.seek(SeekFrom::Start(0))?;
+    file.rewind()?;
     let mut parser = Parser {
         r: BufReader::with_capacity(1 << 20, file.try_clone()?),
         pos: 0,
@@ -380,84 +314,40 @@ pub fn scan(path: &Path, file_len: u64, opts: &Options) -> io::Result<Vec<Findin
         out: Vec::new(),
         keys: HashSet::new(),
         alignment: None,
-        duplicate_keys: Vec::new(),
+        duplicate_keys: Tally::default(),
+        first_duplicate: 0,
     };
     let parsed = parse(&mut parser);
-    let header_end = parser.pos;
     let (tensors, complete) = match parsed {
         Ok(t) => (t, true),
         Err(Stop::Done) => (Vec::new(), false),
         Err(Stop::Io(e)) => return Err(e),
     };
-    out.append(&mut parser.out);
-    if !parser.duplicate_keys.is_empty() {
-        let names: Vec<String> = parser
+    let mut out = std::mem::take(&mut parser.out);
+    out.extend(
+        parser
             .duplicate_keys
-            .iter()
-            .map(|(k, _)| k.clone())
-            .collect();
-        out.push(
-            Finding::new(
-                "LLMMAN-GGUF-DUPLICATE-KEY",
-                Severity::Medium,
-                "Duplicate metadata keys",
-                format!(
-                    "{} metadata key(s) appear more than once ({}). Readers disagree on which value wins, so a scanner and a loader can see different templates; every copy was scanned.",
-                    names.len(),
-                    examples(&names)
-                ),
-            )
-            .at_offset(parser.duplicate_keys[0].1),
-        );
-    }
-
-    // Everything in the header, token arrays included, against the IOC table.
-    out.extend(header_iocs(&mut file, header_end.min(file_len))?);
-
-    let zip = payload::zip_at_end(&mut file, file_len)?;
-    if let Some(info) = &zip {
-        out.push(payload::zip_finding(info, file_len));
-    }
+            .finding("LLMMAN-GGUF-DUPLICATE-KEY", Severity::Medium, "Duplicate metadata keys", |n, ex| {
+                format!("{n} metadata key(s) appear more than once ({ex}). Readers disagree on which value wins, so a scanner and a loader can see different templates; every copy was scanned.")
+            })
+            .map(|f| f.at_offset(parser.first_duplicate)),
+    );
+    // The whole header, token arrays included, against the IOC table.
+    let mut iocs = IocScanner::new(0);
+    for_chunks(&mut file, 0, parser.pos.min(file_len), |chunk, _| {
+        iocs.feed(chunk)
+    })?;
+    out.extend(ioc::finding_for(
+        &iocs.hits,
+        "The GGUF header (metadata and tensor names)",
+    ));
 
     if complete {
         layout_checks(
-            &mut file,
-            file_len,
-            &parser,
-            tensors,
-            opts,
-            zip.is_some(),
-            &mut out,
+            &mut file, file_len, &parser, tensors, opts, has_zip, &mut out,
         )?;
     }
     Ok(out)
-}
-
-/// ZIP and nothing else, for a file whose header cannot be used.
-fn tail_checks(file: &mut File, file_len: u64, out: &mut Vec<Finding>) -> io::Result<()> {
-    if let Some(info) = payload::zip_at_end(file, file_len)? {
-        out.push(payload::zip_finding(&info, file_len));
-    }
-    Ok(())
-}
-
-fn header_iocs(file: &mut File, end: u64) -> io::Result<Option<Finding>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut scanner = IocScanner::new(0);
-    let mut reader = (&*file).take(end);
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        scanner.feed(&buf[..n]);
-    }
-    Ok(ioc::finding_for(
-        &scanner.hits,
-        "The GGUF header (metadata and tensor names)",
-        None,
-    ))
 }
 
 fn parse(p: &mut Parser) -> Pr<Vec<Tensor>> {
@@ -513,37 +403,31 @@ fn parse(p: &mut Parser) -> Pr<Vec<Tensor>> {
         let ty = p.u32("a metadata value type")?;
         let v = p.value(&key, ty)?;
         if key == "general.alignment" {
-            p.alignment = Some(match v {
-                Some(n) => Ok(n),
-                None => Err(ty),
-            });
+            p.alignment = Some(v.ok_or(ty));
         }
-        if !key.is_empty() {
-            p.out
-                .extend(template::name_finding(&key, "a GGUF metadata key"));
-        }
+        p.out
+            .extend(template::name_finding(&key, "a GGUF metadata key"));
     }
 
     let mut tensors = Vec::with_capacity(tensor_count.min(65_536) as usize);
     let mut names: HashSet<u64> = HashSet::new();
-    let mut dup_names: Vec<String> = Vec::new();
-    let mut unknown: Vec<String> = Vec::new();
-    let mut overflow: Vec<String> = Vec::new();
-    let mut misshapen: Vec<String> = Vec::new();
+    let [mut dups, mut unknown, mut overflow, mut misshapen] =
+        std::array::from_fn(|_| Tally::default());
     for _ in 0..tensor_count {
         let len = p.string_len("a tensor name length", Some(MAX_KEY))?;
         let mut raw = vec![0u8; len as usize];
         p.take(&mut raw, "a tensor name")?;
         let name: String = String::from_utf8_lossy(&raw).chars().take(120).collect();
         if !names.insert(hash_of(&raw)) {
-            dup_names.push(name.clone());
+            dups.add(|| name.clone());
         }
         let n_dims = p.u32("a tensor's dimension count")?;
         if n_dims > 4 {
+            let detail = format!("Tensor {name} claims {n_dims} dimensions; ggml supports 4.");
             return Err(p.fail(
                 "LLMMAN-GGUF-MALFORMED",
                 "Tensor has too many dimensions",
-                format!("Tensor {name} claims {n_dims} dimensions; ggml supports 4."),
+                detail,
             ));
         }
         let mut dims = [1u64; 4];
@@ -553,27 +437,28 @@ fn parse(p: &mut Parser) -> Pr<Vec<Tensor>> {
         let ty = p.u32("a tensor type")?;
         let offset = p.u64("a tensor offset")?;
         let dims = &dims[..(n_dims as usize).max(1)];
+        let typed = || format!("{name} ({})", ggml::type_name(ty));
+        let mut overflowed = ggml::element_count(dims).is_none();
         let bytes = match ggml::tensor_nbytes(ty, dims) {
             Ok(b) => Some(b),
             Err(SizeError::UnknownType) => {
-                unknown.push(format!("{name} ({})", ggml::type_name(ty)));
+                unknown.add(typed);
                 None
             }
             Err(SizeError::RowNotBlockAligned) => {
-                misshapen.push(format!("{name} ({})", ggml::type_name(ty)));
+                misshapen.add(typed);
                 None
             }
             Err(SizeError::Overflow) => {
-                overflow.push(name.clone());
+                overflowed = true;
                 None
             }
         };
-        if ggml::element_count(dims).is_none() && !overflow.contains(&name) {
-            overflow.push(name.clone());
+        if overflowed {
+            overflow.add(|| name.clone());
         }
-        if let Some(f) = template::name_finding(&name, "a GGUF tensor name") {
-            p.out.push(f);
-        }
+        p.out
+            .extend(template::name_finding(&name, "a GGUF tensor name"));
         tensors.push(Tensor {
             name,
             ty,
@@ -582,56 +467,51 @@ fn parse(p: &mut Parser) -> Pr<Vec<Tensor>> {
         });
     }
     let info_end = p.pos;
-    let mut push = |id: &str, sev: Severity, title: &str, detail: String| {
-        p.out
-            .push(Finding::new(id, sev, title, detail).at_offset(info_end));
-    };
-    if !dup_names.is_empty() {
-        push(
-            "LLMMAN-GGUF-DUPLICATE-TENSOR",
-            Severity::Medium,
-            "Duplicate tensor names",
-            format!("{} tensor name(s) appear more than once ({}); a loader keeps one and the other's bytes are never used.", dup_names.len(), examples(&dup_names)),
-        );
-    }
-    if !overflow.is_empty() {
-        push(
-            "LLMMAN-GGUF-DIMS-OVERFLOW",
-            Severity::High,
-            "Tensor dimensions overflow",
-            format!(
-                "The element count or byte size of {} tensor(s) overflows 64 bits ({}).",
-                overflow.len(),
-                examples(&overflow)
-            ),
-        );
-    }
-    if !misshapen.is_empty() {
-        push(
-            "LLMMAN-GGUF-BAD-SHAPE",
-            Severity::High,
-            "Tensor row length is not a multiple of its block size",
-            format!("{} quantized tensor(s) have a first dimension that is not a whole number of blocks ({}).", misshapen.len(), examples(&misshapen)),
-        );
-    }
-    if !unknown.is_empty() {
-        push(
-            "LLMMAN-GGUF-UNKNOWN-TYPE",
-            Severity::Medium,
-            "Tensor type unknown to the scanner: cannot verify extent",
-            format!(
-                "{} tensor(s) use a ggml type this scanner has no block size for ({}), so where the tensor data ends cannot be verified and trailing-data and padding checks are skipped.",
-                unknown.len(),
-                examples(&unknown)
-            ),
-        );
-    }
+    use Severity::{High, Medium};
+    let found = [
+        dups.finding("LLMMAN-GGUF-DUPLICATE-TENSOR", Medium, "Duplicate tensor names", |n, ex| {
+            format!("{n} tensor name(s) appear more than once ({ex}); a loader keeps one and the other's bytes are never used.")
+        }),
+        overflow.finding("LLMMAN-GGUF-DIMS-OVERFLOW", High, "Tensor dimensions overflow", |n, ex| {
+            format!("The element count or byte size of {n} tensor(s) overflows 64 bits ({ex}).")
+        }),
+        misshapen.finding("LLMMAN-GGUF-BAD-SHAPE", High, "Tensor row length is not a multiple of its block size", |n, ex| {
+            format!("{n} quantized tensor(s) have a first dimension that is not a whole number of blocks ({ex}).")
+        }),
+        unknown.finding("LLMMAN-GGUF-UNKNOWN-TYPE", Medium, "Tensor type unknown to the scanner: cannot verify extent", |n, ex| {
+            format!("{n} tensor(s) use a ggml type this scanner has no block size for ({ex}), so where the tensor data ends cannot be verified and trailing-data and padding checks are skipped.")
+        }),
+    ];
+    p.out
+        .extend(found.into_iter().flatten().map(|f| f.at_offset(info_end)));
     Ok(tensors)
 }
 
-struct Gap {
-    start: u64,
-    end: u64,
+/// An alignment a loader rejects is `invalid` (high); one above 1 GiB is medium.
+fn bad_alignment(invalid: bool, detail: &str) -> Finding {
+    Finding::new(
+        "LLMMAN-GGUF-BAD-ALIGNMENT",
+        if invalid { Severity::High } else { Severity::Medium },
+        "Unusual tensor alignment",
+        format!("{detail}. Legitimate files use a power of two between 1 and 1 GiB; a gap this size can carry hidden data."),
+    )
+}
+
+/// The `general.alignment` in effect; if unusable, `None` and a finding in `out`.
+fn alignment_of(p: &Parser, out: &mut Vec<Finding>) -> Option<u64> {
+    let invalid = match p.alignment {
+        None => return Some(DEFAULT_ALIGNMENT),
+        Some(Ok(n)) if n > 0 && n <= u64::MAX as i128 && (n as u64).is_power_of_two() => {
+            return Some(n as u64)
+        }
+        Some(Ok(n)) if n > 0 && n <= u64::MAX as i128 => format!(
+            "general.alignment is {n}; llama.cpp requires a power of two, so offsets cannot be located"
+        ),
+        Some(Ok(n)) => format!("general.alignment is {n}"),
+        Some(Err(ty)) => format!("general.alignment has value type {ty}, not an integer"),
+    };
+    out.push(bad_alignment(true, &invalid));
+    None
 }
 
 fn layout_checks(
@@ -644,45 +524,21 @@ fn layout_checks(
     out: &mut Vec<Finding>,
 ) -> io::Result<()> {
     let info_end = p.pos;
-    let alignment = match p.alignment {
-        None => DEFAULT_ALIGNMENT,
-        Some(Ok(n)) if n > 0 && n <= u64::MAX as i128 => n as u64,
-        Some(Ok(n)) => {
-            out.push(bad_alignment(true, &format!("general.alignment is {n}")));
-            return Ok(());
-        }
-        Some(Err(ty)) => {
-            out.push(bad_alignment(
-                true,
-                &format!("general.alignment has value type {ty}, not an integer"),
-            ));
-            return Ok(());
-        }
-    };
-    if !alignment.is_power_of_two() {
-        out.push(bad_alignment(true, &format!(
-            "general.alignment is {alignment}; llama.cpp requires a power of two, so offsets cannot be located"
-        )));
+    let Some(alignment) = alignment_of(p, out) else {
         return Ok(());
-    }
+    };
     if alignment > MAX_ALIGNMENT {
-        out.push(bad_alignment(
-            false,
-            &format!(
+        let detail = format!(
             "general.alignment is {alignment}, more than 1 GiB of padding before the first tensor"
-        ),
-        ));
+        );
+        out.push(bad_alignment(false, &detail));
     }
-
     let Some(data_start) = align_up(info_end, alignment) else {
         out.push(bad_alignment(true, "the data section start overflows"));
         return Ok(());
     };
-    if tensors.is_empty() && file_len <= data_start {
-        // A file with no tensors may end before, or at, the padded start.
-        return Ok(());
-    }
-    if data_start > file_len {
+    // A file with no tensors may end before, or at, the padded start.
+    if data_start > file_len && !tensors.is_empty() {
         out.push(
             Finding::new(
                 "LLMMAN-GGUF-TRUNCATED",
@@ -698,107 +554,67 @@ fn layout_checks(
     let unknown_extent = tensors.iter().any(|t| t.bytes.is_none());
     tensors.sort_by_key(|t| t.offset);
 
-    let mut gaps: Vec<Gap> = Vec::new();
-    let add_gap = |start: u64, end: u64, gaps: &mut Vec<Gap>| {
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut add_gap = |start: u64, end: u64| {
         let (start, end) = (start.min(file_len), end.min(file_len));
         if end > start && gaps.len() < MAX_GAPS {
-            gaps.push(Gap { start, end });
+            gaps.push((start, end));
         }
     };
-    add_gap(info_end, data_start, &mut gaps);
+    add_gap(info_end, data_start);
 
-    let mut misaligned: Vec<String> = Vec::new();
-    let mut beyond: Vec<String> = Vec::new();
-    let mut overlaps: Vec<String> = Vec::new();
-    let mut prev_end: Option<u64> = Some(0);
-    let mut prev_name: &str = "";
-    let mut data_end_rel: u64 = 0;
+    let [mut misaligned, mut beyond, mut overlaps] = std::array::from_fn(|_| Tally::default());
+    // Furthest known tensor end and its owner. An unknown-size tensor may cover
+    // anything after it, so no gap is claimed past one; overlaps still are.
+    let (mut known_end, mut owner, mut blocked, mut data_end_rel) = (0u64, "", false, 0u64);
     for t in &tensors {
         if t.offset % alignment != 0 {
-            misaligned.push(format!("{} (offset {})", t.name, t.offset));
+            misaligned.add(|| format!("{} (offset {})", t.name, t.offset));
         }
         let Some(size) = t.bytes else {
-            prev_end = None;
+            if !blocked && t.offset > known_end {
+                add_gap(
+                    data_start.saturating_add(known_end),
+                    data_start.saturating_add(t.offset),
+                );
+            }
+            blocked = true;
             continue;
         };
-        let abs_start = data_start.checked_add(t.offset);
-        let end_rel = t.offset.checked_add(size);
-        let abs_end = abs_start.and_then(|s| s.checked_add(size));
-        if abs_end.is_none_or(|e| e > file_len) {
-            beyond.push(format!("{} (offset {}, {} bytes)", t.name, t.offset, size));
+        let end = t.offset.checked_add(size);
+        if data_start
+            .checked_add(end.unwrap_or(u64::MAX))
+            .is_none_or(|e| e > file_len)
+        {
+            beyond.add(|| format!("{} (offset {}, {} bytes)", t.name, t.offset, size));
         }
-        if let (Some(prev), Some(abs_start)) = (prev_end, abs_start) {
-            if size > 0 {
-                if t.offset < prev {
-                    overlaps.push(format!("{} overlaps {}", t.name, prev_name));
-                } else if t.offset > prev {
-                    add_gap(data_start.saturating_add(prev), abs_start, &mut gaps);
-                }
-            }
+        if size == 0 {
+            continue;
         }
-        if size > 0 {
-            if let Some(e) = end_rel {
-                prev_end = Some(prev_end.map_or(e, |p| p.max(e)));
-                data_end_rel = data_end_rel.max(e);
-                prev_name = &t.name;
-            }
+        if t.offset < known_end {
+            overlaps.add(|| format!("{} overlaps {owner}", t.name));
+        } else if t.offset > known_end && !blocked {
+            add_gap(
+                data_start.saturating_add(known_end),
+                data_start.saturating_add(t.offset),
+            );
         }
+        if let Some(e) = end.filter(|&e| e > known_end) {
+            (known_end, owner) = (e, t.name.as_str());
+        }
+        data_end_rel = data_end_rel.max(end.unwrap_or(0));
     }
     let data_end = data_start.saturating_add(data_end_rel);
-    let mut trailing: Option<u64> = None;
+    let mut trailing = None;
     if !unknown_extent && data_end < file_len {
-        let padded = align_up(data_end, alignment).unwrap_or(u64::MAX);
-        if file_len <= padded {
-            add_gap(data_end, file_len, &mut gaps);
+        if file_len <= align_up(data_end, alignment).unwrap_or(u64::MAX) {
+            add_gap(data_end, file_len);
         } else {
             trailing = Some(data_end);
         }
     }
 
-    if !misaligned.is_empty() {
-        out.push(
-            Finding::new(
-                "LLMMAN-GGUF-MISALIGNED-TENSOR",
-                Severity::Medium,
-                "Tensor offset not aligned",
-                format!(
-                    "{} tensor offset(s) are not multiples of general.alignment ({alignment}): {}.",
-                    misaligned.len(),
-                    examples(&misaligned)
-                ),
-            )
-            .at_offset(data_start),
-        );
-    }
-    if !overlaps.is_empty() {
-        out.push(
-            Finding::new(
-                "LLMMAN-GGUF-TENSOR-OVERLAP",
-                Severity::High,
-                "Tensor data ranges overlap",
-                format!("{} tensor(s) overlap an earlier one ({}); overlapping ranges let one region of bytes mean two things.", overlaps.len(), examples(&overlaps)),
-            )
-            .at_offset(data_start),
-        );
-    }
-    if !beyond.is_empty() {
-        out.push(
-            Finding::new(
-                "LLMMAN-GGUF-TENSOR-BEYOND-EOF",
-                Severity::High,
-                "Tensor data runs past the end of the file",
-                format!(
-                    "{} tensor(s) extend beyond the {file_len} byte file ({}).",
-                    beyond.len(),
-                    examples(&beyond)
-                ),
-            )
-            .at_offset(file_len),
-        );
-    }
-
     check_gaps(file, &gaps, opts, out)?;
-
     if let Some(start) = trailing {
         out.extend(payload::extra_data_findings(
             file,
@@ -810,60 +626,60 @@ fn layout_checks(
             has_zip,
         )?);
     }
+    let skipped = zero_scale_pass(file, file_len, data_start, &tensors, opts, out)?;
 
-    zero_scale_pass(file, file_len, data_start, &tensors, opts, out)?;
+    use Severity::{High, Medium};
+    out.extend(
+        misaligned
+            .finding("LLMMAN-GGUF-MISALIGNED-TENSOR", Medium, "Tensor offset not aligned", |n, ex| {
+                format!("{n} tensor offset(s) are not multiples of general.alignment ({alignment}): {ex}.")
+            })
+            .map(|f| f.at_offset(data_start)),
+    );
+    out.extend(
+        overlaps
+            .finding("LLMMAN-GGUF-TENSOR-OVERLAP", High, "Tensor data ranges overlap", |n, ex| {
+                format!("{n} tensor(s) overlap an earlier one ({ex}); overlapping ranges let one region of bytes mean two things. Quantized data in overlaps was scanned once; {skipped} byte(s) of repeats were not read again.")
+            })
+            .map(|f| f.at_offset(data_start)),
+    );
+    out.extend(
+        beyond
+            .finding(
+                "LLMMAN-GGUF-TENSOR-BEYOND-EOF",
+                High,
+                "Tensor data runs past the end of the file",
+                |n, ex| format!("{n} tensor(s) extend beyond the {file_len} byte file ({ex})."),
+            )
+            .map(|f| f.at_offset(file_len)),
+    );
     Ok(())
 }
 
-/// A loader rejects an alignment it cannot use (`invalid`, high); one above
-/// 1 GiB loads but is unusual (medium).
-fn bad_alignment(invalid: bool, detail: &str) -> Finding {
-    Finding::new(
-        "LLMMAN-GGUF-BAD-ALIGNMENT",
-        if invalid { Severity::High } else { Severity::Medium },
-        "Unusual tensor alignment",
-        format!("{detail}. Legitimate files use a power of two between 1 and 1 GiB; a gap this size can carry hidden data."),
-    )
-}
-
-/// Every gap must be zero bytes; a gap with data is classified like
-/// trailing data.
+/// Gaps must be zero; one with data is classified like trailing data.
 fn check_gaps(
     file: &mut File,
-    gaps: &[Gap],
+    gaps: &[(u64, u64)],
     opts: &Options,
     out: &mut Vec<Finding>,
 ) -> io::Result<()> {
     let mut dirty: Vec<(u64, u64, u64)> = Vec::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let total: u64 = gaps.iter().map(|g| g.end - g.start).sum();
-    let mut progress = Progress::new(opts, "padding between tensors", total);
-    for g in gaps {
-        file.seek(SeekFrom::Start(g.start))?;
-        let mut left = g.end - g.start;
-        let mut at = g.start;
+    let mut progress = Progress::new(
+        opts,
+        "padding between tensors",
+        gaps.iter().map(|g| g.1 - g.0).sum(),
+    );
+    for &(start, end) in gaps {
         let mut nonzero = 0u64;
-        let mut first: Option<u64> = None;
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            file.read_exact(&mut buf[..want])?;
-            let n = buf[..want].iter().filter(|&&b| b != 0).count() as u64;
-            if n > 0 {
-                nonzero += n;
-                first.get_or_insert_with(|| {
-                    at + buf[..want].iter().position(|&b| b != 0).unwrap_or(0) as u64
-                });
-            }
-            at += want as u64;
-            left -= want as u64;
-            progress.add(want as u64);
-        }
-        if let Some(f) = first {
-            let _ = f;
-            dirty.push((g.start, g.end, nonzero));
+        for_chunks(file, start, end - start, |chunk, _| {
+            nonzero += chunk.iter().filter(|&&b| b != 0).count() as u64;
+            progress.add(chunk.len() as u64);
+        })?;
+        if nonzero > 0 {
+            dirty.push((start, end, nonzero));
         }
     }
-    for (i, (start, end, nonzero)) in dirty.iter().enumerate() {
+    for (i, &(start, end, nonzero)) in dirty.iter().enumerate() {
         if i >= MAX_CLASSIFIED_GAPS {
             out.push(Finding::new(
                 "LLMMAN-GGUF-PADDING-DATA",
@@ -880,24 +696,21 @@ fn check_gaps(
             file,
             "LLMMAN-GGUF-PADDING-DATA",
             "in alignment padding",
-            *start,
+            start,
             end - start,
             opts,
             false,
         )?;
-        if let Some(main) = found.first_mut() {
-            main.title = "Alignment padding holds data".into();
-            main.detail = format!(
-                "{nonzero} non-zero byte(s) in the {} byte padding gap at offset {start}; honest writers zero it, so this is hidden data. {}",
-                end - start,
-                main.detail
-            );
-        }
+        let lead = format!("{nonzero} non-zero byte(s) in the {} byte padding gap at offset {start}; honest writers zero it, so this is hidden data. ", end - start);
+        payload::relabel(&mut found, "Alignment padding holds data", &lead);
         out.extend(found);
     }
     Ok(())
 }
 
+/// Finds data hidden under zero scales. Tensors are sorted by offset and every
+/// byte is read once; blocks inside an earlier tensor's range are skipped, and
+/// those bytes are returned.
 fn zero_scale_pass(
     file: &mut File,
     file_len: u64,
@@ -905,86 +718,97 @@ fn zero_scale_pass(
     tensors: &[Tensor],
     opts: &Options,
     out: &mut Vec<Finding>,
-) -> io::Result<()> {
-    let mut total_bytes = 0u64;
-    for t in tensors {
-        if let (Some(b), Some(_)) = (t.bytes, ggml::scale_layout(t.ty)) {
-            total_bytes = total_bytes.saturating_add(b);
-        }
+) -> io::Result<u64> {
+    let quantized = |t: &Tensor| {
+        Some((
+            t.bytes?,
+            ggml::scale_layout(t.ty)?,
+            ggml::layout(t.ty)?.1 as usize,
+        ))
+    };
+    let total: u64 = tensors
+        .iter()
+        .filter_map(|t| Some(quantized(t)?.0))
+        .fold(0, u64::saturating_add);
+    if total == 0 {
+        return Ok(0);
     }
-    if total_bytes == 0 {
-        return Ok(());
-    }
-    let mut progress = Progress::new(opts, "quantized tensors", total_bytes);
-    let mut stats = ggml::ScaleStats::default();
-    let mut hidden_in: Vec<String> = Vec::new();
-    let mut negative_in: Vec<String> = Vec::new();
+    let mut progress = Progress::new(opts, "quantized tensors", total);
+    let (mut stats, mut skipped, mut scanned_to) = (ggml::ScaleStats::default(), 0u64, 0u64);
+    let [mut hidden_in, mut underflow_in, mut negative_in] =
+        std::array::from_fn(|_| Tally::default());
     let mut first_type = String::new();
     let mut buf = vec![0u8; PASS_BUFFER];
     for t in tensors {
-        let (Some(size), Some(layout)) = (t.bytes, ggml::scale_layout(t.ty)) else {
+        let Some((size, layout, block_bytes)) = quantized(t) else {
             continue;
         };
-        let Some((_, block_bytes)) = ggml::layout(t.ty) else {
+        let Some(mut start) = data_start.checked_add(t.offset) else {
             continue;
         };
-        let block_bytes = block_bytes as usize;
-        let Some(start) = data_start.checked_add(t.offset) else {
-            continue;
-        };
-        // Only the part inside the file; whole blocks only.
+        // Only the part inside the file, whole blocks only.
         let avail = file_len.saturating_sub(start).min(size);
         let mut left = avail - avail % block_bytes as u64;
+        let end = start + left;
+        if start < scanned_to {
+            let skip = (scanned_to - start).div_ceil(block_bytes as u64) * block_bytes as u64;
+            let skip = skip.min(left);
+            (start, left, skipped) = (start + skip, left - skip, skipped + skip);
+        }
         if left == 0 {
             continue;
         }
+        scanned_to = scanned_to.max(end);
         file.seek(SeekFrom::Start(start))?;
         let chunk = PASS_BUFFER / block_bytes * block_bytes;
         let mut at = start;
-        let mut tensor_stats = ggml::ScaleStats::default();
+        let mut found = ggml::ScaleStats::default();
         while left > 0 {
             let want = (chunk as u64).min(left) as usize;
             file.read_exact(&mut buf[..want])?;
-            ggml::scan_blocks(&layout, block_bytes, &buf[..want], at, &mut tensor_stats);
+            ggml::scan_blocks(&layout, block_bytes, &buf[..want], at, &mut found);
             at += want as u64;
             left -= want as u64;
             progress.add(want as u64);
         }
-        if tensor_stats.hidden_blocks > 0 {
-            if stats.first_hidden.is_none() {
-                first_type = format!("{} tensor {}", ggml::type_name(t.ty), t.name);
+        if found.hidden_blocks > 0 && stats.first_hidden.is_none() {
+            first_type = format!("{} tensor {}", ggml::type_name(t.ty), t.name);
+        }
+        for (tally, n) in [
+            (&mut hidden_in, found.hidden_blocks),
+            (&mut underflow_in, found.underflow_blocks),
+            (&mut negative_in, found.negative_zero_blocks),
+        ] {
+            if n > 0 {
+                tally.add(|| format!("{} ({n} blocks)", t.name));
             }
-            hidden_in.push(format!(
-                "{} ({} blocks)",
-                t.name, tensor_stats.hidden_blocks
-            ));
         }
-        if tensor_stats.negative_zero_blocks > 0 {
-            negative_in.push(format!(
-                "{} ({} blocks)",
-                t.name, tensor_stats.negative_zero_blocks
-            ));
-        }
-        stats.hidden_blocks += tensor_stats.hidden_blocks;
-        stats.hidden_bytes += tensor_stats.hidden_bytes;
-        stats.negative_zero_blocks += tensor_stats.negative_zero_blocks;
-        stats.first_hidden = stats.first_hidden.or(tensor_stats.first_hidden);
-        stats.first_negative_zero = stats
-            .first_negative_zero
-            .or(tensor_stats.first_negative_zero);
+        stats.add(&found);
     }
-    if let Some(first) = stats.first_hidden {
+    if let Some(first) = stats.first_hidden.or(stats.first_underflow) {
+        let mut parts = Vec::new();
+        if stats.hidden_blocks > 0 {
+            parts.push(format!(
+                "{} block(s) have a zero fp16 scale, which makes every weight in the block zero whatever the quantized bytes say, yet carry bytes other than the quantizer's own fill there: {} bytes of hidden capacity. First in {first_type}. Tensors: {}.",
+                stats.hidden_blocks, stats.hidden_bytes, hidden_in.examples()
+            ));
+        }
+        if stats.underflow_blocks > 0 {
+            parts.push(format!(
+                "{} Q8_0 block(s) have a zero scale beside quants peaking at exactly 127. That can be fp16 underflow of very small honest weights (the reference quantizer rounds the scale to fp16 after using it), or data shaped to look like it. Tensors: {}.",
+                stats.underflow_blocks, underflow_in.examples()
+            ));
+        }
         out.push(
             Finding::new(
                 "LLMMAN-GGUF-ZERO-SCALE-DATA",
-                Severity::High,
+                if stats.hidden_blocks > 0 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
                 "Quantized blocks with a zero scale hold data",
-                format!(
-                    "{} block(s) have a zero fp16 scale, which makes every weight in the block zero whatever the quantized bytes say, yet carry non-zero bytes there: {} bytes of hidden capacity. First in {first_type}. Tensors: {}.",
-                    stats.hidden_blocks,
-                    stats.hidden_bytes,
-                    examples(&hidden_in)
-                ),
+                parts.join(" "),
             )
             .at_offset(first)
             .with_evidence(&read_at(file, first, 36)?),
@@ -999,218 +823,23 @@ fn zero_scale_pass(
                 format!(
                     "{} block(s) have a scale of -0.0 (0x8000), which evades checks for 0x0000 and which honest quantizers almost never write. Tensors: {}.",
                     stats.negative_zero_blocks,
-                    examples(&negative_in)
+                    negative_in.examples()
                 ),
             )
             .at_offset(first)
             .with_evidence(&read_at(file, first, 36)?),
         );
     }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) mod testutil {
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-
-    /// One metadata value for the test writer.
-    pub enum V {
-        Str(String),
-        U32(u32),
-        U64(u64),
-        Bool(bool),
-        StrArray(Vec<String>),
-    }
-
-    pub struct T {
-        pub name: String,
-        pub ty: u32,
-        pub dims: Vec<u64>,
-        pub offset: u64,
-        pub data: Vec<u8>,
-    }
-
-    pub struct G {
-        pub version: u32,
-        pub kv: Vec<(String, V)>,
-        pub tensors: Vec<T>,
-        pub alignment: u64,
-        /// Bytes written between padding and data when non-zero.
-        pub pad_fill: Option<Vec<u8>>,
-        pub trailing: Vec<u8>,
-    }
-
-    impl G {
-        pub fn new() -> G {
-            G {
-                version: 3,
-                kv: vec![("general.architecture".into(), V::Str("llama".into()))],
-                tensors: Vec::new(),
-                alignment: 32,
-                pad_fill: None,
-                trailing: Vec::new(),
-            }
-        }
-
-        pub fn kv(mut self, k: &str, v: V) -> G {
-            self.kv.push((k.into(), v));
-            self
-        }
-
-        pub fn template(self, t: &str) -> G {
-            self.kv("tokenizer.chat_template", V::Str(t.into()))
-        }
-
-        /// A tensor placed right after the previous one, aligned.
-        pub fn tensor(mut self, name: &str, ty: u32, dims: &[u64], data: Vec<u8>) -> G {
-            let offset = self
-                .tensors
-                .last()
-                .map(|t| (t.offset + t.data.len() as u64).div_ceil(self.alignment) * self.alignment)
-                .unwrap_or(0);
-            self.tensors.push(T {
-                name: name.into(),
-                ty,
-                dims: dims.to_vec(),
-                offset,
-                data,
-            });
-            self
-        }
-
-        pub fn bytes(&self) -> Vec<u8> {
-            fn s(out: &mut Vec<u8>, v: &str) {
-                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                out.extend_from_slice(v.as_bytes());
-            }
-            let mut kv = self.kv.clone_pairs();
-            if self.alignment != 32 {
-                kv.push(("general.alignment".into(), V::U32(self.alignment as u32)));
-            }
-            let mut out = b"GGUF".to_vec();
-            out.extend_from_slice(&self.version.to_le_bytes());
-            out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
-            out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
-            for (k, v) in &kv {
-                s(&mut out, k);
-                match v {
-                    V::Str(x) => {
-                        out.extend_from_slice(&8u32.to_le_bytes());
-                        s(&mut out, x);
-                    }
-                    V::U32(x) => {
-                        out.extend_from_slice(&4u32.to_le_bytes());
-                        out.extend_from_slice(&x.to_le_bytes());
-                    }
-                    V::U64(x) => {
-                        out.extend_from_slice(&10u32.to_le_bytes());
-                        out.extend_from_slice(&x.to_le_bytes());
-                    }
-                    V::Bool(x) => {
-                        out.extend_from_slice(&7u32.to_le_bytes());
-                        out.push(*x as u8);
-                    }
-                    V::StrArray(xs) => {
-                        out.extend_from_slice(&9u32.to_le_bytes());
-                        out.extend_from_slice(&8u32.to_le_bytes());
-                        out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
-                        for x in xs {
-                            s(&mut out, x);
-                        }
-                    }
-                }
-            }
-            for t in &self.tensors {
-                s(&mut out, &t.name);
-                out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
-                for d in &t.dims {
-                    out.extend_from_slice(&d.to_le_bytes());
-                }
-                out.extend_from_slice(&t.ty.to_le_bytes());
-                out.extend_from_slice(&t.offset.to_le_bytes());
-            }
-            let pad_to = |out: &mut Vec<u8>, target: usize, fill: &Option<Vec<u8>>| {
-                let need = target - out.len();
-                match fill {
-                    Some(f) if !f.is_empty() => out.extend(f.iter().cycle().take(need)),
-                    _ => out.resize(target, 0),
-                }
-            };
-            let a = self.alignment as usize;
-            let data_start = out.len().div_ceil(a) * a;
-            pad_to(&mut out, data_start, &self.pad_fill);
-            for t in &self.tensors {
-                let at = data_start + t.offset as usize;
-                let end = at + t.data.len();
-                if end > out.len() {
-                    out.resize(end, 0);
-                }
-                out[at..end].copy_from_slice(&t.data);
-            }
-            let end_padded = out.len().div_ceil(a) * a;
-            out.resize(end_padded, 0);
-            out.extend_from_slice(&self.trailing);
-            out
-        }
-
-        pub fn write(&self, dir: &Path, name: &str) -> PathBuf {
-            let path = dir.join(name);
-            std::fs::File::create(&path)
-                .unwrap()
-                .write_all(&self.bytes())
-                .unwrap();
-            path
-        }
-    }
-
-    trait ClonePairs {
-        fn clone_pairs(&self) -> Vec<(String, V)>;
-    }
-
-    impl ClonePairs for Vec<(String, V)> {
-        fn clone_pairs(&self) -> Vec<(String, V)> {
-            self.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        match v {
-                            V::Str(s) => V::Str(s.clone()),
-                            V::U32(n) => V::U32(*n),
-                            V::U64(n) => V::U64(*n),
-                            V::Bool(b) => V::Bool(*b),
-                            V::StrArray(a) => V::StrArray(a.clone()),
-                        },
-                    )
-                })
-                .collect()
-        }
-    }
-
-    /// A Q8_0 block: fp16 scale bits and 32 quantized bytes.
-    pub fn q8_block(d: u16, qs: [u8; 32]) -> Vec<u8> {
-        let mut b = d.to_le_bytes().to_vec();
-        b.extend_from_slice(&qs);
-        b
-    }
-
-    pub fn f32_data(n: usize) -> Vec<u8> {
-        (0..n)
-            .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
-            .collect()
-    }
+    Ok(skipped)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::*;
     use super::*;
+    use crate::scan::testutil::{self as tu, *};
 
     fn scan_bytes(bytes: &[u8]) -> Vec<Finding> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("m.gguf");
-        std::fs::write(&path, bytes).unwrap();
-        scan(&path, bytes.len() as u64, &Options::default()).unwrap()
+        tu::scan_bytes("m.gguf", bytes).findings
     }
 
     fn scan_g(g: &G) -> Vec<Finding> {
@@ -1371,7 +1000,7 @@ mod tests {
     #[test]
     fn trailing_pe_is_critical_and_trailing_zeros_under_the_alignment_are_not() {
         let mut g = base();
-        g.trailing = payload::testutil::pe_stub(3000);
+        g.trailing = pe_stub(3000);
         let f = scan_g(&g);
         let t = f
             .iter()
@@ -1389,7 +1018,7 @@ mod tests {
     #[test]
     fn trailing_deflated_pe_plain_random_and_zip_polyglot() {
         let mut g = base();
-        g.trailing = payload::testutil::deflate(&payload::testutil::pe_stub(60_000));
+        g.trailing = deflate(&pe_stub(60_000));
         let f = scan_g(&g);
         assert!(
             f.iter()
@@ -1399,7 +1028,7 @@ mod tests {
         );
 
         let mut g = base();
-        g.trailing = payload::testutil::random_bytes(100_000, 3);
+        g.trailing = random_bytes(100_000, 3);
         let f = scan_g(&g);
         assert!(f.iter().any(|f| f.id == "LLMMAN-PAYLOAD-HIGH-ENTROPY"));
         assert_eq!(
@@ -1412,14 +1041,14 @@ mod tests {
 
         let mut g = base();
         g.trailing = vec![0x41; 512 * 1024];
-        g.trailing.extend(payload::testutil::pe_stub(4000));
+        g.trailing.extend(pe_stub(4000));
         let f = scan_g(&g);
         assert!(f
             .iter()
             .any(|f| f.id == "LLMMAN-PAYLOAD-EXECUTABLE" && f.severity == Severity::Critical));
 
         let mut g = base();
-        g.trailing = payload::testutil::zip_with("audit_probe.py", b"print('probe')");
+        g.trailing = zip_with("audit_probe.py", b"print('probe')");
         let f = scan_g(&g);
         let z = f
             .iter()
@@ -1447,7 +1076,7 @@ mod tests {
             .expect("padding");
         assert_eq!(p.severity, Severity::High);
 
-        g.pad_fill = Some(payload::testutil::pe_stub(0x400));
+        g.pad_fill = Some(pe_stub(0x400));
         let f = scan_g(&g);
         assert!(
             f.iter()
@@ -1648,5 +1277,218 @@ mod tests {
             }
             let _ = scan_bytes(&b);
         }
+    }
+
+    fn only<'a>(f: &'a [Finding], id: &str) -> &'a Finding {
+        let found: Vec<&Finding> = f.iter().filter(|f| f.id == id).collect();
+        assert_eq!(found.len(), 1, "{id} in {:#?}", ids(f));
+        found[0]
+    }
+
+    /// Header size of `G::new()` with `general.alignment` set.
+    const TENSORLESS_INFO_END: u64 = 24 + (8 + 20 + 4 + 8 + 5) + (8 + 17 + 4 + 4);
+
+    #[test]
+    fn a_tensorless_file_ending_inside_the_padding_has_that_padding_checked() {
+        let mut g = G::new();
+        g.alignment = 1 << 20;
+        let full = g.bytes();
+        let info_end = TENSORLESS_INFO_END as usize;
+        assert!(full[info_end..].iter().all(|&b| b == 0));
+
+        assert!(scan_bytes(&full[..info_end]).is_empty(), "ends at info_end");
+        assert!(
+            scan_bytes(&full[..info_end + 500]).is_empty(),
+            "zero padding"
+        );
+        let mut hidden = full[..2000].to_vec();
+        hidden[1000..1000 + 600].copy_from_slice(&pe_stub(600));
+        let f = scan_bytes(&hidden);
+        let p = only(&f, "LLMMAN-GGUF-PADDING-DATA");
+        assert_eq!(
+            (p.severity, p.offset),
+            (Severity::Critical, Some(TENSORLESS_INFO_END))
+        );
+        only(&f, "LLMMAN-PAYLOAD-EXECUTABLE");
+    }
+
+    #[test]
+    fn many_tensors_over_one_range_are_scanned_once_and_the_overlap_says_so() {
+        let blocks = 50_000u64;
+        let size = blocks * 34;
+        let data: Vec<u8> = (0..blocks)
+            .flat_map(|i| {
+                q8_block(
+                    if i == 7 { 0 } else { 0x3c00 },
+                    [if i == 7 { 9 } else { 1 }; 32],
+                )
+            })
+            .collect();
+        let mut g = G::new().tensor("t0", 8, &[32 * blocks], data);
+        for i in 1..2000 {
+            g = g.tensor(&format!("t{i}"), 8, &[32 * blocks], Vec::new());
+            g.tensors[i].offset = 0;
+        }
+        let mut tail = q8_block(0x3c00, [1; 32]);
+        tail.extend(q8_block(0, [5; 32]));
+        g = g.tensor("tail", 8, &[64], tail);
+        g.tensors.last_mut().unwrap().offset = size;
+        let started = std::time::Instant::now();
+        let f = scan_g(&g);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        let z = only(&f, "LLMMAN-GGUF-ZERO-SCALE-DATA");
+        assert!(z.detail.contains("2 block(s)"), "{}", z.detail);
+        assert!(
+            z.detail.contains("t0 (1 blocks), tail (1 blocks)"),
+            "{}",
+            z.detail
+        );
+        let o = only(&f, "LLMMAN-GGUF-TENSOR-OVERLAP");
+        assert_eq!(o.severity, Severity::High);
+        let skipped = 1999 * size;
+        assert!(o.detail.contains("1999 tensor(s) overlap"), "{}", o.detail);
+        assert!(
+            o.detail.contains(&format!("{skipped} byte(s)")),
+            "{}",
+            o.detail
+        );
+    }
+
+    #[test]
+    fn an_unknown_size_tensor_does_not_hide_an_overlap_between_known_ones() {
+        let mut g = G::new()
+            .tensor("a", 0, &[32], vec![1; 128])
+            .tensor("u", 200, &[8], vec![2; 64])
+            .tensor("b", 0, &[8], vec![3; 32]);
+        g.tensors[1].offset = 32;
+        g.tensors[2].offset = 64;
+        let f = scan_g(&g);
+        let o = only(&f, "LLMMAN-GGUF-TENSOR-OVERLAP");
+        assert!(
+            o.detail.contains("b overlaps a") && o.detail.contains("1 tensor(s)"),
+            "{}",
+            o.detail
+        );
+        only(&f, "LLMMAN-GGUF-UNKNOWN-TYPE");
+    }
+
+    #[test]
+    fn a_gap_before_an_unknown_size_tensor_is_checked_and_after_it_is_not_claimed() {
+        let mut a = vec![1u8; 160];
+        a[..128].fill(1);
+        a[128..].fill(0x41);
+        let mut g = G::new()
+            .tensor("a", 0, &[32], a)
+            .tensor("u", 200, &[8], vec![2; 96])
+            .tensor("b", 0, &[8], vec![3; 32]);
+        g.tensors[1].offset = 160;
+        g.tensors[2].offset = 256;
+        let f = scan_g(&g);
+        let p = only(&f, "LLMMAN-GGUF-PADDING-DATA");
+        assert_eq!(p.severity, Severity::High);
+        assert!(
+            p.detail.contains("32 non-zero byte(s)") && p.detail.contains("32 byte padding gap"),
+            "{}",
+            p.detail
+        );
+    }
+
+    #[test]
+    fn a_hundred_thousand_overflowing_tensors_are_one_finding_in_linear_time() {
+        let mut g = G::new();
+        for i in 0..100_000 {
+            g = g.tensor(&format!("t{i}"), 0, &[u64::MAX / 2, 8], Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let f = scan_g(&g);
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        let o = only(&f, "LLMMAN-GGUF-DIMS-OVERFLOW");
+        assert!(o.detail.contains("100000 tensor(s)"), "{}", o.detail);
+    }
+
+    fn q8_tensor(blocks: Vec<Vec<u8>>) -> Vec<Finding> {
+        scan_g(&G::new().tensor("w", 8, &[32 * blocks.len() as u64], blocks.concat()))
+    }
+
+    #[test]
+    fn zero_scale_blocks_that_look_like_fp16_underflow_are_medium_and_others_high() {
+        let mut peak = [3u8; 32];
+        peak[4] = 127;
+        let f = q8_tensor(vec![
+            q8_block(0x3c00, [1; 32]),
+            q8_block(0, peak),
+            q8_block(0, peak),
+        ]);
+        let z = only(&f, "LLMMAN-GGUF-ZERO-SCALE-DATA");
+        assert_eq!(z.severity, Severity::Medium);
+        assert!(
+            z.detail.contains("2 Q8_0 block(s)") && z.detail.contains("fp16 underflow"),
+            "{}",
+            z.detail
+        );
+        assert!(!z.detail.contains("hidden capacity"));
+
+        let f = q8_tensor(vec![q8_block(0, peak), q8_block(0, [9; 32])]);
+        let z = only(&f, "LLMMAN-GGUF-ZERO-SCALE-DATA");
+        assert_eq!(z.severity, Severity::High);
+        assert!(
+            z.detail.contains("1 block(s) have a zero fp16 scale"),
+            "{}",
+            z.detail
+        );
+        assert!(
+            z.detail
+                .contains("1 Q8_0 block(s) have a zero scale beside quants peaking at exactly 127"),
+            "{}",
+            z.detail
+        );
+
+        let mut minus = peak;
+        minus[5] = 0x80;
+        let f = q8_tensor(vec![q8_block(0, minus)]);
+        assert_eq!(
+            only(&f, "LLMMAN-GGUF-ZERO-SCALE-DATA").severity,
+            Severity::High
+        );
+        let f = q8_tensor(vec![q8_block(0x8000, peak)]);
+        assert_eq!(
+            only(&f, "LLMMAN-GGUF-ZERO-SCALE-DATA").severity,
+            Severity::High
+        );
+    }
+
+    #[test]
+    fn a_fill_that_is_not_the_quantizers_own_is_hidden_data() {
+        let tensor = |ty: u32, elems: u64, block: Vec<u8>| {
+            scan_g(&G::new().tensor("w", ty, &[elems], block))
+        };
+        let q4 = |fill: u8| [&0x8000u16.to_le_bytes()[..], &[fill; 16]].concat();
+        assert!(tensor(2, 32, q4(0x88)).is_empty());
+        assert_eq!(
+            only(&tensor(2, 32, q4(0x00)), "LLMMAN-GGUF-ZERO-SCALE-DATA").severity,
+            Severity::High
+        );
+        assert_eq!(
+            only(&tensor(2, 32, q4(0xff)), "LLMMAN-GGUF-ZERO-SCALE-DATA").severity,
+            Severity::High
+        );
+        let q5 = |qh: u8, qs: u8| [&0x8000u16.to_le_bytes()[..], &[qh; 4], &[qs; 16]].concat();
+        assert!(tensor(6, 32, q5(0xff, 0x00)).is_empty());
+        assert_eq!(
+            only(
+                &tensor(6, 32, q5(0xff, 0x88)),
+                "LLMMAN-GGUF-ZERO-SCALE-DATA"
+            )
+            .severity,
+            Severity::High
+        );
+        assert_eq!(
+            only(
+                &tensor(6, 32, q5(0x00, 0x00)),
+                "LLMMAN-GGUF-ZERO-SCALE-DATA"
+            )
+            .severity,
+            Severity::High
+        );
     }
 }

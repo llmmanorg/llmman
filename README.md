@@ -231,34 +231,22 @@ See [docs/verification.md](docs/verification.md).
 
 ### Scan a model for hidden malware
 
-A signature says who published a model, not that the file is harmless:
-GGUF files on Hugging Face have carried PowerShell loaders in their chat
-templates, PEs appended after the last tensor, and payloads in padding.
-`llmman scan` reads a model's files without running or rendering anything and
-reports what looks like a hidden payload.
+A signature says who published a model, not that its files are harmless:
+GGUFs on Hugging Face have carried PowerShell loaders in chat templates and
+PEs after the last tensor. `llmman scan` reads a model's files without running
+anything and reports what looks like a hidden payload.
 
 ```
 llmman scan gemma4                     # a model in the local store
 llmman scan ./model.Q4_K_M.gguf        # a file, or a directory
-llmman scan gemma4 --json              # the full report as JSON
-llmman scan gemma4 --fail-on medium    # exit 1 on a medium finding or worse
+llmman scan gemma4 --json --fail-on medium
 ```
 
-It checks chat templates (loaders, downloads, hidden directives, logic
-bombs that wake on a trigger phrase, Jinja injection gadgets), bytes after
-the last tensor and in alignment padding, appended ZIPs, zero-scale
-quantized blocks that carry data, safetensors structure, pickle opcodes,
-and executables, remote code or symlinks shipped next to the weights. Output
-is one block per finding with a stable ID, byte offset and an escaped
-excerpt. The exit status is 0 when nothing reaches `--fail-on` (default
-`high`) and 1 otherwise. Scan never pulls: a model not in the store fails
-with a pointer to `llmman pull`.
-
-These are static heuristics, not proof of safety. Hidden data in the weights
-themselves beyond zero-scale blocks (low-bit tricks in F16, F32 or in-use
-quantized values) is not detected, a new template obfuscation can evade the
-patterns, and there is no remote scan of a Hugging Face repository. See
-[docs/scan.md](docs/scan.md).
+It checks chat templates, bytes after the last tensor and in padding,
+appended ZIPs, zero-scale quantized blocks, safetensors structure, pickle
+opcodes, and executables or remote code beside the weights. Exit status is 1
+when a finding reaches `--fail-on` (default `high`). These are static
+heuristics, not proof of safety. See [docs/scan.md](docs/scan.md).
 
 ### Mount a model in Kubernetes
 

@@ -1,21 +1,12 @@
 //! `llmman scan`: static inspection of a model for supply-chain malware and
-//! hidden payloads. Nothing is executed, rendered or loaded: files are read
-//! with bounded buffers, templates are lexed (never evaluated) and pickles are
-//! walked opcode by opcode.
-//!
-//! [`scan_path`] is the entry point; [`report`] holds what it returns and how
-//! it prints. The format scanners are [`gguf`], [`safetensors`], [`pickle`]
-//! and [`files`] (JSON, templates, Python, Modelfiles, executables); they share
-//! [`payload`] (unexpected bytes), [`template`] (chat template analysis),
-//! [`indicators`] (the text indicator set) and [`ioc`] (the IOC table).
+//! hidden payloads. Nothing is executed or loaded; [`scan_path`] is the entry point.
 
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 
+pub mod bounded;
 pub mod files;
 pub mod ggml;
 pub mod gguf;
@@ -26,18 +17,21 @@ pub mod pickle;
 pub mod report;
 pub mod safetensors;
 pub mod template;
+#[cfg(test)]
+pub(crate) mod testutil;
 
+use report::Tally;
 pub use report::{Finding, Report, ScannedFile, Severity, Summary};
 
 /// Deepest directory level and most entries a directory scan visits.
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_ENTRIES: usize = 20_000;
-/// Passes over at least this many bytes report progress.
+/// Most weight-map entries of a shard index that are checked.
+const MAX_INDEX_ENTRIES: usize = 100_000;
 const PROGRESS_MIN_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Print progress of long passes to stderr.
     pub progress: bool,
 }
 
@@ -74,29 +68,67 @@ impl Progress {
     }
 }
 
-/// Up to `len` bytes at `offset`; fewer at the end of the file.
-pub(crate) fn read_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    (&mut *file).take(len as u64).read_to_end(&mut buf)?;
-    Ok(buf)
+/// A file's identity apart from its path: device and inode, else canonical path.
+#[derive(PartialEq)]
+struct FileId(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileId((m.dev(), m.ino())))
+    }
+    #[cfg(not(unix))]
+    std::fs::canonicalize(path).ok().map(FileId)
 }
 
 fn rel_name(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let s = rel.to_string_lossy().replace('\\', "/");
-    if s.is_empty() {
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.is_empty() {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     } else {
-        s
+        rel
     }
 }
 
-/// Scans `path` (a model file or a directory, recursively) plus any `extra`
-/// files, and returns the report named `label`. An unreadable `path` is an
-/// error; problems inside the model are findings.
+#[derive(Default)]
+struct Scan {
+    files: Vec<ScannedFile>,
+    ids: Vec<Option<FileId>>,
+    findings: Vec<Finding>,
+}
+
+impl Scan {
+    fn add(&mut self, f: Finding, name: &str) {
+        self.findings.push(Finding {
+            file: name.to_string(),
+            ..f
+        });
+    }
+
+    fn file(&mut self, path: &Path, name: String, opts: &Options) {
+        let r = files::scan_file(path, opts);
+        self.ids.push(file_id(path));
+        self.files.push(ScannedFile {
+            path: name.clone(),
+            format: r.format.to_string(),
+            size: r.size,
+        });
+        for f in r.findings {
+            self.add(f, &name);
+        }
+    }
+}
+
+/// Scans `path` (a file or a directory) plus `extra` files into a report named
+/// `label`. An unreadable `path` is an error; problems inside the model are findings.
 pub fn scan_path(
     path: &Path,
     label: &str,
@@ -105,200 +137,61 @@ pub fn scan_path(
 ) -> anyhow::Result<Report> {
     let meta =
         std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut scanned: Vec<ScannedFile> = Vec::new();
-    let mut findings: Vec<Finding> = Vec::new();
-    let format;
+    let mut scan = Scan::default();
     if meta.is_dir() {
-        format = "directory".to_string();
-        scan_dir(path, opts, &mut scanned, &mut findings)?;
+        scan_dir(path, opts, &mut scan)?;
     } else if meta.is_file() {
-        let name = rel_name(path.parent().unwrap_or(path), path);
-        let r = files::scan_file(path, meta.len(), opts);
-        format = r.format.to_string();
-        scanned.push(ScannedFile {
-            path: name.clone(),
-            format: r.format.to_string(),
-            size: meta.len(),
-        });
-        findings.extend(r.findings.into_iter().map(|f| with_file(f, &name)));
+        scan.file(path, rel_name(path.parent().unwrap_or(path), path), opts);
     } else {
         anyhow::bail!("{} is neither a file nor a directory", path.display());
     }
-    let root = if meta.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().unwrap_or(path).to_path_buf()
-    };
     for extra_file in extra {
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if canonical(extra_file).starts_with(canonical(&root)) && meta.is_dir() {
+        // A served file is usually a hardlink of one in the tree: skip only that very file.
+        if !std::fs::metadata(extra_file).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let Ok(m) = std::fs::metadata(extra_file) else {
-            continue;
-        };
-        if !m.is_file() {
+        let id = file_id(extra_file);
+        if id.is_some() && scan.ids.contains(&id) {
             continue;
         }
-        let name = rel_name(extra_file.parent().unwrap_or(extra_file), extra_file);
-        // The file a stored model is served from is usually a hardlink of one
-        // in its tree; reading a multi-gigabyte weight file twice helps no one.
-        if scanned
-            .iter()
-            .any(|f| same_file(&root.join(&f.path), extra_file))
-        {
-            continue;
-        }
-        let r = files::scan_file(extra_file, m.len(), opts);
-        scanned.push(ScannedFile {
-            path: name.clone(),
-            format: r.format.to_string(),
-            size: m.len(),
-        });
-        findings.extend(r.findings.into_iter().map(|f| with_file(f, &name)));
+        scan.file(
+            extra_file,
+            rel_name(extra_file.parent().unwrap_or(extra_file), extra_file),
+            opts,
+        );
     }
     // A stored model with files outside its tree is still one model.
-    let format = if scanned.len() > 1 {
+    let format = if meta.is_dir() || scan.files.len() > 1 {
         "directory".to_string()
     } else {
-        format
+        scan.files[0].format.clone()
     };
-    findings = dedupe(findings);
-    Ok(Report::new(label.to_string(), format, scanned, findings))
+    // The header scan and the string scan can both see an IOC.
+    let mut seen = HashSet::new();
+    scan.findings.retain(|f| {
+        f.id != "LLMMAN-IOC-OLLIE" || f.offset.is_none_or(|o| seen.insert((f.file.clone(), o)))
+    });
+    Ok(Report::new(
+        label.to_string(),
+        format,
+        scan.files,
+        scan.findings,
+    ))
 }
 
-/// Whether two paths are one file (the same inode, on platforms that have one).
-fn same_file(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ma.dev() == mb.dev() && ma.ino() == mb.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        ma.len() == mb.len() && a.file_name() == b.file_name()
-    }
-}
-
-fn with_file(mut f: Finding, file: &str) -> Finding {
-    f.file = file.to_string();
-    f
-}
-
-/// Findings with the same file, id and offset are one finding found twice
-/// (the header scan and the string scan both see an IOC).
-fn dedupe(findings: Vec<Finding>) -> Vec<Finding> {
-    let mut seen: HashSet<(String, String, u64)> = HashSet::new();
-    findings
-        .into_iter()
-        .filter(|f| match f.offset {
-            Some(o) if f.id == "LLMMAN-IOC-OLLIE" => seen.insert((f.file.clone(), f.id.clone(), o)),
-            _ => true,
-        })
-        .collect()
-}
-
-fn scan_dir(
-    root: &Path,
-    opts: &Options,
-    scanned: &mut Vec<ScannedFile>,
-    findings: &mut Vec<Finding>,
-) -> anyhow::Result<()> {
+fn scan_dir(root: &Path, opts: &Options, scan: &mut Scan) -> anyhow::Result<()> {
     let canonical_root =
         std::fs::canonicalize(root).with_context(|| format!("cannot read {}", root.display()))?;
-    let mut entries = 0usize;
-    let mut limited: Option<String> = None;
-    let walker = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .max_depth(MAX_DEPTH)
-        .sort_by_file_name();
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                let name = e.path().map(|p| rel_name(root, p)).unwrap_or_default();
-                findings.push(with_file(files::read_error(&e), &name));
-                continue;
-            }
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        entries += 1;
-        if entries > MAX_ENTRIES {
-            limited = Some(format!("more than {MAX_ENTRIES} entries"));
-            break;
-        }
-        let path = entry.path();
-        let name = rel_name(root, path);
-        let ft = entry.file_type();
-        if ft.is_symlink() {
-            match std::fs::canonicalize(path) {
-                Ok(target) if target.starts_with(&canonical_root) => {}
-                other => {
-                    let target = std::fs::read_link(path)
-                        .map(|t| t.display().to_string())
-                        .unwrap_or_default();
-                    findings.push(with_file(
-                        Finding::new(
-                            "LLMMAN-SYMLINK-ESCAPE",
-                            Severity::High,
-                            "Symlink leaves the model directory",
-                            format!(
-                                "The link points to {target:?}, which {}. A tool that follows it reads or writes outside the model.",
-                                if other.is_ok() { "resolves outside the model directory" } else { "does not resolve" }
-                            ),
-                        )
-                        .with_evidence(target.as_bytes()),
-                        &name,
-                    ));
-                }
-            }
-            continue;
-        }
-        if ft.is_dir() {
-            if entry.depth() == MAX_DEPTH
-                && std::fs::read_dir(path)
-                    .map(|mut d| d.next().is_some())
-                    .unwrap_or(false)
-            {
-                limited = Some(format!("directories nested deeper than {MAX_DEPTH} levels"));
-            }
-            continue;
-        }
-        if !ft.is_file() {
-            findings.push(with_file(
-                Finding::new(
-                    "LLMMAN-SCAN-SKIPPED",
-                    Severity::Low,
-                    "Special file not read",
-                    "The entry is a device, socket or pipe, which a model does not contain; it was not opened.".to_string(),
-                ),
-                &name,
-            ));
-            continue;
-        }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let r = files::scan_file(path, size, opts);
-        scanned.push(ScannedFile {
-            path: name.clone(),
-            format: r.format.to_string(),
-            size,
-        });
-        findings.extend(r.findings.into_iter().map(|f| with_file(f, &name)));
-        if name.ends_with(".safetensors.index.json") {
-            findings.extend(
-                index_findings(path)
-                    .into_iter()
-                    .map(|f| with_file(f, &name)),
-            );
-        }
-    }
-    if let Some(why) = limited {
-        findings.push(Finding::new(
+    let mut walk = Walk {
+        root,
+        canonical_root,
+        opts,
+        entries: 0,
+        limited: None,
+    };
+    walk.dir(root, 0, scan);
+    if let Some(why) = walk.limited {
+        scan.findings.push(Finding::new(
             "LLMMAN-SCAN-LIMIT",
             Severity::Medium,
             "Directory scan stopped at its limits",
@@ -308,92 +201,188 @@ fn scan_dir(
     Ok(())
 }
 
-/// `model.safetensors.index.json` against the directory it sits in: shards it
-/// names that are missing or escape the directory, and shard files it does
-/// not name.
+struct Walk<'a> {
+    root: &'a Path,
+    canonical_root: PathBuf,
+    opts: &'a Options,
+    entries: usize,
+    limited: Option<String>,
+}
+
+impl Walk<'_> {
+    /// Scans `dir` at `depth`. At most the entries still allowed are kept
+    /// before sorting, so a huge directory costs no more memory than the limit.
+    fn dir(&mut self, dir: &Path, depth: usize, scan: &mut Scan) {
+        let room = MAX_ENTRIES - self.entries;
+        let mut entries = Vec::new();
+        match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                for e in rd.take(room + 1) {
+                    match e {
+                        Ok(e) => entries.push(e),
+                        Err(e) => scan.add(Finding::read_error(&e), &rel_name(self.root, dir)),
+                    }
+                }
+            }
+            Err(e) => return scan.add(Finding::read_error(&e), &rel_name(self.root, dir)),
+        }
+        if entries.len() > room {
+            self.limited = Some(format!("more than {MAX_ENTRIES} entries"));
+            entries.truncate(room);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        self.entries += entries.len();
+        for entry in entries {
+            let path = entry.path();
+            let name = rel_name(self.root, &path);
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                self.symlink(&path, &name, scan);
+            } else if ft.is_dir() {
+                if depth + 1 >= MAX_DEPTH {
+                    if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some()) {
+                        self.limited =
+                            Some(format!("directories nested deeper than {MAX_DEPTH} levels"));
+                    }
+                } else {
+                    self.dir(&path, depth + 1, scan);
+                }
+            } else if !ft.is_file() {
+                scan.add(
+                    Finding::new(
+                        "LLMMAN-SCAN-SKIPPED",
+                        Severity::Low,
+                        "Special file not read",
+                        "The entry is a device, socket or pipe, which a model does not contain; it was not opened.",
+                    ),
+                    &name,
+                );
+            } else {
+                scan.file(&path, name.clone(), self.opts);
+                if name.ends_with(".safetensors.index.json") {
+                    for f in index_findings(&path) {
+                        scan.add(f, &name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn symlink(&self, path: &Path, name: &str, scan: &mut Scan) {
+        let resolved = std::fs::canonicalize(path);
+        let inside = |t: &PathBuf| t.starts_with(&self.canonical_root);
+        if resolved.as_ref().is_ok_and(inside) {
+            return;
+        }
+        let target = std::fs::read_link(path)
+            .map(|t| t.display().to_string())
+            .unwrap_or_default();
+        let outcome = match resolved {
+            Ok(_) => "resolves outside the model directory",
+            Err(_) => "does not resolve",
+        };
+        scan.add(
+            Finding::new(
+                "LLMMAN-SYMLINK-ESCAPE",
+                Severity::High,
+                "Symlink leaves the model directory",
+                format!("The link points to {target:?}, which {outcome}. A tool that follows it reads or writes outside the model."),
+            )
+            .with_evidence(target.as_bytes()),
+            name,
+        );
+    }
+}
+
+/// A shard index against its directory: shards that are missing, escape it or
+/// are not named. Too large or too many entries is a finding.
 fn index_findings(index: &Path) -> Vec<Finding> {
     let Some(dir) = index.parent() else {
         return Vec::new();
     };
-    let Ok(bytes) = std::fs::read(index) else {
+    let too_big = |why: String| {
+        vec![Finding::partial(
+            Severity::Medium,
+            "Shard index too large to validate",
+            format!("{why}; the shards it lists were not checked against the directory."),
+        )]
+    };
+    let Ok((bytes, more)) = bounded::open_regular(index)
+        .and_then(|mut f| bounded::read_capped(&mut f, files::MAX_TEXT))
+    else {
         return Vec::new();
     };
+    if more {
+        return too_big(format!(
+            "The index is larger than {} bytes",
+            files::MAX_TEXT
+        ));
+    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
     let Some(map) = value.get("weight_map").and_then(|m| m.as_object()) else {
         return Vec::new();
     };
-    let named: HashSet<&str> = map.values().filter_map(|v| v.as_str()).collect();
-    let mut out = Vec::new();
-    let mut missing: Vec<&str> = Vec::new();
-    let mut unsafe_paths: Vec<&str> = Vec::new();
-    let mut sorted: Vec<&str> = named.iter().copied().collect();
-    sorted.sort_unstable();
-    for shard in &sorted {
-        let p = Path::new(shard);
-        if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
-            unsafe_paths.push(shard);
-        } else if dir.join(p).symlink_metadata().is_err() {
-            missing.push(shard);
-        }
-    }
-    let shorten = |v: &[&str]| {
-        v.iter()
-            .take(5)
-            .map(|s| s.chars().take(80).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if !unsafe_paths.is_empty() {
-        out.push(
-            Finding::new(
-                "LLMMAN-SAFETENSORS-INDEX",
-                Severity::High,
-                "Shard index names a path outside the directory",
-                format!("{} shard path(s) are absolute or contain '..' ({}); a loader opens whatever they name.", unsafe_paths.len(), shorten(&unsafe_paths)),
-            )
-            .with_evidence(unsafe_paths[0].as_bytes()),
-        );
-    }
-    if !missing.is_empty() {
-        out.push(Finding::new(
-            "LLMMAN-SAFETENSORS-INDEX",
-            Severity::Medium,
-            "Shard listed in the index is missing",
-            format!(
-                "{} shard(s) the index lists are not in the directory ({}).",
-                missing.len(),
-                shorten(&missing)
-            ),
+    if map.len() > MAX_INDEX_ENTRIES {
+        return too_big(format!(
+            "The index lists {} weights, more than the {MAX_INDEX_ENTRIES} checked",
+            map.len()
         ));
     }
-    let mut extra: Vec<String> = std::fs::read_dir(dir)
+    let named: BTreeSet<&str> = map.values().filter_map(|v| v.as_str()).collect();
+    let [mut missing, mut unsafe_paths, mut extra] = std::array::from_fn(|_| Tally::default());
+    let mut first_unsafe = None;
+    for shard in &named {
+        let p = Path::new(shard);
+        let short = || shard.chars().take(80).collect::<String>();
+        if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+            first_unsafe.get_or_insert(*shard);
+            unsafe_paths.add(short);
+        } else if dir.join(p).symlink_metadata().is_err() {
+            missing.add(short);
+        }
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .take(MAX_ENTRIES)
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.to_ascii_lowercase().ends_with(".safetensors") && !named.contains(n.as_str()))
         .collect();
-    extra.sort();
-    if !extra.is_empty() {
-        let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
-        out.push(Finding::new(
-            "LLMMAN-SAFETENSORS-INDEX",
-            Severity::Medium,
-            "Safetensors file not listed in the index",
-            format!("{} .safetensors file(s) sit next to the index but it does not reference them ({}); a loader that globs the directory reads them anyway.", extra.len(), shorten(&refs)),
-        ));
+    names.sort();
+    for n in &names {
+        extra.add(|| n.chars().take(80).collect());
     }
-    out
+    const ID: &str = "LLMMAN-SAFETENSORS-INDEX";
+    let unsafe_finding = unsafe_paths.finding(ID, Severity::High, "Shard index names a path outside the directory", |n, ex| {
+        format!("{n} shard path(s) are absolute or contain '..' ({ex}); a loader opens whatever they name.")
+    });
+    let missing = missing.finding(
+        ID,
+        Severity::Medium,
+        "Shard listed in the index is missing",
+        |n, ex| format!("{n} shard(s) the index lists are not in the directory ({ex})."),
+    );
+    let extra = extra.finding(ID, Severity::Medium, "Safetensors file not listed in the index", |n, ex| {
+        format!("{n} .safetensors file(s) sit next to the index but it does not reference them ({ex}); a loader that globs the directory reads them anyway.")
+    });
+    let unsafe_finding =
+        unsafe_finding.map(|f| f.with_evidence(first_unsafe.unwrap_or_default().as_bytes()));
+    [unsafe_finding, missing, extra]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use super::gguf::testutil::{f32_data, G, V};
-    use super::safetensors::testutil::St;
+    use super::testutil::{f32_data, torch_state_dict_pickle, St, G, V};
     use super::*;
 
     fn scan_dir_of(dir: &Path) -> Report {
@@ -459,7 +448,7 @@ mod tests {
         fs::create_dir(d.path().join("sub")).unwrap();
         fs::write(
             d.path().join("sub").join("weights.pt"),
-            crate::scan::pickle::testutil::reduce_pickle("os", "system", "id"),
+            super::testutil::reduce_pickle("os", "system", "id"),
         )
         .unwrap();
         let r = scan_dir_of(d.path());
@@ -580,8 +569,8 @@ mod tests {
             fs::write(d.path().join(format!("f{i:05}")), "").unwrap();
         }
         let r = scan_dir_of(d.path());
-        assert!(ids(&r).contains(&"LLMMAN-SCAN-LIMIT"));
-        assert!(r.summary.files <= MAX_ENTRIES);
+        assert_eq!(ids(&r), ["LLMMAN-SCAN-LIMIT"]);
+        assert_eq!(r.summary.files, MAX_ENTRIES);
 
         let d = tempfile::tempdir().unwrap();
         let mut deep = d.path().to_path_buf();
@@ -591,7 +580,7 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("hidden.exe"), "x").unwrap();
         let r = scan_dir_of(d.path());
-        assert!(ids(&r).contains(&"LLMMAN-SCAN-LIMIT"), "{:?}", ids(&r));
+        assert_eq!(ids(&r), ["LLMMAN-SCAN-LIMIT"]);
     }
 
     #[test]
@@ -653,7 +642,7 @@ mod tests {
             .tensor("w", 8, &[32], vec![1; 34])
             .bytes();
         let st = St::clean().bytes();
-        let pk = crate::scan::pickle::testutil::torch_state_dict_pickle();
+        let pk = torch_state_dict_pickle();
         let mut seed = 0x1234_5678_9abc_def0u64;
         let d = tempfile::tempdir().unwrap();
         for (name, data) in [
@@ -682,5 +671,86 @@ mod tests {
                 let _ = scan_path(&d.path().join(name), name, &[], &Options::default()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn extra_files_are_skipped_only_when_that_very_file_was_scanned() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("a")).unwrap();
+        fs::create_dir(d.path().join("b")).unwrap();
+        let weights = d.path().join("a/weights.dat");
+        fs::write(&weights, b"0123456789abcdef").unwrap();
+        // Same basename and length, different file and content.
+        let lookalike = d.path().join("b/weights.dat");
+        fs::write(&lookalike, b"technoarteng.com").unwrap();
+        let model = d.path().join("a");
+        let r = scan_path(
+            &model,
+            "m",
+            std::slice::from_ref(&lookalike),
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(r.summary.files, 2);
+        assert_eq!(ids(&r), ["LLMMAN-IOC-OLLIE"]);
+
+        let link = d.path().join("b/same.dat");
+        fs::hard_link(&weights, &link).unwrap();
+        let r = scan_path(&model, "m", &[link], &Options::default()).unwrap();
+        assert_eq!(
+            r.summary.files, 1,
+            "a hardlink of a scanned file is the same file"
+        );
+
+        // A file below the depth limit is not walked, so an extra naming it is scanned.
+        let mut deep = d.path().join("a");
+        for i in 0..MAX_DEPTH + 2 {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.dat"), b"technoarteng.com").unwrap();
+        let r = scan_path(&model, "m", &[deep.join("deep.dat")], &Options::default()).unwrap();
+        assert!(ids(&r).contains(&"LLMMAN-SCAN-LIMIT"));
+        let ioc = r
+            .findings
+            .iter()
+            .find(|f| f.id == "LLMMAN-IOC-OLLIE")
+            .expect("scanned");
+        assert_eq!(ioc.file, "deep.dat");
+    }
+
+    #[test]
+    fn an_oversized_shard_index_is_a_finding_not_an_allocation() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("model.safetensors.index.json");
+        let mut f = fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut f, br#"{"weight_map":{}}"#).unwrap();
+        f.set_len(files::MAX_TEXT + 1).unwrap();
+        let found = index_findings(&path);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].id.as_str(), found[0].severity),
+            ("LLMMAN-SCAN-PARTIAL", Severity::Medium)
+        );
+        assert!(found[0].title.contains("too large to validate"));
+
+        let weights: serde_json::Map<String, serde_json::Value> = (0..MAX_INDEX_ENTRIES + 1)
+            .map(|i| (format!("w{i}"), serde_json::json!("s.safetensors")))
+            .collect();
+        fs::write(
+            &path,
+            serde_json::json!({ "weight_map": weights }).to_string(),
+        )
+        .unwrap();
+        let found = index_findings(&path);
+        assert_eq!(
+            (found.len(), found[0].id.as_str()),
+            (1, "LLMMAN-SCAN-PARTIAL")
+        );
+        assert!(
+            found[0].detail.contains("100001 weights"),
+            "{}",
+            found[0].detail
+        );
     }
 }
