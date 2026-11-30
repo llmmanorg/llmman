@@ -35,6 +35,7 @@ pub mod ordered;
 pub(crate) mod pager;
 pub mod promptlog;
 pub mod providers;
+pub mod scan;
 pub mod shortnames;
 pub mod sources;
 pub mod speech;

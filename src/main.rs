@@ -43,6 +43,22 @@ enum Commands {
     Transfer(cmd::transfer::TransferArgs),
     /// Check a registry model's signatures against trusted public keys
     Verify(cmd::verify::VerifyArgs),
+    /// Statically scan a model for hidden malware and payloads, without
+    /// running anything
+    ///
+    /// MODEL is a .gguf or .safetensors file, a model directory (scanned
+    /// recursively), or a model in the local store, resolved as `llmman show`
+    /// does; scan never pulls. Checks poisoned chat templates, bytes after the
+    /// last tensor, data hidden in padding and zero-scale quantized blocks,
+    /// appended ZIPs, pickle payloads and executables or remote code shipped
+    /// next to the weights. It is a set of static heuristics, not proof that a
+    /// model is safe.
+    ///
+    /// Exit status: 0 when no finding is at or above --fail-on, 1 when one is
+    /// (or on a command error, reported as `Error:` on stderr).
+    ///
+    /// Example: llmman scan gemma4 --fail-on medium
+    Scan(cmd::scan::ScanArgs),
     /// List locally stored images
     #[command(alias = "ls")]
     List(cmd::list::ListArgs),
@@ -145,6 +161,7 @@ fn main() {
         Commands::Resolve(a) => cmd::resolve::run(a),
         Commands::Transfer(a) => cmd::transfer::run(a),
         Commands::Verify(a) => cmd::verify::run(a),
+        Commands::Scan(a) => cmd::scan::run(a),
         Commands::List(a) => cmd::list::run(a),
         Commands::Ps(a) => cmd::ps::run(a),
         Commands::Log(a) => cmd::log::run(a),

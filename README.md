@@ -229,6 +229,25 @@ A `[verify]` trust policy turns that into an automatic check on every
 there is nothing to check against until you have said whom you trust.
 See [docs/verification.md](docs/verification.md).
 
+### Scan a model for hidden malware
+
+A signature says who published a model, not that its files are harmless:
+GGUFs on Hugging Face have carried PowerShell loaders in chat templates and
+PEs after the last tensor. `llmman scan` reads a model's files without running
+anything and reports what looks like a hidden payload.
+
+```
+llmman scan gemma4                     # a model in the local store
+llmman scan ./model.Q4_K_M.gguf        # a file, or a directory
+llmman scan gemma4 --json --fail-on medium
+```
+
+It checks chat templates, bytes after the last tensor and in padding,
+appended ZIPs, zero-scale quantized blocks, safetensors structure, pickle
+opcodes, and executables or remote code beside the weights. Exit status is 1
+when a finding reaches `--fail-on` (default `high`). These are static
+heuristics, not proof of safety. See [docs/scan.md](docs/scan.md).
+
 ### Mount a model in Kubernetes
 
 `llmman-csi` is a CSI driver that mounts a ModelPack artifact into a pod,
@@ -542,4 +561,5 @@ in [docs/sandbox.md](docs/sandbox.md).
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
 | [docs/optimizers.md](docs/optimizers.md) | `launch --optimizer`: what `none`, `tk`, `cvmn` and `hdrm` do, what `tk` filters, and their limits |
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
+| [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
