@@ -963,6 +963,23 @@ fn ds4_models_context_length(body: &serde_json::Value) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
+/// The parallel slot count a running llama-server reports in `GET /props`
+/// (`total_slots`), if positive. Used when llmman did not pass `--parallel`
+/// itself (`LLMMAN_NUM_PARALLEL` unset or dropped for lack of `--ctx-size`,
+/// or the caller passed `--parallel` via `LLMMAN_LLAMA_ARGS` / `LLAMA_ARG_N_PARALLEL`).
+pub(super) async fn llama_total_slots(client: &Client, port: u16) -> Option<u32> {
+    let body = backend_json(client, port, "/props", Duration::from_millis(500))
+        .await
+        .ok()?;
+    props_total_slots(&body)
+}
+
+/// `total_slots` of a llama-server `/props` body, if positive.
+fn props_total_slots(body: &serde_json::Value) -> Option<u32> {
+    let n = body.get("total_slots")?.as_u64()?;
+    u32::try_from(n).ok().filter(|n| *n > 0)
+}
+
 /// Longest [`vllm_has_omni_plugin`] waits before assuming yes.
 const OMNI_PLUGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1815,6 +1832,23 @@ mod tests {
         );
         assert_eq!(
             ds4_models_context_length(&serde_json::json!({"data": [{"context_length": 0}]})),
+            None
+        );
+    }
+
+    #[test]
+    fn props_total_slots_reads_positive_slot_counts() {
+        assert_eq!(
+            props_total_slots(&serde_json::json!({"total_slots": 4})),
+            Some(4)
+        );
+        assert_eq!(
+            props_total_slots(&serde_json::json!({"total_slots": 0})),
+            None
+        );
+        assert_eq!(props_total_slots(&serde_json::json!({})), None);
+        assert_eq!(
+            props_total_slots(&serde_json::json!({"total_slots": -1})),
             None
         );
     }

@@ -5252,6 +5252,108 @@ async fn the_scrape_shows_requests_queued_behind_the_parallel_slots() {
     }
 }
 
+/// With `LLMMAN_NUM_PARALLEL` unset, `resolve_parallel_slots` reads
+/// `total_slots` from llama-server's `/props` so `llmman_requests_queued`
+/// still exports once a model has loaded.
+#[tokio::test]
+async fn queued_metric_uses_props_total_slots_when_num_parallel_is_unset() {
+    let port = mock_llama_server(&[("/props", serde_json::json!({"total_slots": 4}))]).await;
+    let state = test_state();
+
+    let slots = resolve_parallel_slots(
+        &state.0.client,
+        Engine::LlamaServer,
+        false,
+        None,
+        false,
+        port,
+    )
+    .await;
+    assert_eq!(slots, Some(4));
+
+    let mut model = running_model_fixture(None, Duration::ZERO, 6);
+    model.parallel_slots = slots;
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("auto-slots:latest".into(), model);
+
+    let resp = handle_metrics(State(state)).await.into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let scrape = String::from_utf8(body.to_vec()).unwrap();
+    for expected in [
+        "llmman_requests_in_flight{model=\"auto-slots:latest\"} 6\n",
+        "llmman_requests_queued{model=\"auto-slots:latest\"} 2\n",
+    ] {
+        assert!(scrape.contains(expected), "{expected} in:\n{scrape}");
+    }
+}
+
+#[tokio::test]
+async fn resolve_parallel_slots_honors_explicit_parallel_and_fallbacks() {
+    let props_port = mock_llama_server(&[("/props", serde_json::json!({"total_slots": 4}))]).await;
+    let empty_props_port = mock_llama_server(&[("/props", serde_json::json!({}))]).await;
+    let client = reqwest::Client::new();
+
+    // Explicit `LLMMAN_NUM_PARALLEL` wins over `/props` when user args don't override it.
+    assert_eq!(
+        resolve_parallel_slots(
+            &client,
+            Engine::LlamaServer,
+            false,
+            Some(2),
+            false,
+            props_port
+        )
+        .await,
+        Some(2)
+    );
+    // User-set `--parallel` in extra args / env falls through to `/props`.
+    assert_eq!(
+        resolve_parallel_slots(
+            &client,
+            Engine::LlamaServer,
+            false,
+            Some(2),
+            true,
+            props_port
+        )
+        .await,
+        Some(4)
+    );
+    // Diffusion and non-llama-server backends do not query `/props` slots.
+    assert_eq!(
+        resolve_parallel_slots(&client, Engine::LlamaServer, true, None, false, props_port).await,
+        None
+    );
+    assert_eq!(
+        resolve_parallel_slots(&client, Engine::Vllm, false, None, false, props_port).await,
+        None
+    );
+    // Missing `total_slots` or an unreachable port returns `None`.
+    assert_eq!(
+        resolve_parallel_slots(
+            &client,
+            Engine::LlamaServer,
+            false,
+            None,
+            false,
+            empty_props_port
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        resolve_parallel_slots(&client, Engine::LlamaServer, false, None, false, 0).await,
+        None
+    );
+}
+
 /// Any localhost page is an allowed origin, so one that can reach the
 /// daemon could otherwise read a scrape out of a browser. What makes
 /// this true is `/metrics` being merged *after* `.layer(cors_layer())`

@@ -64,7 +64,7 @@ mod webui;
 
 use backend::{
     backend_json, ds4_context_length, find_free_port, gguf_arm, gguf_engine_from_env,
-    gguf_goes_to_ds4, safetensors_engine_from_env, sglang_serve_args_from_env,
+    gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
     use_mlx_for_safetensors, vllm_family_args, vllm_max_model_len, vllm_omni_serve_args_from_env,
@@ -3074,12 +3074,16 @@ async fn resolve_target(
         inherits_env.then_some("LLAMA_ARG_THINK_BUDGET_MESSAGE"),
     );
 
-    // Not diffusion (one generation at a time) or a user-set `--parallel`.
-    let parallel_slots = num_parallel.filter(|_| {
-        process.engine() == Engine::LlamaServer
-            && !matches!(model_path, ModelPath::Diffusion(_))
-            && !backend::llama_sets_parallel(&llama_extra_args, inherits_env)
-    });
+    let is_diffusion = matches!(model_path, ModelPath::Diffusion(_));
+    let parallel_slots = resolve_parallel_slots(
+        &state.0.client,
+        process.engine(),
+        is_diffusion,
+        num_parallel,
+        backend::llama_sets_parallel(&llama_extra_args, inherits_env),
+        port,
+    )
+    .await;
     let mut mgr = state.0.manager.lock().await;
     mgr.running.insert(
         model_ref.to_string(),
@@ -3103,7 +3107,7 @@ async fn resolve_target(
             thinking,
             trained_ctx,
             retiring: Default::default(),
-            media: matches!(model_path, ModelPath::Diffusion(_)),
+            media: is_diffusion,
         },
     );
     // Same locked step as the insert, so this load is never both in
@@ -3116,6 +3120,27 @@ async fn resolve_target(
         Target::Local(port),
         ActivityGuard::new(state, model_ref),
     ))
+}
+
+/// Slot count for [`RunningModel::parallel_slots`]: llmman's own
+/// `--parallel` when it passed one, otherwise `total_slots` from the
+/// running llama-server's `GET /props` (`None` for diffusion models,
+/// non-`LlamaServer` engines, or backends that report no positive slot count).
+async fn resolve_parallel_slots(
+    client: &reqwest::Client,
+    engine: Engine,
+    is_diffusion: bool,
+    num_parallel: Option<u32>,
+    user_sets_parallel: bool,
+    port: u16,
+) -> Option<u32> {
+    if engine != Engine::LlamaServer || is_diffusion {
+        return None;
+    }
+    if let Some(n) = num_parallel.filter(|_| !user_sets_parallel) {
+        return Some(n);
+    }
+    llama_total_slots(client, port).await
 }
 
 /// The request's `num_ctx` if this load takes one: llama-server's, GGUF or
