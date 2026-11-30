@@ -29,7 +29,7 @@ function deferred<T>() {
 
 async function connected() {
   mockVersion.mockResolvedValueOnce(answer);
-  const hook = renderHook(() => useDaemon(), { wrapper });
+  const hook = await renderHook(() => useDaemon(), { wrapper });
   await act(async () => {});
   expect(hook.result.current.reachable).toBe(true);
   return hook;
@@ -75,9 +75,10 @@ test("an older poll answering late does not undo checkReachable's newer failure"
   });
   const newer = deferred<typeof answer>();
   mockVersion.mockReturnValueOnce(newer.promise);
-  act(() => result.current.checkReachable());
+  const checking = act(() => result.current.checkReachable());
 
   await act(async () => newer.reject(new Error("refused")));
+  await checking;
   expect(result.current.reachable).toBe(false);
   await act(async () => older.resolve(answer));
   expect(result.current.reachable).toBe(false);
@@ -124,7 +125,7 @@ test("an older feature probe answering late does not undo a newer one", async ()
   const first = deferred<typeof shellOn>();
   mockDetect.mockReturnValueOnce(first.promise);
   mockVersion.mockRejectedValueOnce(new Error("refused"));
-  const { result } = renderHook(() => useDaemon(), { wrapper });
+  const { result } = await renderHook(() => useDaemon(), { wrapper });
   await act(async () => {});
   expect(result.current.reachable).toBe(false);
 
