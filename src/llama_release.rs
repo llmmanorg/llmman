@@ -220,7 +220,7 @@ struct Asset {
 }
 
 pub(crate) fn http_client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    crate::auth::trusted_blocking_client()?
         // Large Windows CUDA packages bundle the CUDA runtime itself
         // (hundreds of MB) — a short fixed timeout would abort a real,
         // still-progressing download on a slow link.

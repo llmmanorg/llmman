@@ -170,13 +170,9 @@ async fn connect_backend(target: &Target, query: &[(String, String)]) -> anyhow:
 }
 
 /// A `wss://` peer is verified against the roots the daemon's HTTPS requests
-/// to peers use: reqwest's bundled ones plus `LLMMAN_TLS_CA`.
+/// to peers use: [`crate::auth::root_store`].
 fn peer_tls() -> anyhow::Result<Connector> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in crate::auth::tls_ca_der()? {
-        roots.add(cert)?;
-    }
+    let roots = crate::auth::root_store()?;
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

@@ -182,6 +182,16 @@ fn run_uv(uv: &Path, python_dir: &Path, args: &[&OsStr]) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .env("UV_PYTHON_INSTALL_DIR", python_dir)
         .env("UV_MANAGED_PYTHON", "1");
+    // uv trusts only its bundled Mozilla roots by default, so behind a
+    // TLS-intercepting proxy (Zscaler) its downloads fail as llmman's own
+    // would without the OS store. `UV_SYSTEM_CERTS` (uv >= 0.11) replaces
+    // the deprecated `UV_NATIVE_TLS`; an explicit setting of either wins.
+    if ["UV_SYSTEM_CERTS", "UV_NATIVE_TLS"]
+        .iter()
+        .all(|var| std::env::var_os(var).is_none())
+    {
+        cmd.env("UV_SYSTEM_CERTS", "1");
+    }
     if !std::io::stderr().is_terminal() {
         cmd.env("UV_NO_PROGRESS", "1");
     }

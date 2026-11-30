@@ -61,9 +61,13 @@ tar        = "0.4"
 axum       = { version = "0.7", features = ["ws"] }
 # The client half of `/v1/realtime` (src/cmd/serve/realtime.rs), at the version
 # axum's `ws` feature pins. `rustls-tls-native-roots` only enables `wss://`; the
-# roots are `webpki-roots` (as reqwest's) plus `LLMMAN_TLS_CA`, as a connector.
+# roots are `auth::root_store`'s (as reqwest's, plus `LLMMAN_TLS_CA`), as a connector.
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 webpki-roots = "1"
+# The OS trust store (macOS Keychain, Windows store, `SSL_CERT_FILE`, the
+# distro bundle), where a TLS-intercepting proxy such as Zscaler installs its
+# root. Already compiled for reqwest's `rustls-tls-native-roots` below.
+rustls-native-certs = "0.8"
 # TLS termination for `llmman serve` (LLMMAN_TLS_CERT/LLMMAN_TLS_KEY).
 # `no-provider`: rustls's ring and aws-lc-rs providers are both already
 # in the tree (reqwest's and the AWS SDK's); serve installs ring itself
@@ -82,7 +86,9 @@ toml       = { version = "0.8", default-features = false, features = ["parse"] }
 # would drop both. Already compiled as `toml`'s own parser.
 toml_edit  = "0.25"
 tokio      = { version = "1", features = ["full"] }
-reqwest    = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "rustls-tls", "http2", "charset"] }
+# `rustls-tls` trusts the bundled Mozilla roots, `rustls-tls-native-roots`
+# adds the OS store's; reqwest merges the two.
+reqwest    = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "rustls-tls", "rustls-tls-native-roots", "http2", "charset"] }
 futures    = "0.3"
 bytes      = "1"
 indicatif  = "0.18"

@@ -670,7 +670,8 @@ impl Http {
     fn client(&self) -> Result<&reqwest::blocking::Client, NetError> {
         self.client
             .get_or_init(|| {
-                let mut builder = reqwest::blocking::Client::builder()
+                let mut builder = crate::auth::trusted_blocking_client()
+                    .map_err(|e| format!("{e:#}"))?
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(Duration::from_secs(if self.metadata { 5 } else { 30 }))
                     .user_agent(concat!("llmman/", env!("CARGO_PKG_VERSION")));
@@ -678,9 +679,6 @@ impl Http {
                     builder = builder
                         .no_proxy()
                         .connect_timeout(Duration::from_millis(1500));
-                }
-                for cert in crate::auth::tls_ca().map_err(|e| format!("{e:#}"))? {
-                    builder = builder.add_root_certificate(cert);
                 }
                 builder.build().map_err(|e| e.without_url().to_string())
             })
