@@ -15,13 +15,13 @@ import { loadPrefs } from "@/lib/prefs";
 import { ServersProvider } from "@/lib/ServersContext";
 import { dark, SIDEBAR_MIN_WIDTH, useTheme } from "@/lib/theme";
 
-// react-native-keyboard-controller 1.21 (the SDK 57 version) passes
+// react-native-keyboard-controller 1.22 (the SDK 58 version) passes
 // dependency arrays to Reanimated 4 hooks, which ignore them on native and
 // warn in development only. Ours has none; drop the line when the library
 // is updated.
 LogBox.ignoreLogs(["[Reanimated] Dependencies should only be used on the web"]);
 
-export const unstable_settings = { initialRouteName: "(drawer)" };
+export const unstable_settings = { anchor: "(drawer)" };
 
 export default function RootLayout() {
   const c = useTheme();

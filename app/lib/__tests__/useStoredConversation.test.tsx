@@ -18,13 +18,13 @@ it("reads a saved chat that is not in the store yet", async () => {
   conv.messages.push({ role: "user", content: "hi", at: 1 });
   await saveConversation(conv);
 
-  const { result } = renderHook(() => useStoredConversation(conv.id));
+  const { result } = await renderHook(() => useStoredConversation(conv.id));
   await waitFor(() => expect(result.current.conv?.id).toBe(conv.id));
   expect(result.current.missing).toBe(false);
 });
 
 it("says so when there is no such chat", async () => {
-  const { result } = renderHook(() => useStoredConversation("gone"));
+  const { result } = await renderHook(() => useStoredConversation("gone"));
   await waitFor(() => expect(result.current.missing).toBe(true));
   expect(result.current.conv).toBeNull();
 });

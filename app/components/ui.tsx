@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
   type StyleProp,
+  type TextInputInstance,
   type TextInputProps,
   type ViewStyle,
 } from "react-native";
@@ -76,7 +77,7 @@ export function Field({
   error?: string | null;
   secure?: boolean;
   hint?: string;
-  ref?: Ref<TextInput>;
+  ref?: Ref<TextInputInstance>;
   /** The field's heading already names it: the label is for screen readers only. */
   labelHidden?: boolean;
 }) {

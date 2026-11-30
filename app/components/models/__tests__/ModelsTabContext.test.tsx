@@ -95,7 +95,7 @@ async function settle() {
 }
 
 async function mounted() {
-  const hook = renderHook(() => useModelsTab(), { wrapper });
+  const hook = await renderHook(() => useModelsTab(), { wrapper });
   await waitFor(() => expect(hook.result.current.localReady).toBe(true));
   return hook;
 }
@@ -116,8 +116,12 @@ it("follows a pull to success, keeps its notices, and refreshes the chat's list"
   );
   const { pulls } = daemon(() => response(recorded, { chunk: 13 }));
   const { result } = await mounted();
-  act(() => void result.current.startPull(REF));
-  expect(result.current.startPull("another")).toBe(false); // one at a time
+  let another = true;
+  await act(() => {
+    void result.current.startPull(REF);
+    another = result.current.startPull("another");
+  });
+  expect(another).toBe(false); // one at a time
 
   await waitFor(() => expect(result.current.pull?.done).toBe(true));
   expect(result.current.pull).toMatchObject({ ref: REF, total: 88201792, completed: 88201792, error: null });
@@ -137,15 +141,15 @@ it("follows a pull to success, keeps its notices, and refreshes the chat's list"
 it("shows the daemon's error and frees the slot", async () => {
   daemon(() => response(fixture("pull-error.ndjson")));
   const { result } = await mounted();
-  act(() => void result.current.startPull(REF));
+  await act(() => void result.current.startPull(REF));
   await waitFor(() =>
     expect(result.current.pull?.error?.message).toMatch(/^HF model info: GET https:\/\/huggingface\.co/),
   );
   expect(result.current.pull?.done).toBe(false);
-  act(() => result.current.dismissPull());
+  await act(() => result.current.dismissPull());
   expect(result.current.pull).toBeNull();
   let again = false;
-  act(() => void (again = result.current.startPull(REF)));
+  await act(() => void (again = result.current.startPull(REF)));
   expect(again).toBe(true);
   await settle();
 });
@@ -153,12 +157,12 @@ it("shows the daemon's error and frees the slot", async () => {
 it("stops watching without an error", async () => {
   daemon(forever);
   const { result } = await mounted();
-  act(() => void result.current.startPull(REF));
+  await act(() => void result.current.startPull(REF));
   await waitFor(() => expect(result.current.pull?.status).toBe("pulling manifest"));
-  act(() => result.current.stopWatching());
+  await act(() => result.current.stopWatching());
   await waitFor(() => expect(result.current.pull).toBeNull());
   let again = false;
-  act(() => void (again = result.current.startPull(REF)));
+  await act(() => void (again = result.current.startPull(REF)));
   expect(again).toBe(true);
   await settle();
 });
@@ -172,8 +176,11 @@ it("watches the same pull again when the app comes back after the OS dropped it"
       : response('{"status":"pulling","total":100,"completed":100}\n{"status":"success"}\n');
   });
   const { result } = await mounted();
-  act(() => void result.current.startPull(REF));
-  act(() => setAppState("background"));
+  // Both inside one act: the drop must land with the app already in the background.
+  await act(() => {
+    void result.current.startPull(REF);
+    setAppState("background");
+  });
 
   await waitFor(() => expect(pulls()).toHaveLength(1));
   // Still in the background: no second request, and no error shown.
@@ -182,7 +189,7 @@ it("watches the same pull again when the app comes back after the OS dropped it"
   expect(result.current.pull?.error).toBeNull();
   expect(result.current.pull?.completed).toBe(40);
 
-  act(() => setAppState("active"));
+  await act(() => setAppState("active"));
   await waitFor(() => expect(result.current.pull?.done).toBe(true));
   expect(pulls()).toHaveLength(2);
   expect(JSON.parse(pulls()[1]!.init.body!)).toEqual({ model: REF, stream: true });
@@ -192,7 +199,7 @@ it("watches the same pull again when the app comes back after the OS dropped it"
 it("reports a dropped connection in the foreground as an error", async () => {
   daemon(() => dropped('{"status":"pulling manifest"}\n'));
   const { result } = await mounted();
-  act(() => void result.current.startPull(REF));
+  await act(() => void result.current.startPull(REF));
   await waitFor(() => expect(result.current.pull?.error?.message).toMatch(/^the connection dropped/));
   await settle();
 });

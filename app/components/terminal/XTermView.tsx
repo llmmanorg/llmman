@@ -9,7 +9,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { useEffect, useRef } from "react";
-import { View } from "react-native";
+import { View, type ViewInstance } from "react-native";
 
 import { isWebUrl, opensLink, type TerminalProps } from "./types";
 
@@ -21,7 +21,7 @@ export default function XTermView({
   onSender,
   visible = true,
 }: TerminalProps) {
-  const host = useRef<View>(null);
+  const host = useRef<ViewInstance>(null);
   // The socket's handlers call the latest callbacks without reattaching.
   const latest = useRef({ connect, onExit, onState, onSender });
   useEffect(() => {
