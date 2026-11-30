@@ -1016,6 +1016,7 @@ fn scan_is_in_the_help_and_has_its_own() {
     for want in [
         "--json",
         "--fail-on",
+        "--no-pull",
         "low",
         "critical",
         "llmman scan gemma4",
@@ -1097,13 +1098,32 @@ fn scan_json_parses_and_fail_on_sets_the_exit_code() {
 
 #[test]
 fn scan_reports_an_unreadable_path_or_unknown_reference_as_an_error() {
-    let out = scan(&["no-such-model-xyz"]);
+    let out = scan(&["--no-pull", "no-such-model-xyz"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("llmman pull no-such-model-xyz"), "{stderr}");
+    assert!(
+        stderr.contains("is not in the local store and --no-pull was set"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("llmman pull"), "{stderr}");
     assert!(out.stdout.is_empty());
     let out = scan(&["/definitely/not/here.gguf"]);
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn scan_pulls_a_reference_that_is_not_in_the_store() {
+    // Nothing listens on port 1, so the pull fails fast and offline; the
+    // error proves a pull was attempted, and stdout stays empty.
+    let out = scan(&["--json", "localhost:1/test/absent:latest"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pulling localhost:1/test/absent:latest"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--no-pull"), "{stderr}");
+    assert!(out.stdout.is_empty());
 }
 
 #[test]

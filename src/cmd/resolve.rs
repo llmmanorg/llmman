@@ -36,7 +36,7 @@
 //! stderr, and the process exits non-zero — the same convention `main`
 //! already applies to every other subcommand's `Err`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::Args;
@@ -87,6 +87,53 @@ struct TreeOutput<'a> {
     format: &'static str,
 }
 
+/// Pulls `reference` into the store under the `[verify]` policy (see
+/// `cmd::serve::pull_checked`), in-process and with no daemon. A reference
+/// not yet stored is pulled under the store's [`crate::managed::InstallLock`]
+/// so concurrent processes take turns; a stored one is only verified. With
+/// `refuse` set, a reference not in the store fails with that message instead
+/// of being pulled. Returns the pull's notices for the caller to print on
+/// stderr.
+pub(crate) fn pull_if_absent(
+    store_path: &Path,
+    reference: &str,
+    refuse: Option<String>,
+) -> anyhow::Result<Vec<String>> {
+    pull_if_absent_with(store_path, reference, refuse, |store, reference| {
+        tokio::runtime::Runtime::new()
+            .context("start tokio runtime")?
+            .block_on(crate::cmd::serve::pull_checked(store, reference))
+    })
+}
+
+fn pull_if_absent_with(
+    store_path: &Path,
+    reference: &str,
+    refuse: Option<String>,
+    pull: impl FnOnce(&Path, &str) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Vec<String>> {
+    // Opening a store creates it, so only look in one that exists.
+    let stored = store_path.join("oci-layout").exists()
+        && OciStore::open(store_path)
+            .and_then(|s| s.find(reference))
+            .is_ok();
+    let pull_lock = if stored {
+        None
+    } else {
+        if let Some(message) = refuse {
+            anyhow::bail!(message);
+        }
+        // A waiter finds the model stored by then, and only verifies it.
+        Some(crate::managed::InstallLock::acquire_noting(
+            store_path,
+            "another llmman process is pulling into this store; waiting for it to finish",
+        )?)
+    };
+    let notices = pull(store_path, reference).with_context(|| format!("pulling {reference}"))?;
+    drop(pull_lock);
+    Ok(notices)
+}
+
 pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
     let reference = crate::shortnames::resolve_ollama_api(&args.reference)?;
 
@@ -101,29 +148,13 @@ pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cache_path)
         .with_context(|| format!("creating cache dir {}", cache_path.display()))?;
 
-    let pull_lock = if OciStore::open(&store_path)
-        .and_then(|s| s.find(&reference))
-        .is_ok()
-    {
-        None
-    } else {
-        if args.no_pull {
-            anyhow::bail!(
-                "{reference} not found in local store ({}) and --no-pull was set",
-                store_path.display()
-            );
-        }
-        // A waiter finds the model stored by then, and only verifies it.
-        Some(crate::managed::InstallLock::acquire_noting(
-            &store_path,
-            "another llmman process is pulling into this store; waiting for it to finish",
-        )?)
-    };
-    let mut notices = tokio::runtime::Runtime::new()
-        .context("start tokio runtime")?
-        .block_on(crate::cmd::serve::pull_checked(&store_path, &reference))
-        .with_context(|| format!("pulling {reference}"))?;
-    drop(pull_lock);
+    let refuse = args.no_pull.then(|| {
+        format!(
+            "{reference} not found in local store ({}) and --no-pull was set",
+            store_path.display()
+        )
+    });
+    let mut notices = pull_if_absent(&store_path, &reference, refuse)?;
     // The one resolution of this reference: the layer check and the
     // load below both use `desc`, so a tag repointed in between cannot
     // hand the load a manifest nobody checked. A failed find fails
@@ -165,4 +196,74 @@ pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
     };
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    fn stored_model(store_path: &Path, reference: &str) {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("config.json"), "{}").unwrap();
+        OciStore::open(store_path)
+            .unwrap()
+            .build(src.path(), reference, &Default::default(), true)
+            .unwrap();
+    }
+
+    #[test]
+    fn absent_with_refuse_fails_without_pulling_or_creating_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let called = Cell::new(false);
+        let err = pull_if_absent_with(&store, "docker.io/a/b:c", Some("nope".into()), |_, _| {
+            called.set(true);
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "nope");
+        assert!(!called.get());
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn absent_pulls_under_the_lock_and_returns_the_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let called = Cell::new(false);
+        let notices = pull_if_absent_with(&store, "docker.io/a/b:c", None, |s, r| {
+            called.set(true);
+            assert_eq!((s, r), (store.as_path(), "docker.io/a/b:c"));
+            Ok(vec!["note".to_string()])
+        })
+        .unwrap();
+        assert!(called.get());
+        assert_eq!(notices, ["note"]);
+    }
+
+    #[test]
+    fn a_pull_failure_is_reported_with_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = pull_if_absent_with(dir.path(), "docker.io/a/b:c", None, |_, _| {
+            anyhow::bail!("offline")
+        })
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), "pulling docker.io/a/b:c: offline");
+    }
+
+    #[test]
+    fn stored_is_never_refused_and_still_goes_through_the_verifying_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        stored_model(&store, "docker.io/a/b:c");
+        let called = Cell::new(false);
+        pull_if_absent_with(&store, "docker.io/a/b:c", Some("nope".into()), |_, _| {
+            called.set(true);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(called.get());
+    }
 }

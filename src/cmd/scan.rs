@@ -1,11 +1,13 @@
 //! `llmman scan MODEL`: statically inspect a model for supply-chain malware
-//! and hidden payloads, with no daemon or network; the engine is
-//! [`crate::scan`].
+//! and hidden payloads, with no daemon; the engine is [`crate::scan`]. A model
+//! not in the local store is pulled first, as `llmman resolve` does (pulling
+//! only fetches bytes into the store; nothing is loaded or run), unless
+//! `--no-pull` is set. Scanning itself reads local files only.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::Context as _;
 use clap::Args;
 
 use crate::modelpack::{extract_model_tree, resolve_model, ModelPath, TreeScope};
@@ -15,9 +17,14 @@ use crate::storage::OciStore;
 #[derive(Args, Debug)]
 pub struct ScanArgs {
     /// A .gguf or .safetensors file, a model directory (scanned recursively),
-    /// or a model in the local store (as `llmman show` resolves it)
+    /// or a model reference (as `llmman show` resolves it), pulled first if it
+    /// is not in the local store
     #[arg(value_name = "MODEL")]
     pub model: String,
+
+    /// Fail instead of pulling if MODEL is a reference not in the local store
+    #[arg(long)]
+    pub no_pull: bool,
 
     /// Print the full report as JSON instead of a human summary
     #[arg(long)]
@@ -45,11 +52,12 @@ fn served_files(resolved: &ModelPath) -> Vec<PathBuf> {
     files
 }
 
-/// An existing path, else a reference in the local store, resolved as
-/// `llmman show` does (no daemon, no pull). A stored model is scanned as the
-/// directory of all its layers plus the files the resolver serves, all of the
-/// one manifest the reference named when the scan began.
-fn resolve_target(model: &str) -> anyhow::Result<Target> {
+/// An existing path (never pulled), else a reference resolved as `llmman show`
+/// does, pulled first when it is not in the local store unless `no_pull`
+/// (notices go to stderr). A stored model is scanned as the directory of all
+/// its layers plus the files the resolver serves, all of the one manifest the
+/// reference named once the pull is done.
+fn resolve_target(model: &str, no_pull: bool) -> anyhow::Result<Target> {
     let as_path = Path::new(model);
     if as_path.exists() {
         return Ok(Target {
@@ -60,23 +68,21 @@ fn resolve_target(model: &str) -> anyhow::Result<Target> {
     }
     let reference = crate::shortnames::resolve_ollama_api(model)?;
     let store_path = crate::default_store()?;
-    // Opening a store creates it; a scan has nothing to create.
-    if !store_path.join("oci-layout").exists() {
-        bail!("{model} is not a path and the local store at {} is empty: run `llmman pull {model}` first (scan never downloads)", store_path.display());
+    let refuse = no_pull.then(|| {
+        let named = if reference == model {
+            model.to_string()
+        } else {
+            format!("{model} ({reference})")
+        };
+        format!("{named} is not in the local store and --no-pull was set")
+    });
+    for notice in crate::cmd::resolve::pull_if_absent(&store_path, &reference, refuse)? {
+        eprintln!("[llmman] {notice}");
     }
     let store = OciStore::open(&store_path)?;
-    let desc = match store.find(&reference) {
-        Ok(desc) => desc,
-        Err(e) if e.downcast_ref::<crate::storage::oci::NotFound>().is_some() => {
-            let named = if reference == model {
-                model.to_string()
-            } else {
-                format!("{model} ({reference})")
-            };
-            bail!("{named} is not in the local store: run `llmman pull {model}` first (scan never downloads)");
-        }
-        Err(e) => return Err(e),
-    };
+    let desc = store
+        .find(&reference)
+        .with_context(|| format!("model not found in store: {reference}"))?;
     let manifest = store.read_manifest(&desc.digest)?;
     let cache_path = crate::default_cache()?;
     std::fs::create_dir_all(&cache_path).ok();
@@ -115,7 +121,7 @@ fn resolve_target(model: &str) -> anyhow::Result<Target> {
 
 /// Runs the scan and returns the report.
 pub fn scan(args: &ScanArgs) -> anyhow::Result<Report> {
-    let target = resolve_target(&args.model)?;
+    let target = resolve_target(&args.model, args.no_pull)?;
     // Progress goes to stderr, never into --json output on stdout.
     let opts = Options { progress: true };
     crate::scan::scan_path(&target.path, &target.label, &target.extra, &opts)
