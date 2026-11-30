@@ -43,6 +43,7 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::modelpack::{resolve_model, ModelFormat};
+use crate::storage::oci::{Descriptor, NotFound};
 use crate::storage::OciStore;
 
 #[derive(Args, Debug)]
@@ -87,19 +88,26 @@ struct TreeOutput<'a> {
     format: &'static str,
 }
 
-/// Pulls `reference` into the store under the `[verify]` policy (see
-/// `cmd::serve::pull_checked`), in-process and with no daemon. A reference
-/// not yet stored is pulled under the store's [`crate::managed::InstallLock`]
-/// so concurrent processes take turns; a stored one is only verified. With
-/// `refuse` set, a reference not in the store fails with that message instead
-/// of being pulled. Returns the pull's notices for the caller to print on
-/// stderr.
+/// What to do with a reference that is already in the store.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Stored {
+    /// Check it against the `[verify]` policy (`pull_checked`), as resolve does.
+    Verify,
+    /// Use it as it is: no check, nothing removed or rewritten.
+    Keep,
+}
+
+/// Makes `reference` present in the store and returns the pull's notices and
+/// the one descriptor it resolves to (found while still holding the pull
+/// lock). An absent reference fails with `refuse` if set, else is pulled
+/// under the `[verify]` policy and the store's [`crate::managed::InstallLock`].
 pub(crate) fn pull_if_absent(
     store_path: &Path,
     reference: &str,
     refuse: Option<String>,
-) -> anyhow::Result<Vec<String>> {
-    pull_if_absent_with(store_path, reference, refuse, |store, reference| {
+    stored: Stored,
+) -> anyhow::Result<(Vec<String>, Descriptor)> {
+    pull_if_absent_with(store_path, reference, refuse, stored, |store, reference| {
         tokio::runtime::Runtime::new()
             .context("start tokio runtime")?
             .block_on(crate::cmd::serve::pull_checked(store, reference))
@@ -110,28 +118,49 @@ fn pull_if_absent_with(
     store_path: &Path,
     reference: &str,
     refuse: Option<String>,
+    stored: Stored,
     pull: impl FnOnce(&Path, &str) -> anyhow::Result<Vec<String>>,
-) -> anyhow::Result<Vec<String>> {
-    // Opening a store creates it, so only look in one that exists.
-    let stored = store_path.join("oci-layout").exists()
-        && OciStore::open(store_path)
-            .and_then(|s| s.find(reference))
-            .is_ok();
-    let pull_lock = if stored {
-        None
-    } else {
-        if let Some(message) = refuse {
-            anyhow::bail!(message);
-        }
-        // A waiter finds the model stored by then, and only verifies it.
-        Some(crate::managed::InstallLock::acquire_noting(
+) -> anyhow::Result<(Vec<String>, Descriptor)> {
+    let refuse_if_absent = |found: &Option<Descriptor>| match (found, &refuse) {
+        (None, Some(message)) => anyhow::bail!(message.clone()),
+        _ => Ok(()),
+    };
+    let mut found = find_stored(store_path, reference)?;
+    refuse_if_absent(&found)?;
+    let pull_lock = if found.is_none() {
+        let lock = crate::managed::InstallLock::acquire_noting(
             store_path,
             "another llmman process is pulling into this store; waiting for it to finish",
-        )?)
+        )?;
+        // Another process may have pulled or removed it while we waited.
+        found = find_stored(store_path, reference)?;
+        refuse_if_absent(&found)?;
+        Some(lock)
+    } else {
+        None
     };
+    if let (Some(desc), Stored::Keep) = (&found, stored) {
+        return Ok((Vec::new(), desc.clone()));
+    }
     let notices = pull(store_path, reference).with_context(|| format!("pulling {reference}"))?;
+    let desc = find_stored(store_path, reference)?
+        .with_context(|| format!("model not found in store: {reference}"))?;
     drop(pull_lock);
-    Ok(notices)
+    Ok((notices, desc))
+}
+
+/// `None` only when the store or the reference is absent; any other failure
+/// is a damaged store and is returned.
+fn find_stored(store_path: &Path, reference: &str) -> anyhow::Result<Option<Descriptor>> {
+    // Opening a store creates it, so only look in one that exists.
+    if !store_path.join("oci-layout").exists() {
+        return Ok(None);
+    }
+    match OciStore::open(store_path)?.find(reference) {
+        Ok(desc) => Ok(Some(desc)),
+        Err(e) if e.is::<NotFound>() => Ok(None),
+        Err(e) => Err(e.context(format!("looking up {reference} in the store"))),
+    }
 }
 
 pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
@@ -154,16 +183,11 @@ pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
             store_path.display()
         )
     });
-    let mut notices = pull_if_absent(&store_path, &reference, refuse)?;
-    // The one resolution of this reference: the layer check and the
-    // load below both use `desc`, so a tag repointed in between cannot
-    // hand the load a manifest nobody checked. A failed find fails
-    // here as `resolve_model` would, which finds by the same reference.
-    // `load_ref` is `reference` pinned to that manifest; `reference`
-    // stays the spelling printed back. See `verify_layers_found`.
-    let desc = OciStore::open(&store_path)?
-        .find(&reference)
-        .with_context(|| format!("model not found in store: {reference}"))?;
+    let (mut notices, desc) = pull_if_absent(&store_path, &reference, refuse, Stored::Verify)?;
+    // `desc` is the one resolution of this reference: the layer check and the
+    // load below both use it, so a tag repointed in between cannot hand the
+    // load a manifest nobody checked. `load_ref` is `reference` pinned to that
+    // manifest; `reference` stays the spelling printed back.
     let (load_ref, layer_notices) =
         crate::cmd::serve::verify_layers_found(&store_path, &reference, &desc)
             .with_context(|| format!("verify layers of {reference}"))?;
@@ -204,13 +228,27 @@ mod tests {
 
     use super::*;
 
-    fn stored_model(store_path: &Path, reference: &str) {
+    const REF: &str = "docker.io/a/b:c";
+
+    fn stored_model(store_path: &Path) {
         let src = tempfile::tempdir().unwrap();
         std::fs::write(src.path().join("config.json"), "{}").unwrap();
         OciStore::open(store_path)
             .unwrap()
-            .build(src.path(), reference, &Default::default(), true)
+            .build(src.path(), REF, &Default::default(), true)
             .unwrap();
+    }
+
+    fn pull_into(
+        store: &Path,
+        store_it: bool,
+    ) -> impl FnOnce(&Path, &str) -> anyhow::Result<Vec<String>> + '_ {
+        move |_, _| {
+            if store_it {
+                stored_model(store);
+            }
+            Ok(vec!["note".to_string()])
+        }
     }
 
     #[test]
@@ -218,7 +256,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         let called = Cell::new(false);
-        let err = pull_if_absent_with(&store, "docker.io/a/b:c", Some("nope".into()), |_, _| {
+        let err = pull_if_absent_with(&store, REF, Some("nope".into()), Stored::Keep, |_, _| {
             called.set(true);
             Ok(Vec::new())
         })
@@ -229,24 +267,45 @@ mod tests {
     }
 
     #[test]
-    fn absent_pulls_under_the_lock_and_returns_the_notices() {
+    fn absent_pulls_and_returns_the_notices_and_the_pulled_descriptor() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
-        let called = Cell::new(false);
-        let notices = pull_if_absent_with(&store, "docker.io/a/b:c", None, |s, r| {
-            called.set(true);
-            assert_eq!((s, r), (store.as_path(), "docker.io/a/b:c"));
-            Ok(vec!["note".to_string()])
+        let (notices, desc) =
+            pull_if_absent_with(&store, REF, None, Stored::Keep, pull_into(&store, true)).unwrap();
+        assert_eq!(notices, ["note"]);
+        assert_eq!(
+            desc.digest,
+            OciStore::open(&store).unwrap().find(REF).unwrap().digest
+        );
+    }
+
+    #[test]
+    fn the_pull_runs_while_the_install_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let held = Cell::new(false);
+        pull_if_absent_with(&store, REF, None, Stored::Keep, |s, _| {
+            let probe = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(s.join(".lock"))
+                .unwrap();
+            held.set(matches!(
+                probe.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            stored_model(s);
+            Ok(Vec::new())
         })
         .unwrap();
-        assert!(called.get());
-        assert_eq!(notices, ["note"]);
+        assert!(held.get(), "the pull ran without the install lock");
     }
 
     #[test]
     fn a_pull_failure_is_reported_with_the_reference() {
         let dir = tempfile::tempdir().unwrap();
-        let err = pull_if_absent_with(dir.path(), "docker.io/a/b:c", None, |_, _| {
+        let err = pull_if_absent_with(dir.path(), REF, None, Stored::Keep, |_, _| {
             anyhow::bail!("offline")
         })
         .unwrap_err();
@@ -254,16 +313,58 @@ mod tests {
     }
 
     #[test]
-    fn stored_is_never_refused_and_still_goes_through_the_verifying_pull() {
+    fn keep_uses_a_stored_reference_as_it_is_and_never_pulls_or_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
-        stored_model(&store, "docker.io/a/b:c");
+        stored_model(&store);
+        let (notices, desc) =
+            pull_if_absent_with(&store, REF, Some("nope".into()), Stored::Keep, |_, _| {
+                panic!("pulled a stored reference")
+            })
+            .unwrap();
+        assert!(notices.is_empty());
+        assert_eq!(
+            desc.digest,
+            OciStore::open(&store).unwrap().find(REF).unwrap().digest
+        );
+    }
+
+    #[test]
+    fn verify_sends_a_stored_reference_through_the_verifying_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        stored_model(&store);
         let called = Cell::new(false);
-        pull_if_absent_with(&store, "docker.io/a/b:c", Some("nope".into()), |_, _| {
-            called.set(true);
-            Ok(Vec::new())
-        })
-        .unwrap();
+        let (_, desc) =
+            pull_if_absent_with(&store, REF, Some("nope".into()), Stored::Verify, |_, _| {
+                called.set(true);
+                Ok(Vec::new())
+            })
+            .unwrap();
         assert!(called.get());
+        assert_eq!(
+            desc.digest,
+            OciStore::open(&store).unwrap().find(REF).unwrap().digest
+        );
+    }
+
+    #[test]
+    fn a_damaged_store_is_an_error_not_an_absent_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        stored_model(&store);
+        let refs = walkdir::WalkDir::new(store.join("manifests-v2"));
+        for entry in refs
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+        {
+            std::fs::write(entry.path(), "not json").unwrap();
+        }
+        let err = pull_if_absent_with(&store, REF, None, Stored::Keep, |_, _| {
+            panic!("pulled over a damaged store")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("looking up"), "{err:#}");
     }
 }

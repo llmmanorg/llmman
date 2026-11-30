@@ -13,14 +13,14 @@ llmman scan gemma4 --fail-on medium      # stricter exit status
 ```
 
 `MODEL` is an existing path or a reference resolved as `llmman show` resolves
-it. A path is never pulled. A reference that is not in the local store is
-pulled first, like `llmman pull` and `llmman run` do (same `[verify]` policy,
-no daemon, progress on stderr only so `--json` output stays valid), and
-`--no-pull` fails instead. Pulling only fetches bytes into the content-addressed
-store; nothing is executed, rendered or loaded, and the pulled layers are then
-scanned like any stored model. A stored model is scanned as the directory of
-all its layers plus the files the server would load, taken from the one
-manifest the reference named once the pull is done.
+it. A path is never pulled. A reference already in the local store is scanned
+as it is: no signature check, since scan is not a policy gate. A reference not
+in the store is pulled first under the `[verify]` policy, like `llmman pull`
+(no daemon; progress on stderr only, so `--json` stays valid), and `--no-pull`
+fails instead. Pulling only fetches bytes; nothing is executed or loaded. A
+stored model is scanned as the directory of all its layers plus the files the
+server would load, taken from the one manifest the reference named once the
+pull is done.
 
 `--json` prints the report on stdout (`file`, `format`, `files`, `findings`,
 `summary`); a finding has `id`, `severity`, `title`, `detail`, `file` and, when

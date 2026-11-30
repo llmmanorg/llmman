@@ -1,13 +1,9 @@
 //! `llmman scan MODEL`: statically inspect a model for supply-chain malware
-//! and hidden payloads, with no daemon; the engine is [`crate::scan`]. A model
-//! not in the local store is pulled first, as `llmman resolve` does (pulling
-//! only fetches bytes into the store; nothing is loaded or run), unless
-//! `--no-pull` is set. Scanning itself reads local files only.
+//! and hidden payloads; the engine is [`crate::scan`].
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context as _;
 use clap::Args;
 
 use crate::modelpack::{extract_model_tree, resolve_model, ModelPath, TreeScope};
@@ -52,11 +48,9 @@ fn served_files(resolved: &ModelPath) -> Vec<PathBuf> {
     files
 }
 
-/// An existing path (never pulled), else a reference resolved as `llmman show`
-/// does, pulled first when it is not in the local store unless `no_pull`
-/// (notices go to stderr). A stored model is scanned as the directory of all
-/// its layers plus the files the resolver serves, all of the one manifest the
-/// reference named once the pull is done.
+/// An existing path, else a reference: stored ones are scanned as they are,
+/// absent ones are pulled unless `no_pull`. A stored model is scanned as all
+/// its layers plus the files the resolver serves, of one pinned manifest.
 fn resolve_target(model: &str, no_pull: bool) -> anyhow::Result<Target> {
     let as_path = Path::new(model);
     if as_path.exists() {
@@ -76,13 +70,16 @@ fn resolve_target(model: &str, no_pull: bool) -> anyhow::Result<Target> {
         };
         format!("{named} is not in the local store and --no-pull was set")
     });
-    for notice in crate::cmd::resolve::pull_if_absent(&store_path, &reference, refuse)? {
+    let (notices, desc) = crate::cmd::resolve::pull_if_absent(
+        &store_path,
+        &reference,
+        refuse,
+        crate::cmd::resolve::Stored::Keep,
+    )?;
+    for notice in notices {
         eprintln!("[llmman] {notice}");
     }
     let store = OciStore::open(&store_path)?;
-    let desc = store
-        .find(&reference)
-        .with_context(|| format!("model not found in store: {reference}"))?;
     let manifest = store.read_manifest(&desc.digest)?;
     let cache_path = crate::default_cache()?;
     std::fs::create_dir_all(&cache_path).ok();
