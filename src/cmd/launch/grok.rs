@@ -1,6 +1,6 @@
 //! `llmman launch grok` (Grok Build).
 
-use super::models::{ModelEntry, ModelList};
+use super::models::{ModelEntry, ModelList, MODEL_LIST_LIMIT};
 use std::path::{Path, PathBuf};
 
 use super::common;
@@ -12,11 +12,6 @@ use super::{
 /// A model credential outranks both Grok's signed-in session and its global
 /// `XAI_API_KEY`, without putting the actual key on disk.
 const GROK_API_KEY_ENV: &str = "LLMMAN_GROK_API_KEY";
-
-/// How many rows Grok Build is offered: it puts every configured model in the prompt of every
-/// request (about 45 bytes a row; the whole catalog was 470 KB, over a Claude model's 200k window),
-/// so only the front of the list is given.
-const GROK_MODEL_LIMIT: usize = 300;
 
 /// grok: point its custom-model catalog and inference client at llmman's
 /// OpenAI-compatible surface. Every auxiliary model is pinned too: without
@@ -60,24 +55,14 @@ pub(super) fn launch_grok(
 }
 
 /// What Grok Build is given: the front of `models` (see
-/// [`GROK_MODEL_LIMIT`]), and `model` where the caller named one it lacks.
+/// [`MODEL_LIST_LIMIT`]), and `model` where the caller named one it lacks.
 fn grok_list(models: &ModelList, model: &str) -> ModelList {
     let limited = models.limited(
         "grok",
-        GROK_MODEL_LIMIT,
+        MODEL_LIST_LIMIT,
         "Grok Build sends its model list with every request",
     );
-    with_model(&limited, model)
-}
-
-/// `models`, and `model` as a last row when the caller named one the list
-/// does not hold.
-fn with_model(models: &ModelList, model: &str) -> ModelList {
-    let mut entries = models.entries().to_vec();
-    if !model.is_empty() && !entries.iter().any(|e| e.reference == model) {
-        entries.push(ModelEntry::unlisted(model));
-    }
-    ModelList::of(entries)
+    limited.with_model(model)
 }
 
 fn grok_env<'a>(
@@ -185,14 +170,14 @@ mod tests {
     #[test]
     fn grok_gets_the_front_of_a_long_list_and_always_the_model_it_starts_on() {
         let row = |i: usize| ModelEntry::unlisted(&format!("llmman.provider/p/m{i}"));
-        let long = ModelList::of((0..GROK_MODEL_LIMIT + 50).map(row).collect());
+        let long = ModelList::of((0..MODEL_LIST_LIMIT + 50).map(row).collect());
         let list = grok_list(&long, "llmman.provider/p/m0");
-        assert_eq!(list.entries().len(), GROK_MODEL_LIMIT);
+        assert_eq!(list.entries().len(), MODEL_LIST_LIMIT);
         assert_eq!(list.entries()[0].reference, "llmman.provider/p/m0");
         // A model named after `--` that the front lacks is added, not lost.
-        let far = format!("llmman.provider/p/m{}", GROK_MODEL_LIMIT + 10);
+        let far = format!("llmman.provider/p/m{}", MODEL_LIST_LIMIT + 10);
         let list = grok_list(&long, &far);
-        assert_eq!(list.entries().len(), GROK_MODEL_LIMIT + 1);
+        assert_eq!(list.entries().len(), MODEL_LIST_LIMIT + 1);
         assert_eq!(list.entries().last().unwrap().reference, far);
     }
 
@@ -420,17 +405,6 @@ mod tests {
         let plain = &models["llmman.provider/beta/agent"];
         assert!(plain.get("reasoning_efforts").is_none());
         assert!(plain.get("context_window").is_none());
-    }
-
-    #[test]
-    fn a_model_named_after_the_separator_is_added_when_the_list_lacks_it() {
-        let list = list();
-        assert_eq!(with_model(&list, "llmman.provider/alpha/agent"), list);
-        assert_eq!(with_model(&list, ""), list);
-        let more = with_model(&list, "gemma4:12b");
-        assert_eq!(more.entries().len(), 4);
-        assert_eq!(more.entries()[3].reference, "gemma4:12b");
-        assert_eq!(more.entries()[0], list.entries()[0]);
     }
 
     #[test]
