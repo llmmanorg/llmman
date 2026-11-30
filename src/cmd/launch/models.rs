@@ -145,6 +145,9 @@ fn same_local(a: &str, b: &str) -> bool {
     crate::storage::default_tag(a) == crate::storage::default_tag(b)
 }
 
+/// The most models Grok Build and Muse Code are offered.
+pub(super) const MODEL_LIST_LIMIT: usize = 300;
+
 /// The models a launch offers, the one it starts on first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ModelList {
@@ -196,6 +199,15 @@ impl ModelList {
         Self {
             entries: self.entries[..limit].to_vec(),
         }
+    }
+
+    /// This list with an unlisted row for `model` appended, unless `model` is
+    /// empty or already a row's reference.
+    pub(super) fn with_model(mut self, model: &str) -> Self {
+        if !model.is_empty() && !self.entries.iter().any(|e| e.reference == model) {
+            self.entries.push(ModelEntry::unlisted(model));
+        }
+        self
     }
 
     /// What an agent's picker calls each row: the plain id, and the provider
@@ -1049,6 +1061,18 @@ mod tests {
         ]);
         assert_eq!(twins.unique_keys(|e| e.id.clone()), ["m", "m-2", "m-3"]);
         assert_eq!(twins.unique_keys(ModelEntry::label), ["a/m", "b/m", "c/m"]);
+    }
+
+    #[test]
+    fn a_model_named_after_the_separator_is_added_when_the_list_lacks_it() {
+        let list = ModelList::of(offered(&catalog()));
+        let held = list.entries()[1].reference.clone();
+        assert_eq!(list.clone().with_model(&held), list);
+        assert_eq!(list.clone().with_model(""), list);
+        let more = list.clone().with_model("gemma4:12b");
+        assert_eq!(more.entries().len(), list.entries().len() + 1);
+        assert_eq!(more.entries().last().unwrap().reference, "gemma4:12b");
+        assert_eq!(more.entries()[..list.entries().len()], *list.entries());
     }
 
     /// A file of the name [`write_transient`] gives that is old goes; a

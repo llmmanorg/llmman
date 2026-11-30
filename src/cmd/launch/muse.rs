@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use super::common::{daemon_no_proxy_env, find_on_path_or_local_bin};
-use super::models::ModelList;
+use super::models::{ModelList, MODEL_LIST_LIMIT};
 use super::{exec_with_owned_env, has_forwarded_model_flag, server};
 
 /// Muse Code reads its `meta` provider's key from this ahead of a stored
@@ -43,10 +43,6 @@ const MUSE_SUBCOMMANDS: &[&str] = &[
     "init",
     "help",
 ];
-
-/// The most models the catalog lists, fewer where they would not fit on
-/// Muse Code's command line.
-const MUSE_MODEL_LIMIT: usize = 300;
 
 /// The most UTF-16 units Windows takes in one command line (32,767, less its
 /// NUL).
@@ -97,7 +93,7 @@ pub(super) fn launch_muse(
     exec_with_owned_env(&bin, &args_with(&muse_catalog(&models)), &env)
 }
 
-/// The first of `models`, at most [`MUSE_MODEL_LIMIT`], whose catalog fits on
+/// The first of `models`, at most [`MODEL_LIST_LIMIT`], whose catalog fits on
 /// the command line `bin` and `args_with` make.
 fn catalog_models(
     models: &ModelList,
@@ -109,7 +105,7 @@ fn catalog_models(
         models
             .entries()
             .iter()
-            .take(MUSE_MODEL_LIMIT)
+            .take(MODEL_LIST_LIMIT)
             .cloned()
             .collect(),
     );
@@ -419,8 +415,8 @@ mod tests {
     #[test]
     fn a_catalog_too_long_for_windows_is_cut_to_fit() {
         let bin = Path::new(r"C:\Users\u\AppData\Local\Programs\muse\muse.exe");
-        let (rows, built) = fitted(&hosted(300, 40), bin, true);
-        assert!(rows < 300, "{rows}");
+        let (rows, built) = fitted(&hosted(MODEL_LIST_LIMIT, 40), bin, true);
+        assert!(rows < MODEL_LIST_LIMIT, "{rows}");
         assert!(windows_command_line_len(bin, &built) <= WINDOWS_COMMAND_LINE_LIMIT);
         // One row more would not have fit.
         let catalog = muse_catalog(&hosted(rows + 1, 40));
@@ -431,9 +427,12 @@ mod tests {
     #[test]
     fn elsewhere_the_catalog_is_cut_to_fit_one_argument() {
         let bin = Path::new("/home/u/.local/bin/muse");
-        assert_eq!(fitted(&hosted(300, 40), bin, false).0, 300);
-        let (rows, built) = fitted(&hosted(300, 400), bin, false);
-        assert!(rows < 300, "{rows}");
+        assert_eq!(
+            fitted(&hosted(MODEL_LIST_LIMIT, 40), bin, false).0,
+            MODEL_LIST_LIMIT
+        );
+        let (rows, built) = fitted(&hosted(MODEL_LIST_LIMIT, 400), bin, false);
+        assert!(rows < MODEL_LIST_LIMIT, "{rows}");
         let catalog = built
             .iter()
             .find(|a| a.starts_with("model_catalog="))
