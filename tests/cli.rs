@@ -1016,6 +1016,7 @@ fn scan_is_in_the_help_and_has_its_own() {
     for want in [
         "--json",
         "--fail-on",
+        "--no-pull",
         "low",
         "critical",
         "llmman scan gemma4",
@@ -1097,13 +1098,56 @@ fn scan_json_parses_and_fail_on_sets_the_exit_code() {
 
 #[test]
 fn scan_reports_an_unreadable_path_or_unknown_reference_as_an_error() {
-    let out = scan(&["no-such-model-xyz"]);
+    let out = scan(&["--no-pull", "no-such-model-xyz"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("llmman pull no-such-model-xyz"), "{stderr}");
+    assert!(
+        stderr.contains("is not in the local store and --no-pull was set"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("llmman pull"), "{stderr}");
     assert!(out.stdout.is_empty());
     let out = scan(&["/definitely/not/here.gguf"]);
     assert_eq!(out.status.code(), Some(1));
+}
+
+/// Proves scan reaches the network for an absent reference: a local listener
+/// stands in for the registry and must receive bytes (an HTTP request line, or
+/// a TLS ClientHello) from the pull, which then fails; nothing is printed on
+/// stdout.
+#[test]
+fn scan_pulls_a_reference_that_is_not_in_the_store() {
+    use std::io::Read as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => return 0,
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 512];
+        conn.read(&mut buf).unwrap_or(0)
+    });
+    let reference = format!("127.0.0.1:{port}/ai/foo:latest");
+    let out = scan(&["--json", &reference]);
+    let received = server.join().unwrap();
+    assert!(received > 0, "the pull sent nothing to the registry");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("pulling {reference}")), "{stderr}");
+    assert!(!stderr.contains("--no-pull"), "{stderr}");
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
