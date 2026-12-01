@@ -93,7 +93,7 @@ const MISSING_RESULT: &str = "[tool result not provided]";
 pub(super) fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow::Result<Value> {
     let mut system = Vec::<Value>::new();
     let mut messages = Vec::<Value>::new();
-    let mut next_tool_id: usize = 0;
+    let mut ids = super::RequestIds::new();
     for message in req
         .get("messages")
         .and_then(Value::as_array)
@@ -112,7 +112,7 @@ pub(super) fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow:
             "assistant" => push_turn(
                 &mut messages,
                 "assistant",
-                assistant_blocks(message, &mut next_tool_id)?,
+                assistant_blocks(message, &mut ids)?,
             ),
             "tool" => {
                 let block = tool_result_block(message, &messages)?;
@@ -703,7 +703,7 @@ fn image_block(url: &str) -> anyhow::Result<Value> {
 /// An assistant message's blocks: its text, then a `tool_use` per
 /// `tool_calls` entry. Reasoning is dropped: the API only accepts
 /// thinking blocks back with its own signature.
-fn assistant_blocks(message: &Value, next_tool_id: &mut usize) -> anyhow::Result<Vec<Value>> {
+fn assistant_blocks(message: &Value, ids: &mut super::RequestIds) -> anyhow::Result<Vec<Value>> {
     let mut blocks = text_blocks(message.get("content").unwrap_or(&Value::Null))?;
     for call in message
         .get("tool_calls")
@@ -724,18 +724,12 @@ fn assistant_blocks(message: &Value, next_tool_id: &mut usize) -> anyhow::Result
             Value::Object(_) => arguments.clone(),
             _ => json!({}),
         };
-        // `gen_id` is clock-based and can repeat back to back; a request-scoped
-        // counter keeps generated ids distinct across merged assistant messages.
         let id = call
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(sanitize_id)
-            .unwrap_or_else(|| {
-                let seq = *next_tool_id;
-                *next_tool_id += 1;
-                format!("toolu_{}_{}", super::gen_id(), seq)
-            });
+            .unwrap_or_else(|| ids.next("toolu"));
         blocks.push(json!({
             "type": "tool_use",
             "id": id,

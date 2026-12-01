@@ -1644,7 +1644,7 @@ async fn ollama_chat_to(
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
     let mut oai = OAIChatRequest {
         model: wire_model,
-        messages: req.messages.iter().map(ollama_message_to_oai).collect(),
+        messages: ollama_messages_to_oai(&req.messages),
         stream: true,
         chat_template_kwargs: think_to_chat_template_kwargs(&think),
         tools: req.tools.clone(),

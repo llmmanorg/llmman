@@ -509,6 +509,21 @@ pub(super) struct OAIToolCallFunction {
 /// - `tool_name`/`tool_call_id` on a `role: "tool"` message: mapped to
 ///   `name`/`tool_call_id`.
 pub(super) fn ollama_message_to_oai(m: &OllamaMessage) -> OAIMessage {
+    ollama_message_to_oai_with_ids(m, &mut RequestIds::new())
+}
+
+/// Converts a slice of [`OllamaMessage`]s into OpenAI chat messages, sharing
+/// one [`RequestIds`] counter across the whole request so fallback tool call
+/// ids remain distinct even across multiple messages.
+pub(super) fn ollama_messages_to_oai(messages: &[OllamaMessage]) -> Vec<OAIMessage> {
+    let mut ids = RequestIds::new();
+    messages
+        .iter()
+        .map(|m| ollama_message_to_oai_with_ids(m, &mut ids))
+        .collect()
+}
+
+fn ollama_message_to_oai_with_ids(m: &OllamaMessage, ids: &mut RequestIds) -> OAIMessage {
     let content = match &m.images {
         Some(images) if !images.is_empty() => {
             let mut parts = Vec::with_capacity(images.len() + 1);
@@ -537,18 +552,12 @@ pub(super) fn ollama_message_to_oai(m: &OllamaMessage) -> OAIMessage {
     let tool_calls = m.tool_calls.as_ref().map(|calls| {
         calls
             .iter()
-            .enumerate()
-            .map(|(i, c)| OAIToolCall {
-                // gen_id() alone is time-based and can collide when called
-                // back-to-back for multiple tool calls in one message (a
-                // coarse clock could return the same reading twice) — the
-                // index makes each id unique within this message even
-                // then.
+            .map(|c| OAIToolCall {
                 id: c
                     .id
                     .clone()
                     .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| format!("call_{}_{i}", gen_id())),
+                    .unwrap_or_else(|| ids.next("call")),
                 type_: "function",
                 function: OAIToolCallFunction {
                     name: c.function.name.clone(),
@@ -859,12 +868,13 @@ pub(super) fn finalize_tool_calls(
     if acc.is_empty() {
         return None;
     }
+    let mut ids = RequestIds::new();
     Some(
         acc.iter()
             .map(|(index, c)| OllamaToolCall {
-                // Ollama mints `call_<8 chars>` for a backend that sent none.
+                // Ollama mints `call_<...>` for a backend that sent none.
                 id: Some(if c.id.is_empty() {
-                    format!("call_{}_{index}", gen_id())
+                    ids.next("call")
                 } else {
                     c.id.clone()
                 }),
@@ -890,6 +900,31 @@ pub(super) fn gen_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{secs:032x}")
+}
+
+/// Request-scoped generator for fallback ids (`<prefix>_<ts>_<seq>`).
+///
+/// [`gen_id`] alone is clock-based and can repeat back-to-back on coarse
+/// clocks; sharing one `RequestIds` across a request or stream pairs one
+/// lazy timestamp with a monotonic counter so generated ids never collide
+/// across messages or tool calls.
+#[derive(Debug, Default)]
+pub(super) struct RequestIds {
+    ts: Option<String>,
+    next: usize,
+}
+
+impl RequestIds {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn next(&mut self, prefix: &str) -> String {
+        let ts = self.ts.get_or_insert_with(gen_id);
+        let seq = self.next;
+        self.next += 1;
+        format!("{prefix}_{ts}_{seq}")
+    }
 }
 
 #[cfg(test)]
@@ -1193,5 +1228,68 @@ mod tests {
             think_to_chat_template_kwargs(&Some(serde_json::Value::Null)),
             None
         );
+    }
+
+    #[test]
+    fn request_ids_generates_unique_monotonic_ids() {
+        let mut ids = RequestIds::new();
+        let a = ids.next("call");
+        let b = ids.next("call");
+        let c = ids.next("toolu");
+        assert!(a.starts_with("call_") && a.ends_with("_0"), "{a}");
+        assert!(b.starts_with("call_") && b.ends_with("_1"), "{b}");
+        assert!(c.starts_with("toolu_") && c.ends_with("_2"), "{c}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn ollama_messages_to_oai_assigns_distinct_counters_across_messages() {
+        let call = |name: &str| OllamaToolCall {
+            id: None,
+            function: OllamaToolCallFunction {
+                index: 0,
+                name: name.into(),
+                arguments: serde_json::json!({}),
+            },
+        };
+        let messages = [
+            OllamaMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call("read")]),
+                ..Default::default()
+            },
+            OllamaMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call("list")]),
+                ..Default::default()
+            },
+        ];
+        let oai = ollama_messages_to_oai(&messages);
+        let id0 = &oai[0].tool_calls.as_ref().unwrap()[0].id;
+        let id1 = &oai[1].tool_calls.as_ref().unwrap()[0].id;
+        assert_ne!(id0, id1);
+        assert_eq!(id0.rsplit_once('_').map(|(_, s)| s), Some("0"));
+        assert_eq!(id1.rsplit_once('_').map(|(_, s)| s), Some("1"));
+    }
+
+    #[test]
+    fn finalize_tool_calls_mints_distinct_ids_for_empty_ids() {
+        let mut acc = std::collections::BTreeMap::new();
+        for (i, name) in [(0, "a"), (1, "b")] {
+            acc.insert(
+                i,
+                ToolCallAccumulator {
+                    id: String::new(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            );
+        }
+        let calls = finalize_tool_calls(&acc).unwrap();
+        let id0 = calls[0].id.as_deref().unwrap();
+        let id1 = calls[1].id.as_deref().unwrap();
+        assert_ne!(id0, id1);
+        assert_eq!(id0.rsplit_once('_').map(|(_, s)| s), Some("0"));
+        assert_eq!(id1.rsplit_once('_').map(|(_, s)| s), Some("1"));
     }
 }
