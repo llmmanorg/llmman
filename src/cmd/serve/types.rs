@@ -509,21 +509,6 @@ pub(super) struct OAIToolCallFunction {
 /// - `tool_name`/`tool_call_id` on a `role: "tool"` message: mapped to
 ///   `name`/`tool_call_id`.
 pub(super) fn ollama_message_to_oai(m: &OllamaMessage) -> OAIMessage {
-    ollama_message_to_oai_with_ids(m, &mut RequestIds::new())
-}
-
-/// Converts a slice of [`OllamaMessage`]s into OpenAI chat messages, sharing
-/// one [`RequestIds`] counter across the whole request so fallback tool call
-/// ids remain distinct even across multiple messages.
-pub(super) fn ollama_messages_to_oai(messages: &[OllamaMessage]) -> Vec<OAIMessage> {
-    let mut ids = RequestIds::new();
-    messages
-        .iter()
-        .map(|m| ollama_message_to_oai_with_ids(m, &mut ids))
-        .collect()
-}
-
-fn ollama_message_to_oai_with_ids(m: &OllamaMessage, ids: &mut RequestIds) -> OAIMessage {
     let content = match &m.images {
         Some(images) if !images.is_empty() => {
             let mut parts = Vec::with_capacity(images.len() + 1);
@@ -557,7 +542,7 @@ fn ollama_message_to_oai_with_ids(m: &OllamaMessage, ids: &mut RequestIds) -> OA
                     .id
                     .clone()
                     .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| ids.next("call")),
+                    .unwrap_or_else(|| format!("call_{}", gen_id())),
                 type_: "function",
                 function: OAIToolCallFunction {
                     name: c.function.name.clone(),
@@ -868,13 +853,12 @@ pub(super) fn finalize_tool_calls(
     if acc.is_empty() {
         return None;
     }
-    let mut ids = RequestIds::new();
     Some(
         acc.iter()
             .map(|(index, c)| OllamaToolCall {
                 // Ollama mints `call_<...>` for a backend that sent none.
                 id: Some(if c.id.is_empty() {
-                    ids.next("call")
+                    format!("call_{}", gen_id())
                 } else {
                     c.id.clone()
                 }),
@@ -893,38 +877,17 @@ pub(super) fn bool_true() -> bool {
     true
 }
 
+/// 16 random bytes as 32 lowercase hex characters, falling back to the
+/// wall clock if the OS random source is unavailable.
 pub(super) fn gen_id() -> String {
-    use std::time::SystemTime;
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{secs:032x}")
-}
-
-/// Request-scoped generator for fallback ids (`<prefix>_<ts>_<seq>`).
-///
-/// [`gen_id`] alone is clock-based and can repeat back-to-back on coarse
-/// clocks; sharing one `RequestIds` across a request or stream pairs one
-/// lazy timestamp with a monotonic counter so generated ids never collide
-/// across messages or tool calls.
-#[derive(Debug, Default)]
-pub(super) struct RequestIds {
-    ts: Option<String>,
-    next: usize,
-}
-
-impl RequestIds {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn next(&mut self, prefix: &str) -> String {
-        let ts = self.ts.get_or_insert_with(gen_id);
-        let seq = self.next;
-        self.next += 1;
-        format!("{prefix}_{ts}_{seq}")
-    }
+    crate::auth::random_hex(16).unwrap_or_else(|_| {
+        use std::time::SystemTime;
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{nanos:032x}")
+    })
 }
 
 #[cfg(test)]
@@ -1231,49 +1194,18 @@ mod tests {
     }
 
     #[test]
-    fn request_ids_generates_unique_monotonic_ids() {
-        let mut ids = RequestIds::new();
-        let a = ids.next("call");
-        let b = ids.next("call");
-        let c = ids.next("toolu");
-        assert!(a.starts_with("call_") && a.ends_with("_0"), "{a}");
-        assert!(b.starts_with("call_") && b.ends_with("_1"), "{b}");
-        assert!(c.starts_with("toolu_") && c.ends_with("_2"), "{c}");
+    fn gen_id_produces_distinct_lowercase_hex_ids() {
+        let a = gen_id();
+        let b = gen_id();
+        assert_eq!(a.len(), 32, "{a}");
+        assert_eq!(b.len(), 32, "{b}");
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
     }
 
     #[test]
-    fn ollama_messages_to_oai_assigns_distinct_counters_across_messages() {
-        let call = |name: &str| OllamaToolCall {
-            id: None,
-            function: OllamaToolCallFunction {
-                index: 0,
-                name: name.into(),
-                arguments: serde_json::json!({}),
-            },
-        };
-        let messages = [
-            OllamaMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![call("read")]),
-                ..Default::default()
-            },
-            OllamaMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![call("list")]),
-                ..Default::default()
-            },
-        ];
-        let oai = ollama_messages_to_oai(&messages);
-        let id0 = &oai[0].tool_calls.as_ref().unwrap()[0].id;
-        let id1 = &oai[1].tool_calls.as_ref().unwrap()[0].id;
-        assert_ne!(id0, id1);
-        assert_eq!(id0.rsplit_once('_').map(|(_, s)| s), Some("0"));
-        assert_eq!(id1.rsplit_once('_').map(|(_, s)| s), Some("1"));
-    }
-
-    #[test]
-    fn finalize_tool_calls_mints_distinct_ids_for_empty_ids() {
+    fn finalize_tool_calls_mints_distinct_hex_ids_for_empty_ids() {
         let mut acc = std::collections::BTreeMap::new();
         for (i, name) in [(0, "a"), (1, "b")] {
             acc.insert(
@@ -1289,7 +1221,10 @@ mod tests {
         let id0 = calls[0].id.as_deref().unwrap();
         let id1 = calls[1].id.as_deref().unwrap();
         assert_ne!(id0, id1);
-        assert_eq!(id0.rsplit_once('_').map(|(_, s)| s), Some("0"));
-        assert_eq!(id1.rsplit_once('_').map(|(_, s)| s), Some("1"));
+        for id in [id0, id1] {
+            let hex = id.strip_prefix("call_").expect("call_ prefix");
+            assert_eq!(hex.len(), 32, "{id}");
+            assert!(hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 }

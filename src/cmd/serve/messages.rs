@@ -522,7 +522,6 @@ pub(super) struct StreamConverter {
     message_id: String,
     model: String,
     names: ToolNames,
-    ids: super::RequestIds,
 
     started: bool,
     next_index: usize,
@@ -549,7 +548,6 @@ impl StreamConverter {
             message_id: message_id.to_string(),
             model: model.to_string(),
             names,
-            ids: super::RequestIds::new(),
             started: false,
             next_index: 0,
             open: None,
@@ -798,11 +796,11 @@ impl StreamConverter {
     /// Opens a call's block, with whatever arguments arrived so far.
     fn open_tool(&mut self, oai_index: usize) -> String {
         let mut out = self.close_open();
-        let id = self.tools[&oai_index]
+        let call = &self.tools[&oai_index];
+        let id = call
             .id
             .clone()
-            .unwrap_or_else(|| self.ids.next("toolu"));
-        let call = &self.tools[&oai_index];
+            .unwrap_or_else(|| format!("toolu_{}", super::gen_id()));
         let name = self
             .names
             .get(&call.name)

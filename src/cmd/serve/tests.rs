@@ -2217,13 +2217,9 @@ fn apply_default_repeat_penalty_typed_preserves_an_explicit_value() {
 
 // -- OllamaMessage -> OAIMessage (vision, tool calls, tool results) -----
 
-/// Regression test: `gen_id()` alone is time-based and, on a platform
-/// with coarse clock resolution, two calls made back-to-back (as
-/// happens once per tool call in a single message) can return the same
-/// value — an id collision that would make a strict id-matching chat
-/// template mismatch tool results. The per-call index appended to
-/// `gen_id()`'s own output must make every id in one message unique
-/// even then.
+/// Regression test: back-to-back calls to `gen_id()` (as happen once per
+/// tool call in a single message) must return distinct ids so a strict
+/// id-matching chat template never mismatches tool results.
 #[test]
 fn ollama_message_to_oai_gives_each_tool_call_a_distinct_id_even_with_identical_names() {
     let m = OllamaMessage {
