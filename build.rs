@@ -237,6 +237,59 @@ fn target_env_var(name: &str, triple: &str) -> Option<String> {
     None
 }
 
+/// Cargo's `target_arch` to Go's GOARCH, for the cross paths below.
+/// `powerpc64` depends on the endianness Cargo reports.
+fn go_arch(arch: &str) -> Option<&'static str> {
+    Some(match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "386",
+        "arm" => "arm",
+        "riscv64" => "riscv64",
+        "s390x" => "s390x",
+        "loongarch64" => "loong64",
+        "powerpc64" => match env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() {
+            Ok("little") => "ppc64le",
+            _ => "ppc64",
+        },
+        _ => return None,
+    })
+}
+
+/// Point `go build` at a cross C compiler for a Linux target other than the
+/// host (CI builds riscv64gc-unknown-linux-gnu from x86_64 this way, as no
+/// hosted riscv64 runner exists). Go picks GOARCH from the host otherwise,
+/// and the Rust link then fails on a host-arch shim archive. `CC_<triple>`
+/// is the variable the `cc` crate reads for the same target, so one setting
+/// serves both; plain `CC` is the fallback. No wrapper is needed: a GNU
+/// cross gcc takes Go's flags as-is.
+fn configure_go_for_linux_cross(cmd: &mut Command) {
+    let triple = env::var("TARGET").unwrap();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    // An architecture the table does not know still builds when GOARCH is
+    // set by hand, as it did before this function existed.
+    println!("cargo:rerun-if-env-changed=GOARCH");
+    let goarch = go_arch(&arch)
+        .map(str::to_owned)
+        .or_else(|| env::var("GOARCH").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| {
+            panic!("unsupported Linux cross arch for the Go shim: {arch} (set GOARCH to override)")
+        });
+    // Plain CC as a fallback: a cross setup that already exports CC for
+    // the target (and passed it to Go through the environment) keeps working.
+    println!("cargo:rerun-if-env-changed=CC");
+    let cc = target_env_var("CC", &triple)
+        .or_else(|| env::var("CC").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| {
+            panic!(
+                "cross-compiling the Go shim for {triple} needs CC_{} or CC pointing at \
+                 a C compiler for that target (e.g. riscv64-linux-gnu-gcc)",
+                triple.replace('-', "_")
+            )
+        });
+    cmd.env("GOOS", "linux").env("GOARCH", goarch).env("CC", cc);
+}
+
 /// Point `go build` at the Android NDK for a `*-linux-android` target.
 ///
 /// Sets GOOS/GOARCH from Cargo's target and hands Go a CC wrapper that
@@ -249,13 +302,8 @@ fn target_env_var(name: &str, triple: &str) -> Option<String> {
 fn configure_go_for_android(cmd: &mut Command, out_dir: &Path) {
     let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let goarch = match arch.as_str() {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        "x86" => "386",
-        "arm" => "arm",
-        other => panic!("unsupported Android arch for the Go shim: {other}"),
-    };
+    let goarch = go_arch(&arch)
+        .unwrap_or_else(|| panic!("unsupported Android arch for the Go shim: {arch}"));
     let cc = target_env_var("CC", &triple).unwrap_or_else(|| {
         panic!(
             "cross-compiling the Go shim for {triple} needs CC_{} pointing at the \
@@ -412,6 +460,8 @@ fn main() {
     // and point CGO at the NDK clang. See configure_go_for_android.
     if target_os == "android" {
         configure_go_for_android(&mut cmd, &out_dir);
+    } else if target_os == "linux" && env::var("HOST").ok() != env::var("TARGET").ok() {
+        configure_go_for_linux_cross(&mut cmd);
     }
 
     // The package pattern must come last: Go stops parsing flags at it, and

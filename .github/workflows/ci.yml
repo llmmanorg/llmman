@@ -456,6 +456,68 @@ jobs:
     steps: *build-steps
 
   # --------------------------------------------------------------------------
+  # riscv64 Linux, best effort (#916): cross-compiled from x86_64, since
+  # GitHub has no hosted riscv64 runner. Build only, no tests or release
+  # asset, and continue-on-error so it cannot block a merge. llama.cpp
+  # ships no riscv64 release asset or server image, so on riscv64 llmman
+  # runs with `--runtime path` and a locally built llama-server
+  # (docs/backends.md). CC_<triple> serves both the cc crate and build.rs,
+  # which hands it to Go's CGO with GOARCH=riscv64.
+  # --------------------------------------------------------------------------
+  build-riscv64:
+    name: Build (riscv64gc-unknown-linux-gnu, best effort)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CC_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set release version
+        shell: bash
+        run: |
+          packaging/version.sh --apply
+          echo "LLMMAN_GIT_DESCRIBE=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go-shim/go.mod
+          cache-dependency-path: go-shim/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+
+      - name: Cache Rust build artefacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: riscv64gc-unknown-linux-gnu
+
+      - name: Install riscv64 cross compiler
+        uses: ./.github/actions/apt-install
+        with:
+          packages: gcc-riscv64-linux-gnu
+
+      - name: Build
+        run: cargo build --target riscv64gc-unknown-linux-gnu
+
+      - name: Check the binary is riscv64
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=target/riscv64gc-unknown-linux-gnu/debug/llmman
+          file "$bin"
+          file "$bin" | grep -q 'UCB RISC-V'
+
+  # --------------------------------------------------------------------------
   # llmman-desktop (desktop/): its own crate and lockfile, released with
   # llmman at the same version. PRs build dev; main builds --release (Linux
   # in manylinux_2_28, like `build`). Only --version runs headless. Windows
