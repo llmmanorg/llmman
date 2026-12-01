@@ -242,7 +242,8 @@ fn target_env_var(name: &str, triple: &str) -> Option<String> {
 /// hosted riscv64 runner exists). Go picks GOARCH from the host otherwise,
 /// and the Rust link then fails on a host-arch shim archive. `CC_<triple>`
 /// is the variable the `cc` crate reads for the same target, so one setting
-/// serves both. No wrapper is needed: a GNU cross gcc takes Go's flags as-is.
+/// serves both; plain `CC` is the fallback. No wrapper is needed: a GNU
+/// cross gcc takes Go's flags as-is.
 fn configure_go_for_linux_cross(cmd: &mut Command) {
     let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -252,13 +253,18 @@ fn configure_go_for_linux_cross(cmd: &mut Command) {
         "riscv64" => "riscv64",
         other => panic!("unsupported Linux cross arch for the Go shim: {other}"),
     };
-    let cc = target_env_var("CC", &triple).unwrap_or_else(|| {
-        panic!(
-            "cross-compiling the Go shim for {triple} needs CC_{} pointing at a C \
-             compiler for that target (e.g. riscv64-linux-gnu-gcc)",
-            triple.replace('-', "_")
-        )
-    });
+    // Plain CC as a fallback: a cross setup that already exports CC for
+    // the target (and passed it to Go through the environment) keeps working.
+    println!("cargo:rerun-if-env-changed=CC");
+    let cc = target_env_var("CC", &triple)
+        .or_else(|| env::var("CC").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| {
+            panic!(
+                "cross-compiling the Go shim for {triple} needs CC_{} or CC pointing at \
+                 a C compiler for that target (e.g. riscv64-linux-gnu-gcc)",
+                triple.replace('-', "_")
+            )
+        });
     cmd.env("GOOS", "linux").env("GOARCH", goarch).env("CC", cc);
 }
 
