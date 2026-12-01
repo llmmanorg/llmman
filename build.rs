@@ -237,6 +237,25 @@ fn target_env_var(name: &str, triple: &str) -> Option<String> {
     None
 }
 
+/// Cargo's `target_arch` to Go's GOARCH, for the cross paths below.
+/// `powerpc64` depends on the endianness Cargo reports.
+fn go_arch(arch: &str) -> Option<&'static str> {
+    Some(match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "386",
+        "arm" => "arm",
+        "riscv64" => "riscv64",
+        "s390x" => "s390x",
+        "loongarch64" => "loong64",
+        "powerpc64" => match env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() {
+            Ok("little") => "ppc64le",
+            _ => "ppc64",
+        },
+        _ => return None,
+    })
+}
+
 /// Point `go build` at a cross C compiler for a Linux target other than the
 /// host (CI builds riscv64gc-unknown-linux-gnu from x86_64 this way, as no
 /// hosted riscv64 runner exists). Go picks GOARCH from the host otherwise,
@@ -247,12 +266,15 @@ fn target_env_var(name: &str, triple: &str) -> Option<String> {
 fn configure_go_for_linux_cross(cmd: &mut Command) {
     let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let goarch = match arch.as_str() {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        "riscv64" => "riscv64",
-        other => panic!("unsupported Linux cross arch for the Go shim: {other}"),
-    };
+    // An architecture the table does not know still builds when GOARCH is
+    // set by hand, as it did before this function existed.
+    println!("cargo:rerun-if-env-changed=GOARCH");
+    let goarch = go_arch(&arch)
+        .map(str::to_owned)
+        .or_else(|| env::var("GOARCH").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| {
+            panic!("unsupported Linux cross arch for the Go shim: {arch} (set GOARCH to override)")
+        });
     // Plain CC as a fallback: a cross setup that already exports CC for
     // the target (and passed it to Go through the environment) keeps working.
     println!("cargo:rerun-if-env-changed=CC");
@@ -280,13 +302,8 @@ fn configure_go_for_linux_cross(cmd: &mut Command) {
 fn configure_go_for_android(cmd: &mut Command, out_dir: &Path) {
     let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let goarch = match arch.as_str() {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        "x86" => "386",
-        "arm" => "arm",
-        other => panic!("unsupported Android arch for the Go shim: {other}"),
-    };
+    let goarch = go_arch(&arch)
+        .unwrap_or_else(|| panic!("unsupported Android arch for the Go shim: {arch}"));
     let cc = target_env_var("CC", &triple).unwrap_or_else(|| {
         panic!(
             "cross-compiling the Go shim for {triple} needs CC_{} pointing at the \
