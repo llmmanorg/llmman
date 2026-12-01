@@ -84,6 +84,8 @@ enum Commands {
     Rm(cmd::rm::RmArgs),
     /// Stop (unload) a running model
     Stop(cmd::stop::StopArgs),
+    /// Pair a phone with `llmman serve`: a QR code with a one-time code
+    Pair(cmd::pair::PairArgs),
     /// Show a local model's architecture, parameters, license, and template
     Show(cmd::show::ShowArgs),
     /// Start an inference server (Ollama, OpenAI, Anthropic compatible APIs)
@@ -174,6 +176,7 @@ fn main() {
         Commands::Cp(a) => cmd::cp::run(a),
         Commands::Rm(a) => cmd::rm::run(a),
         Commands::Stop(a) => cmd::stop::run(a),
+        Commands::Pair(a) => cmd::pair::run(a),
         Commands::Show(a) => cmd::show::run(a),
         Commands::Serve(a) => cmd::serve::run(a),
         Commands::Tk(a) => cmd::tk::run(a),

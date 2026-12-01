@@ -9,7 +9,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version` |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
-| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
+| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
 | Prometheus | `/metrics` (off unless `LLMMAN_METRICS` is `1`, `true`, `yes` or `on`) |
@@ -363,6 +363,70 @@ picture on Hugging Face or Gravatar, or is a `404` when it has none.
 These ask the registries live; a registry that cannot be reached is a
 `502`.
 
+`/llmman/connect` says where another device on the network can reach
+this daemon, for pairing a phone (below):
+
+```json
+{"name": "studio", "urls": ["http://192.168.1.20:17434"], "reachable": true, "key_required": true, "pairing": true}
+```
+
+`name` is the machine's hostname, without a `.local` suffix. `reachable`
+is false on a loopback bind (the default), and `urls` is then empty.
+On a specific address or hostname, `urls` holds just that; on a wildcard
+bind (`0.0.0.0`, `::`) it is the IPv4 address of the interface the
+default route leaves by, or empty if there is none. No IPv6 address is
+listed for a wildcard bind, and with a VPN that owns the default route
+(Tailscale, a corporate client) the address is the tunnel's, which a
+phone on the LAN may not reach, so a client should let it be edited.
+The scheme is `https` when the daemon terminates TLS; a phone must then
+trust its certificate. `key_required` says whether a caller must present
+an API key, and `pairing` that the daemon pairs devices. The route never
+returns a key.
+
+## Pairing devices
+
+A phone (or any client) can get a token of its own instead of the
+daemon's API key, so the key never leaves the computer and each device
+can be revoked on its own. `llmman pair` does the operator's half: it
+shows a QR code and waits for a phone to use it.
+
+1. The operator mints a code: `POST /llmman/pair/codes` answers
+   `201 {"code", "expires_at", "url", "name", "uri"}`. `code` is 8
+   characters of Crockford base32, single use, valid for 5 minutes and
+   held in memory only, so a restart voids it; at most 5 are
+   outstanding. `uri` is
+   `llmman://pair?url=<base URL>&code=<code>&name=<hostname>`, each value
+   percent-encoded, built from `/llmman/connect`'s first URL (`null` when
+   it has none).
+2. The device redeems it with no credential:
+   `POST /llmman/pair {"code", "device_name"}` answers
+   `201 {"token", "device_id"}`, `400` for a wrong code, `410` for an
+   expired one. The code is matched ignoring case, dashes and spaces,
+   and reads I and L as 1 and O as 0. `device_name` is trimmed, stripped
+   of control characters and cut to 64 characters.
+3. The device sends its token (`llmd_…`) as it would an API key. A token
+   opens every route an API key does except the operator's own: minting
+   codes, `GET /llmman/devices` and `DELETE /llmman/devices/{id}`, which
+   answer `403` to a device. The shell still needs its own token.
+
+`GET /llmman/devices` lists `{"devices": [{"id", "name", "created_at",
+"last_seen"}]}`; `DELETE /llmman/devices/{id}` revokes one (`204`, or
+`404`). `llmman pair --list` and `llmman pair --revoke <id>` do the same.
+
+Only each token's SHA-256 is kept, owner-only, in
+`devices-<host>-<port>.json` in llmman's data directory: one file per
+`LLMMAN_HOST`, so a daemon on another address has its own devices, and
+moving the daemon to another address means pairing again. A revoke takes effect on the device's next
+request; a stream it already has open is not cut. Device tokens do not
+change what needs a key: a network-reachable daemon still needs an API
+key, and an open loopback daemon stays open.
+
+Codes can be guessed by anyone who can reach the daemon, so after 10
+wrong codes in 5 minutes every outstanding code is voided and
+`/llmman/pair` and code minting answer `429` for 5 minutes. Anyone on
+the network can trigger that; the cost is that the operator mints a new
+code afterwards, which beats letting a code be guessed.
+
 ## Authentication
 
 With `LLMMAN_API_KEYS` (or `[auth] api_keys` in `llmman.conf`; see
@@ -375,13 +439,16 @@ Authorization: Bearer <key>      # OpenAI clients
 x-api-key: <key>                 # Anthropic clients
 ```
 
-Anything else is a `401` with `WWW-Authenticate: Bearer realm="llmman"`
-and the daemon's usual `{"error": ...}` body. Only `GET`/`HEAD` of `/`,
-`/ui/*` and the web UI's own routes (an unrouted path, outside the API
-prefixes, from a client that accepts HTML) are exempt, so the page can
-load and ask its user for the key; it then sends the key on every call,
-and, since a browser cannot set a header on a WebSocket, opens
-`/llmman/shell` with the subprotocol `llmman.bearer.<base64url(key)>`.
+A paired device's token ([pairing devices](#pairing-devices)) is
+presented the same way. Anything else is a `401` with `WWW-Authenticate:
+Bearer realm="llmman"` and the daemon's usual `{"error": ...}` body.
+`POST /llmman/pair` is exempt, since a phone redeeming a code has no
+credential yet, and so are `GET`/`HEAD` of `/`, `/ui/*` and the web UI's
+own routes (an unrouted path, outside the API prefixes, from a client
+that accepts HTML), so the page can load and ask its user for the key;
+it then sends the key on every call, and, since a browser cannot set a
+header on a WebSocket, opens `/llmman/shell` with the subprotocol
+`llmman.bearer.<base64url(key)>`.
 The shell also needs its own token, keys or not
 ([webui.md](webui.md#the-shells-guard-rails)), as the subprotocol
 `llmman.shell.<token>`, which the daemon echoes back.

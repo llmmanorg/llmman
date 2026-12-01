@@ -92,7 +92,7 @@ fn split_host_port(hostport: &str) -> (Option<String>, Option<&str>) {
 }
 
 /// Renders `host:port`, bracketing `host` if it's an IPv6 literal.
-fn format_host_port(host: &str, port: u16) -> String {
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]:{port}")
     } else {
@@ -157,6 +157,11 @@ pub fn peer_url(spec: &str) -> String {
 pub fn bind_addr() -> String {
     let (_, host, port) = parsed_host();
     format_host_port(host, *port)
+}
+
+/// The configured host alone, as [`bind_addr`] has it.
+pub fn bind_host() -> &'static str {
+    &parsed_host().1
 }
 
 /// [`bind_addr`] with the port the listener got, which differs from the
@@ -573,7 +578,7 @@ pub fn reachable_only_locally() -> bool {
 
 /// [`reachable_only_locally`] for an explicit host, so it is testable
 /// without the process-wide `PARSED_HOST` already being fixed.
-fn host_reachable_only_locally(host: &str) -> bool {
+pub(crate) fn host_reachable_only_locally(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }

@@ -39,6 +39,7 @@ mod anthropic;
 mod auth;
 mod backend;
 mod config;
+mod connect;
 mod gemini;
 mod hybrid;
 mod managed;
@@ -47,6 +48,7 @@ mod messages;
 pub(crate) mod mounted;
 mod ollama;
 mod openai;
+mod pair;
 mod realtime;
 mod refusal;
 mod relay;
@@ -358,6 +360,8 @@ struct Inner {
     shell: shell::Policy,
     // Who may call this daemon — see the `auth` module.
     auth: auth::Policy,
+    // Paired devices and pairing codes — see the `pair` module.
+    devices: pair::Devices,
     // Presented to peers — see `aggregation`; `None` sends the hop alone.
     peer_key: Option<String>,
     client: Client,
@@ -5168,6 +5172,11 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
             put(handle_set_provider_key).delete(handle_delete_provider_key),
         )
         .route("/llmman/node", get(aggregation::handle_node))
+        .route("/llmman/connect", get(connect::handle_connect))
+        .route("/llmman/pair", post(pair::handle_redeem))
+        .route("/llmman/pair/codes", post(pair::handle_mint))
+        .route("/llmman/devices", get(pair::handle_list))
+        .route("/llmman/devices/:id", delete(pair::handle_revoke))
         .route("/llmman/search", get(search::handle_search))
         .route("/llmman/search/popular", get(search::handle_popular))
         .route("/llmman/search/model", get(search::handle_model))
@@ -5625,6 +5634,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         }
     }
     let auth = auth::Policy::from_env()?;
+    let devices = pair::Devices::load(pair::Devices::path_for(&crate::daemon::bind_addr())?)?;
     if auth.enforced() {
         eprintln!("[llmman] API key required on every request (LLMMAN_API_KEYS)");
     } else if !crate::daemon::reachable_only_locally() {
@@ -5705,6 +5715,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
             .transpose()?,
         shell,
         auth,
+        devices,
         peer_key: crate::auth::peer_key(),
         client,
         media_loads: Default::default(),
@@ -5738,6 +5749,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         .map(|lock| lock.publish(port))
         .transpose()?;
     let addr = crate::daemon::bound_addr(port);
+    connect::set_listener(tls.is_some(), port);
     eprintln!(
         "llmman serve listening on http{}://{addr}",
         if tls.is_some() { "s" } else { "" }

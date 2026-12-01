@@ -79,6 +79,8 @@ tower-http = { version = "0.7", features = ["cors"] }
 # ConPTY, and its default program is already "the user's login shell".
 portable-pty = "0.9"
 libc       = "0.2"
+# `llmman pair` draws its QR code in the terminal; no image support.
+qrcode     = { version = "0.14", default-features = false }
 tokio-util = { version = "0.7", features = ["io"] }
 toml       = { version = "0.8", default-features = false, features = ["parse"] }
 # `llmman config set` edits a file people also hand-edit, so comments and
