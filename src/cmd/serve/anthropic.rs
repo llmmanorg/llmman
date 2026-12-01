@@ -93,6 +93,7 @@ const MISSING_RESULT: &str = "[tool result not provided]";
 pub(super) fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow::Result<Value> {
     let mut system = Vec::<Value>::new();
     let mut messages = Vec::<Value>::new();
+    let mut next_tool_id: usize = 0;
     for message in req
         .get("messages")
         .and_then(Value::as_array)
@@ -108,10 +109,14 @@ pub(super) fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow:
             "system" | "developer" => {
                 system.extend(text_blocks(message.get("content").unwrap_or(&Value::Null))?)
             }
-            "assistant" => push_turn(&mut messages, "assistant", assistant_blocks(message)?),
+            "assistant" => push_turn(
+                &mut messages,
+                "assistant",
+                assistant_blocks(message, &mut next_tool_id)?,
+            ),
             "tool" => {
                 let block = tool_result_block(message, &messages)?;
-                push_turn(&mut messages, "user", vec![block])
+                push_tool_result(&mut messages, block);
             }
             _ => push_turn(&mut messages, "user", user_blocks(message)?),
         }
@@ -184,7 +189,10 @@ pub(super) fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow:
         .collect();
     let offered_none = tools.is_empty();
     let mut choice = tool_choice(req.get("tool_choice"));
-    if req.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+    // `tool_choice: { type: "none" }` rejects `disable_parallel_tool_use`.
+    if req.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false)
+        && choice["type"] != "none"
+    {
         choice["disable_parallel_tool_use"] = json!(true);
     }
     if let Some(name) = json_tool_name(req) {
@@ -563,6 +571,25 @@ fn push_turn(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     messages.push(json!({ "role": role, "content": blocks }));
 }
 
+/// Appends a `tool_result` block into the trailing user turn ahead of any
+/// non-result blocks (the API requires `tool_result` blocks to lead the turn),
+/// preserving the relative order of consecutive results.
+fn push_tool_result(messages: &mut Vec<Value>, block: Value) {
+    if let Some(last) = messages.last_mut() {
+        if last["role"] == "user" {
+            if let Some(existing) = last["content"].as_array_mut() {
+                let pos = existing
+                    .iter()
+                    .take_while(|b| b["type"] == "tool_result")
+                    .count();
+                existing.insert(pos, block);
+                return;
+            }
+        }
+    }
+    messages.push(json!({ "role": "user", "content": [block] }));
+}
+
 /// Strips trailing whitespace from the last text block of a turn.
 fn trim_trailing_text(turn: &mut Value) {
     let Some(blocks) = turn["content"].as_array_mut() else {
@@ -676,7 +703,7 @@ fn image_block(url: &str) -> anyhow::Result<Value> {
 /// An assistant message's blocks: its text, then a `tool_use` per
 /// `tool_calls` entry. Reasoning is dropped: the API only accepts
 /// thinking blocks back with its own signature.
-fn assistant_blocks(message: &Value) -> anyhow::Result<Vec<Value>> {
+fn assistant_blocks(message: &Value, next_tool_id: &mut usize) -> anyhow::Result<Vec<Value>> {
     let mut blocks = text_blocks(message.get("content").unwrap_or(&Value::Null))?;
     for call in message
         .get("tool_calls")
@@ -697,13 +724,18 @@ fn assistant_blocks(message: &Value) -> anyhow::Result<Vec<Value>> {
             Value::Object(_) => arguments.clone(),
             _ => json!({}),
         };
-        // `gen_id` is clock-based and can repeat back to back; the block
-        // position keeps generated ids distinct within a turn.
+        // `gen_id` is clock-based and can repeat back to back; a request-scoped
+        // counter keeps generated ids distinct across merged assistant messages.
         let id = call
             .get("id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(sanitize_id)
-            .unwrap_or_else(|| format!("toolu_{}_{}", super::gen_id(), blocks.len()));
+            .unwrap_or_else(|| {
+                let seq = *next_tool_id;
+                *next_tool_id += 1;
+                format!("toolu_{}_{}", super::gen_id(), seq)
+            });
         blocks.push(json!({
             "type": "tool_use",
             "id": id,
@@ -2390,5 +2422,102 @@ mod tests {
     fn portable_efforts_are_low_medium_high() {
         let levels: Vec<&str> = portable_efforts().iter().map(|(l, _)| *l).collect();
         assert_eq!(levels, ["low", "medium", "high"]);
+    }
+
+    /// `tool_choice: { type: "none" }` forbids `disable_parallel_tool_use`,
+    /// whereas `auto` / `any` / `tool` keep it when `parallel_tool_calls: false`.
+    #[test]
+    fn parallel_tool_calls_false_is_omitted_for_tool_choice_none() {
+        let none = convert(json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "function": { "name": "f" } }],
+            "tool_choice": "none",
+            "parallel_tool_calls": false
+        }));
+        assert_eq!(none["tool_choice"], json!({ "type": "none" }));
+
+        let auto = convert(json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "function": { "name": "f" } }],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        }));
+        assert_eq!(
+            auto["tool_choice"],
+            json!({ "type": "auto", "disable_parallel_tool_use": true })
+        );
+    }
+
+    /// `tool_result` blocks must lead the merged user turn even if a `user`
+    /// message precedes the `tool` messages in the input list.
+    #[test]
+    fn tool_results_lead_merged_user_turn_before_text() {
+        let call = |id: &str| json!({ "id": id, "type": "function", "function": { "name": "f", "arguments": "{}" } });
+        let out = convert(json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "tool_calls": [call("c1"), call("c2")] },
+                { "role": "user", "content": "extra context" },
+                { "role": "tool", "tool_call_id": "c1", "content": "r1" },
+                { "role": "tool", "tool_call_id": "c2", "content": "r2" }
+            ]
+        }));
+        let blocks = out["messages"][2]["content"].as_array().unwrap();
+        let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["tool_result", "tool_result", "text"]);
+        assert_eq!(blocks[0]["tool_use_id"], "c1");
+        assert_eq!(blocks[1]["tool_use_id"], "c2");
+        assert_eq!(blocks[2]["text"], "extra context");
+    }
+
+    /// Multiple tool calls with empty string ids receive distinct generated ids
+    /// and still pair with matching empty-id tool results.
+    #[test]
+    fn empty_tool_call_ids_get_distinct_generated_ids() {
+        let call = |name: &str| json!({ "id": "", "type": "function", "function": { "name": name, "arguments": "{}" } });
+        let out = convert(json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "tool_calls": [call("read"), call("list")] },
+                { "role": "tool", "tool_call_id": "", "name": "read", "content": "a" },
+                { "role": "tool", "tool_call_id": "", "name": "list", "content": "b" }
+            ]
+        }));
+        let uses = out["messages"][1]["content"].as_array().unwrap();
+        let id0 = uses[0]["id"].as_str().unwrap();
+        let id1 = uses[1]["id"].as_str().unwrap();
+        assert_ne!(id0, id1);
+        let results = out["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["tool_use_id"], id0);
+        assert_eq!(results[1]["tool_use_id"], id1);
+    }
+
+    /// Adjacent assistant messages merged by `push_turn` must still get distinct
+    /// fallback suffixes even when both carry an empty-id tool call at block 0.
+    #[test]
+    fn merged_assistant_messages_with_empty_tool_ids_use_distinct_counters() {
+        let call = |name: &str| json!({ "id": "", "type": "function", "function": { "name": name, "arguments": "{}" } });
+        let out = convert(json!({
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "tool_calls": [call("read")] },
+                { "role": "assistant", "tool_calls": [call("list")] },
+                { "role": "tool", "tool_call_id": "", "name": "read", "content": "a" },
+                { "role": "tool", "tool_call_id": "", "name": "list", "content": "b" }
+            ]
+        }));
+        let uses = out["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(uses.len(), 2);
+        let id0 = uses[0]["id"].as_str().unwrap();
+        let id1 = uses[1]["id"].as_str().unwrap();
+        assert_ne!(id0, id1);
+        assert_ne!(
+            id0.rsplit_once('_').map(|(_, s)| s),
+            id1.rsplit_once('_').map(|(_, s)| s),
+            "fallback counter must advance across merged assistant messages: {id0} vs {id1}"
+        );
+        let results = out["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["tool_use_id"], id0);
+        assert_eq!(results[1]["tool_use_id"], id1);
     }
 }
