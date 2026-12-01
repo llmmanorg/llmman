@@ -1141,3 +1141,36 @@ async fn content_coding_is_validated_before_rewriting_requests_or_redacting_erro
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
+
+/// The managed transport takes no trust from the environment: with
+/// `SSL_CERT_FILE` naming the very CA that signed the server, it still
+/// refuses the certificate, where every other client accepts it
+/// (`auth::tests::a_root_only_in_the_os_store_is_trusted`).
+#[test]
+fn the_transport_ignores_an_environment_ca_override() {
+    let (pem, ca) = crate::auth::tests::test_ca("llmman test environment CA");
+    let port = crate::auth::tests::serve_signed_by(&ca);
+    let child = format!(
+        "{}::environment_ca_override_child",
+        module_path!().split_once("::").unwrap().1
+    );
+    crate::auth::tests::run_child_with_os_store(&child, &pem, port, false);
+}
+
+#[tokio::test]
+#[ignore = "run by the_transport_ignores_an_environment_ca_override"]
+async fn environment_ca_override_child() {
+    let Ok(port) = std::env::var("LLMMAN_TEST_TLS_PORT") else {
+        return;
+    };
+    let port: u16 = port.parse().unwrap();
+    let got = upstream_client_builder(None)
+        .resolve("localhost", SocketAddr::from(([127, 0, 0, 1], port)))
+        .build()
+        .unwrap()
+        .get(format!("https://localhost:{port}/"))
+        .send()
+        .await;
+    let err = format!("{:?}", got.expect_err("the environment's CA was trusted"));
+    assert!(err.contains("UnknownIssuer"), "{err}");
+}

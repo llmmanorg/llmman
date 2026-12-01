@@ -132,12 +132,7 @@ pub fn connects_securely() -> bool {
 /// Every client of `server()` is built here or in
 /// [`async_client_builder`], so none can forget either.
 pub fn client_builder() -> anyhow::Result<reqwest::blocking::ClientBuilder> {
-    let mut builder =
-        reqwest::blocking::Client::builder().default_headers(crate::auth::client_headers()?);
-    for cert in crate::auth::tls_ca()? {
-        builder = builder.add_root_certificate(cert);
-    }
-    Ok(builder)
+    Ok(crate::auth::trusted_blocking_client()?.default_headers(crate::auth::client_headers()?))
 }
 
 pub fn client() -> anyhow::Result<reqwest::blocking::Client> {

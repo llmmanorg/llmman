@@ -8,8 +8,10 @@
 //!   manages usually read the same file.
 //! - `LLMMAN_PEER_API_KEY` / `[aggregation] api_key`: what the daemon
 //!   presents to peers ([`peer_key`]); defaults to [`client_key`].
-//! - `LLMMAN_TLS_CA`: a PEM bundle trusted alongside the system roots
-//!   ([`tls_ca`]).
+//! - `LLMMAN_TLS_CA`: a PEM bundle trusted alongside the bundled Mozilla
+//!   roots and the OS store ([`tls_ca`]). The OS store (the macOS
+//!   Keychain, `SSL_CERT_FILE`/`SSL_CERT_DIR`, the distro bundle) is what a
+//!   TLS-intercepting proxy such as Zscaler installs its root into.
 
 use anyhow::Context;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -95,10 +97,52 @@ pub fn tls_ca_der() -> anyhow::Result<Vec<rustls::pki_types::CertificateDer<'sta
     read_tls_ca(|pem| Ok(CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>()?))
 }
 
-/// An async client trusting [`tls_ca`]'s roots, for every outbound
-/// connection the daemon or CLI makes.
+/// Whether the environment replaces the OS trust store. A client that must
+/// not take its trust from the environment turns the OS store off when
+/// this holds.
+pub fn os_store_overridden_by_env() -> bool {
+    os_store_overridden_by(|var| std::env::var_os(var))
+}
+
+/// [`os_store_overridden_by_env`] over `env`, by rustls-native-certs'
+/// own rule (and so reqwest's `rustls-tls-native-roots`'): a set
+/// `SSL_CERT_FILE`, even empty, or an `SSL_CERT_DIR` naming at least one
+/// non-empty path is read in place of the platform's store; an
+/// `SSL_CERT_DIR` of only empty entries is ignored.
+fn os_store_overridden_by(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    env("SSL_CERT_FILE").is_some()
+        || env("SSL_CERT_DIR")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|p| !p.as_os_str().is_empty()))
+}
+
+/// Every root an outbound rustls connection trusts, for one reqwest does
+/// not make: the bundled Mozilla roots and the OS store, as reqwest's own
+/// `rustls-tls` + `rustls-tls-native-roots` features load them, plus
+/// [`tls_ca`]'s. An OS certificate that fails to load or parse is skipped,
+/// as reqwest skips it.
+pub fn root_store() -> anyhow::Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    for cert in tls_ca_der()? {
+        roots.add(cert)?;
+    }
+    Ok(roots)
+}
+
+/// An async client trusting [`tls_ca`]'s roots on top of the bundled and
+/// OS ones, for every outbound connection the daemon or CLI makes.
 pub fn trusted_client() -> anyhow::Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder();
+    for cert in tls_ca()? {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder)
+}
+
+/// The blocking twin of [`trusted_client`].
+pub fn trusted_blocking_client() -> anyhow::Result<reqwest::blocking::ClientBuilder> {
+    let mut builder = reqwest::blocking::Client::builder();
     for cert in tls_ca()? {
         builder = builder.add_root_certificate(cert);
     }
@@ -143,7 +187,7 @@ pub fn ws_protocol_key(protocol: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -167,6 +211,171 @@ mod tests {
         }
         assert_eq!(ws_protocol_key("chat"), None);
         assert_eq!(ws_protocol_key("llmman.bearer.%%%"), None);
+    }
+
+    #[test]
+    fn the_os_store_is_overridden_exactly_when_rustls_native_certs_would_substitute_it() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[], false),
+            (&[("SSL_CERT_FILE", "/etc/ca.pem")], true),
+            (&[("SSL_CERT_FILE", "")], true),
+            (&[("SSL_CERT_DIR", "/etc/certs")], true),
+            (&[("SSL_CERT_DIR", "")], false),
+            (&[("SSL_CERT_DIR", sep)], false),
+            (&[("SSL_CERT_DIR", &format!("{sep}/etc/certs"))], true),
+            (&[("SSL_CERT_FILE", ""), ("SSL_CERT_DIR", "")], true),
+            (&[("UNRELATED", "/etc/ca.pem")], false),
+        ];
+        for (vars, overridden) in cases {
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            };
+            assert_eq!(os_store_overridden_by(env), *overridden, "{vars:?}");
+        }
+    }
+
+    /// A self-signed CA's PEM and the key it signs with.
+    pub(crate) fn test_ca(name: &str) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let pem = params.self_signed(&key).unwrap().pem();
+        (pem, rcgen::Issuer::new(params, key))
+    }
+
+    /// An HTTPS server on loopback whose `localhost` certificate `ca`
+    /// signs, as a TLS-intercepting proxy re-signs every site; returns
+    /// its port. It answers each connection's first read with `200 ok`.
+    pub(crate) fn serve_signed_by(ca: &rcgen::Issuer<'_, rcgen::KeyPair>) -> u16 {
+        use std::io::{Read, Write};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, ca)
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+        let config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    if tls.read(&mut [0; 4096]).is_ok() {
+                        let _ = tls.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Runs the `#[ignore]`d test `child` (its path below the crate) in a
+    /// fresh process whose OS store is `store` alone, via `SSL_CERT_FILE`,
+    /// with `LLMMAN_TEST_TLS_PORT` and `LLMMAN_TEST_TLS_TRUSTED` set for it,
+    /// and asserts it ran and passed. A child process, since the
+    /// environment is process-wide.
+    pub(crate) fn run_child_with_os_store(child: &str, store: &str, port: u16, trusted: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), store).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", child, "--nocapture"])
+            .env("SSL_CERT_FILE", file.path())
+            .env_remove("SSL_CERT_DIR")
+            .env_remove("LLMMAN_TLS_CA")
+            .env("LLMMAN_TEST_TLS_PORT", port.to_string())
+            .env("LLMMAN_TEST_TLS_TRUSTED", if trusted { "1" } else { "0" })
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{child}, trusted={trusted}\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// A root that only the OS store holds — where Zscaler and its kind
+    /// install theirs — is trusted by reqwest's clients and by
+    /// [`root_store`]; a server signed by a CA it does not hold is not.
+    /// `SSL_CERT_FILE` stands in for the OS store (rustls-native-certs
+    /// reads it in place of the platform's on every OS).
+    #[test]
+    fn a_root_only_in_the_os_store_is_trusted() {
+        let (intercepting_pem, intercepting) = test_ca("llmman test intercepting CA");
+        let (unrelated_pem, _) = test_ca("llmman test unrelated CA");
+        let port = serve_signed_by(&intercepting);
+        let child = format!(
+            "{}::os_store_child",
+            module_path!().split_once("::").unwrap().1
+        );
+        for (store, trusted) in [(intercepting_pem, true), (unrelated_pem, false)] {
+            run_child_with_os_store(&child, &store, port, trusted);
+        }
+    }
+
+    #[test]
+    #[ignore = "run by a_root_only_in_the_os_store_is_trusted"]
+    fn os_store_child() {
+        let Ok(port) = std::env::var("LLMMAN_TEST_TLS_PORT") else {
+            return;
+        };
+        let port: u16 = port.parse().unwrap();
+        let trusted = std::env::var("LLMMAN_TEST_TLS_TRUSTED").unwrap() == "1";
+
+        let got = trusted_blocking_client()
+            .unwrap()
+            .no_proxy()
+            .resolve("localhost", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap()
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .and_then(|r| r.error_for_status()?.text());
+        match (&got, trusted) {
+            (Ok(body), true) => assert_eq!(body, "ok"),
+            (Err(_), false) => {}
+            _ => panic!("reqwest, trusted={trusted}: {got:?}"),
+        }
+
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store().unwrap())
+        .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(config),
+            "localhost".try_into().unwrap(),
+        )
+        .unwrap();
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let handshake = conn.complete_io(&mut tcp);
+        assert_eq!(handshake.is_ok(), trusted, "root_store: {handshake:?}");
     }
 
     #[test]

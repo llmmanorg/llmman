@@ -2049,7 +2049,7 @@ fn write_cache(path: &std::path::Path, raw: &[u8]) -> std::io::Result<()> {
 }
 
 fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = reqwest::blocking::Client::builder()
+    let resp = crate::auth::trusted_blocking_client()?
         .timeout(FETCH_TIMEOUT)
         .build()
         .context("build HTTP client")?

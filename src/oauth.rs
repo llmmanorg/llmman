@@ -90,7 +90,7 @@ pub struct DeviceLoginResult {
 /// polling) is a hard `Err`: `docker login` does not fall back at that
 /// point either.
 pub fn login_device() -> anyhow::Result<Option<DeviceLoginResult>> {
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::auth::trusted_blocking_client()?
         .user_agent(user_agent())
         .build()
         .context("build http client")?;

@@ -254,7 +254,7 @@ struct WhoAmI {
 /// Validate `token` against `GET {endpoint}/api/whoami-v2` and return the
 /// username on success.
 pub fn whoami(token: &str) -> Result<String> {
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::auth::trusted_blocking_client()?
         .timeout(Duration::from_secs(30))
         .build()
         .context("build http client")?;
@@ -370,9 +370,8 @@ pub(crate) fn is_known_hf_host(host: &str) -> bool {
 /// `Docker-Distribution-Api-Version` header, or a bare `401` challenge
 /// (`WWW-Authenticate`) some registries send without it.
 async fn is_oci_registry(host: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
+    let Ok(client) = crate::auth::trusted_client()
+        .and_then(|b| Ok(b.timeout(Duration::from_secs(5)).build()?))
     else {
         return false;
     };
@@ -582,7 +581,7 @@ fn hf_endpoint_from(env: impl Fn(&str) -> Option<std::ffi::OsString>, host: &str
 /// since these responses are small. Shared with `crate::sources`, whose
 /// own listing APIs (ModelScope, NGC, GCS) have the same shape.
 pub(crate) fn api_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::auth::trusted_client()?
         .timeout(Duration::from_secs(120))
         .build()
         .context("build HF API client")
@@ -595,7 +594,7 @@ pub(crate) fn api_client() -> Result<reqwest::Client> {
 /// with `crate::sources` — a ModelScope/NGC/GCS weight file needs the
 /// same "no total deadline, but do notice a stalled read" treatment.
 pub(crate) fn download_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::auth::trusted_client()?
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
@@ -608,7 +607,7 @@ pub(crate) fn download_client() -> Result<reqwest::Client> {
 /// rather than rebuilt per file so repeated HEAD requests to the same
 /// host can reuse a connection.
 pub(crate) fn head_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::auth::trusted_client()?
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build no-redirect HTTP client")
