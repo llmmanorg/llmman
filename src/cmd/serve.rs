@@ -5634,7 +5634,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         }
     }
     let auth = auth::Policy::from_env()?;
-    let devices = pair::Devices::load(pair::Devices::default_path()?)?;
+    let devices = pair::Devices::load(pair::Devices::path_for(&crate::daemon::bind_addr())?)?;
     if auth.enforced() {
         eprintln!("[llmman] API key required on every request (LLMMAN_API_KEYS)");
     } else if !crate::daemon::reachable_only_locally() {

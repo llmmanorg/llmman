@@ -17,6 +17,7 @@ pub struct PairArgs {
 #[derive(Deserialize)]
 struct Connect {
     name: String,
+    urls: Vec<String>,
     reachable: bool,
 }
 
@@ -70,14 +71,18 @@ pub fn run(args: &PairArgs) -> anyhow::Result<()> {
          LLMMAN_HOST=0.0.0.0 LLMMAN_API_KEYS=<a long random key> llmman serve"
     );
 
+    // Before minting, so no code is left outstanding that nobody saw.
+    anyhow::ensure!(
+        !connect.urls.is_empty(),
+        "couldn't work out this computer's network address; set LLMMAN_HOST to the \
+         address a phone can reach it at"
+    );
+
     let before: Vec<String> = devices()?.into_iter().map(|d| d.id).collect();
     let minted: Minted = post_json("/llmman/pair/codes")?;
-    let Some(uri) = minted.uri else {
-        anyhow::bail!(
-            "couldn't work out this computer's network address; set LLMMAN_HOST to the \
-             address a phone can reach it at"
-        );
-    };
+    let uri = minted
+        .uri
+        .context("llmman serve minted a code without an address to pair with")?;
     print_qr(&uri)?;
     println!("Scan this with the llmman app, or enter the code by hand:");
     println!();
@@ -110,19 +115,31 @@ fn devices() -> anyhow::Result<Vec<Device>> {
 
 fn revoke(id: &str) -> anyhow::Result<()> {
     let path = format!("/llmman/devices/{id}");
-    let resp = crate::daemon::client()?
-        .delete(format!("{}{path}", crate::daemon::server()))
-        .send()
-        .with_context(|| format!("request {path}"))?;
-    if !resp.status().is_success() {
-        let body = resp.text().unwrap_or_default();
-        anyhow::bail!(
-            "{}",
-            crate::daemon::api_error(&body).unwrap_or_else(|| format!("{path}: {body}"))
-        );
-    }
+    succeeded(
+        &path,
+        crate::daemon::client()?
+            .delete(format!("{}{path}", crate::daemon::server()))
+            .send()
+            .with_context(|| format!("request {path}"))?,
+    )?;
     println!("Revoked {id}.");
     Ok(())
+}
+
+/// `resp` if it succeeded, else the daemon's own message, which is
+/// written for a person.
+fn succeeded(
+    path: &str,
+    resp: reqwest::blocking::Response,
+) -> anyhow::Result<reqwest::blocking::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().unwrap_or_default();
+    anyhow::bail!(
+        "{}",
+        crate::daemon::api_error(&body).unwrap_or_else(|| format!("{path}: {body}"))
+    )
 }
 
 fn post_json<T: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<T> {
@@ -131,14 +148,8 @@ fn post_json<T: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<T> {
         .json(&serde_json::json!({}))
         .send()
         .with_context(|| format!("request {path}"))?;
-    if !resp.status().is_success() {
-        let body = resp.text().unwrap_or_default();
-        anyhow::bail!(
-            "{}",
-            crate::daemon::api_error(&body).unwrap_or_else(|| format!("{path}: {body}"))
-        );
-    }
-    resp.json()
+    succeeded(path, resp)?
+        .json()
         .with_context(|| format!("parse response from {path}"))
 }
 

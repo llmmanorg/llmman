@@ -413,8 +413,10 @@ shows a QR code and waits for a phone to use it.
 "last_seen"}]}`; `DELETE /llmman/devices/{id}` revokes one (`204`, or
 `404`). `llmman pair --list` and `llmman pair --revoke <id>` do the same.
 
-Only each token's SHA-256 is kept, in `devices.json` in llmman's data
-directory (owner-only). A revoke takes effect on the device's next
+Only each token's SHA-256 is kept, owner-only, in
+`devices-<host>-<port>.json` in llmman's data directory: one file per
+`LLMMAN_HOST`, so a daemon on another address has its own devices, and
+moving the daemon to another address means pairing again. A revoke takes effect on the device's next
 request; a stream it already has open is not cut. Device tokens do not
 change what needs a key: a network-reachable daemon still needs an API
 key, and an open loopback daemon stays open.

@@ -4,8 +4,9 @@
 //! - `POST /llmman/pair/codes` (operator): a code, valid [`CODE_TTL`],
 //!   single use, held in memory only, so a restart voids it.
 //! - `POST /llmman/pair {code, device_name}` (no credential): the token,
-//!   shown once. Only its SHA-256 is kept, in `devices.json` in llmman's
-//!   data directory.
+//!   shown once. Only its SHA-256 is kept, in `devices-<host>-<port>.json`
+//!   in llmman's data directory: one file per listener, as the shell's
+//!   token, so two daemons never write over each other's devices.
 //! - `GET /llmman/devices`, `DELETE /llmman/devices/{id}` (operator).
 //!
 //! A device token opens everything an API key does except these
@@ -114,9 +115,13 @@ impl Devices {
         })
     }
 
-    /// `devices.json` in llmman's data directory, by the shell's token.
-    pub(super) fn default_path() -> anyhow::Result<PathBuf> {
-        Ok(crate::data_root()?.join("devices.json"))
+    /// `devices-<host>-<port>.json` in llmman's data directory, by the
+    /// shell's token: only the daemon on `bind_addr` reads or writes it.
+    pub(super) fn path_for(bind_addr: &str) -> anyhow::Result<PathBuf> {
+        Ok(crate::data_root()?.join(format!(
+            "devices-{}.json",
+            crate::daemon::file_safe_addr(bind_addr)
+        )))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State_> {
@@ -135,8 +140,14 @@ impl Devices {
         if s.locked_until.is_some_and(|t| now < t) {
             return Err(MintError::LockedOut);
         }
-        let code = random_code().map_err(MintError::Random)?;
         s.codes.retain(|c| c.expires > now);
+        // Unique among those outstanding, so a redeem takes the only one.
+        let code = loop {
+            let code = random_code().map_err(MintError::Random)?;
+            if s.codes.iter().all(|c| c.code != code) {
+                break code;
+            }
+        };
         if s.codes.len() >= MAX_CODES {
             s.codes.remove(0);
         }
@@ -154,16 +165,10 @@ impl Devices {
         if s.locked_until.is_some_and(|t| now < t) {
             return Err(RedeemError::LockedOut);
         }
-        let wanted = normalize_code(code);
+        let wanted = super::auth::digest(&normalize_code(code));
         // Every code compared in full, as auth::Policy::accepts does.
         let hit = s.codes.iter().enumerate().fold(None, |found, (i, c)| {
-            let same = c.code.len() == wanted.len()
-                && c.code
-                    .bytes()
-                    .zip(wanted.bytes())
-                    .fold(0u8, |d, (a, b)| d | (a ^ b))
-                    == 0;
-            if same {
+            if super::auth::digests_match(&super::auth::digest(&c.code), &wanted) {
                 Some(i)
             } else {
                 found
@@ -186,10 +191,12 @@ impl Devices {
             }
             return Err(RedeemError::Invalid);
         };
-        let code = s.codes.remove(i);
-        if code.expires <= now {
+        if s.codes[i].expires <= now {
+            s.codes.remove(i);
             return Err(RedeemError::Expired);
         }
+        // The code stays until the device is issued, so a failure here
+        // leaves it for the phone to retry.
         let issued = crate::logins::pkce::random_token(32).and_then(|token| {
             Ok((
                 format!("{TOKEN_PREFIX}{token}"),
@@ -217,6 +224,7 @@ impl Devices {
             eprintln!("[llmman] pairing failed: {e:#}");
             return Err(RedeemError::Failed);
         }
+        s.codes.remove(i);
         Ok((token, id))
     }
 
@@ -499,6 +507,20 @@ mod tests {
         assert!(d.revoke(&id).unwrap());
         assert_eq!(d.device_for(&token), None, "revoked");
         assert!(!d.revoke(&id).unwrap());
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_saved_leaves_its_code() {
+        let dir =
+            std::env::temp_dir().join(format!("llmman-devices-unsaved-{}", std::process::id()));
+        let d = Devices::load(dir.join("devices.json")).unwrap();
+        // Its directory is a file, so the save fails.
+        std::fs::write(&dir, "").unwrap();
+        let (code, _) = d.mint().unwrap();
+        assert_eq!(d.redeem(&code, "p"), Err(RedeemError::Failed));
+        assert!(d.is_empty());
+        assert_eq!(d.lock().codes.len(), 1, "the phone can retry");
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
