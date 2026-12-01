@@ -776,7 +776,10 @@ fn gemini_oai_request(model: String, req: &GeminiRequest) -> Result<OAIChatReque
 #[cfg(test)]
 mod tests {
     use super::super::hybrid::with_hybrid_fallback;
-    use super::super::test_support::{headers_with, remote_target, test_state, HOSTED, PAIR};
+    use super::super::running_key;
+    use super::super::test_support::{
+        headers_with, remote_target, running_model_fixture, serve_router, test_state, HOSTED, PAIR,
+    };
     use super::super::ContextOverflow;
     use super::*;
 
@@ -1273,10 +1276,23 @@ mod tests {
         );
     }
 
+    const PONG_SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"po\"}}]}\n\n\
+                         data: {\"choices\":[{\"delta\":{\"content\":\"ng\"},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n\
+                         data: [DONE]\n\n";
+
     /// One mock backend for the two unstreamed methods: it answers
     /// `/v1/chat/completions` with a one-object completion when not
     /// asked to stream, and a short SSE stream otherwise.
     async fn mock_backend(seen: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>) -> u16 {
+        mock_backend_streaming(seen, PONG_SSE).await
+    }
+
+    /// [`mock_backend`] answering a streamed request with `sse`.
+    async fn mock_backend_streaming(
+        seen: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        sse: &'static str,
+    ) -> u16 {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| {
@@ -1291,14 +1307,7 @@ mod tests {
                         }))
                         .into_response();
                     }
-                    (
-                        [("content-type", "text/event-stream")],
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"po\"}}]}\n\n\
-                         data: {\"choices\":[{\"delta\":{\"content\":\"ng\"},\"finish_reason\":\"stop\"}]}\n\n\
-                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n\
-                         data: [DONE]\n\n",
-                    )
-                        .into_response()
+                    ([("content-type", "text/event-stream")], sse).into_response()
                 }
             }),
         );
@@ -1502,6 +1511,126 @@ mod tests {
         assert_eq!(folded["usageMetadata"]["promptTokenCount"], 4);
         assert_eq!(folded["usageMetadata"]["candidatesTokenCount"], 2);
         assert_eq!(folded["usageMetadata"]["totalTokenCount"], 6);
+    }
+
+    #[tokio::test]
+    async fn gemini_http_route_preserves_usage_metadata_on_stream_and_generate() {
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let backend_port = mock_backend_streaming(
+            seen.clone(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            loaded.process.is_alive(),
+            "the placeholder process exited as soon as it was spawned"
+        );
+        loaded.port = backend_port;
+
+        let state = test_state();
+        let model = "gemma4";
+        let key = running_key(&state, model);
+        state.0.manager.lock().await.running.insert(key, loaded);
+        let base = serve_router(state).await;
+
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let payload = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+        });
+
+        let stream_resp = client
+            .post(format!(
+                "{base}/gemini/{encoded}/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent"
+            ))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        assert!(stream_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream"));
+        let stream_body = stream_resp.text().await.unwrap();
+        let events: Vec<serde_json::Value> = stream_body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str(line).expect("valid Gemini SSE event JSON"))
+            .collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"][0]["text"],
+            "hi"
+        );
+        assert!(events[0]["candidates"][0].get("finishReason").is_none());
+        assert_eq!(
+            events[0]["usageMetadata"],
+            serde_json::json!({
+                "promptTokenCount": 4,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 5,
+            })
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+        assert!(events[1].get("usageMetadata").is_none());
+        assert_eq!(
+            events[2],
+            serde_json::json!({
+                "usageMetadata": {
+                    "promptTokenCount": 4,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 6,
+                }
+            })
+        );
+
+        let generate_resp = client
+            .post(format!(
+                "{base}/gemini/{encoded}/v1beta/models/gemini-3.1-pro-preview:generateContent"
+            ))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(generate_resp.status(), StatusCode::OK);
+        assert!(generate_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let generated: serde_json::Value = generate_resp.json().await.unwrap();
+        assert_eq!(
+            generated["candidates"][0]["content"]["parts"][0]["text"],
+            "hi"
+        );
+        assert_eq!(generated["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(
+            generated["usageMetadata"],
+            serde_json::json!({
+                "promptTokenCount": 4,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 6,
+            })
+        );
+
+        let requests = seen.lock().await;
+        assert_eq!(requests.len(), 2);
+        for req in requests.iter() {
+            assert_eq!(req["stream"], true);
+            assert_eq!(
+                req["stream_options"],
+                serde_json::json!({"include_usage": true})
+            );
+        }
     }
 
     #[test]
