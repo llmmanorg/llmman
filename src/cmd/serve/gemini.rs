@@ -227,23 +227,29 @@ fn normalize_gemini_schema(schema: &mut serde_json::Value) {
             _ => {}
         }
     }
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for property in properties.values_mut() {
-            normalize_gemini_schema(property);
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(map) = schema
+            .get_mut(key)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for child in map.values_mut() {
+                normalize_gemini_schema(child);
+            }
         }
     }
-    if let Some(items) = schema.get_mut("items") {
-        normalize_gemini_schema(items);
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = schema.get_mut(key) {
+            normalize_gemini_schema(child);
+        }
     }
-    if let Some(variants) = schema
-        .get_mut("anyOf")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for variant in variants {
-            normalize_gemini_schema(variant);
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(variants) = schema
+            .get_mut(key)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for variant in variants {
+                normalize_gemini_schema(variant);
+            }
         }
     }
 }
@@ -394,7 +400,9 @@ fn gemini_sse_event(
                         "id": id,
                         "name": call.name,
                         "args": serde_json::from_str::<serde_json::Value>(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::json!({}))
+                            .ok()
+                            .filter(serde_json::Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}))
                     }
                 })
             })
@@ -403,7 +411,11 @@ fn gemini_sse_event(
         Some(gemini_response(parts, Some(finish_reason), usage))
     } else {
         let parts = gemini_parts(thinking.as_deref(), &content, Vec::new());
-        (!parts.is_empty()).then(|| gemini_response(parts, None, None))
+        if !parts.is_empty() {
+            Some(gemini_response(parts, None, usage))
+        } else {
+            usage.map(|usage| serde_json::json!({"usageMetadata": usage}))
+        }
     }
 }
 
@@ -1467,5 +1479,76 @@ mod tests {
             messages[0].tool_calls.as_ref().unwrap()[0].function.name,
             "lookup"
         );
+    }
+
+    #[test]
+    fn gemini_sse_preserves_usage_on_non_terminal_and_empty_delta_chunks() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+            "data: [DONE]",
+        ];
+        let calls = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let finished = std::cell::Cell::new(false);
+        let first = gemini_sse_event(lines[0].strip_prefix("data: ").unwrap(), &calls, &finished)
+            .expect("non-terminal content chunk with usage");
+        assert_eq!(first["candidates"][0]["content"]["parts"][0]["text"], "hi");
+        assert_eq!(first["usageMetadata"]["totalTokenCount"], 5);
+
+        let folded = fold_gemini_stream(lines).expect("folded response");
+        assert_eq!(folded["candidates"][0]["content"]["parts"][0]["text"], "hi");
+        assert_eq!(folded["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(folded["usageMetadata"]["promptTokenCount"], 4);
+        assert_eq!(folded["usageMetadata"]["candidatesTokenCount"], 2);
+        assert_eq!(folded["usageMetadata"]["totalTokenCount"], 6);
+    }
+
+    #[test]
+    fn gemini_function_call_args_non_object_json_falls_back_to_empty_object() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ping","arguments":"null"}}]},"finish_reason":"tool_calls"}]}"#,
+            "data: [DONE]",
+        ];
+        let folded = fold_gemini_stream(lines).expect("folded tool call");
+        assert_eq!(
+            folded["candidates"][0]["content"]["parts"][0]["functionCall"],
+            serde_json::json!({"id": "c1", "name": "ping", "args": {}})
+        );
+    }
+
+    #[test]
+    fn gemini_tool_schema_normalizes_combinators_defs_and_additional_properties() {
+        let mut schema = serde_json::json!({
+            "type": "OBJECT",
+            "properties": {
+                "choice": {"oneOf": [{"type": "STRING"}, {"type": "INTEGER"}]},
+                "combined": {"allOf": [{"type": "OBJECT", "additionalProperties": {"type": "NUMBER"}}]},
+                "tuple": {"type": "ARRAY", "prefixItems": [{"type": "BOOLEAN"}]},
+                "closed": {"type": "OBJECT", "additionalProperties": false}
+            },
+            "$defs": {"Item": {"type": "STRING"}},
+            "definitions": {"Legacy": {"type": "INTEGER"}}
+        });
+        normalize_gemini_schema(&mut schema);
+        assert_eq!(schema["properties"]["choice"]["oneOf"][0]["type"], "string");
+        assert_eq!(
+            schema["properties"]["choice"]["oneOf"][1]["type"],
+            "integer"
+        );
+        assert_eq!(
+            schema["properties"]["combined"]["allOf"][0]["additionalProperties"]["type"],
+            "number"
+        );
+        assert_eq!(
+            schema["properties"]["tuple"]["prefixItems"][0]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            schema["properties"]["closed"]["additionalProperties"],
+            false
+        );
+        assert_eq!(schema["$defs"]["Item"]["type"], "string");
+        assert_eq!(schema["definitions"]["Legacy"]["type"], "integer");
     }
 }
