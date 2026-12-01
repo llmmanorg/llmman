@@ -197,6 +197,12 @@ Vulkan), or glibc 2.38 and `GLIBCXX_3.4.32` (arm64, ROCm, CUDA), measured on
 the pinned release. An older host cannot start the downloaded `llama-server`:
 use `--runtime docker` or `path`.
 
+On riscv64 Linux, llama.cpp publishes neither a prebuilt release asset nor
+a server image, so `bin`, `docker` and `podman` have nothing to run: use
+`--runtime path` with a `llama-server` you built yourself on `PATH` (`auto`
+falls back to it). llmman builds for riscv64 (CI cross-compiles it, best
+effort) but ships no riscv64 release binary.
+
 ### Mirroring the llama.cpp release
 
 `LLMMAN_LLAMA_CPP_REPO=<owner>/<repo>` makes `bin` fetch the release assets
