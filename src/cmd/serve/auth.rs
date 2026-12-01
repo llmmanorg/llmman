@@ -128,50 +128,81 @@ pub(super) fn offered_ws_protocol_with(headers: &HeaderMap, prefix: &str) -> Opt
         .map(str::to_string)
 }
 
-/// Admits a request presenting a configured key, stripping every header
-/// that held one; refuses the rest with a 401 when keys are required.
+/// Who a request is from, for the handlers that care (`pair`): the
+/// operator (an API key, or anyone at all on an open daemon) or a
+/// paired device.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Caller {
+    Operator,
+    Device(String),
+}
+
+/// Admits a request presenting a configured key or a paired device's
+/// token, stripping every header that held one; refuses the rest with a
+/// 401 when keys are required. The [`Caller`] goes along as an extension.
 ///
 /// `GET /`, `/ui/*` and the UI's pages (`webui::is_page`) are exempt: the
 /// web UI's own files carry nothing, and the page has to load before it
-/// can ask for a key.
+/// can ask for a key. So is `POST /llmman/pair`: a phone redeeming a
+/// code has no credential yet.
 pub(super) async fn require_key(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
     let policy = &state.0.auth;
-    if policy.digests.is_empty() || is_ui_asset(&req) {
+    let devices = &state.0.devices;
+    if is_ui_asset(&req) || is_pair_redeem(&req) {
         return next.run(req).await;
     }
+    // Neither is configured: nothing to recognize or strip.
+    if policy.digests.is_empty() && devices.is_empty() {
+        req.extensions_mut().insert(Caller::Operator);
+        return next.run(req).await;
+    }
+    let who = |key: &str| {
+        if policy.accepts(key) {
+            Some(Caller::Operator)
+        } else {
+            devices.device_for(key).map(Caller::Device)
+        }
+    };
     let headers = req.headers_mut();
-    let mut admitted = false;
-    if bearer(headers).is_some_and(|k| policy.accepts(k)) {
+    let mut caller = None;
+    if let Some(c) = bearer(headers).and_then(who) {
         headers.remove(AUTHORIZATION);
-        admitted = true;
+        caller = Some(c);
     }
     for header in ["x-api-key", "x-goog-api-key"] {
-        if headers
+        if let Some(c) = headers
             .get(header)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|key| policy.accepts(key))
+            .and_then(who)
         {
             headers.remove(header);
-            admitted = true;
+            caller = caller.or(Some(c));
         }
     }
     // Left in place: the same header carries the shell token.
-    if offered_ws_protocol(headers)
+    if let Some(c) = offered_ws_protocol(headers)
         .as_deref()
         .and_then(crate::auth::ws_protocol_key)
-        .is_some_and(|k| policy.accepts(&k))
+        .and_then(|k| who(&k))
     {
-        admitted = true;
+        caller = caller.or(Some(c));
     }
-    if admitted || !policy.enforced() {
-        next.run(req).await
-    } else {
-        refused()
+    let caller = caller.or_else(|| (!policy.enforced()).then_some(Caller::Operator));
+    match caller {
+        Some(c) => {
+            req.extensions_mut().insert(c);
+            next.run(req).await
+        }
+        None => refused(),
     }
+}
+
+fn is_pair_redeem(req: &Request) -> bool {
+    req.method() == axum::http::Method::POST && req.uri().path() == "/llmman/pair"
 }
 
 fn is_ui_asset(req: &Request) -> bool {

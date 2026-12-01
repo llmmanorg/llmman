@@ -120,6 +120,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
             token_unsaved: Default::default(),
         },
         auth: auth::Policy::default(),
+        devices: pair::Devices::in_memory(),
         peer_key: None,
         client: Client::new(),
         media_loads: Default::default(),

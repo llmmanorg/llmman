@@ -6020,6 +6020,8 @@ async fn a_keyed_daemon_refuses_everything_but_its_own_page_without_the_key() {
         "/api/version",
         "/v1/models",
         "/llmman/node",
+        "/llmman/connect",
+        "/llmman/devices",
         "/llmman/search?q=qwen",
         "/llmman/search/popular",
         "/llmman/search/model?name=hf.co/o/r",
