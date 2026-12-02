@@ -265,11 +265,11 @@ mod docker {
             // exist should be a hard error, not a silent format switch.
             Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
             Err(_) => {
-                meta.format = "safetensors".to_string();
                 let to_download = api::select_downloadable_hf_files(&files);
                 if to_download.is_empty() {
                     anyhow::bail!("no model files found in repository {owner}/{repo}");
                 }
+                meta.format = api::non_gguf_format(&to_download).to_string();
                 let mut layers = Vec::new();
                 for f in &to_download {
                     let mut d = transfer_layer(

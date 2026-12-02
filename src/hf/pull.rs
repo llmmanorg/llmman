@@ -227,11 +227,11 @@ async fn pull_from(
         // be a hard error, not a silent format switch.
         Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
         Err(_) => {
-            meta.format = "safetensors".to_string();
             let to_download = api::select_downloadable_hf_files(&files);
             if to_download.is_empty() {
                 anyhow::bail!("no model files found in repository {owner}/{repo}");
             }
+            meta.format = api::non_gguf_format(&to_download).to_string();
             ensure_room(
                 reference,
                 layout_dir,
@@ -900,5 +900,71 @@ mod tests {
 
         assert_eq!(descriptor.digest, format!("sha256:{hex}"));
         assert_fresh(&blob);
+    }
+
+    #[tokio::test]
+    async fn an_openvino_ir_repo_pull_downloads_xml_as_weight_and_sets_format() {
+        let xml = b"<net name=\"ov\"/>";
+        let bin = b"openvino-weights";
+        let cfg = b"{\"model_type\":\"qwen2\"}";
+        let tree_body = format!(
+            "[{{\"type\":\"file\",\"path\":\"openvino_model.xml\",\"size\":{}}},\
+              {{\"type\":\"file\",\"path\":\"openvino_model.bin\",\"size\":{}}},\
+              {{\"type\":\"file\",\"path\":\"config.json\",\"size\":{}}}]",
+            xml.len(),
+            bin.len(),
+            cfg.len()
+        );
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/ov-repo",
+                axum::routing::get(|| async { format!("{{\"sha\":\"{SHA}\"}}") }),
+            )
+            .route(
+                &format!("/api/models/o/ov-repo/tree/{SHA}"),
+                axum::routing::get(move || async move { tree_body }),
+            )
+            .route(
+                &format!("/o/ov-repo/resolve/{SHA}/openvino_model.xml"),
+                axum::routing::get(move || async move { &xml[..] }),
+            )
+            .route(
+                &format!("/o/ov-repo/resolve/{SHA}/openvino_model.bin"),
+                axum::routing::get(move || async move { &bin[..] }),
+            )
+            .route(
+                &format!("/o/ov-repo/resolve/{SHA}/config.json"),
+                axum::routing::get(move || async move { &cfg[..] }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        pull_from(
+            "hf.co/o/ov-repo:latest",
+            dir.path(),
+            "hf-pull-openvino-xml",
+            |_| endpoint.clone(),
+        )
+        .await
+        .unwrap();
+
+        let (manifest, config) =
+            oci::read_manifest_and_config(dir.path(), "hf.co/o/ov-repo:latest");
+        assert_eq!(config["config"]["format"], "openvino");
+        let xml_layer = manifest
+            .layers
+            .iter()
+            .find(|l| {
+                l.annotations
+                    .as_ref()
+                    .and_then(|a| a.get(oci::ANNOTATION_FILEPATH))
+                    .map(String::as_str)
+                    == Some("openvino_model.xml")
+            })
+            .expect("openvino_model.xml layer must be downloaded");
+        assert_eq!(xml_layer.media_type, oci::MEDIA_TYPE_MODEL_WEIGHT_RAW);
+        assert_eq!(oci::read_blob(dir.path(), &xml_layer.digest).unwrap(), xml);
     }
 }
