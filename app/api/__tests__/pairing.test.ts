@@ -15,6 +15,7 @@ test.each([
   ["http://[::1]:17434", true],
   ["http://10.0.0.5:17434", false],
   ["https://studio.lan", false],
+  ["https://127.example.test", false],
 ])("%s is loopback: %s", (url, loopback) => {
   expect(isLoopbackUrl(url)).toBe(loopback);
 });

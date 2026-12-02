@@ -149,7 +149,8 @@ export default function Settings() {
         </Section>
       ) : null}
 
-      <ConnectAPhone />
+      {/* Remounted per server: its codes and addresses are that server's. */}
+      <ConnectAPhone key={active?.url} />
 
       <Section title="Conversations">
         <Text style={[styles.hint, { color: c.textMuted }]}>

@@ -8,13 +8,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 
-import type { ConnectInfo, PairedDevice } from "@/api/client";
+import { ApiError, type ConnectInfo, type PairedDevice } from "@/api/client";
 import { explain } from "@/api/errors";
 import { isLoopbackUrl, pairUri } from "@/api/pairing";
 import { QrCode } from "@/components/QrCode";
 import { Button, Notice } from "@/components/ui";
 import { alert } from "@/lib/alert";
-import { pageUrl } from "@/lib/page";
 import { deviceSeen } from "@/lib/relativeTime";
 import { useServers } from "@/lib/ServersContext";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
@@ -70,14 +69,15 @@ export function ConnectAPhone() {
       setAddress((a) => a || addressChoices(info, active.url)[0] || "");
     } catch (e) {
       // A paired device may not manage devices (403): nothing to show it.
-      setLoad(
-        web
-          ? {
-              state: "unsupported",
-              why: `Only the computer's operator can pair phones. ${explain(e, active).title}`,
-            }
-          : { state: "hidden" },
-      );
+      const forbidden = e instanceof ApiError && e.status === 403;
+      if (forbidden && !web) setLoad({ state: "hidden" });
+      else
+        setLoad({
+          state: "unsupported",
+          why: forbidden
+            ? `Only the computer's operator can pair phones. ${explain(e, active).title}`
+            : `Couldn't load paired devices: ${explain(e, active).title}`,
+        });
     }
   }, [client, active]);
 
@@ -103,6 +103,8 @@ export function ConnectAPhone() {
       }
       if (ticks++ % 3) return;
       const devices = await client.listDevices().catch(() => null);
+      // A new code may have replaced this one meanwhile.
+      if (pairingRef.current !== p) return;
       const added = devices?.find((d) => !p.known.has(d.id));
       if (devices && added) {
         setPairing(null);
@@ -235,6 +237,10 @@ export function ConnectAPhone() {
             busy={busy}
             disabled={busy || !address}
           />
+        </>
+      )}
+      {load.state === "ready" ? (
+        <>
           {note ? <Notice tone="info">{note}</Notice> : null}
           <Text style={[styles.subtitle, { color: c.text }]}>Paired devices</Text>
           {load.devices.length ? (
@@ -261,15 +267,14 @@ export function ConnectAPhone() {
             <Text style={[styles.text, { color: c.textMuted }]}>No devices yet.</Text>
           )}
         </>
-      )}
+      ) : null}
     </View>
   );
 }
 
-/** Addresses a phone could use: this one when it is not loopback, then the daemon's LAN ones. */
+/** Addresses a phone could use: the server's own when it is not loopback, then its LAN ones. */
 function addressChoices(info: ConnectInfo, activeUrl: string | undefined): string[] {
-  const here = Platform.OS === "web" ? pageUrl() : activeUrl;
-  const all = [...(here && !isLoopbackUrl(here) ? [here] : []), ...(info.urls ?? [])];
+  const all = [...(activeUrl && !isLoopbackUrl(activeUrl) ? [activeUrl] : []), ...(info.urls ?? [])];
   return [...new Set(all.map((u) => u.replace(/\/+$/, "")))];
 }
 

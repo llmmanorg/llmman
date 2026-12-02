@@ -14,5 +14,5 @@ export function pairUri(url: string, code: string, name?: string): string {
 export function isLoopbackUrl(url: string): boolean {
   const m = /^https?:\/\/(\[[^\]]+\]|[^/:]+)/i.exec(url);
   const host = (m?.[1] ?? "").replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || /^127\./.test(host);
+  return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
 }
