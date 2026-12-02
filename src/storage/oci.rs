@@ -37,13 +37,33 @@ const MANIFESTS_V2_DIR: &str = "manifests-v2";
 // Minimal OCI spec types (no external crate needed)
 // ---------------------------------------------------------------------------
 
+fn serialize_sorted_annotations<S>(
+    annotations: &Option<std::collections::HashMap<String, String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match annotations {
+        Some(map) => {
+            let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+            sorted.serialize(serializer)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Descriptor {
     pub media_type: String,
     pub digest: String,
     pub size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_sorted_annotations"
+    )]
     pub annotations: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -56,7 +76,11 @@ pub struct Manifest {
     pub artifact_type: Option<String>,
     pub config: Descriptor,
     pub layers: Vec<Descriptor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_sorted_annotations"
+    )]
     pub annotations: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -570,6 +594,8 @@ impl OciStore {
     /// With `raw`, each file is instead stored whole as a `*.v1.raw`
     /// layer classified by [`crate::sources::classify_file`], so the layer
     /// digest is the file's own SHA-256, as the pull path produces.
+    /// Honors `SOURCE_DATE_EPOCH` (non-negative Unix seconds) for the config
+    /// `createdAt` timestamp so identical inputs produce identical digests.
     /// Returns the manifest descriptor.
     pub fn build(
         &self,
@@ -577,6 +603,18 @@ impl OciStore {
         reference: &str,
         labels: &std::collections::HashMap<String, String>,
         raw: bool,
+    ) -> anyhow::Result<Descriptor> {
+        let created_at = source_date_epoch()?.unwrap_or_else(chrono::Utc::now);
+        self.build_at(src_dir, reference, labels, raw, created_at)
+    }
+
+    fn build_at(
+        &self,
+        src_dir: impl AsRef<Path>,
+        reference: &str,
+        labels: &std::collections::HashMap<String, String>,
+        raw: bool,
+        created_at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Descriptor> {
         use walkdir::WalkDir;
 
@@ -593,9 +631,12 @@ impl OciStore {
         let mut layers: Vec<Descriptor> = Vec::new();
         let mut format: Option<&'static str> = None;
 
-        // One layer per file (uncompressed tar, or the file itself with raw;
-        // filename preserved via annotations)
-        for entry in WalkDir::new(&canonical_src).follow_links(true) {
+        // One layer per file in deterministic path order (uncompressed tar,
+        // or the file itself with raw; filename preserved via annotations).
+        for entry in WalkDir::new(&canonical_src)
+            .follow_links(true)
+            .sort_by_file_name()
+        {
             let entry = entry?;
 
             // Canonicalize each entry to resolve nested symlinks and
@@ -671,7 +712,7 @@ impl OciStore {
         // its own digest.
         let cncf_config = CncfModelConfig {
             descriptor: CncfConfigDescriptor {
-                created_at: Some(chrono::Utc::now().to_rfc3339()),
+                created_at: Some(created_at.to_rfc3339()),
             },
             config: CncfConfigConfig {
                 format: format.map(str::to_string),
@@ -1147,6 +1188,37 @@ pub fn tag_from_ref(reference: &str) -> &str {
         }
     }
     "latest"
+}
+
+fn source_date_epoch() -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(raw) => parse_source_date_epoch(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(anyhow!(
+            "invalid SOURCE_DATE_EPOCH: expected a non-negative Unix timestamp in seconds"
+        )),
+    }
+}
+
+fn parse_source_date_epoch(
+    raw: Option<&str>,
+) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!(
+            "invalid SOURCE_DATE_EPOCH {raw:?}: expected a non-negative Unix timestamp in seconds"
+        ));
+    }
+    let secs = raw
+        .parse::<i64>()
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .ok_or_else(|| {
+            anyhow!("invalid SOURCE_DATE_EPOCH {raw:?}: timestamp is out of range for Unix seconds")
+        })?;
+    Ok(Some(secs))
 }
 
 /// Build an in-memory uncompressed tar archive containing a single file.
@@ -1653,6 +1725,95 @@ mod tests {
             desc.digest
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_source_date_epoch_accepts_unix_seconds_and_rejects_invalid_values() {
+        assert_eq!(parse_source_date_epoch(None).unwrap(), None);
+        assert_eq!(parse_source_date_epoch(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_source_date_epoch(Some("0"))
+                .unwrap()
+                .unwrap()
+                .to_rfc3339(),
+            "1970-01-01T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_source_date_epoch(Some("1700000000"))
+                .unwrap()
+                .unwrap()
+                .to_rfc3339(),
+            "2023-11-14T22:13:20+00:00"
+        );
+        for bad in ["-1", "+1700000000", " 1700000000", "1.5", "not-a-number"] {
+            let err = parse_source_date_epoch(Some(bad)).expect_err(bad);
+            assert!(
+                err.to_string().contains("SOURCE_DATE_EPOCH"),
+                "{bad}: {err}"
+            );
+        }
+        let err =
+            parse_source_date_epoch(Some("999999999999999999999")).expect_err("overflow must fail");
+        assert!(err.to_string().contains("SOURCE_DATE_EPOCH"), "{err}");
+    }
+
+    #[test]
+    fn build_with_fixed_timestamp_produces_identical_digests() {
+        let fixed = parse_source_date_epoch(Some("1700000000"))
+            .unwrap()
+            .unwrap();
+        let labels: std::collections::HashMap<String, String> = [
+            ("org.example.z".to_string(), "1".to_string()),
+            ("org.example.a".to_string(), "2".to_string()),
+            ("org.example.m".to_string(), "3".to_string()),
+        ]
+        .into();
+
+        for raw in [false, true] {
+            let mut manifest_digests = HashSet::new();
+            let mut config_digests = HashSet::new();
+            for run in 0..5 {
+                let dir = temp_store_dir(&format!("build-repro-{raw}-{run}"));
+                let store = OciStore::open(&dir).unwrap();
+                let context = dir.join("context");
+                fs::create_dir_all(context.join("sub")).unwrap();
+                fs::write(context.join("b.gguf"), b"GGUF\x03\0\0\0body").unwrap();
+                fs::write(context.join("a.json"), b"{\"ok\":true}").unwrap();
+                fs::write(context.join("sub").join("c.txt"), b"notes").unwrap();
+
+                let desc = store
+                    .build_at(&context, "example.invalid/repro:v1", &labels, raw, fixed)
+                    .unwrap();
+                let manifest = store.read_manifest(&desc.digest).unwrap();
+                let paths: Vec<&str> = manifest
+                    .layers
+                    .iter()
+                    .map(|l| l.annotations.as_ref().unwrap()["org.cncf.model.filepath"].as_str())
+                    .collect();
+                assert_eq!(paths, vec!["a.json", "b.gguf", "sub/c.txt"]);
+
+                let config: CncfModelConfig =
+                    serde_json::from_slice(&store.read_blob(&manifest.config.digest).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    config.descriptor.created_at.as_deref(),
+                    Some("2023-11-14T22:13:20+00:00")
+                );
+                manifest_digests.insert(desc.digest);
+                config_digests.insert(manifest.config.digest);
+                fs::remove_dir_all(&dir).unwrap();
+            }
+            assert_eq!(
+                manifest_digests.len(),
+                1,
+                "raw={raw}: manifest digest varied across identical builds: {manifest_digests:?}"
+            );
+            assert_eq!(
+                config_digests.len(),
+                1,
+                "raw={raw}: config digest varied across identical builds: {config_digests:?}"
+            );
+        }
     }
 
     #[test]
