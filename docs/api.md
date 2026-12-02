@@ -198,6 +198,15 @@ carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
 which have their own).
 
+A llama-server loses most of a clip longer than about 20 s, with no error, so
+an upload over 15 s is cut into chunks of at most 15 s (at the quietest point
+in each one's last 3 s) and answered as one transcript: texts joined, `usage`
+summed. Each chunk is sent with `temperature` 0 and `reasoning_effort` `none`
+unless the request sets them. Only `json` (the default) `response_format` is
+chunked, for PCM WAV and, with `ffmpeg`, mp3, m4a, ogg, webm, flac and aac;
+other formats, audio over an hour, a `stream` and a speech worker (Canary)
+get the upload whole.
+
 `/v1/audio/speech` and `/tts` are pass-throughs to the text-to-speech models
 llama-server serves: LFM3-Omni, LFM3-Audio, Soprano, Qwen3-TTS, Chatterbox,
 ZONOS3 (llama.cpp `b12425` or later), Drama 3 and the rest of

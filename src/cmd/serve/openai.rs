@@ -1644,6 +1644,22 @@ async fn has_prompt(body: &Bytes, headers: &HeaderMap) -> bool {
         .is_some_and(|p| !p.trim().is_empty())
 }
 
+/// The boundary line and headers that open a multipart part.
+pub(super) fn part_head(
+    boundary: &str,
+    disposition: &[u8],
+    content_type: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut head = format!("--{boundary}\r\nContent-Disposition: ").into_bytes();
+    head.extend_from_slice(disposition);
+    if let Some(content_type) = content_type {
+        head.extend_from_slice(b"\r\nContent-Type: ");
+        head.extend_from_slice(content_type);
+    }
+    head.extend_from_slice(b"\r\n\r\n");
+    head
+}
+
 /// `body` with `prompt` set, replacing any `prompt` part. `None` leaves
 /// the request as it came: not multipart, or a part with headers other
 /// than Content-Disposition and Content-Type. Rebuilt under the request's
@@ -1660,13 +1676,11 @@ async fn multipart_with_prompt(body: &Bytes, headers: &HeaderMap, prompt: &str) 
         }
         let disposition = field.headers().get("content-disposition")?.clone();
         let part_type = field.headers().get("content-type").cloned();
-        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: ").as_bytes());
-        out.extend_from_slice(disposition.as_bytes());
-        if let Some(part_type) = part_type {
-            out.extend_from_slice(b"\r\nContent-Type: ");
-            out.extend_from_slice(part_type.as_bytes());
-        }
-        out.extend_from_slice(b"\r\n\r\n");
+        out.extend_from_slice(&part_head(
+            &boundary,
+            disposition.as_bytes(),
+            part_type.as_ref().map(|t| t.as_bytes()),
+        ));
         // Chunk by chunk, not `bytes()`: that would hold a second copy of the audio.
         while let Some(chunk) = field.chunk().await.ok()? {
             out.extend_from_slice(&chunk);
@@ -1872,6 +1886,20 @@ async fn proxy_multipart(
     } else {
         body
     };
+    if route.default_prompt && local_engine(state, &target).await == Some(Engine::LlamaServer) {
+        if let Some(long) = super::audio_chunks::plan(&body, headers).await {
+            drop(body);
+            return super::audio_chunks::transcribe(
+                &state.0.client,
+                &target,
+                route.path,
+                headers,
+                long,
+                activity,
+            )
+            .await;
+        }
+    }
     proxy(
         &state.0.client,
         &target,
