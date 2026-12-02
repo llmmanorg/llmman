@@ -775,8 +775,9 @@ fn classify_model_layer(rel_path: &str) -> &'static str {
         .unwrap_or("");
 
     match ext {
+        // "xml": OpenVINO IR network topology paired with its ".bin" weights.
         "safetensors" | "bin" | "pt" | "pth" | "gguf" | "ggml" | "ot" | "engine" | "trt"
-        | "onnx" => WEIGHT_TAR_MEDIA_TYPE,
+        | "onnx" | "xml" => WEIGHT_TAR_MEDIA_TYPE,
         // "jinja": a standalone chat_template.jinja file.
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => WEIGHT_CONFIG_TAR_MEDIA_TYPE,

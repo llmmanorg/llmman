@@ -7213,6 +7213,7 @@ async fn num_ctx_is_applied_as_ollama_applies_it() {
     for other in [
         ModelPath::SafeTensors(PathBuf::from("m")),
         ModelPath::Omni(PathBuf::from("m")),
+        ModelPath::OpenVino(PathBuf::from("m")),
     ] {
         assert_eq!(ctx_for_load(Some(4096), &other, false), None);
     }

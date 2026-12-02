@@ -2593,6 +2593,13 @@ async fn resolve_target(
         None => resolve_model(&state.0.store_path, &state.0.cache_path, &load_ref)
             .with_context(|| format!("resolve model {model_ref}"))?,
     };
+    if let ModelPath::OpenVino(_) = &model_path {
+        return Err(anyhow!(
+            "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+             use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+        )
+        .into());
+    }
     let context_shift = supports_context_shift(model_ref);
     // One header read feeds initial_ctx_size, embedding_model_ctx and
     // is_decision; unreadable means "generation model, unknown trained
@@ -2935,6 +2942,13 @@ async fn resolve_target(
                 let pid = child.id();
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }
+            (ModelPath::OpenVino(_), _) => {
+                return Err(anyhow!(
+                    "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+                     use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+                )
+                .into());
+            }
         };
 
         match wait_for_ready(&state.0.client, port, &mut process, stderr_tail.as_ref()).await {
@@ -2964,7 +2978,9 @@ async fn resolve_target(
                             ModelPath::Gguf(path, _) if spawn != HardenedSpawn::Speech => {
                                 path.parent().unwrap_or(&state.0.store_path)
                             }
-                            ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) => dir,
+                            ModelPath::SafeTensors(dir)
+                            | ModelPath::Omni(dir)
+                            | ModelPath::OpenVino(dir) => dir,
                             ModelPath::Gguf(..) | ModelPath::Diffusion(_) => &state.0.store_path,
                         };
                         let note = crate::container::spawn_hardened_note(spawn, *ociman, mounted);
@@ -3155,7 +3171,7 @@ fn ctx_for_load(request: Option<u32>, model: &ModelPath, ds4: bool) -> Option<u3
     request.filter(|_| match model {
         ModelPath::Gguf(..) => !ds4,
         ModelPath::Diffusion(_) => true,
-        ModelPath::SafeTensors(_) | ModelPath::Omni(_) => false,
+        ModelPath::SafeTensors(_) | ModelPath::Omni(_) | ModelPath::OpenVino(_) => false,
     })
 }
 
@@ -5401,6 +5417,10 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
             }
         }
         crate::modelpack::ModelFormat::Diffusion => crate::container::ContainerEngine::LlamaServer,
+        crate::modelpack::ModelFormat::OpenVino => anyhow::bail!(
+            "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+             use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+        ),
     })
 }
 

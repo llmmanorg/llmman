@@ -66,10 +66,13 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
                 None
             }
         },
-        ModelPath::SafeTensors(_) | ModelPath::Diffusion(_) | ModelPath::Omni(_) => None,
+        ModelPath::SafeTensors(_)
+        | ModelPath::Diffusion(_)
+        | ModelPath::Omni(_)
+        | ModelPath::OpenVino(_) => None,
     };
     let safetensors_config = match &resolved {
-        ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) => {
+        ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) | ModelPath::OpenVino(dir) => {
             read_json_file(&dir.join("config.json"))
         }
         ModelPath::Gguf(..) | ModelPath::Diffusion(_) => None,

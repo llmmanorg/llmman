@@ -1256,3 +1256,70 @@ fn build_honors_source_date_epoch_for_reproducible_manifest() {
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(stderr.contains("SOURCE_DATE_EPOCH"), "{stderr}");
 }
+
+#[test]
+fn resolve_supports_openvino_ir_only_modelpack() {
+    use llmman::storage::OciStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("openvino_model.xml"), b"<net/>").unwrap();
+    std::fs::write(src.path().join("openvino_model.bin"), b"ov-weights").unwrap();
+    std::fs::write(
+        src.path().join("config.json"),
+        b"{\"model_type\":\"llama\"}",
+    )
+    .unwrap();
+    std::fs::write(src.path().join("README.md"), b"# openvino").unwrap();
+
+    let store_path = home.path().join("store");
+    let cache_path = home.path().join("cache");
+    let reference = "docker.io/test/ov-ir:v1";
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(src.path(), reference, &Default::default(), true)
+        .unwrap();
+
+    let out = llmman()
+        .args(["resolve", reference, "--no-pull", "--cache"])
+        .arg(&cache_path)
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman resolve");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "resolve failed: {stderr}");
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(v["reference"], reference);
+    assert_eq!(v["format"], "openvino");
+    assert!(v.get("mmproj").is_none());
+    let resolved_dir = std::path::PathBuf::from(v["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read(resolved_dir.join("openvino_model.xml")).unwrap(),
+        b"<net/>"
+    );
+    assert_eq!(
+        std::fs::read(resolved_dir.join("openvino_model.bin")).unwrap(),
+        b"ov-weights"
+    );
+
+    let dir_out = llmman()
+        .args(["resolve", "--dir", reference, "--no-pull", "--cache"])
+        .arg(&cache_path)
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman resolve --dir");
+    let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
+    assert!(
+        dir_out.status.success(),
+        "resolve --dir failed: {dir_stderr}"
+    );
+    let dv: serde_json::Value = serde_json::from_slice(&dir_out.stdout).expect("valid JSON");
+    assert_eq!(dv["format"], "openvino");
+    let tree_dir = std::path::PathBuf::from(dv["dir"].as_str().unwrap());
+    assert!(tree_dir.join("README.md").is_file());
+}
