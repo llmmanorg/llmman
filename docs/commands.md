@@ -17,7 +17,7 @@ reference; this is the one-line summary of each subcommand.
 | `providers` | List the hosted providers `--provider` can route to |
 | `stop`    | Stop (unload) a running model |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
-| `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests |
+| `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
 | `push`    | Push a local image to a registry |
 | `transfer` | Transfer an image directly from one location to another (e.g. HuggingFace to an OCI registry) |
 | `cp`      | Copy a local image to a new reference |
@@ -47,3 +47,33 @@ serve (`path`, `format`, and for a GGUF with a projector `mmproj`); the
 model directory, every layer of the artifact at its packaged path: what
 [`llmman-csi`](kubernetes.md) mounts into pods. Both take `--cache DIR` and
 `--no-pull`.
+
+## Building images
+
+`llmman build -t REFERENCE [CONTEXT_DIR]` packages the files under
+`CONTEXT_DIR` (default `.`) into a local CNCF ModelPack OCI image. By default,
+each file is stored in its own uncompressed tar layer (with zeroed header
+metadata); pass `--raw` to store each file verbatim as a `*.v1.raw` layer so
+its layer digest equals the file's SHA-256, matching what `pull` writes.
+Repeatable `-l KEY=VALUE` flags attach manifest annotations.
+
+### Reproducible manifests (`SOURCE_DATE_EPOCH`)
+
+By default, `build` stamps the current UTC time into the image config's
+`createdAt` field, so rebuilding identical files yields a new config and
+manifest digest each time. Set `SOURCE_DATE_EPOCH` to a non-negative ASCII
+Unix timestamp in seconds (per the
+[Reproducible Builds specification](https://reproducible-builds.org/specs/source-date-epoch/))
+to fix `createdAt` to that RFC 3339 UTC instant:
+
+```sh
+SOURCE_DATE_EPOCH=1700000000 llmman build --raw -t registry.example.com/mymodel:v1 ./model-dir
+```
+
+Because `build` walks files in sorted path order, sorts layer and manifest
+annotation keys when serializing, and writes deterministic zeroed tar headers
+(or verbatim `--raw` blobs), identical inputs under the same
+`SOURCE_DATE_EPOCH` produce identical config and manifest digests across
+rebuilds and machines. Leaving `SOURCE_DATE_EPOCH` unset or empty falls back
+to the current time; a non-numeric, signed, or out-of-range value fails the
+build instead of silently falling back.
