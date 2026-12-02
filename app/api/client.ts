@@ -235,6 +235,30 @@ export interface ProviderKeyResult {
   env_override: boolean;
 }
 
+/** `GET /llmman/connect`: where a phone on the network can reach this daemon. */
+export interface ConnectInfo {
+  name?: string;
+  urls?: string[];
+  reachable?: boolean;
+  key_required?: boolean;
+  /** The daemon pairs devices with one-time codes (`POST /llmman/pair/codes`). */
+  pairing?: boolean;
+}
+
+/** A one-time pairing code (`POST /llmman/pair/codes`). */
+export interface PairingCode {
+  code: string;
+  expires_at: string;
+}
+
+/** A device paired with the daemon (`GET /llmman/devices`). */
+export interface PairedDevice {
+  id: string;
+  name: string;
+  created_at: string;
+  last_seen?: string | null;
+}
+
 export interface ShowInfo {
   capabilities?: string[];
   [key: string]: unknown;
@@ -470,6 +494,33 @@ export class ApiClient {
     );
     if (!r.ok) throw await errorFrom(r);
     return parseJson<ProviderKeyResult>(await r.text());
+  }
+
+  /** `GET /llmman/connect`, or null from a daemon that predates the route (404). */
+  async connectInfo(opts?: RequestOptions): Promise<ConnectInfo | null> {
+    try {
+      return await this.getJson<ConnectInfo>("llmman/connect", opts);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  /** A one-time code for a phone to trade for a token of its own. */
+  async mintPairingCode(opts?: RequestOptions): Promise<PairingCode> {
+    const r = await this.postJson("llmman/pair/codes", {}, opts);
+    return parseJson<PairingCode>(await r.text());
+  }
+
+  /** The paired devices; a paired device asking gets a 403. */
+  async listDevices(opts?: RequestOptions): Promise<PairedDevice[]> {
+    return (await this.getJson<{ devices?: PairedDevice[] }>("llmman/devices", opts)).devices ?? [];
+  }
+
+  /** Revokes a paired device; its token stops working at once. */
+  async revokeDevice(id: string, opts?: RequestOptions): Promise<void> {
+    const r = await this.request(`llmman/devices/${encodeURIComponent(id)}`, { method: "DELETE" }, opts);
+    if (!r.ok && r.status !== 404) throw await errorFrom(r);
   }
 
   /** `GET /llmman/node`: this daemon's model memory, and what it has loaded and stored. */
