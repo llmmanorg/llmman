@@ -2588,6 +2588,18 @@ async fn resolve_target(
     };
     let digest = desc.digest;
 
+    if mounted.is_none()
+        && matches!(
+            crate::modelpack::stored_format(&state.0.store_path, &load_ref),
+            Ok(crate::modelpack::ModelFormat::OpenVino)
+        )
+    {
+        return Err(anyhow!(
+            "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+             use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+        )
+        .into());
+    }
     let model_path = match mounted {
         Some(m) => m.resolve()?,
         None => resolve_model(&state.0.store_path, &state.0.cache_path, &load_ref)

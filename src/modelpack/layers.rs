@@ -199,6 +199,70 @@ pub(super) fn extract_tar_layer(
     )
 }
 
+/// Regular-file entry paths inside a tar layer, normalized relative to the
+/// model root (see [`entry_name`]). Uncompressed tars use `entries_with_seek`
+/// to skip file payloads without reading them; compressed tars are only
+/// inspected up to `max_compressed_bytes` so format probing stays bounded.
+pub(super) fn tar_entry_paths(
+    store_path: &Path,
+    layer: &Descriptor,
+    max_compressed_bytes: u64,
+) -> Vec<String> {
+    let Some((_, Encoding::Tar(compression))) = parse_media_type(&layer.media_type) else {
+        return Vec::new();
+    };
+    fn collect<R: Read>(entries: tar::Entries<'_, R>) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Vec::new();
+            };
+            let kind = entry.header().entry_type();
+            if !(kind.is_file() || kind.is_contiguous()) {
+                continue;
+            }
+            let Ok(raw) = String::from_utf8(entry.path_bytes().into_owned()) else {
+                continue;
+            };
+            if raw.ends_with('/') {
+                continue;
+            }
+            if let Ok(Some(name)) = entry_name(&raw) {
+                out.push(name);
+            }
+        }
+        out
+    }
+    match compression {
+        Compression::None => {
+            let Ok(path) = raw_blob_path(store_path, layer) else {
+                return Vec::new();
+            };
+            let Ok(file) = std::fs::File::open(path) else {
+                return Vec::new();
+            };
+            let mut archive = tar::Archive::new(file);
+            match archive.entries_with_seek() {
+                Ok(entries) => collect(entries),
+                Err(_) => Vec::new(),
+            }
+        }
+        Compression::Gzip | Compression::Zstd => {
+            if layer.size > max_compressed_bytes {
+                return Vec::new();
+            }
+            let Ok(reader) = open_layer(store_path, layer, compression) else {
+                return Vec::new();
+            };
+            let mut archive = tar::Archive::new(reader);
+            match archive.entries() {
+                Ok(entries) => collect(entries),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+}
+
 /// Places tar layer `layer`'s files under `root`, hardlinked from its
 /// one extraction. Returns their paths relative to `root`, `/`-separated.
 pub(super) fn place_tar_layer(

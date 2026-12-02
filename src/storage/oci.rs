@@ -629,6 +629,7 @@ impl OciStore {
             .with_context(|| format!("canonicalize source dir {}", src_dir.display()))?;
 
         let mut layers: Vec<Descriptor> = Vec::new();
+        let mut rel_paths: Vec<String> = Vec::new();
         let mut format: Option<&'static str> = None;
 
         // One layer per file in deterministic path order (uncompressed tar,
@@ -693,6 +694,7 @@ impl OciStore {
                 let tar_data = make_single_file_tar(&canonical_entry, &rel)?;
                 self.write_blob(media_type, &tar_data)?
             };
+            rel_paths.push(rel.clone());
             desc.annotations = Some({
                 let mut m = std::collections::HashMap::new();
                 m.insert("org.cncf.model.filepath".into(), rel.clone());
@@ -704,6 +706,12 @@ impl OciStore {
 
         if layers.is_empty() {
             return Err(anyhow!("no files found in {}", src_dir.display()));
+        }
+
+        if format.is_none()
+            && crate::modelpack::has_openvino_ir_pair(rel_paths.iter().map(String::as_str))
+        {
+            format = Some("openvino");
         }
 
         // `application/vnd.cncf.model.config.v1+json` config. Every layer
