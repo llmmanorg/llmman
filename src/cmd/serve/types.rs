@@ -1222,7 +1222,8 @@ mod tests {
             "0123456789abcdef0123456789abcdef"
         );
 
-        let fixed = Duration::new(1_700_000_000, 123_456_789);
+        // Multiple of 100 ns so Windows FILETIME-backed SystemTime preserves it exactly.
+        let fixed = Duration::new(1_700_000_000, 123_456_700);
         let fallback = gen_id_with(
             || Err(anyhow::anyhow!("no randomness")),
             || UNIX_EPOCH + fixed,
