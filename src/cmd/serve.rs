@@ -2951,11 +2951,7 @@ async fn resolve_target(
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }
             (ModelPath::OpenVino(_), _) => {
-                return Err(anyhow!(
-                    "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
-                     use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
-                )
-                .into());
+                return Err(openvino_unsupported_error(model_ref).into());
             }
         };
 
@@ -5383,20 +5379,26 @@ fn pull_only_step(
     })
 }
 
+/// Local OCI reference for `--pull-only`, or `None` when no model is named or
+/// it is purely provider-routed (a hybrid pair warms its local half).
+fn pull_only_local_ref(model: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(model) = model
+        .map(crate::hybrid::local_half)
+        .filter(|m| !crate::providers::is_remote_ref(m))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(crate::shortnames::resolve_ollama_api(model)?))
+}
+
 /// Which image `--pull-only` warms up under a container runtime: the one
 /// `ensure_model` would run for `model` (read off its stored manifest),
 /// or llama-server's when no model is named — pulling both would cost a
 /// GGUF-only host the vLLM image's several GB for nothing.
 fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::ContainerEngine> {
-    // Same guard as the pre-load below: a pair warms its local half, a
-    // provider-routed reference has no local weights.
-    let model = model
-        .map(crate::hybrid::local_half)
-        .filter(|m| !crate::providers::is_remote_ref(m));
-    let Some(model) = model else {
+    let Some(model_ref) = pull_only_local_ref(model)? else {
         return Ok(crate::container::ContainerEngine::LlamaServer);
     };
-    let model_ref = crate::shortnames::resolve_ollama_api(model)?;
     let store_path = default_store()?;
     let format = crate::modelpack::stored_format(&store_path, &model_ref).with_context(|| {
         format!("--pull-only: pull {model_ref} first to learn which backend it needs")
@@ -5446,16 +5448,10 @@ fn reject_stored_openvino_for_pull_only(
     store_path: &Path,
     model: Option<&str>,
 ) -> anyhow::Result<()> {
-    let model = model
-        .map(crate::hybrid::local_half)
-        .filter(|m| !crate::providers::is_remote_ref(m));
-    let Some(model) = model else {
-        return Ok(());
-    };
     if !store_path.join("oci-layout").exists() {
         return Ok(());
     }
-    let Ok(model_ref) = crate::shortnames::resolve_ollama_api(model) else {
+    let Ok(Some(model_ref)) = pull_only_local_ref(model) else {
         return Ok(());
     };
     if matches!(
