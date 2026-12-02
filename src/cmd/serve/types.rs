@@ -537,18 +537,12 @@ pub(super) fn ollama_message_to_oai(m: &OllamaMessage) -> OAIMessage {
     let tool_calls = m.tool_calls.as_ref().map(|calls| {
         calls
             .iter()
-            .enumerate()
-            .map(|(i, c)| OAIToolCall {
-                // gen_id() alone is time-based and can collide when called
-                // back-to-back for multiple tool calls in one message (a
-                // coarse clock could return the same reading twice) — the
-                // index makes each id unique within this message even
-                // then.
+            .map(|c| OAIToolCall {
                 id: c
                     .id
                     .clone()
                     .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| format!("call_{}_{i}", gen_id())),
+                    .unwrap_or_else(|| format!("call_{}", gen_id())),
                 type_: "function",
                 function: OAIToolCallFunction {
                     name: c.function.name.clone(),
@@ -862,9 +856,9 @@ pub(super) fn finalize_tool_calls(
     Some(
         acc.iter()
             .map(|(index, c)| OllamaToolCall {
-                // Ollama mints `call_<8 chars>` for a backend that sent none.
+                // Ollama mints `call_<...>` for a backend that sent none.
                 id: Some(if c.id.is_empty() {
-                    format!("call_{}_{index}", gen_id())
+                    format!("call_{}", gen_id())
                 } else {
                     c.id.clone()
                 }),
@@ -883,13 +877,17 @@ pub(super) fn bool_true() -> bool {
     true
 }
 
+/// 16 random bytes as 32 lowercase hex characters, falling back to the
+/// wall clock if the OS random source is unavailable.
 pub(super) fn gen_id() -> String {
-    use std::time::SystemTime;
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{secs:032x}")
+    crate::auth::random_hex(16).unwrap_or_else(|_| {
+        use std::time::SystemTime;
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{nanos:032x}")
+    })
 }
 
 #[cfg(test)]
@@ -1193,5 +1191,40 @@ mod tests {
             think_to_chat_template_kwargs(&Some(serde_json::Value::Null)),
             None
         );
+    }
+
+    #[test]
+    fn gen_id_produces_distinct_lowercase_hex_ids() {
+        let a = gen_id();
+        let b = gen_id();
+        assert_eq!(a.len(), 32, "{a}");
+        assert_eq!(b.len(), 32, "{b}");
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn finalize_tool_calls_mints_distinct_hex_ids_for_empty_ids() {
+        let mut acc = std::collections::BTreeMap::new();
+        for (i, name) in [(0, "a"), (1, "b")] {
+            acc.insert(
+                i,
+                ToolCallAccumulator {
+                    id: String::new(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            );
+        }
+        let calls = finalize_tool_calls(&acc).unwrap();
+        let id0 = calls[0].id.as_deref().unwrap();
+        let id1 = calls[1].id.as_deref().unwrap();
+        assert_ne!(id0, id1);
+        for id in [id0, id1] {
+            let hex = id.strip_prefix("call_").expect("call_ prefix");
+            assert_eq!(hex.len(), 32, "{id}");
+            assert!(hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 }

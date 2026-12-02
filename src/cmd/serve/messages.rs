@@ -800,7 +800,7 @@ impl StreamConverter {
         let id = call
             .id
             .clone()
-            .unwrap_or_else(|| format!("toolu_{}_{oai_index}", super::gen_id()));
+            .unwrap_or_else(|| format!("toolu_{}", super::gen_id()));
         let name = self
             .names
             .get(&call.name)
