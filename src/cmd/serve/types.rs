@@ -880,10 +880,16 @@ pub(super) fn bool_true() -> bool {
 /// 16 random bytes as 32 lowercase hex characters, falling back to the
 /// wall clock if the OS random source is unavailable.
 pub(super) fn gen_id() -> String {
-    crate::auth::random_hex(16).unwrap_or_else(|_| {
-        use std::time::SystemTime;
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
+    gen_id_with(|| crate::auth::random_hex(16), std::time::SystemTime::now)
+}
+
+fn gen_id_with(
+    random: impl FnOnce() -> anyhow::Result<String>,
+    now: impl FnOnce() -> std::time::SystemTime,
+) -> String {
+    random().unwrap_or_else(|_| {
+        let nanos = now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         format!("{nanos:032x}")
@@ -1202,6 +1208,37 @@ mod tests {
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn gen_id_falls_back_to_clock_when_randomness_fails() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(
+            gen_id_with(
+                || Ok("0123456789abcdef0123456789abcdef".into()),
+                || panic!("clock must not be read when randomness succeeds"),
+            ),
+            "0123456789abcdef0123456789abcdef"
+        );
+
+        // Multiple of 100 ns so Windows FILETIME-backed SystemTime preserves it exactly.
+        let fixed = Duration::new(1_700_000_000, 123_456_700);
+        let fallback = gen_id_with(
+            || Err(anyhow::anyhow!("no randomness")),
+            || UNIX_EPOCH + fixed,
+        );
+        assert_eq!(fallback, format!("{:032x}", fixed.as_nanos()));
+        assert_eq!(fallback.len(), 32, "{fallback}");
+        assert!(fallback
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+
+        let pre_epoch = gen_id_with(
+            || Err(anyhow::anyhow!("no randomness")),
+            || UNIX_EPOCH - Duration::from_secs(1),
+        );
+        assert_eq!(pre_epoch, "00000000000000000000000000000000");
     }
 
     #[test]
