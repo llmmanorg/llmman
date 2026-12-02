@@ -1203,3 +1203,56 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .iter()
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
 }
+
+#[test]
+fn build_honors_source_date_epoch_for_reproducible_manifest() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    std::fs::write(src.path().join("config.json"), b"{\"arch\":\"test\"}").unwrap();
+
+    let run_build = |store_name: &str, epoch: &str| {
+        let store_path = home.path().join(store_name);
+        llmman()
+            .args([
+                "build",
+                "--raw",
+                "-t",
+                "docker.io/test/repro:v1",
+                "-l",
+                "org.example.z=1",
+                "-l",
+                "org.example.a=2",
+            ])
+            .arg(src.path())
+            .env("LLMMAN_MODELS", &store_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("SOURCE_DATE_EPOCH", epoch)
+            .output()
+            .expect("spawn llmman build")
+    };
+
+    let first = run_build("store-a", "1700000000");
+    assert!(
+        first.status.success(),
+        "first build failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = run_build("store-b", "1700000000");
+    assert!(
+        second.status.success(),
+        "second build failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&second.stdout),
+        "identical inputs under SOURCE_DATE_EPOCH must yield the same manifest digest"
+    );
+
+    let bad = run_build("store-bad", "not-a-timestamp");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("SOURCE_DATE_EPOCH"), "{stderr}");
+}
