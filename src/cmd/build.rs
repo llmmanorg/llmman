@@ -22,7 +22,7 @@ pub struct BuildArgs {
     #[arg(value_name = "CONTEXT_DIR", default_value = ".")]
     pub context_dir: PathBuf,
 
-    /// Key=value labels to embed in the image config
+    /// Key=value labels to embed as manifest annotations
     #[arg(short, long, value_name = "KEY=VALUE")]
     pub label: Vec<String>,
 

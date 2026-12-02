@@ -70,10 +70,12 @@ to fix `createdAt` to that RFC 3339 UTC instant:
 SOURCE_DATE_EPOCH=1700000000 llmman build --raw -t registry.example.com/mymodel:v1 ./model-dir
 ```
 
-Because `build` walks files in sorted path order, sorts layer and manifest
-annotation keys when serializing, and writes deterministic zeroed tar headers
-(or verbatim `--raw` blobs), identical inputs under the same
-`SOURCE_DATE_EPOCH` produce identical config and manifest digests across
-rebuilds and machines. Leaving `SOURCE_DATE_EPOCH` unset or empty falls back
-to the current time; a non-numeric, signed, or out-of-range value fails the
-build instead of silently falling back.
+Because `build` walks files in sorted name order (`WalkDir::sort_by_file_name`),
+sorts layer and manifest annotation keys when serializing, and writes
+deterministic zeroed tar headers (or verbatim `--raw` blobs), identical inputs
+under the same `SOURCE_DATE_EPOCH` produce identical config and manifest
+digests across rebuilds (and across platforms when filenames are ASCII;
+non-ASCII ordering follows the host platform's native filename comparison).
+Leaving `SOURCE_DATE_EPOCH` unset or empty falls back to the current time; a
+non-numeric, signed, or out-of-range value fails the build instead of silently
+falling back.
