@@ -6,7 +6,13 @@ use clap::Args;
 
 use crate::storage::OciStore;
 
+const AFTER_HELP: &str = "\
+Set SOURCE_DATE_EPOCH to a non-negative Unix timestamp in seconds to fix the
+image config's createdAt timestamp for reproducible manifests; unset or empty
+uses the current UTC time, and an invalid value fails the build.";
+
 #[derive(Args, Debug)]
+#[command(after_help = AFTER_HELP)]
 pub struct BuildArgs {
     /// Tag for the resulting image (e.g. registry.example.com/mymodel:latest)
     #[arg(short, long, value_name = "REFERENCE")]
@@ -16,7 +22,7 @@ pub struct BuildArgs {
     #[arg(value_name = "CONTEXT_DIR", default_value = ".")]
     pub context_dir: PathBuf,
 
-    /// Key=value labels to embed in the image config
+    /// Key=value labels to embed as manifest annotations
     #[arg(short, long, value_name = "KEY=VALUE")]
     pub label: Vec<String>,
 
@@ -74,5 +80,12 @@ mod tests {
             err.to_string().contains("invalid model reference"),
             "expected a validation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn build_help_documents_source_date_epoch() {
+        let mut cmd = BuildArgs::augment_args(clap::Command::new("build"));
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("SOURCE_DATE_EPOCH"), "{help}");
     }
 }
