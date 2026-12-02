@@ -880,7 +880,11 @@ pub(super) fn bool_true() -> bool {
 /// 16 random bytes as 32 lowercase hex characters, falling back to the
 /// wall clock if the OS random source is unavailable.
 pub(super) fn gen_id() -> String {
-    crate::auth::random_hex(16).unwrap_or_else(|_| {
+    gen_id_with(|| crate::auth::random_hex(16))
+}
+
+fn gen_id_with(random: impl FnOnce() -> anyhow::Result<String>) -> String {
+    random().unwrap_or_else(|_| {
         use std::time::SystemTime;
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1202,6 +1206,36 @@ mod tests {
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn gen_id_falls_back_to_clock_when_randomness_fails() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        assert_eq!(
+            gen_id_with(|| Ok("0123456789abcdef0123456789abcdef".into())),
+            "0123456789abcdef0123456789abcdef"
+        );
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fallback = gen_id_with(|| Err(anyhow::anyhow!("no randomness")));
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        assert_eq!(fallback.len(), 32, "{fallback}");
+        assert!(fallback
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        let nanos = u128::from_str_radix(&fallback, 16).expect("hex timestamp");
+        assert!(
+            (before..=after).contains(&nanos),
+            "expected fallback nanos in [{before}, {after}], got {nanos} ({fallback})"
+        );
     }
 
     #[test]
