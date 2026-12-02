@@ -1322,4 +1322,25 @@ fn resolve_supports_openvino_ir_only_modelpack() {
     assert_eq!(dv["format"], "openvino");
     let tree_dir = std::path::PathBuf::from(dv["dir"].as_str().unwrap());
     assert!(tree_dir.join("README.md").is_file());
+
+    // `serve <stored-openvino-ref> --pull-only` must also reject on native runtimes.
+    for runtime in ["bin", "auto"] {
+        let serve_out = llmman()
+            .args(["serve", reference, "--pull-only", "--runtime", runtime])
+            .env("LLMMAN_MODELS", &store_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .expect("spawn llmman serve --pull-only");
+        assert!(
+            !serve_out.status.success(),
+            "expected serve --pull-only --runtime {runtime} to reject OpenVINO IR"
+        );
+        let serve_stderr = String::from_utf8_lossy(&serve_out.stderr);
+        assert!(
+            serve_stderr.contains("OpenVINO IR")
+                && serve_stderr.contains(&format!("llmman resolve {reference}")),
+            "runtime={runtime} stderr={serve_stderr}"
+        );
+    }
 }

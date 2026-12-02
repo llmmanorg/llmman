@@ -2597,11 +2597,7 @@ async fn resolve_target(
         .await
         .context("format probe task panicked")?;
         if matches!(stored_fmt, Ok(crate::modelpack::ModelFormat::OpenVino)) {
-            return Err(anyhow!(
-                "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
-                 use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
-            )
-            .into());
+            return Err(openvino_unsupported_error(model_ref).into());
         }
     }
     let model_path = match mounted {
@@ -2610,11 +2606,7 @@ async fn resolve_target(
             .with_context(|| format!("resolve model {model_ref}"))?,
     };
     if let ModelPath::OpenVino(_) = &model_path {
-        return Err(anyhow!(
-            "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
-             use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
-        )
-        .into());
+        return Err(openvino_unsupported_error(model_ref).into());
     }
     let context_shift = supports_context_shift(model_ref);
     // One header read feeds initial_ctx_size, embedding_model_ctx and
@@ -5433,11 +5425,46 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
             }
         }
         crate::modelpack::ModelFormat::Diffusion => crate::container::ContainerEngine::LlamaServer,
-        crate::modelpack::ModelFormat::OpenVino => anyhow::bail!(
-            "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
-             use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
-        ),
+        crate::modelpack::ModelFormat::OpenVino => {
+            return Err(openvino_unsupported_error(&model_ref))
+        }
     })
+}
+
+fn openvino_unsupported_error(model_ref: &str) -> anyhow::Error {
+    anyhow!(
+        "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+         use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+    )
+}
+
+/// Rejects an already-stored OpenVINO IR model on `--pull-only` across both
+/// native (`--runtime bin`, or `auto` picking local llama.cpp) and container
+/// runtimes. Unstored references and missing stores return `Ok(())` so existing
+/// `--pull-only` behavior for unstored models is unchanged.
+fn reject_stored_openvino_for_pull_only(
+    store_path: &Path,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    let model = model
+        .map(crate::hybrid::local_half)
+        .filter(|m| !crate::providers::is_remote_ref(m));
+    let Some(model) = model else {
+        return Ok(());
+    };
+    if !store_path.join("oci-layout").exists() {
+        return Ok(());
+    }
+    let Ok(model_ref) = crate::shortnames::resolve_ollama_api(model) else {
+        return Ok(());
+    };
+    if matches!(
+        crate::modelpack::stored_format(store_path, &model_ref),
+        Ok(crate::modelpack::ModelFormat::OpenVino)
+    ) {
+        return Err(openvino_unsupported_error(&model_ref));
+    }
+    Ok(())
 }
 
 async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
@@ -5456,6 +5483,19 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     }
     // Before the store is touched, so a bad value has no side effects.
     backend::check_extra_args_env()?;
+    // Reject already-stored OpenVINO IR models before warming llama.cpp or
+    // container images so native runtimes (`--runtime bin`, `auto` → native)
+    // surface the same error as container runtimes without altering unstored
+    // reference behavior.
+    if _args.pull_only {
+        let store_path = default_store()?;
+        let model = _args.model.clone();
+        tokio::task::spawn_blocking(move || {
+            reject_stored_openvino_for_pull_only(&store_path, model.as_deref())
+        })
+        .await
+        .context("format probe task panicked")??;
+    }
     let shell_token = shell::token_for(&crate::daemon::bind_addr())?;
     let shell = shell::Policy::from_env(&shell_token)?;
     let llama_cpp_version = runtime::llama_cpp_pin(_args.llama_cpp_version.as_deref());

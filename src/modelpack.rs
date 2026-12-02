@@ -232,17 +232,41 @@ fn is_openvino_ir_manifest(manifest: &crate::storage::oci::Manifest) -> bool {
     has_openvino_ir_pair(paths)
 }
 
-/// Indices of recognized ModelPack layers in `manifest` that contribute to at
-/// least one matching `<stem>.xml` / `<stem>.bin` OpenVINO IR pair, consulting
-/// both layer filepath annotations and (for tar layers) archive entry paths.
-fn stored_openvino_layer_indices(
+/// Result of scanning a manifest's recognized ModelPack layers for OpenVINO IR
+/// `.xml`/`.bin` pairs under a bounded compressed-tar probe budget.
+struct OpenVinoProbe {
+    /// Layer indices confirmed to contribute to a matching `<stem>.xml` /
+    /// `<stem>.bin` pair.
+    matched_layers: std::collections::HashSet<usize>,
+    /// Layer indices carrying at least one valid `.xml` or `.bin` path (which
+    /// may pair with a file hidden past a truncated compressed-tar probe).
+    candidate_layers: std::collections::HashSet<usize>,
+    /// Compressed tar layer indices whose probe hit `max_decoded_bytes` before
+    /// end-of-archive.
+    truncated_tar_layers: std::collections::HashSet<usize>,
+}
+
+/// Scans recognized ModelPack layers in `manifest` for OpenVINO IR files,
+/// consulting both layer filepath annotations and (for tar layers) bounded
+/// archive entry paths.
+fn stored_openvino_layer_probe(
     store_path: &Path,
     manifest: &crate::storage::oci::Manifest,
-) -> std::collections::HashSet<usize> {
+) -> OpenVinoProbe {
+    stored_openvino_layer_probe_with_limit(store_path, manifest, MAX_COMPRESSED_TEXT)
+}
+
+fn stored_openvino_layer_probe_with_limit(
+    store_path: &Path,
+    manifest: &crate::storage::oci::Manifest,
+    max_decoded_bytes: u64,
+) -> OpenVinoProbe {
     let mut xmls: std::collections::HashMap<(String, String), Vec<usize>> =
         std::collections::HashMap::new();
     let mut bins: std::collections::HashMap<(String, String), Vec<usize>> =
         std::collections::HashMap::new();
+    let mut candidate_layers = std::collections::HashSet::new();
+    let mut truncated_tar_layers = std::collections::HashSet::new();
 
     let mut record = |idx: usize, p: &str| {
         if !crate::sources::is_safe_relative_path(p) {
@@ -251,6 +275,7 @@ fn stored_openvino_layer_indices(
         let Some((dir, stem, is_xml)) = split_openvino_file(p) else {
             return;
         };
+        candidate_layers.insert(idx);
         let key = (dir.to_owned(), stem.to_owned());
         if is_xml {
             xmls.entry(key).or_default().push(idx);
@@ -267,20 +292,28 @@ fn stored_openvino_layer_indices(
             record(idx, fp);
         }
         if matches!(encoding, Encoding::Tar(_)) {
-            for entry in layers::tar_entry_paths(store_path, layer, MAX_COMPRESSED_TEXT) {
+            let probe = layers::probe_tar_layer(store_path, layer, max_decoded_bytes);
+            if probe.truncated {
+                truncated_tar_layers.insert(idx);
+            }
+            for entry in probe.paths {
                 record(idx, &entry);
             }
         }
     }
 
-    let mut matched = std::collections::HashSet::new();
+    let mut matched_layers = std::collections::HashSet::new();
     for (key, xml_idxs) in xmls {
         if let Some(bin_idxs) = bins.get(&key) {
-            matched.extend(xml_idxs);
-            matched.extend(bin_idxs.iter().copied());
+            matched_layers.extend(xml_idxs);
+            matched_layers.extend(bin_idxs.iter().copied());
         }
     }
-    matched
+    OpenVinoProbe {
+        matched_layers,
+        candidate_layers,
+        truncated_tar_layers,
+    }
 }
 
 /// True if a (already-confirmed-GGUF) layer looks like a multimodal
@@ -841,7 +874,9 @@ pub fn stored_manifest_format(
             Some(ModelFormat::Diffusion)
         }
         None if is_openvino_config(store, manifest)
-            || !stored_openvino_layer_indices(store.root(), manifest).is_empty() =>
+            || !stored_openvino_layer_probe(store.root(), manifest)
+                .matched_layers
+                .is_empty() =>
         {
             Some(ModelFormat::OpenVino)
         }
@@ -893,7 +928,37 @@ pub fn resolve_model(
         .with_context(|| format!("model not found in store: {model_ref}"))?;
     let manifest = store.read_manifest(&desc.digest)?;
 
-    let Some(format) = stored_manifest_format(&store, &manifest) else {
+    let (format, openvino_probe) = match manifest_format(&manifest) {
+        Some(ModelFormat::Omni) if is_native_diffusers(&store, &manifest) => {
+            (Some(ModelFormat::Diffusion), None)
+        }
+        Some(f) => (Some(f), None),
+        None if is_openvino_config(&store, &manifest) => (Some(ModelFormat::OpenVino), None),
+        None => {
+            let probe = stored_openvino_layer_probe(store_path, &manifest);
+            let fmt = (!probe.matched_layers.is_empty()).then_some(ModelFormat::OpenVino);
+            (fmt, Some(probe))
+        }
+    };
+
+    let Some(format) = format else {
+        // When a compressed tar probe hit `MAX_COMPRESSED_TEXT` before reaching
+        // end-of-archive, a matching `.xml`/`.bin` pair may sit beyond the
+        // probe window (e.g. a >64 MiB `.bin` ordered before its `.xml`).
+        // Fall back to safe extraction and validate the extracted tree.
+        if let Some(probe) = openvino_probe.filter(|p| !p.truncated_tar_layers.is_empty()) {
+            let (cache_dir, placed) = extract_openvino_layers(
+                store_path,
+                cache_path,
+                &desc.digest,
+                &manifest,
+                Some(&probe),
+            )?;
+            let rel_paths: Vec<&str> = placed.iter().map(String::as_str).collect();
+            if let Ok(model_dir) = openvino_model_dir(&cache_dir, &rel_paths) {
+                return Ok(ModelPath::OpenVino(model_dir));
+            }
+        }
         return Err(no_servable_layer(model_ref, &manifest));
     };
 
@@ -990,7 +1055,13 @@ pub fn resolve_model(
 
     // ── OpenVINO IR → external runtime (e.g. OpenVINO Model Server) ─────
     if format == ModelFormat::OpenVino {
-        let model_dir = extract_openvino_dir(store_path, cache_path, &desc.digest, &manifest)?;
+        let model_dir = extract_openvino_dir(
+            store_path,
+            cache_path,
+            &desc.digest,
+            &manifest,
+            openvino_probe.as_ref(),
+        )?;
         return Ok(ModelPath::OpenVino(model_dir));
     }
 
@@ -1196,31 +1267,58 @@ fn openvino_model_dir(cache_dir: &Path, rel_paths: &[&str]) -> anyhow::Result<Pa
         .unwrap_or_else(|| cache_dir.to_path_buf()))
 }
 
-/// Extract CNCF-format OpenVINO IR layers (including paired `.xml` and `.bin`
-/// layers even if an older producer tagged them as non-servable) and return
-/// the directory holding the extracted `.xml` and `.bin` files.
+/// Extract CNCF-format OpenVINO IR layers (including paired `.xml`/`.bin`
+/// layers and any truncated compressed tar layers whose entries could not be
+/// fully scanned during probing, even if tagged as non-servable).
+fn extract_openvino_layers(
+    store_path: &Path,
+    cache_path: &Path,
+    manifest_digest: &str,
+    manifest: &crate::storage::oci::Manifest,
+    probe: Option<&OpenVinoProbe>,
+) -> anyhow::Result<(PathBuf, Vec<String>)> {
+    let has_non_servable = manifest
+        .layers
+        .iter()
+        .any(|l| matches!(layers::parse_media_type(&l.media_type), Some((false, _))));
+    let owned_probe;
+    let ir_probe = if has_non_servable {
+        match probe {
+            Some(p) => Some(p),
+            None => {
+                owned_probe = stored_openvino_layer_probe(store_path, manifest);
+                Some(&owned_probe)
+            }
+        }
+    } else {
+        None
+    };
+    extract_model_layers(
+        store_path,
+        cache_path,
+        manifest_digest,
+        manifest,
+        |idx, _| {
+            ir_probe.is_some_and(|p| {
+                p.matched_layers.contains(&idx)
+                    || p.truncated_tar_layers.contains(&idx)
+                    || (!p.truncated_tar_layers.is_empty() && p.candidate_layers.contains(&idx))
+            })
+        },
+    )
+}
+
+/// Extract CNCF-format OpenVINO IR layers and return the directory holding the
+/// validated `.xml` and `.bin` files.
 fn extract_openvino_dir(
     store_path: &Path,
     cache_path: &Path,
     manifest_digest: &str,
     manifest: &crate::storage::oci::Manifest,
+    probe: Option<&OpenVinoProbe>,
 ) -> anyhow::Result<PathBuf> {
-    let has_non_servable = manifest
-        .layers
-        .iter()
-        .any(|l| matches!(layers::parse_media_type(&l.media_type), Some((false, _))));
-    let ir_layers = if has_non_servable {
-        stored_openvino_layer_indices(store_path, manifest)
-    } else {
-        std::collections::HashSet::new()
-    };
-    let (cache_dir, placed) = extract_model_layers(
-        store_path,
-        cache_path,
-        manifest_digest,
-        manifest,
-        |idx, _| ir_layers.contains(&idx),
-    )?;
+    let (cache_dir, placed) =
+        extract_openvino_layers(store_path, cache_path, manifest_digest, manifest, probe)?;
     let rel_paths: Vec<&str> = placed.iter().map(String::as_str).collect();
     openvino_model_dir(&cache_dir, &rel_paths)
 }
@@ -1259,7 +1357,25 @@ pub fn resolve_model_tree(
         !placed.is_empty(),
         "{model_ref} has no ModelPack file layers to extract"
     );
-    let format = stored_manifest_format(&store, &manifest);
+    let rel_paths: Vec<&str> = placed.iter().map(String::as_str).collect();
+    // Every layer is already extracted into `root`, so check `rel_paths`
+    // directly for OpenVINO IR pairs rather than re-running a bounded tar probe,
+    // and enforce pair presence whenever OpenVINO is declared or inferred.
+    let format = match manifest_format(&manifest) {
+        Some(ModelFormat::Omni) if is_native_diffusers(&store, &manifest) => {
+            Some(ModelFormat::Diffusion)
+        }
+        Some(f) => Some(f),
+        None if is_openvino_config(&store, &manifest)
+            || has_openvino_ir_pair(rel_paths.iter().copied()) =>
+        {
+            Some(ModelFormat::OpenVino)
+        }
+        None => None,
+    };
+    if format == Some(ModelFormat::OpenVino) {
+        openvino_model_dir(&root, &rel_paths)?;
+    }
     Ok(ModelTree {
         root,
         digest: desc.digest,
@@ -2946,7 +3062,8 @@ mod tests {
             b"<net cfg=\"1\"/>"
         );
 
-        // 5. Annotation claims IR pair, but tar contents lack the .bin: fail loudly.
+        // 5. Annotation claims IR pair, but tar contents lack the .bin: fail loudly
+        //    on both `resolve` and `resolve --dir`.
         let (store3, mut bad) = manifest_with(vec![]);
         let mut fake_bin = tar_layer(&store3, "weight", "tar", &[("something_else.txt", b"x")]);
         fake_bin.annotations = Some(
@@ -2975,5 +3092,176 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.to_string().contains("OpenVINO IR"), "{err:#}");
+        let dir_err = resolve_model_tree(
+            store3.root(),
+            &store3.root().join("cache-dir"),
+            "example.invalid/ov-bad:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(dir_err.to_string().contains("OpenVINO IR"), "{dir_err:#}");
+
+        // 6. Config declares OpenVINO, but extracted tree has no matching XML/BIN
+        //    pair: fail loudly on both `resolve` and `resolve --dir`.
+        let (store4, mut bad_cfg) = manifest_with(vec![]);
+        bad_cfg.config = store4
+            .write_blob(
+                "application/vnd.cncf.model.config.v1+json",
+                br#"{"config":{"format":"openvino"}}"#,
+            )
+            .unwrap();
+        let mut only_xml = tar_layer(
+            &store4,
+            "weight",
+            "tar",
+            &[("openvino_model.xml", b"<net/>")],
+        );
+        only_xml.annotations = None;
+        bad_cfg.layers = vec![only_xml];
+        let desc4 = store4.write_manifest(&bad_cfg).unwrap();
+        store4.tag(desc4, "example.invalid/ov-bad-cfg:v1").unwrap();
+        let err4 = resolve_model(
+            store4.root(),
+            &store4.root().join("cache"),
+            "example.invalid/ov-bad-cfg:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(err4.to_string().contains("OpenVINO IR"), "{err4:#}");
+        let dir_err4 = resolve_model_tree(
+            store4.root(),
+            &store4.root().join("cache-dir"),
+            "example.invalid/ov-bad-cfg:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(dir_err4.to_string().contains("OpenVINO IR"), "{dir_err4:#}");
+    }
+
+    #[test]
+    fn truncated_compressed_tar_openvino_falls_back_to_extraction_for_resolve_and_dir() {
+        use std::io::Read as _;
+
+        // Stream a >64 MiB zero-filled `.bin` ordered before its `.xml` into a
+        // tiny gzipped tar so probing hits MAX_COMPRESSED_TEXT without inflating
+        // test RAM or fixture size.
+        let large_bin_size = MAX_COMPRESSED_TEXT + (1 << 20);
+        let build_large_gzip_tar = |include_xml: bool| -> Vec<u8> {
+            let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(enc);
+            let mut bin_hdr = tar::Header::new_gnu();
+            bin_hdr.set_size(large_bin_size);
+            bin_hdr.set_mode(0o644);
+            bin_hdr.set_cksum();
+            tar.append_data(
+                &mut bin_hdr,
+                "openvino_model.bin",
+                std::io::repeat(0u8).take(large_bin_size),
+            )
+            .unwrap();
+            if include_xml {
+                let xml = b"<net truncated=\"1\"/>";
+                let mut xml_hdr = tar::Header::new_gnu();
+                xml_hdr.set_size(xml.len() as u64);
+                xml_hdr.set_mode(0o644);
+                xml_hdr.set_cksum();
+                tar.append_data(&mut xml_hdr, "openvino_model.xml", &xml[..])
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+
+        let paired_gz = build_large_gzip_tar(true);
+        assert!(
+            paired_gz.len() < 1024 * 1024,
+            "gz len = {}",
+            paired_gz.len()
+        );
+
+        // (a) Annotation-free, hint-free weight tar+gzip, (b) annotation-free,
+        // hint-free doc tar+gzip, and (c) config-hinted doc tar+gzip all resolve
+        // on both `resolve` and `resolve --dir` despite probe truncation.
+        for (category, config_hint) in [("weight", false), ("doc", false), ("doc", true)] {
+            let (store, mut m) = manifest_with(vec![]);
+            if config_hint {
+                m.config = store
+                    .write_blob(
+                        "application/vnd.cncf.model.config.v1+json",
+                        br#"{"config":{"format":"openvino"}}"#,
+                    )
+                    .unwrap();
+            }
+            let media_type = format!("application/vnd.cncf.model.{category}.v1.tar+gzip");
+            let layer = store.write_blob(&media_type, &paired_gz).unwrap();
+            m.layers = vec![layer];
+            let desc = store.write_manifest(&m).unwrap();
+            let tag = format!("example.invalid/ov-trunc-{category}-{config_hint}:v1");
+            store.tag(desc, &tag).unwrap();
+
+            let probe = stored_openvino_layer_probe(store.root(), &m);
+            assert!(probe.matched_layers.is_empty(), "{category}/{config_hint}");
+            assert!(
+                probe.truncated_tar_layers.contains(&0),
+                "{category}/{config_hint}"
+            );
+            assert_eq!(
+                stored_manifest_format(&store, &m),
+                config_hint.then_some(ModelFormat::OpenVino),
+                "{category}/{config_hint}"
+            );
+
+            let cache = store.root().join("cache");
+            let ModelPath::OpenVino(dir) = resolve_model(store.root(), &cache, &tag).unwrap()
+            else {
+                panic!("expected ModelPath::OpenVino for {category}/{config_hint}");
+            };
+            assert_eq!(
+                std::fs::read(dir.join("openvino_model.xml")).unwrap(),
+                b"<net truncated=\"1\"/>"
+            );
+            assert_eq!(
+                std::fs::metadata(dir.join("openvino_model.bin"))
+                    .unwrap()
+                    .len(),
+                large_bin_size
+            );
+
+            let tree = resolve_model_tree(store.root(), &cache, &tag).unwrap();
+            assert_eq!(
+                tree.format,
+                Some(ModelFormat::OpenVino),
+                "{category}/{config_hint}"
+            );
+            assert!(tree.root.join("openvino_model.xml").is_file());
+        }
+
+        // (d) Truncated archive with only `.bin` and no `.xml` (no config hint):
+        // `resolve_model` rejects as unservable; `resolve_model_tree` reports `None`.
+        let bin_only_gz = build_large_gzip_tar(false);
+        let (store_no_xml, mut m_no_xml) = manifest_with(vec![]);
+        m_no_xml.layers = vec![store_no_xml
+            .write_blob(
+                "application/vnd.cncf.model.weight.v1.tar+gzip",
+                &bin_only_gz,
+            )
+            .unwrap()];
+        let desc_no_xml = store_no_xml.write_manifest(&m_no_xml).unwrap();
+        store_no_xml
+            .tag(desc_no_xml, "example.invalid/ov-trunc-bin-only:v1")
+            .unwrap();
+        let cache_no_xml = store_no_xml.root().join("cache");
+        assert!(resolve_model(
+            store_no_xml.root(),
+            &cache_no_xml,
+            "example.invalid/ov-trunc-bin-only:v1"
+        )
+        .is_err());
+        let tree_no_xml = resolve_model_tree(
+            store_no_xml.root(),
+            &cache_no_xml,
+            "example.invalid/ov-trunc-bin-only:v1",
+        )
+        .unwrap();
+        assert_eq!(tree_no_xml.format, None);
     }
 }

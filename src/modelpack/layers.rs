@@ -199,23 +199,41 @@ pub(super) fn extract_tar_layer(
     )
 }
 
-/// Regular-file entry paths inside a tar layer, normalized relative to the
-/// model root (see [`entry_name`]). Uncompressed tars use `entries_with_seek`
-/// to skip file payloads without reading them; compressed tars cap the
-/// *decoded* stream to `max_decoded_bytes` so a small highly compressible blob
-/// cannot inflate unboundedly during format probing.
-pub(super) fn tar_entry_paths(
+/// Result of a bounded entry-path scan of a tar layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TarProbe {
+    /// Regular-file paths seen within the probe budget, normalized relative to
+    /// the model root (see [`entry_name`]).
+    pub paths: Vec<String>,
+    /// True when a compressed tar stream reached `max_decoded_bytes` before
+    /// end-of-archive, so additional entries may follow past the probe window.
+    pub truncated: bool,
+}
+
+/// Scans regular-file entry paths inside a tar layer (see [`TarProbe`]).
+/// Uncompressed tars use `entries_with_seek` to skip file payloads without
+/// reading them; compressed tars cap the *decoded* stream to
+/// `max_decoded_bytes` so a small highly compressible blob cannot inflate
+/// unboundedly during format probing, reporting [`TarProbe::truncated`] when
+/// the stream exceeds that cap.
+pub(super) fn probe_tar_layer(
     store_path: &Path,
     layer: &Descriptor,
     max_decoded_bytes: u64,
-) -> Vec<String> {
-    let Some((_, Encoding::Tar(compression))) = parse_media_type(&layer.media_type) else {
-        return Vec::new();
+) -> TarProbe {
+    let empty = TarProbe {
+        paths: Vec::new(),
+        truncated: false,
     };
-    fn collect<R: Read>(entries: tar::Entries<'_, R>) -> Vec<String> {
+    let Some((_, Encoding::Tar(compression))) = parse_media_type(&layer.media_type) else {
+        return empty;
+    };
+    fn collect<R: Read>(entries: tar::Entries<'_, R>) -> (Vec<String>, bool) {
         let mut out = Vec::new();
+        let mut saw_err = false;
         for entry in entries {
             let Ok(entry) = entry else {
+                saw_err = true;
                 break;
             };
             let kind = entry.header().entry_type();
@@ -232,33 +250,47 @@ pub(super) fn tar_entry_paths(
                 out.push(name);
             }
         }
-        out
+        (out, saw_err)
     }
     match compression {
         Compression::None => {
             let Ok(path) = raw_blob_path(store_path, layer) else {
-                return Vec::new();
+                return empty;
             };
             let Ok(file) = std::fs::File::open(path) else {
-                return Vec::new();
+                return empty;
             };
             let mut archive = tar::Archive::new(file);
-            match archive.entries_with_seek() {
-                Ok(entries) => collect(entries),
+            let paths = match archive.entries_with_seek() {
+                Ok(entries) => collect(entries).0,
                 Err(_) => Vec::new(),
+            };
+            TarProbe {
+                paths,
+                truncated: false,
             }
         }
         Compression::Gzip | Compression::Zstd => {
             let Ok(reader) = open_layer(store_path, layer, compression) else {
-                return Vec::new();
+                return empty;
             };
             // Bound decompressed bytes (not just compressed layer.size) so a
             // high-ratio payload cannot expand unboundedly on a probe.
-            let mut archive = tar::Archive::new(reader.take(max_decoded_bytes));
-            match archive.entries() {
-                Ok(entries) => collect(entries),
-                Err(_) => Vec::new(),
-            }
+            let mut limited = reader.take(max_decoded_bytes);
+            let (paths, saw_err) = {
+                let mut archive = tar::Archive::new(&mut limited);
+                match archive.entries() {
+                    Ok(entries) => collect(entries),
+                    Err(_) => (Vec::new(), true),
+                }
+            };
+            let truncated = limited.limit() == 0
+                && (saw_err
+                    || limited
+                        .into_inner()
+                        .read(&mut [0u8; 1])
+                        .is_ok_and(|n| n > 0));
+            TarProbe { paths, truncated }
         }
     }
 }
@@ -686,9 +718,10 @@ mod tests {
     }
 
     #[test]
-    fn tar_entry_paths_bounds_decoded_bytes_for_compressed_layers() {
+    fn probe_tar_layer_bounds_decoded_bytes_and_distinguishes_truncation() {
         // Highly compressible payload (> 32 KiB decoded, tiny gzipped): probing
-        // with an 8 KiB decoded cap stops before reading the trailing entry.
+        // with an 8 KiB decoded cap stops before reading the trailing entry and
+        // reports `truncated: true`.
         let zeros = vec![0u8; 32 * 1024];
         let archive = tar_of(&[
             ("first.bin", Regular, &zeros),
@@ -698,9 +731,21 @@ mod tests {
         assert!(compressed.len() < 4096);
         let (_dir, store, _cache, layer) =
             store_with_layer("application/vnd.cncf.model.weight.v1.tar+gzip", &compressed);
-        let capped = tar_entry_paths(&store, &layer, 8 * 1024);
-        assert_eq!(capped, ["first.bin"]);
-        let full = tar_entry_paths(&store, &layer, 64 * 1024);
-        assert_eq!(full, ["first.bin", "second.xml"]);
+        let capped = probe_tar_layer(&store, &layer, 8 * 1024);
+        assert_eq!(capped.paths, ["first.bin"]);
+        assert!(capped.truncated);
+
+        let full = probe_tar_layer(&store, &layer, 64 * 1024);
+        assert_eq!(full.paths, ["first.bin", "second.xml"]);
+        assert!(!full.truncated);
+
+        // An archive that finishes within the budget with only `first.bin` is
+        // genuinely absent of `second.xml`, not truncated.
+        let single = gzip(&tar_of(&[("first.bin", Regular, b"small")]));
+        let (_dir2, store2, _cache2, layer2) =
+            store_with_layer("application/vnd.cncf.model.weight.v1.tar+gzip", &single);
+        let absent = probe_tar_layer(&store2, &layer2, 8 * 1024);
+        assert_eq!(absent.paths, ["first.bin"]);
+        assert!(!absent.truncated);
     }
 }
