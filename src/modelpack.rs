@@ -804,6 +804,32 @@ fn is_native_diffusers(store: &OciStore, manifest: &crate::storage::oci::Manifes
         .unwrap_or(false)
 }
 
+/// True when `manifest`'s ModelPack config explicitly declares
+/// `config.format == "openvino"` and at least one recognized ModelPack layer
+/// is present. Lets large annotation-free compressed OpenVINO archives resolve
+/// without decompressing their payloads during read-only format probing; actual
+/// `.xml`/`.bin` pair presence is still enforced by [`openvino_model_dir`].
+fn is_openvino_config(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> bool {
+    if !manifest
+        .layers
+        .iter()
+        .any(|l| layers::parse_media_type(&l.media_type).is_some())
+    {
+        return false;
+    }
+    store
+        .read_blob(&manifest.config.digest)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| {
+            v.get("config")?
+                .get("format")?
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("openvino"))
+        })
+        .unwrap_or(false)
+}
+
 /// [`manifest_format`], but a Diffusers pack whose pipeline `crate::mediagen`
 /// runs is [`ModelFormat::Diffusion`] rather than [`ModelFormat::Omni`].
 pub fn stored_manifest_format(
@@ -814,7 +840,9 @@ pub fn stored_manifest_format(
         Some(ModelFormat::Omni) if is_native_diffusers(store, manifest) => {
             Some(ModelFormat::Diffusion)
         }
-        None if !stored_openvino_layer_indices(store.root(), manifest).is_empty() => {
+        None if is_openvino_config(store, manifest)
+            || !stored_openvino_layer_indices(store.root(), manifest).is_empty() =>
+        {
             Some(ModelFormat::OpenVino)
         }
         f => f,
@@ -1177,7 +1205,15 @@ fn extract_openvino_dir(
     manifest_digest: &str,
     manifest: &crate::storage::oci::Manifest,
 ) -> anyhow::Result<PathBuf> {
-    let ir_layers = stored_openvino_layer_indices(store_path, manifest);
+    let has_non_servable = manifest
+        .layers
+        .iter()
+        .any(|l| matches!(layers::parse_media_type(&l.media_type), Some((false, _))));
+    let ir_layers = if has_non_servable {
+        stored_openvino_layer_indices(store_path, manifest)
+    } else {
+        std::collections::HashSet::new()
+    };
     let (cache_dir, placed) = extract_model_layers(
         store_path,
         cache_path,
@@ -2868,7 +2904,49 @@ mod tests {
             );
         }
 
-        // 4. Annotation claims IR pair, but tar contents lack the .bin: fail loudly.
+        // 4. Config-declared OpenVINO format recognizes an annotation-free
+        //    compressed tar without probing past the decoded budget, while
+        //    still verifying the extracted pair.
+        let (store_cfg, mut cm) = manifest_with(vec![]);
+        cm.config = store_cfg
+            .write_blob(
+                "application/vnd.cncf.model.config.v1+json",
+                br#"{"config":{"format":"openvino"}}"#,
+            )
+            .unwrap();
+        let mut cfg_layer = tar_layer(
+            &store_cfg,
+            "weight",
+            "tar+gzip",
+            &[
+                ("openvino_model.xml", b"<net cfg=\"1\"/>"),
+                ("openvino_model.bin", b"cfg-weights"),
+            ],
+        );
+        cfg_layer.annotations = None;
+        cm.layers = vec![cfg_layer];
+        let desc_cfg = store_cfg.write_manifest(&cm).unwrap();
+        store_cfg
+            .tag(desc_cfg, "example.invalid/ov-config:v1")
+            .unwrap();
+        assert_eq!(
+            stored_manifest_format(&store_cfg, &cm),
+            Some(ModelFormat::OpenVino)
+        );
+        let ModelPath::OpenVino(dir_cfg) = resolve_model(
+            store_cfg.root(),
+            &store_cfg.root().join("cache"),
+            "example.invalid/ov-config:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::OpenVino for config-declared tar");
+        };
+        assert_eq!(
+            std::fs::read(dir_cfg.join("openvino_model.xml")).unwrap(),
+            b"<net cfg=\"1\"/>"
+        );
+
+        // 5. Annotation claims IR pair, but tar contents lack the .bin: fail loudly.
         let (store3, mut bad) = manifest_with(vec![]);
         let mut fake_bin = tar_layer(&store3, "weight", "tar", &[("something_else.txt", b"x")]);
         fake_bin.annotations = Some(

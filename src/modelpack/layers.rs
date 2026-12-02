@@ -201,12 +201,13 @@ pub(super) fn extract_tar_layer(
 
 /// Regular-file entry paths inside a tar layer, normalized relative to the
 /// model root (see [`entry_name`]). Uncompressed tars use `entries_with_seek`
-/// to skip file payloads without reading them; compressed tars are only
-/// inspected up to `max_compressed_bytes` so format probing stays bounded.
+/// to skip file payloads without reading them; compressed tars cap the
+/// *decoded* stream to `max_decoded_bytes` so a small highly compressible blob
+/// cannot inflate unboundedly during format probing.
 pub(super) fn tar_entry_paths(
     store_path: &Path,
     layer: &Descriptor,
-    max_compressed_bytes: u64,
+    max_decoded_bytes: u64,
 ) -> Vec<String> {
     let Some((_, Encoding::Tar(compression))) = parse_media_type(&layer.media_type) else {
         return Vec::new();
@@ -215,7 +216,7 @@ pub(super) fn tar_entry_paths(
         let mut out = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
-                return Vec::new();
+                break;
             };
             let kind = entry.header().entry_type();
             if !(kind.is_file() || kind.is_contiguous()) {
@@ -248,13 +249,12 @@ pub(super) fn tar_entry_paths(
             }
         }
         Compression::Gzip | Compression::Zstd => {
-            if layer.size > max_compressed_bytes {
-                return Vec::new();
-            }
             let Ok(reader) = open_layer(store_path, layer, compression) else {
                 return Vec::new();
             };
-            let mut archive = tar::Archive::new(reader);
+            // Bound decompressed bytes (not just compressed layer.size) so a
+            // high-ratio payload cannot expand unboundedly on a probe.
+            let mut archive = tar::Archive::new(reader.take(max_decoded_bytes));
             match archive.entries() {
                 Ok(entries) => collect(entries),
                 Err(_) => Vec::new(),
@@ -683,5 +683,24 @@ mod tests {
             place_tar_layer(&store, &cache, &layer, &root).unwrap(),
             placed
         );
+    }
+
+    #[test]
+    fn tar_entry_paths_bounds_decoded_bytes_for_compressed_layers() {
+        // Highly compressible payload (> 32 KiB decoded, tiny gzipped): probing
+        // with an 8 KiB decoded cap stops before reading the trailing entry.
+        let zeros = vec![0u8; 32 * 1024];
+        let archive = tar_of(&[
+            ("first.bin", Regular, &zeros),
+            ("second.xml", Regular, b"<net/>"),
+        ]);
+        let compressed = gzip(&archive);
+        assert!(compressed.len() < 4096);
+        let (_dir, store, _cache, layer) =
+            store_with_layer("application/vnd.cncf.model.weight.v1.tar+gzip", &compressed);
+        let capped = tar_entry_paths(&store, &layer, 8 * 1024);
+        assert_eq!(capped, ["first.bin"]);
+        let full = tar_entry_paths(&store, &layer, 64 * 1024);
+        assert_eq!(full, ["first.bin", "second.xml"]);
     }
 }
