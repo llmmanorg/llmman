@@ -65,6 +65,12 @@ The sidebar lists past chats and opens the other pages:
 - **Settings** — theme (the system's unless set), the name the greeting
   uses, whether Enter or Cmd/Ctrl+Enter sends, this daemon's API key, and
   the conversations: export as JSON (without generated media) or delete.
+  *Connect a phone* pairs the llmman app on a phone as `llmman pair` does
+  ([api.md](api.md#pairing-devices)): *Pair a phone* shows a one-time code
+  and its QR code for the address picked, the page's own or one
+  `/llmman/connect` reports, and the paired devices are listed with
+  *Revoke*. A daemon that only listens on this computer says how to
+  restart it on the network instead.
   *About* names the daemon's version and executable.
 - **Servers** — the daemon that served the page, and any other `llmman
   serve` added by address and key; the page talks to the one selected.

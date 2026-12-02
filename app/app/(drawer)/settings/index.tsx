@@ -1,11 +1,12 @@
 // Settings, as the web UI's Settings dialog has them: theme, your name for
 // the greeting, what sends a message (web), the daemon's key (web; a phone
-// keeps one per server), and the conversations stored here.
+// keeps one per server), pairing a phone, and the conversations stored here.
 
 import { useEffect, useState } from "react";
 import { Platform, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { hostLabel } from "@/api/serverUrl";
+import { ConnectAPhone } from "@/components/ConnectAPhone";
 import { Segments } from "@/components/models/bits";
 import { Button, Field } from "@/components/ui";
 import { alert } from "@/lib/alert";
@@ -147,6 +148,9 @@ export default function Settings() {
           />
         </Section>
       ) : null}
+
+      {/* Remounted per server: its codes and addresses are that server's. */}
+      <ConnectAPhone key={active?.url} />
 
       <Section title="Conversations">
         <Text style={[styles.hint, { color: c.textMuted }]}>
