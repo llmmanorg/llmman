@@ -1742,6 +1742,48 @@ pub(super) async fn handle_openai_transcriptions(
     .await
 }
 
+/// `POST /v1/audio/translations`: served only by the Nemotron Transcribe worker
+/// (`target_language`, English by default); any other model gets a 404.
+pub(super) async fn handle_openai_translations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    const ROUTE: LocalRoute = LocalRoute {
+        path: "/v1/audio/translations",
+        what: "translation",
+        hint: "use a locally served speech model",
+        default_prompt: false,
+    };
+    let Some(model) = multipart_text_field(&body, &headers, "model")
+        .await
+        .filter(|m| !m.is_empty())
+    else {
+        return Err(AppError::status(
+            StatusCode::BAD_REQUEST,
+            "translation request is missing a required \"model\" form field".to_string(),
+        ));
+    };
+    let model = route_model(&headers, &model, &ROUTE)?;
+    let (_, target, guard) = ensure_model(&state, &model, Some(&headers), None).await?;
+    // a peer validates the model itself
+    let peer = matches!(target, Target::Peer(_));
+    if !peer && local_engine(&state, &target).await != Some(Engine::Speech) {
+        guard.release_idle();
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let activity = begin_activity(guard, None).await;
+    proxy(
+        &state.0.client,
+        &target,
+        ROUTE.path,
+        &headers,
+        body,
+        activity,
+    )
+    .await
+}
+
 /// A route llama-server has and a provider does not.
 pub(super) struct LocalRoute {
     /// The route on the backend, and here.

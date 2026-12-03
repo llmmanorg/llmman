@@ -19,6 +19,15 @@ pub enum Normalize {
     PerFeature,
 }
 
+/// How the Hann window sits in the FFT frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Window {
+    /// Symmetric Hann centered in the frame, as `torch.stft` places it (NeMo `FilterbankFeatures`).
+    Symmetric,
+    /// Periodic Hann at the start of the frame (NeMo-Speech.cpp's default `MelSpectrogramExtractor`).
+    PeriodicLeft,
+}
+
 /// Front-end parameters. The defaults are NeMo's Canary/Parakeet recipe;
 /// a GGUF loader can fill them from `stt.frontend.*` metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +52,9 @@ pub struct MelConfig {
     pub log_zero_guard: f64,
     /// Normalization applied after the log.
     pub normalize: Normalize,
+    pub window: Window,
+    /// Also compute the centered STFT's last column, which `len / hop` leaves out (see [`frame_count`]).
+    pub trailing_frame: bool,
 }
 
 impl Default for MelConfig {
@@ -58,6 +70,8 @@ impl Default for MelConfig {
             f_max: 8000.0,
             log_zero_guard: 2f64.powi(-24),
             normalize: Normalize::PerFeature,
+            window: Window::Symmetric,
+            trailing_frame: false,
         }
     }
 }
@@ -132,6 +146,13 @@ fn fft(buf: &mut [Complex], twiddles: &[Complex]) {
         stage += half;
         len *= 2;
     }
+}
+
+/// Periodic Hann window `0.5 - 0.5 cos(2 pi i / n)`.
+fn hann_periodic(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos())
+        .collect()
 }
 
 /// Symmetric Hann window `0.5 - 0.5 cos(2 pi i / (n - 1))`, the shape
@@ -338,7 +359,7 @@ pub fn validate(cfg: &MelConfig) -> Result<(), MelError> {
 /// # Panics
 /// When `cfg.hop` is 0; `features` rejects such a config first.
 pub fn frame_count(len: usize, cfg: &MelConfig) -> usize {
-    len / cfg.hop
+    len / cfg.hop + usize::from(cfg.trailing_frame)
 }
 
 /// Log-mel features of 16-bit PCM, frame-major: element `t * n_mels + m`
@@ -414,12 +435,34 @@ impl FeatureExtractor {
     /// Exactly what [`filterbank`] refuses, with its messages.
     pub fn new(cfg: MelConfig) -> Result<FeatureExtractor, MelError> {
         let fb = filterbank(&cfg)?;
-        Ok(FeatureExtractor {
-            window: hann_symmetric(cfg.win_length),
+        Ok(Self::with_tables(cfg, fb))
+    }
+
+    /// Like [`FeatureExtractor::new`] but with a model file's filterbank, row-major
+    /// `[n_mels, n_fft / 2 + 1]`, instead of the Slaney one.
+    ///
+    /// # Errors
+    /// `InvalidConfig` for a config [`validate`] refuses or a wrongly sized or non-finite filterbank.
+    pub fn with_filterbank(cfg: MelConfig, fb: Vec<f64>) -> Result<FeatureExtractor, MelError> {
+        validate(&cfg)?;
+        if fb.len() != cfg.n_mels * (cfg.n_fft / 2 + 1) || fb.iter().any(|w| !w.is_finite()) {
+            return Err(MelError::InvalidConfig(
+                "the filterbank is not n_mels * (n_fft / 2 + 1) finite weights",
+            ));
+        }
+        Ok(Self::with_tables(cfg, fb))
+    }
+
+    fn with_tables(cfg: MelConfig, fb: Vec<f64>) -> FeatureExtractor {
+        FeatureExtractor {
+            window: match cfg.window {
+                Window::Symmetric => hann_symmetric(cfg.win_length),
+                Window::PeriodicLeft => hann_periodic(cfg.win_length),
+            },
             fb,
             twiddles: twiddles(cfg.n_fft),
             cfg,
-        })
+        }
     }
 
     /// The config the tables were built for.
@@ -461,6 +504,7 @@ impl FeatureExtractor {
         let mut framer = Framer {
             cfg,
             signal: &signal,
+            origin: 0,
             window: &self.window,
             fb: &self.fb,
             twiddles: &self.twiddles,
@@ -512,12 +556,125 @@ impl FeatureExtractor {
     }
 }
 
+/// Incremental mel frames, bit-identical to [`FeatureExtractor::features`] over
+/// all audio pushed. Needs [`Normalize::None`] (normalizing needs the whole clip).
+/// [`MelStream::take`] with `finish` also yields the frames reaching into the
+/// centered STFT's end padding. Only the signal from the next frame's window on is kept.
+#[derive(Debug, Default)]
+pub struct MelStream {
+    /// Pre-emphasized samples from padded position `base`; the first `n_fft / 2` are STFT zero padding.
+    signal: Vec<f64>,
+    base: usize,
+    prev: f64,
+    samples: usize,
+    next: usize,
+    started: bool,
+    finished: bool,
+}
+
+impl MelStream {
+    pub fn new() -> MelStream {
+        MelStream::default()
+    }
+
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    pub fn taken(&self) -> usize {
+        self.next
+    }
+
+    pub fn push(&mut self, ex: &FeatureExtractor, pcm: &[i16]) {
+        let cfg = &ex.cfg;
+        if !self.started {
+            self.started = true;
+            self.signal.resize(cfg.n_fft / 2, 0.0);
+        }
+        self.signal.reserve(pcm.len());
+        for &s in pcm {
+            let x = f64::from(s) / 32768.0;
+            self.signal.push(x - cfg.preemph * self.prev);
+            self.prev = x;
+        }
+        self.samples += pcm.len();
+    }
+
+    /// Frames in all (taken included) computable now, or after the last sample when `finish`.
+    pub fn available(&self, ex: &FeatureExtractor, finish: bool) -> usize {
+        let cfg = &ex.cfg;
+        if finish {
+            return frame_count(self.samples, cfg);
+        }
+        let pad = cfg.n_fft / 2;
+        let off = ex.win_offset();
+        let need = off + cfg.win_length;
+        if !self.started || pad + self.samples < need {
+            return 0;
+        }
+        ((pad + self.samples - need) / cfg.hop + 1).min(frame_count(self.samples, cfg))
+    }
+
+    /// The next ready frames, at most `max`, frame-major; `finish` means no later push.
+    pub fn take(&mut self, ex: &FeatureExtractor, max: usize, finish: bool) -> Vec<f32> {
+        let cfg = &ex.cfg;
+        let pad = cfg.n_fft / 2;
+        if !self.started {
+            self.started = true;
+            self.signal.resize(pad, 0.0);
+        }
+        if finish && !self.finished {
+            self.finished = true;
+            self.signal.resize(self.signal.len() + pad, 0.0);
+        }
+        let end = self
+            .available(ex, finish || self.finished)
+            .min(self.next.saturating_add(max));
+        let mut out = vec![0.0f32; end.saturating_sub(self.next) * cfg.n_mels];
+        if out.is_empty() {
+            return out;
+        }
+        let mut framer = Framer {
+            cfg,
+            signal: &self.signal,
+            origin: self.base,
+            window: &ex.window,
+            fb: &ex.fb,
+            twiddles: &ex.twiddles,
+            scratch: vec![Complex::default(); cfg.n_fft],
+            row: vec![0.0; cfg.n_mels],
+        };
+        for (t, dst) in (self.next..end).zip(out.chunks_exact_mut(cfg.n_mels)) {
+            for (d, &v) in dst.iter_mut().zip(framer.log_mel(t)) {
+                *d = v as f32;
+            }
+        }
+        self.next = end;
+        let keep_from = self.next * cfg.hop + ex.win_offset();
+        let drop = keep_from.saturating_sub(self.base).min(self.signal.len());
+        self.signal.drain(..drop);
+        self.base += drop;
+        out
+    }
+}
+
+impl FeatureExtractor {
+    fn win_offset(&self) -> usize {
+        match self.cfg.window {
+            Window::Symmetric => (self.cfg.n_fft - self.cfg.win_length) / 2,
+            Window::PeriodicLeft => 0,
+        }
+    }
+}
+
 /// Per-frame state of one [`FeatureExtractor::features`] call: the padded
 /// signal and the extractor's tables, plus the scratch buffers reused by
 /// every frame.
 struct Framer<'a> {
     cfg: &'a MelConfig,
     signal: &'a [f64],
+    /// Padded position of `signal[0]`: 0 for a whole clip, later for a [`MelStream`].
+    origin: usize,
     window: &'a [f64],
     fb: &'a [f64],
     twiddles: &'a [Complex],
@@ -532,8 +689,11 @@ impl Framer<'_> {
         let n_bins = cfg.n_fft / 2 + 1;
         // torch.stft centers a short window in the frame, extra zero on
         // the right.
-        let win_offset = (cfg.n_fft - cfg.win_length) / 2;
-        let start = t * cfg.hop + win_offset;
+        let win_offset = match cfg.window {
+            Window::Symmetric => (cfg.n_fft - cfg.win_length) / 2,
+            Window::PeriodicLeft => 0,
+        };
+        let start = t * cfg.hop + win_offset - self.origin;
         let frame = &self.signal[start..start + cfg.win_length];
         self.scratch.fill(Complex::default());
         for ((dst, &x), &w) in self.scratch[win_offset..]
@@ -1417,5 +1577,154 @@ mod tests {
             worst_raw.1,
             worst_raw.2
         );
+    }
+
+    fn raw_cfg(window: Window, trailing_frame: bool) -> MelConfig {
+        MelConfig {
+            normalize: Normalize::None,
+            window,
+            trailing_frame,
+            ..MelConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_trailing_frame_adds_one_column_and_leaves_the_others() {
+        let pcm: Vec<i16> = (0..1000).map(|i| ((i * 37) % 2001 - 1000) as i16).collect();
+        let without = features(&pcm, &raw_cfg(Window::Symmetric, false)).unwrap();
+        let with = features(&pcm, &raw_cfg(Window::Symmetric, true)).unwrap();
+        assert_eq!(without.len(), (1000 / 160) * 128);
+        assert_eq!(with.len(), (1000 / 160 + 1) * 128);
+        assert_eq!(&with[..without.len()], &without[..]);
+        assert_eq!(frame_count(320, &raw_cfg(Window::Symmetric, true)), 3);
+    }
+
+    #[test]
+    fn a_periodic_left_window_differs_from_the_centered_symmetric_one() {
+        let pcm: Vec<i16> = (0..800).map(|i| ((i * 91) % 4001 - 2000) as i16).collect();
+        let a = features(&pcm, &raw_cfg(Window::Symmetric, true)).unwrap();
+        let b = features(&pcm, &raw_cfg(Window::PeriodicLeft, true)).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3));
+        let p = hann_periodic(400);
+        assert_eq!(p[0], 0.0);
+        assert!((p[200] - 1.0).abs() < 1e-12);
+        let s = hann_symmetric(400);
+        assert!((s[199] - s[200]).abs() < 1e-12 && s[199] < 1.0);
+    }
+
+    #[test]
+    fn with_filterbank_uses_the_given_weights_and_checks_their_size() {
+        let cfg = raw_cfg(Window::PeriodicLeft, true);
+        let n = cfg.n_mels * (cfg.n_fft / 2 + 1);
+        let pcm = vec![1000i16; 480];
+        // a filterbank of ones: every mel bin is the total power
+        let ex = FeatureExtractor::with_filterbank(cfg.clone(), vec![1.0; n]).unwrap();
+        let out = ex.features(&pcm, &mut || false).unwrap();
+        for frame in out.chunks_exact(cfg.n_mels) {
+            assert!(frame.iter().all(|&v| v == frame[0]));
+        }
+        assert!(FeatureExtractor::with_filterbank(cfg.clone(), vec![1.0; n - 1]).is_err());
+        let mut nan = vec![1.0; n];
+        nan[3] = f64::NAN;
+        assert!(FeatureExtractor::with_filterbank(cfg, nan).is_err());
+    }
+
+    fn stream_cfg(window: Window) -> MelConfig {
+        MelConfig {
+            normalize: Normalize::None,
+            window,
+            ..MelConfig::default()
+        }
+    }
+
+    /// Feeds `pcm` in `sizes` pieces (cycled), taking ready frames in bites of `bite`, then the rest.
+    fn streamed(ex: &FeatureExtractor, pcm: &[i16], sizes: &[usize], bite: usize) -> Vec<f32> {
+        let mut stream = MelStream::new();
+        let mut out = Vec::new();
+        let (mut at, mut i) = (0, 0);
+        while at < pcm.len() {
+            let n = sizes[i % sizes.len()].min(pcm.len() - at);
+            stream.push(ex, &pcm[at..at + n]);
+            at += n;
+            i += 1;
+            loop {
+                let got = stream.take(ex, bite, false);
+                if got.is_empty() {
+                    break;
+                }
+                out.extend(got);
+            }
+        }
+        loop {
+            let got = stream.take(ex, bite, true);
+            if got.is_empty() {
+                break;
+            }
+            out.extend(got);
+        }
+        assert_eq!(stream.samples(), pcm.len());
+        out
+    }
+
+    #[test]
+    fn a_stream_yields_the_whole_clip_features_for_any_chunking() {
+        for window in [Window::Symmetric, Window::PeriodicLeft] {
+            let ex = FeatureExtractor::new(stream_cfg(window)).unwrap();
+            let pcm: Vec<i16> = (0..9_001)
+                .map(|i| ((i * 7919 + i * i) % 20_001 - 10_000) as i16)
+                .collect();
+            let whole = ex.features(&pcm, &mut || false).unwrap();
+            assert_eq!(whole.len(), (9_001 / 160) * 128);
+            for (sizes, bite) in [
+                (vec![9_001], 1000),
+                (vec![1], 1),
+                (vec![160], 3),
+                (vec![1, 17, 4000, 255], 2),
+                (vec![1600], 100),
+                (vec![399, 1, 160], 7),
+            ] {
+                let got = streamed(&ex, &pcm, &sizes, bite);
+                assert_eq!(got, whole, "{window:?} {sizes:?} {bite}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_holds_back_frames_whose_window_is_not_all_there() {
+        let ex = FeatureExtractor::new(stream_cfg(Window::Symmetric)).unwrap();
+        let mut s = MelStream::new();
+        assert_eq!(s.available(&ex, false), 0);
+        s.push(&ex, &vec![100i16; 199]);
+        assert_eq!(s.available(&ex, false), 0);
+        s.push(&ex, &[100]);
+        assert_eq!(s.available(&ex, false), 1);
+        s.push(&ex, &vec![100i16; 160]);
+        assert_eq!(s.available(&ex, false), 2);
+        assert_eq!(s.available(&ex, true), 2);
+        assert_eq!(s.take(&ex, 10, false).len(), 2 * 128);
+        assert_eq!(s.taken(), 2);
+        assert!(s.take(&ex, 10, false).is_empty());
+    }
+
+    #[test]
+    fn a_stream_drops_the_signal_it_has_used() {
+        let ex = FeatureExtractor::new(stream_cfg(Window::Symmetric)).unwrap();
+        let pcm: Vec<i16> = (0..160_000).map(|i| (i % 3000) as i16).collect();
+        let mut s = MelStream::new();
+        for part in pcm.chunks(1600) {
+            s.push(&ex, part);
+            while !s.take(&ex, 64, false).is_empty() {}
+        }
+        assert!(s.signal.len() < 2000, "{}", s.signal.len());
+    }
+
+    #[test]
+    fn an_empty_stream_has_no_frames() {
+        let ex = FeatureExtractor::new(stream_cfg(Window::Symmetric)).unwrap();
+        let mut s = MelStream::new();
+        assert!(s.take(&ex, 10, true).is_empty());
+        s.push(&ex, &[1, 2, 3]);
+        assert!(s.take(&ex, 10, true).is_empty());
     }
 }

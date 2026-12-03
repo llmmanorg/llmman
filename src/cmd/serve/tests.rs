@@ -8569,6 +8569,12 @@ async fn a_decision_model_is_refused_before_it_loads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_speech_lm_decoder_runs_its_worker_where_a_diffusion_model_does_and_canary_on_the_cpu() {
+    assert_eq!(speech_workload(true), Workload::General);
+    assert_eq!(speech_workload(false), Workload::CpuOnly);
+}
+
 /// `general.architecture = canary` marks a speech model. The test writer's
 /// later key replaces its default `llama` (`Info::metadata` is a map).
 #[test]
@@ -8582,6 +8588,60 @@ fn is_speech_model_keys_off_the_canary_architecture() {
     let canary = info(&[("general.architecture", "canary")]);
     assert!(is_speech_model(&canary));
     assert!(!is_speech_model(&info(&[])));
+    // a CTC file of the same architecture is not streaming ASR
+    let mut asr = info(&[("general.architecture", "asr")]);
+    assert!(!is_speech_model(&asr));
+    let s = |v: &str| crate::gguf::Value::String(v.to_owned());
+    asr.metadata.insert("asr.head_type".into(), s("rnnt"));
+    asr.metadata.insert(
+        "asr.encoder.cache_supported".into(),
+        crate::gguf::Value::Bool(true),
+    );
+    assert!(is_speech_model(&asr));
+    asr.metadata.insert("asr.head_type".into(), s("ctc"));
+    assert!(!is_speech_model(&asr));
+}
+
+/// The community `nemotron` + `nemotron.n_mels` ASR GGUF is refused with a 400 naming NVIDIA's own GGUF.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_runtimes_nemotron_asr_gguf_is_refused_with_the_way_out() {
+    let dir = fresh_store_dir("asr-foreign");
+    let state = test_state_at(dir.clone());
+    let path = crate::gguf::write_test_gguf_with_strings(
+        &[("nemotron.n_mels", 128)],
+        &[("general.architecture", "nemotron")],
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    store_one_model(
+        &OciStore::open(&dir).unwrap(),
+        "asrforeign",
+        "application/vnd.docker.ai.gguf.v3",
+        "model.gguf",
+        &bytes,
+    );
+    for task in [Task::Generate, Task::Embed, Task::Other] {
+        let Err(err) = ensure_model_for(
+            &state,
+            "docker.io/ai/asrforeign",
+            None,
+            LoadOptions::default(),
+            task,
+        )
+        .await
+        else {
+            panic!("{task:?} must be refused");
+        };
+        assert_eq!(err.1, StatusCode::BAD_REQUEST);
+        let message = format!("{:#}", err.0);
+        assert!(message.contains("another runtime's layout"), "{message}");
+        assert!(
+            message.contains("nvidia/nemotron-3.5-asr-streaming-0.6b"),
+            "{message}"
+        );
+    }
+    assert!(state.0.manager.lock().await.running.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A Canary GGUF generates no text and no embeddings and serves no
@@ -8901,6 +8961,40 @@ async fn a_speech_worker_gets_the_transcription_as_sent() {
         }
         assert_eq!(forwarded, expected, "{engine:?}");
     }
+}
+
+async fn post_translation(base: &str, model: &str) -> reqwest::Response {
+    let (body, headers) = multipart_upload(&[
+        ("model", None, model.as_bytes()),
+        ("file", Some(("a.wav", "audio/wav")), TRANSCRIPTION_AUDIO),
+    ]);
+    stand_in_client()
+        .post(format!("{base}/v1/audio/translations"))
+        .header("content-type", headers["content-type"].clone())
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A peer with the model answers a translation; a local non-speech model gets a 404.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_translation_reaches_a_peer_and_a_local_text_model_gets_a_404() {
+    let (origin, seen) = mock_peer(node(8 << 30, &["docker.io/ai/m:latest"], &[])).await;
+    let base = serve_router(state_with_peers(vec![origin], 0)).await;
+    let resp = post_translation(&base, "docker.io/ai/m").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = seen.lock().await;
+    assert_eq!(
+        seen.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>(),
+        ["/v1/audio/translations"]
+    );
+
+    let state = test_state();
+    mark_loaded(&state, "text", Engine::LlamaServer, 1).await;
+    let base = serve_router(state).await;
+    let resp = post_translation(&base, "text").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 /// A loaded Canary model's realtime target is its worker: the relay dials

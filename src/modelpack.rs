@@ -143,6 +143,24 @@ fn layer_role(l: &crate::storage::oci::Descriptor) -> Option<&str> {
         .map(|s| s.as_str())
 }
 
+/// Whether the layer is a speech-LM decoder's audio encoder (`ROLE_AUDIO_ENCODER`); not a diffusion sidecar.
+fn is_audio_encoder_layer(l: &crate::storage::oci::Descriptor) -> bool {
+    layer_role(l) == Some(crate::hf::oci::ROLE_AUDIO_ENCODER)
+}
+
+/// Whether the layer is the optional DFlash2 draft (`ROLE_SPECULATIVE_DRAFT`); not a diffusion sidecar.
+fn is_speculative_draft_layer(l: &crate::storage::oci::Descriptor) -> bool {
+    layer_role(l) == Some(crate::hf::oci::ROLE_SPECULATIVE_DRAFT)
+}
+
+/// [`layer_role`] of a diffusion sidecar; `None` for the model's own layers, the audio encoder
+/// and the speculative draft.
+fn diffusion_role(l: &crate::storage::oci::Descriptor) -> Option<&str> {
+    layer_role(l).filter(|r| {
+        *r != crate::hf::oci::ROLE_AUDIO_ENCODER && *r != crate::hf::oci::ROLE_SPECULATIVE_DRAFT
+    })
+}
+
 fn is_gguf_layer(l: &crate::storage::oci::Descriptor) -> bool {
     if l.media_type == HF_GGUF_MEDIA_TYPE {
         return true;
@@ -458,7 +476,7 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
     // repo pulled before those were recorded still generates images.
     let outputs = config_types("outputTypes");
     if outputs.iter().any(|t| t == CAPABILITY_IMAGE)
-        || manifest.layers.iter().any(|l| layer_role(l).is_some())
+        || manifest.layers.iter().any(|l| diffusion_role(l).is_some())
         || is_diffusers_manifest(manifest)
     {
         let mut caps: Vec<String> = outputs
@@ -469,6 +487,11 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
             caps.push(CAPABILITY_IMAGE.to_string());
         }
         return caps;
+    }
+
+    // decoder + audio encoder only transcribes
+    if has_audio_encoder_layer(manifest) {
+        return vec![CAPABILITY_AUDIO.to_string()];
     }
 
     let mut caps = vec![CAPABILITY_COMPLETION.to_string()];
@@ -547,6 +570,66 @@ pub fn with_projector_caps(
 /// Whether the manifest holds a companion mmproj layer, extracted or not.
 pub fn has_projector_layer(manifest: &crate::storage::oci::Manifest) -> bool {
     gguf_layers(manifest).is_some_and(|(_, mmproj)| mmproj.is_some())
+}
+
+/// Whether the manifest holds a speech-LM audio encoder layer, extracted or not.
+pub fn has_audio_encoder_layer(manifest: &crate::storage::oci::Manifest) -> bool {
+    manifest
+        .layers
+        .iter()
+        .any(|l| is_gguf_layer(l) && is_audio_encoder_layer(l))
+}
+
+/// The GGUF layer `is_role` picks, extracted like an mmproj file; `None` if the model has none.
+fn resolve_role_gguf(
+    store_path: &Path,
+    cache_path: &Path,
+    model_ref: &str,
+    is_role: fn(&crate::storage::oci::Descriptor) -> bool,
+    what: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    let store = OciStore::open(store_path)?;
+    let desc = store
+        .find(model_ref)
+        .with_context(|| format!("model not found in store: {model_ref}"))?;
+    let manifest = store.read_manifest(&desc.digest)?;
+    manifest
+        .layers
+        .iter()
+        .find(|l| is_gguf_layer(l) && is_role(l))
+        .map(|l| extract_gguf_layer(store_path, cache_path, l))
+        .transpose()
+        .with_context(|| format!("extracting the {what} file"))
+}
+
+/// The audio encoder GGUF stored beside the speech-LM decoder `model_ref`.
+pub fn resolve_audio_encoder(
+    store_path: &Path,
+    cache_path: &Path,
+    model_ref: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    resolve_role_gguf(
+        store_path,
+        cache_path,
+        model_ref,
+        is_audio_encoder_layer,
+        "audio encoder",
+    )
+}
+
+/// The DFlash2 draft GGUF stored beside the speech-LM decoder `model_ref`.
+pub fn resolve_speculative_draft(
+    store_path: &Path,
+    cache_path: &Path,
+    model_ref: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    resolve_role_gguf(
+        store_path,
+        cache_path,
+        model_ref,
+        is_speculative_draft_layer,
+        "speculative draft",
+    )
 }
 
 /// How many primary GGUF layers the manifest holds. More than one is a
@@ -763,7 +846,7 @@ impl ModelFormat {
 /// [`resolve_model`]'s classification: diffusion > GGUF > Diffusers
 /// (omni) > safetensors > OpenVINO IR, `None` for "no servable model layer".
 pub fn manifest_format(manifest: &crate::storage::oci::Manifest) -> Option<ModelFormat> {
-    if manifest.layers.iter().any(|l| layer_role(l).is_some()) {
+    if manifest.layers.iter().any(|l| diffusion_role(l).is_some()) {
         Some(ModelFormat::Diffusion)
     } else if gguf_layers(manifest).is_some() {
         Some(ModelFormat::Gguf)
@@ -943,7 +1026,9 @@ pub fn resolve_model(
                     .files
                     .insert(fp.to_string(), named_blob_path(store_path, cache_path, l)?);
             }
-            let Some(role) = layer_role(l) else { continue };
+            let Some(role) = diffusion_role(l) else {
+                continue;
+            };
             let p = named(l)?;
             match role {
                 "vae" => paths.vae = Some(p),
@@ -1769,6 +1854,85 @@ mod tests {
         let (primary, mmproj) = gguf_layers(&m).unwrap();
         assert_eq!(primary.digest, "sha256:a");
         assert!(mmproj.is_none());
+    }
+
+    /// A decoder with its audio encoder layer, as `hf::pull` stores it.
+    fn decoder_with_encoder() -> (OciStore, crate::storage::oci::Manifest) {
+        let mut enc = descriptor("sha256:b", "Nemotron-Encoder-F16.gguf");
+        enc.annotations.get_or_insert_with(Default::default).insert(
+            crate::hf::oci::ANNOTATION_ROLE.to_string(),
+            crate::hf::oci::ROLE_AUDIO_ENCODER.to_string(),
+        );
+        manifest_with(vec![descriptor("sha256:a", "Nemotron-IQ4_NL.gguf"), enc])
+    }
+
+    #[test]
+    fn an_audio_encoder_layer_pairs_a_decoder_without_making_a_diffusion_model() {
+        let (store, m) = decoder_with_encoder();
+        assert!(has_audio_encoder_layer(&m));
+        assert_eq!(manifest_format(&m), Some(ModelFormat::Gguf));
+        let (primary, mmproj) = gguf_layers(&m).unwrap();
+        assert_eq!(primary.digest, "sha256:a");
+        assert!(mmproj.is_none());
+        assert_eq!(gguf_shard_count(&m), 1);
+        assert_eq!(capabilities(&store, &m), vec!["audio"]);
+        let (_, plain) = manifest_with(vec![descriptor("sha256:a", "model.gguf")]);
+        assert!(!has_audio_encoder_layer(&plain));
+    }
+
+    #[test]
+    fn resolve_audio_encoder_returns_the_stored_encoder_blob_and_none_without_one() {
+        let (store, mut m) = manifest_with(vec![]);
+        let mut dec = store
+            .write_blob(HF_GGUF_MEDIA_TYPE, b"GGUFdecoder")
+            .unwrap();
+        dec.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "m-IQ4_NL.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let mut enc = store
+            .write_blob(HF_GGUF_MEDIA_TYPE, b"GGUFencoder")
+            .unwrap();
+        enc.annotations = Some(
+            [
+                (
+                    "org.cncf.model.filepath".to_string(),
+                    "m-Encoder-F16.gguf".to_string(),
+                ),
+                (
+                    crate::hf::oci::ANNOTATION_ROLE.to_string(),
+                    crate::hf::oci::ROLE_AUDIO_ENCODER.to_string(),
+                ),
+            ]
+            .into(),
+        );
+        let enc_digest = enc.digest.clone();
+        m.layers = vec![dec.clone(), enc];
+        let desc = store.write_manifest(&m).unwrap();
+        store.tag(desc, "example.invalid/salm:v1").unwrap();
+        let cache = store.root().join("cache");
+        let resolved = resolve_model(store.root(), &cache, "example.invalid/salm:v1").unwrap();
+        let ModelPath::Gguf(primary, mmproj) = resolved else {
+            panic!("not a gguf")
+        };
+        assert_eq!(std::fs::read(&primary).unwrap(), b"GGUFdecoder");
+        assert!(mmproj.is_none());
+        let enc_path =
+            resolve_audio_encoder(store.root(), &cache, "example.invalid/salm:v1").unwrap();
+        let enc_path = enc_path.expect("encoder");
+        assert_eq!(std::fs::read(&enc_path).unwrap(), b"GGUFencoder");
+        assert!(enc_path.ends_with(digest_hex(&enc_digest).unwrap()));
+
+        m.layers = vec![dec];
+        let desc = store.write_manifest(&m).unwrap();
+        store.tag(desc, "example.invalid/plain:v1").unwrap();
+        assert_eq!(
+            resolve_audio_encoder(store.root(), &cache, "example.invalid/plain:v1").unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub const GGML_BACKEND_DEVICE_TYPE_GPU: c_int = 1;
 pub const GGML_BACKEND_DEVICE_TYPE_IGPU: c_int = 2;
 pub const GGML_BACKEND_BUFFER_USAGE_WEIGHTS: c_int = 1;
 pub const GGML_PREC_F32: c_int = 10;
+pub const GGML_ROPE_TYPE_NEOX: c_int = 2;
 pub const GGML_SCALE_MODE_NEAREST: u32 = 0;
 pub const GGML_STATUS_SUCCESS: c_int = 0;
 /// A CPU compute stopped by the abort callback (`enum ggml_status`).
@@ -323,6 +324,24 @@ pub struct LlamaContextParams {
     pub op_offload: bool,
     pub swa_full: bool,
     pub kv_unified: bool,
+    /// llama.cpp b12774+: backend sampler chains, and the paired context (a draft's target).
+    pub samplers: *mut c_void,
+    pub n_samplers: usize,
+    pub ctx_other: *mut LlamaContextT,
+}
+
+/// `struct llama_embd`: rows of floats handed to a `llama_batch_ext`.
+#[repr(C)]
+pub struct LlamaEmbd {
+    pub data: *const f32,
+    pub n_rows: usize,
+    pub n_embd: usize,
+}
+
+/// `struct llama_batch_ext`, opaque.
+#[repr(C)]
+pub struct LlamaBatchExt {
+    _private: [u8; 0],
 }
 
 impl ParamBlob {
@@ -422,6 +441,7 @@ api! {
     fn ggml_interpolate(ctx: *mut GgmlContext, a: TensorPtr, ne0: i64, ne1: i64, ne2: i64, ne3: i64, mode: u32) -> TensorPtr;
     fn ggml_timestep_embedding(ctx: *mut GgmlContext, timesteps: TensorPtr, dim: c_int, max_period: c_int) -> TensorPtr;
     fn ggml_flash_attn_ext(ctx: *mut GgmlContext, q: TensorPtr, k: TensorPtr, v: TensorPtr, mask: TensorPtr, scale: f32, max_bias: f32, logit_softcap: f32) -> TensorPtr;
+    fn ggml_rope_ext(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, c: TensorPtr, n_dims: c_int, mode: c_int, n_ctx_orig: c_int, freq_base: f32, freq_scale: f32, ext_factor: f32, attn_factor: f32, beta_fast: f32, beta_slow: f32) -> TensorPtr;
     fn ggml_prec_set_acc(a: TensorPtr, prec: c_int) -> bool;
     fn ggml_soft_max_ext(ctx: *mut GgmlContext, a: TensorPtr, mask: TensorPtr, scale: f32, max_bias: f32) -> TensorPtr;
     // backend
@@ -464,6 +484,7 @@ api! {
     fn llama_context_default_params() -> ParamBlob;
     fn llama_init_from_model(model: *mut LlamaModel, params: ParamBlob) -> *mut LlamaContextT;
     fn llama_free(ctx: *mut LlamaContextT);
+    fn llama_set_abort_callback(ctx: *mut LlamaContextT, cb: Option<AbortCallback>, data: *mut c_void);
     fn llama_get_memory(ctx: *const LlamaContextT) -> LlamaMemory;
     fn llama_memory_clear(mem: LlamaMemory, data: bool);
     fn llama_set_embeddings(ctx: *mut LlamaContextT, embeddings: bool);
@@ -474,16 +495,40 @@ api! {
     fn llama_tokenize(vocab: *const LlamaVocab, text: *const c_char, text_len: i32, tokens: *mut LlamaToken, n_max: i32, add_special: bool, parse_special: bool) -> i32;
     fn llama_token_to_piece(vocab: *const LlamaVocab, token: LlamaToken, buf: *mut c_char, len: i32, lstrip: i32, special: bool) -> i32;
     fn llama_vocab_is_eog(vocab: *const LlamaVocab, token: LlamaToken) -> bool;
+    fn llama_vocab_get_text(vocab: *const LlamaVocab, token: LlamaToken) -> *const c_char;
+    fn llama_vocab_get_attr(vocab: *const LlamaVocab, token: LlamaToken) -> c_int;
     fn llama_chat_apply_template(tmpl: *const c_char, chat: *const LlamaChatMessage, n: usize, add_ass: bool, buf: *mut c_char, len: i32) -> i32;
     fn llama_sampler_chain_default_params() -> LlamaSamplerChainParams;
     fn llama_sampler_chain_init(params: LlamaSamplerChainParams) -> *mut LlamaSampler;
     fn llama_sampler_chain_add(chain: *mut LlamaSampler, smpl: *mut LlamaSampler);
     fn llama_sampler_init_temp(t: f32) -> *mut LlamaSampler;
     fn llama_sampler_init_dist(seed: u32) -> *mut LlamaSampler;
+    fn llama_sampler_init_greedy() -> *mut LlamaSampler;
     fn llama_sampler_sample(smpl: *mut LlamaSampler, ctx: *mut LlamaContextT, idx: i32) -> LlamaToken;
     fn llama_sampler_free(smpl: *mut LlamaSampler);
 
     optional:
+    // speculative decoding with a DFlash draft (the llama.cpp builds that have it)
+    fn llama_model_meta_val_str(model: *const LlamaModel, key: *const c_char, buf: *mut c_char, buf_size: usize) -> i32;
+    fn llama_model_target_layer_ids(model: *const LlamaModel) -> *const i32;
+    fn llama_model_target_layer_ids_n(model: *const LlamaModel) -> u32;
+    fn llama_model_dflash_variant(model: *const LlamaModel) -> c_int;
+    fn llama_model_dflash_selector_top_k(model: *const LlamaModel) -> i32;
+    fn llama_set_embeddings_layer_inp(ctx: *mut LlamaContextT, lid: u32, value: bool);
+    fn llama_get_embeddings_layer_inp(ctx: *mut LlamaContextT, lid: u32) -> *mut f32;
+    fn llama_set_embeddings_nextn(ctx: *mut LlamaContextT, value: bool, masked: bool);
+    fn llama_get_embeddings_nextn(ctx: *mut LlamaContextT) -> *mut f32;
+    fn llama_set_causal_attn(ctx: *mut LlamaContextT, causal: bool);
+    fn llama_vocab_mask(vocab: *const LlamaVocab) -> LlamaToken;
+    fn llama_memory_seq_rm(mem: LlamaMemory, seq: i32, p0: i32, p1: i32) -> bool;
+    fn llama_batch_ext_init(ctx: *mut LlamaContextT) -> *mut LlamaBatchExt;
+    fn llama_batch_ext_free(batch: *mut LlamaBatchExt);
+    fn llama_batch_ext_clear(batch: *mut LlamaBatchExt);
+    fn llama_batch_ext_add_token(batch: *mut LlamaBatchExt, seq: i32, id: LlamaToken) -> i32;
+    fn llama_batch_ext_add_embd(batch: *mut LlamaBatchExt, seq: i32, embd: LlamaEmbd) -> i32;
+    fn llama_batch_ext_set_pos(batch: *mut LlamaBatchExt, idx: i32, pos: *const i32) -> bool;
+    fn llama_batch_ext_set_output_logits(batch: *mut LlamaBatchExt, idx: i32, value: bool) -> bool;
+    fn llama_process(ctx: *mut LlamaContextT, ty: c_int, batch: *mut LlamaBatchExt) -> i32;
     // direct 2-D convolution (no im2col), ggml >= mid-2025
     fn ggml_conv_2d_direct(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, s0: c_int, s1: c_int, p0: c_int, p1: c_int, d0: c_int, d1: c_int) -> TensorPtr;
     fn ggml_backend_supports_op(backend: GgmlBackend, op: TensorPtr) -> bool;

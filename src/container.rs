@@ -3131,6 +3131,17 @@ mod tests {
     }
 
     #[test]
+    fn worker_run_args_forward_the_asr_cpu_switch() {
+        std::env::set_var("LLMMAN_ASR_CPU", "1");
+        let args = worker_args(SPEECH_BACKEND, false);
+        std::env::remove_var("LLMMAN_ASR_CPU");
+        assert!(
+            args.windows(2).any(|w| w == ["-e", "LLMMAN_ASR_CPU"]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
     fn hardened_workers_drop_caps_and_otherwise_match_the_opt_out() {
         for (backend, read_only) in [
             (GpuBackend::Cpu, true),

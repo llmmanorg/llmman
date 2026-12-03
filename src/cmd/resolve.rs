@@ -18,7 +18,9 @@
 //! IR files); a `"gguf"` result
 //! additionally carries `"mmproj":"/abs/path"` when a companion
 //! multimodal projector file (see `modelpack::ModelPath::mmproj`'s doc
-//! comment) was found alongside it, omitted entirely otherwise. Any
+//! comment) was found alongside it, plus `"audio_encoder"` and `"speculative_draft"`
+//! paths for a speech-LM decoder's encoder and DFlash2 draft; each is omitted
+//! otherwise. Any
 //! diagnostic output (pull progress, extraction notes) goes to stderr,
 //! same as every other `llmman` subcommand, so stdout stays parseable.
 //!
@@ -44,7 +46,7 @@ use anyhow::Context;
 use clap::Args;
 use serde::Serialize;
 
-use crate::modelpack::{resolve_model, ModelFormat};
+use crate::modelpack::{resolve_model, ModelFormat, ModelPath};
 use crate::storage::oci::{Descriptor, NotFound};
 use crate::storage::OciStore;
 
@@ -80,6 +82,10 @@ struct ResolveOutput<'a> {
     /// absent for `format: "safetensors"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     mmproj: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_encoder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speculative_draft: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -214,11 +220,27 @@ pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
     let resolved = resolve_model(&store_path, &cache_path, &load_ref)
         .with_context(|| format!("resolving {reference}"))?;
 
+    let audio_encoder = match resolved {
+        ModelPath::Gguf(..) => {
+            crate::modelpack::resolve_audio_encoder(&store_path, &cache_path, &load_ref)
+                .with_context(|| format!("resolving {reference}"))?
+        }
+        _ => None,
+    };
+    let speculative_draft = match (&audio_encoder, &resolved) {
+        (Some(_), ModelPath::Gguf(..)) => {
+            crate::modelpack::resolve_speculative_draft(&store_path, &cache_path, &load_ref)
+                .with_context(|| format!("resolving {reference}"))?
+        }
+        _ => None,
+    };
     let out = ResolveOutput {
         reference: &reference,
         path: resolved.path().to_string_lossy().into_owned(),
         format: resolved.format(),
         mmproj: resolved.mmproj().map(|p| p.to_string_lossy().into_owned()),
+        audio_encoder: audio_encoder.map(|p| p.to_string_lossy().into_owned()),
+        speculative_draft: speculative_draft.map(|p| p.to_string_lossy().into_owned()),
     };
     println!("{}", serde_json::to_string(&out)?);
     Ok(())

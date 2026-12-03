@@ -11,14 +11,36 @@
 //! output back into text. `server` is the worker process's HTTP side:
 //! it parses and bounds a transcription request, runs that sequence
 //! one request at a time and answers in the OpenAI shapes.
+//!
+//! NVIDIA's Nemotron 3.5 Transcribe is a speech-LM and shares the front
+//! end and the HTTP side: `pee` is its audio encoder (two RoPE
+//! Transformers over the mel, windowed for long audio), `salm` the prompt
+//! rules and the libllama decoder it feeds, `salm_server` the worker's
+//! route over both.
 
+pub mod align;
+pub mod asr;
+pub mod asr_encoder;
+pub mod asr_realtime;
+pub mod asr_server;
+pub mod asr_stream;
+pub mod bpe;
+pub mod ctc;
 pub mod decoder;
 pub mod encoder;
+pub mod loop_guard;
 pub mod mel;
 pub mod model;
+pub mod pee;
 pub mod prompt;
 pub mod realtime;
+pub mod rnnt;
+pub mod salm;
+pub mod salm_realtime;
+pub mod salm_server;
 pub mod server;
+pub mod spec;
+pub mod transcript;
 pub mod wav;
 
 /// Graph nodes the encoder over `n_layers` blocks, or a decoder prefill

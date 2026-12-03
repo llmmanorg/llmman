@@ -303,14 +303,97 @@ pub async fn search_models(
 // ---------------------------------------------------------------------------
 
 const QUANT_PREFERENCE: &[&str] = &[
-    "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q8_0", "Q4_0", "Q6_K", "Q2_K",
+    "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q8_0", "Q4_0", "Q6_K", "Q2_K", "IQ4_NL", "IQ4_XS",
 ];
 
 /// True for GGUF files that are primary model weights (not mmproj
-/// projectors or imatrix importance files).
+/// projectors, imatrix importance files or DFlash drafts).
 fn is_model_gguf(path: &str) -> bool {
     let lower = path.to_lowercase();
-    lower.ends_with(".gguf") && !lower.contains("mmproj") && !lower.contains("imatrix")
+    lower.ends_with(".gguf")
+        && !lower.contains("mmproj")
+        && !lower.contains("imatrix")
+        && !lower.contains("dflash")
+}
+
+/// True for a GGUF name that [`select_gguf`] never takes as the model (mmproj, imatrix, DFlash).
+pub fn is_skipped_gguf(name: &str) -> bool {
+    name.to_lowercase().ends_with(".gguf") && !is_model_gguf(name)
+}
+
+/// NVIDIA publishes Nemotron Transcribe as `<stem>-<quant>.gguf` decoders sharing one
+/// `<stem>-Encoder-F16.gguf`.
+const AUDIO_ENCODER_SUFFIX: &str = "-encoder-f16.gguf";
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Lowercased `<stem>` of `<stem>-<quant>.gguf` or `<stem>-<quant>-NNNNN-of-MMMMM.gguf`.
+fn gguf_stem(path: &str) -> Option<String> {
+    let unsplit = match parse_gguf_shard(path) {
+        Some((prefix, _, _)) => prefix,
+        None => basename(path)
+            .to_lowercase()
+            .strip_suffix(".gguf")?
+            .to_owned(),
+    };
+    unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
+}
+
+/// Whether `decoder` is a `<stem>-<quant>.gguf` of `<stem>-Encoder-F16.gguf` in the same
+/// directory. The whole stem must match (`m-v2-<quant>` is not a decoder of `m-Encoder-F16`),
+/// and encoders are excluded so encoder-only repos (T5) never pair their own files.
+fn is_decoder_of_encoder(encoder: &HfFile, decoder: &HfFile) -> bool {
+    let Some(stem) = basename(&encoder.path)
+        .to_lowercase()
+        .strip_suffix(AUDIO_ENCODER_SUFFIX)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    is_model_gguf(&decoder.path)
+        && dirname(&decoder.path) == dirname(&encoder.path)
+        && gguf_stem(&decoder.path).is_some_and(|s| s == stem)
+        && !basename(&decoder.path).to_lowercase().contains("encoder")
+}
+
+/// The `<stem>-Encoder-F16.gguf` paired with `primary` (see [`is_decoder_of_encoder`]);
+/// `None` for every other repo.
+pub fn select_audio_encoder(files: &[HfFile], primary: &HfFile) -> Option<HfFile> {
+    files
+        .iter()
+        .find(|f| f.kind == "file" && is_decoder_of_encoder(f, primary))
+        .cloned()
+}
+
+/// The optional `<stem>-DFlash2-<precision>.gguf` draft beside `primary` and its `encoder`;
+/// `None` when absent or when `encoder` does not belong to `primary`.
+pub fn select_speculative_draft(
+    files: &[HfFile],
+    primary: &HfFile,
+    encoder: &HfFile,
+) -> Option<HfFile> {
+    let stem = basename(&encoder.path)
+        .to_lowercase()
+        .strip_suffix(AUDIO_ENCODER_SUFFIX)?
+        .to_owned();
+    if !is_decoder_of_encoder(encoder, primary) {
+        return None;
+    }
+    let prefix = format!("{stem}-dflash");
+    files
+        .iter()
+        .filter(|f| {
+            let name = basename(&f.path).to_lowercase();
+            f.kind == "file"
+                && dirname(&f.path) == dirname(&encoder.path)
+                && name.starts_with(&prefix)
+                && name.ends_with(".gguf")
+        })
+        .min_by_key(|f| f.path.clone())
+        .cloned()
 }
 
 /// Parses llama.cpp's gguf-split naming convention —
@@ -368,11 +451,14 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
 /// shard of a multi-part split together. `tag` is the user-supplied
 /// quantization hint (e.g. "Q4_K_M") or empty for auto.
 pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
-    let models: Vec<HfFile> = files
+    let mut models: Vec<HfFile> = files
         .iter()
         .filter(|f| f.kind == "file" && is_model_gguf(&f.path))
         .cloned()
         .collect();
+    // a paired audio encoder is a sidecar, not a model
+    let all = models.clone();
+    models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
     if models.is_empty() {
         anyhow::bail!("no GGUF model files found in repository");
     }
@@ -538,6 +624,54 @@ pub fn diffusers_pipeline_class(
     let hex = index.digest.strip_prefix("sha256:")?;
     let bytes = std::fs::read(layout_dir.join("blobs").join("sha256").join(hex)).ok()?;
     pipeline_class(&serde_json::from_slice(&bytes).ok()?)
+}
+
+/// `model_type` of NVIDIA's streaming ASR checkpoints (Nemotron Speech Streaming, Nemotron 3.5 ASR).
+const NEMO_ASR_MODEL_TYPES: [&str; 2] = ["nemotron_asr_streaming", "nemotron3_5_asr"];
+
+/// Whether `files` could be a NeMo ASR checkpoint (`.nemo` next to `config.json` and
+/// `processor_config.json`); only such a repo pays the [`fetch_nemo_asr_model_type`] request.
+pub fn may_be_nemo_asr_checkpoint(files: &[HfFile]) -> bool {
+    let has = |name: &str| files.iter().any(|f| f.kind == "file" && f.path == name);
+    has("config.json")
+        && has("processor_config.json")
+        && files
+            .iter()
+            .any(|f| f.kind == "file" && f.path.ends_with(".nemo"))
+}
+
+/// The repo's `model_type` if in [`NEMO_ASR_MODEL_TYPES`]; `None` otherwise or on failure.
+pub async fn fetch_nemo_asr_model_type(
+    client: &reqwest::Client,
+    endpoint: &str,
+    owner: &str,
+    repo: &str,
+    commit: &str,
+    token: Option<&str>,
+) -> Option<String> {
+    let url = format!("{endpoint}{owner}/{repo}/resolve/{commit}/config.json");
+    let config: serde_json::Value = get_json_quiet(client, &url, token).await?;
+    nemo_asr_model_type(&config)
+}
+
+fn nemo_asr_model_type(config: &serde_json::Value) -> Option<String> {
+    let t = config.get("model_type")?.as_str()?;
+    NEMO_ASR_MODEL_TYPES.contains(&t).then(|| t.to_owned())
+}
+
+/// Refusal to pull a NeMo ASR checkpoint without a GGUF: llmman runs only the GGUF that
+/// NeMo-Speech.cpp's `convert_model.py` writes.
+pub fn nemo_asr_without_gguf(owner: &str, repo: &str, model_type: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{owner}/{repo} is an NVIDIA streaming ASR checkpoint (model_type {model_type}) with no \
+         GGUF, and llmman serves only the GGUF of NeMo-Speech.cpp's layout (`general.architecture` \
+         asr). Pull NVIDIA's own GGUF (nvidia/nemotron-speech-streaming-en-0.6b and \
+         nvidia/nemotron-3.5-asr-streaming-0.6b ship a q8_0.gguf), or convert this checkpoint \
+         with NeMo-Speech.cpp's `python3 convert_model.py {owner}/{repo} --outfile model.gguf \
+         --outtype q8_0` and `llmman build` the GGUF (see docs/backends.md). Community GGUFs in \
+         another layout, such as cstr/nemotron-3.5-asr-streaming-0.6b-GGUF (architecture \
+         `nemotron`), are not read."
+    )
 }
 
 /// Like [`select_gguf`], but when no quant is requested prefers the fast
@@ -866,13 +1000,22 @@ fn should_download_safetensors(path: &str) -> bool {
 }
 
 /// Filters `files` down to the plain files `should_download_safetensors`
-/// accepts, ignoring directories.
+/// accepts, ignoring directories. Empty unless one is a weight file (safetensors, bin, pt, pth):
+/// a README and configs alone are not a model.
 pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
-    files
+    let picked: Vec<HfFile> = files
         .iter()
         .filter(|f| f.kind == "file" && should_download_safetensors(&f.path))
         .cloned()
-        .collect()
+        .collect();
+    let has_weights = picked
+        .iter()
+        .any(|f| safetensors_media_type(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW);
+    if has_weights {
+        picked
+    } else {
+        Vec::new()
+    }
 }
 
 /// Splits a (possibly `:latest`-normalized) HF reference
@@ -960,6 +1103,35 @@ mod tests {
     }
 
     #[test]
+    fn a_nemo_asr_repo_is_recognised_by_its_files_and_config() {
+        let repo = vec![
+            file("config.json", 1),
+            file("processor_config.json", 1),
+            file("model.safetensors", 2_500_000_000),
+            file("nemotron-3.5-asr-streaming-0.6b.nemo", 2_300_000_000),
+        ];
+        assert!(may_be_nemo_asr_checkpoint(&repo));
+        assert!(!may_be_nemo_asr_checkpoint(&[
+            file("config.json", 1),
+            file("model.safetensors", 5)
+        ]));
+        assert!(!may_be_nemo_asr_checkpoint(&repo[..3]));
+        let cfg = |t: &str| serde_json::json!({"model_type": t});
+        assert_eq!(
+            nemo_asr_model_type(&cfg("nemotron3_5_asr")).as_deref(),
+            Some("nemotron3_5_asr")
+        );
+        assert!(nemo_asr_model_type(&cfg("nemotron_asr_streaming")).is_some());
+        assert!(nemo_asr_model_type(&cfg("llama")).is_none());
+        assert!(nemo_asr_model_type(&serde_json::json!({})).is_none());
+        let msg = nemo_asr_without_gguf("o", "r", "nemotron3_5_asr").to_string();
+        assert!(
+            msg.contains("convert_model.py o/r") && msg.contains("q8_0.gguf"),
+            "{msg}"
+        );
+    }
+
+    #[test]
     fn select_gguf_prefers_q4_k_m() {
         let files = vec![file("model-Q8_0.gguf", 100), file("model-Q4_K_M.gguf", 50)];
         let got = select_gguf(&files, "").unwrap();
@@ -1015,6 +1187,203 @@ mod tests {
     fn select_gguf_errors_on_no_gguf_files() {
         let files = vec![file("config.json", 10)];
         assert!(select_gguf(&files, "").is_err());
+    }
+
+    fn transcribe_repo() -> Vec<HfFile> {
+        vec![
+            file(
+                "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf",
+                1_149_498_560,
+            ),
+            file(
+                "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf",
+                1_670_410_080,
+            ),
+            file(
+                "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf",
+                19_678_656_672,
+            ),
+            file(
+                "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf",
+                19_678_656_416,
+            ),
+        ]
+    }
+
+    #[test]
+    fn select_gguf_skips_dflash_draft_and_prefers_iq4_nl() {
+        let got = select_gguf(&transcribe_repo(), "").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].path,
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf"
+        );
+    }
+
+    #[test]
+    fn select_gguf_explicit_tag_still_picks_nvfp4() {
+        let got = select_gguf(&transcribe_repo(), "NVFP4").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].path,
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf"
+        );
+    }
+
+    #[test]
+    fn select_gguf_errors_when_only_a_dflash_draft() {
+        let files = vec![file(
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf",
+            1_149_498_560,
+        )];
+        let err = select_gguf(&files, "").unwrap_err();
+        assert!(err.to_string().contains("no GGUF model files"), "{err:#}");
+    }
+
+    #[test]
+    fn select_gguf_prefers_iq4_nl_then_iq4_xs_over_smallest() {
+        let files = vec![
+            file("model-IQ2_XS.gguf", 10),
+            file("model-IQ4_XS.gguf", 40),
+            file("model-IQ4_NL.gguf", 45),
+        ];
+        assert_eq!(
+            select_gguf(&files, "").unwrap()[0].path,
+            "model-IQ4_NL.gguf"
+        );
+        assert_eq!(
+            select_gguf(&files[..2], "").unwrap()[0].path,
+            "model-IQ4_XS.gguf"
+        );
+    }
+
+    #[test]
+    fn select_audio_encoder_pairs_each_decoder_with_the_shared_encoder() {
+        let files = transcribe_repo();
+        let encoder = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf";
+        for decoder in [
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf",
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4.gguf",
+        ] {
+            let primary = files.iter().find(|f| f.path == decoder).unwrap();
+            assert_eq!(select_audio_encoder(&files, primary).unwrap().path, encoder);
+        }
+    }
+
+    #[test]
+    fn select_gguf_never_picks_a_paired_audio_encoder() {
+        let files = transcribe_repo();
+        let err = select_gguf(&files, "F16").unwrap_err();
+        assert!(!err.to_string().contains("Encoder-F16"), "{err:#}");
+    }
+
+    #[test]
+    fn select_speculative_draft_finds_the_dflash_file_beside_a_paired_decoder() {
+        let stem = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B";
+        let files = vec![
+            file(&format!("{stem}-IQ4_NL.gguf"), 1),
+            file(&format!("{stem}-NVFP4.gguf"), 1),
+            file(&format!("{stem}-Encoder-F16.gguf"), 1),
+            file(&format!("{stem}-DFlash2-BF16.gguf"), 1),
+        ];
+        let enc = select_audio_encoder(&files, &files[0]).unwrap();
+        for primary in &files[..2] {
+            let draft = select_speculative_draft(&files, primary, &enc).unwrap();
+            assert_eq!(draft.path, format!("{stem}-DFlash2-BF16.gguf"));
+        }
+        let without: Vec<_> = files[..3].to_vec();
+        assert!(select_speculative_draft(&without, &files[0], &enc).is_none());
+        let elsewhere = vec![
+            files[0].clone(),
+            files[2].clone(),
+            file(&format!("sub/{stem}-DFlash2-BF16.gguf"), 1),
+        ];
+        assert!(select_speculative_draft(&elsewhere, &files[0], &enc).is_none());
+        let other = file("Other-Q4_K_M.gguf", 1);
+        assert!(select_speculative_draft(&files, &other, &enc).is_none());
+    }
+
+    #[test]
+    fn select_audio_encoder_leaves_every_other_repo_alone() {
+        let t5 = vec![
+            file("t5-xxl-encoder-F16.gguf", 40),
+            file("t5-xxl-encoder-Q8_0.gguf", 20),
+        ];
+        let got = select_gguf(&t5, "").unwrap();
+        assert_eq!(got[0].path, "t5-xxl-encoder-Q8_0.gguf");
+        assert!(select_audio_encoder(&t5, &got[0]).is_none());
+        assert_eq!(
+            select_gguf(&t5, "F16").unwrap()[0].path,
+            "t5-xxl-encoder-F16.gguf"
+        );
+        let other = vec![
+            file("model-Q4_K_M.gguf", 10),
+            file("other-Encoder-F16.gguf", 5),
+            file("sub/model-Encoder-F16.gguf", 5),
+        ];
+        assert!(select_audio_encoder(&other, &other[0]).is_none());
+        assert_eq!(
+            select_gguf(&other, "").unwrap()[0].path,
+            "model-Q4_K_M.gguf"
+        );
+        assert!(
+            select_audio_encoder(&[file("m-Q4_K_M.gguf", 1)], &file("m-Q4_K_M.gguf", 1)).is_none()
+        );
+    }
+
+    #[test]
+    fn select_audio_encoder_needs_the_decoders_full_stem() {
+        let files = vec![
+            file("m-Encoder-F16.gguf", 5),
+            file("m-v2-Encoder-F16.gguf", 5),
+            file("m-v2-IQ4_NL.gguf", 20),
+            file("m-Q4_K_M.gguf", 20),
+        ];
+        let pair = |decoder: &str| {
+            let primary = files.iter().find(|f| f.path == decoder).unwrap();
+            select_audio_encoder(&files, primary).map(|f| f.path)
+        };
+        assert_eq!(
+            pair("m-v2-IQ4_NL.gguf").as_deref(),
+            Some("m-v2-Encoder-F16.gguf")
+        );
+        assert_eq!(pair("m-Q4_K_M.gguf").as_deref(), Some("m-Encoder-F16.gguf"));
+        let lone = [file("m-Encoder-F16.gguf", 5), file("m-v2-IQ4_NL.gguf", 20)];
+        assert!(select_audio_encoder(&lone, &lone[1]).is_none());
+        let reversed: Vec<HfFile> = files.iter().rev().cloned().collect();
+        assert_eq!(
+            select_audio_encoder(&reversed, &files[2]).unwrap().path,
+            "m-v2-Encoder-F16.gguf"
+        );
+    }
+
+    #[test]
+    fn select_audio_encoder_pairs_a_split_decoder_and_an_explicit_tag() {
+        let files = vec![
+            file("m-Encoder-F16.gguf", 5),
+            file("m-v2-Encoder-F16.gguf", 5),
+            file("m-v2-IQ4_NL-00001-of-00002.gguf", 10),
+            file("m-v2-IQ4_NL-00002-of-00002.gguf", 10),
+            file("m-v2-NVFP4.gguf", 20),
+        ];
+        let split = select_gguf(&files, "").unwrap();
+        assert_eq!(split.len(), 2);
+        assert_eq!(
+            select_audio_encoder(&files, &split[0]).unwrap().path,
+            "m-v2-Encoder-F16.gguf"
+        );
+        let tagged = select_gguf(&files, "NVFP4").unwrap();
+        assert_eq!(tagged[0].path, "m-v2-NVFP4.gguf");
+        assert_eq!(
+            select_audio_encoder(&files, &tagged[0]).unwrap().path,
+            "m-v2-Encoder-F16.gguf"
+        );
+        let repo = transcribe_repo();
+        let nvfp4 = select_gguf(&repo, "nvfp4").unwrap();
+        assert_eq!(
+            select_audio_encoder(&repo, &nvfp4[0]).unwrap().path,
+            "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf"
+        );
     }
 
     #[test]
@@ -1306,6 +1675,66 @@ mod tests {
             file("model.safetensors", 1),
             file("demo/model_index.json", 1)
         ]));
+    }
+
+    /// A README and configs alone must not reach the safetensors fallback.
+    #[test]
+    fn downloadable_files_need_a_weight_file() {
+        let dflash_only = vec![
+            file("README.md", 10),
+            file("config.json", 1),
+            file("LICENSE", 1),
+            file(
+                "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf",
+                100,
+            ),
+        ];
+        assert!(select_gguf(&dflash_only, "").is_err());
+        assert!(select_downloadable_hf_files(&dflash_only).is_empty());
+        assert!(select_downloadable_hf_files(&[file("README.md", 1)]).is_empty());
+        assert!(select_downloadable_hf_files(&[]).is_empty());
+        let dir = HfFile {
+            kind: "directory".to_string(),
+            ..file("model.safetensors", 0)
+        };
+        assert!(select_downloadable_hf_files(&[file("config.json", 1), dir]).is_empty());
+    }
+
+    #[test]
+    fn downloadable_files_keep_every_repo_with_real_weights() {
+        for weights in [
+            "model.safetensors",
+            "model-00001-of-00002.safetensors",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "pytorch_model.bin",
+            "consolidated.00.pth",
+            "model.pt",
+        ] {
+            let files = vec![
+                file("README.md", 1),
+                file("config.json", 1),
+                file("model.safetensors.index.json", 1),
+                file(
+                    "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf",
+                    100,
+                ),
+                file(weights, 50),
+            ];
+            let picked: Vec<String> = select_downloadable_hf_files(&files)
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
+            assert_eq!(
+                picked,
+                [
+                    "README.md",
+                    "config.json",
+                    "model.safetensors.index.json",
+                    weights
+                ],
+                "{weights}"
+            );
+        }
     }
 
     #[test]
