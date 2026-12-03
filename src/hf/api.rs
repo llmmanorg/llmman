@@ -891,27 +891,36 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
 
 /// ModelPack `config.format` for a non-GGUF HuggingFace repository's
 /// downloadable files: `"openvino"` when the repo contains at least one
-/// matching `<stem>.xml` / `<stem>.bin` pair in the same directory and no
-/// `.safetensors`, `.pt`, or `.pth` weights, else `"safetensors"`.
+/// matching `<stem>.xml` / `<stem>.bin` pair in the same directory (matching
+/// directory and stem case-sensitively, extensions ASCII case-insensitively)
+/// and no `.safetensors`, `.pt`, or `.pth` weights, else `"safetensors"`.
 pub fn non_gguf_format(files: &[HfFile]) -> &'static str {
-    let mut xmls: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut bins: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut xmls: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut bins: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for f in files {
         if f.kind != "file" {
             continue;
         }
-        let lower = f.path.to_lowercase();
-        if lower.ends_with(".safetensors") || lower.ends_with(".pt") || lower.ends_with(".pth") {
+        let (dir, filename) = match f.path.rsplit_once('/') {
+            Some((d, b)) => (d, b),
+            None => ("", f.path.as_str()),
+        };
+        let Some((stem, ext)) = filename.rsplit_once('.') else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("safetensors")
+            || ext.eq_ignore_ascii_case("pt")
+            || ext.eq_ignore_ascii_case("pth")
+        {
             return "safetensors";
         }
-        let (dir, base) = match lower.rsplit_once('/') {
-            Some((d, b)) => (d, b),
-            None => ("", lower.as_str()),
-        };
-        if let Some(stem) = base.strip_suffix(".xml").filter(|s| !s.is_empty()) {
-            xmls.insert((dir.to_owned(), stem.to_owned()));
-        } else if let Some(stem) = base.strip_suffix(".bin").filter(|s| !s.is_empty()) {
-            bins.insert((dir.to_owned(), stem.to_owned()));
+        if stem.is_empty() {
+            continue;
+        }
+        if ext.eq_ignore_ascii_case("xml") {
+            xmls.insert((dir, stem));
+        } else if ext.eq_ignore_ascii_case("bin") {
+            bins.insert((dir, stem));
         }
     }
     if xmls.iter().any(|k| bins.contains(k)) {
@@ -1185,6 +1194,49 @@ mod tests {
             non_gguf_format(&[
                 file("a/openvino_model.xml", 1),
                 file("b/openvino_model.bin", 1),
+            ]),
+            "safetensors"
+        );
+
+        // Case-sensitive filesystems: directory and stem casing must match;
+        // only the extension is compared case-insensitively.
+        assert_eq!(
+            non_gguf_format(&[file("FP16/model.xml", 1), file("fp16/model.bin", 1)]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[file("Model.xml", 1), file("model.bin", 1)]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[file("FP16/model.v2.xml", 1), file("FP16/model.V2.bin", 1)]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[file(".xml", 1), file(".bin", 1)]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[file("FP16/Model.XML", 1), file("FP16/Model.BIN", 1)]),
+            "openvino"
+        );
+        assert_eq!(
+            non_gguf_format(&[file("FP16/Model.Xml", 1), file("FP16/Model.Bin", 1)]),
+            "openvino"
+        );
+        assert_eq!(
+            non_gguf_format(&[
+                file("FP16/Model.XML", 1),
+                file("FP16/Model.BIN", 1),
+                file("WEIGHTS.SAFETENSORS", 1),
+            ]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[
+                file("FP16/Model.xml", 1),
+                file("FP16/Model.bin", 1),
+                file("weights.PT", 1),
             ]),
             "safetensors"
         );
