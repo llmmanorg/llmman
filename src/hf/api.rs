@@ -890,40 +890,30 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
 }
 
 /// ModelPack `config.format` for a non-GGUF HuggingFace repository's
-/// downloadable files: `"openvino"` when the repo contains at least one
-/// matching `<stem>.xml` / `<stem>.bin` pair in the same directory (matching
-/// directory and stem case-sensitively, extensions ASCII case-insensitively)
-/// and no `.safetensors`, `.pt`, or `.pth` weights, else `"safetensors"`.
+/// downloadable files: `"openvino"` when the repo contains at least one safe
+/// matching `<stem>.xml` / `<stem>.bin` pair in the same directory (via
+/// `modelpack::has_openvino_ir_pair`) and no `.safetensors`, `.pt`, or `.pth`
+/// weights, else `"safetensors"`.
 pub fn non_gguf_format(files: &[HfFile]) -> &'static str {
-    let mut xmls: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    let mut bins: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    for f in files {
+    let has_other_weights = files.iter().any(|f| {
         if f.kind != "file" {
-            continue;
+            return false;
         }
-        let (dir, filename) = match f.path.rsplit_once('/') {
-            Some((d, b)) => (d, b),
-            None => ("", f.path.as_str()),
-        };
-        let Some((stem, ext)) = filename.rsplit_once('.') else {
-            continue;
-        };
-        if ext.eq_ignore_ascii_case("safetensors")
-            || ext.eq_ignore_ascii_case("pt")
-            || ext.eq_ignore_ascii_case("pth")
-        {
-            return "safetensors";
-        }
-        if stem.is_empty() {
-            continue;
-        }
-        if ext.eq_ignore_ascii_case("xml") {
-            xmls.insert((dir, stem));
-        } else if ext.eq_ignore_ascii_case("bin") {
-            bins.insert((dir, stem));
-        }
-    }
-    if xmls.iter().any(|k| bins.contains(k)) {
+        let filename = f.path.rsplit_once('/').map_or(f.path.as_str(), |(_, b)| b);
+        filename.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("safetensors")
+                || ext.eq_ignore_ascii_case("pt")
+                || ext.eq_ignore_ascii_case("pth")
+        })
+    });
+    if !has_other_weights
+        && crate::modelpack::has_openvino_ir_pair(
+            files
+                .iter()
+                .filter(|f| f.kind == "file")
+                .map(|f| f.path.as_str()),
+        )
+    {
         "openvino"
     } else {
         "safetensors"
@@ -1238,6 +1228,17 @@ mod tests {
                 file("FP16/Model.bin", 1),
                 file("weights.PT", 1),
             ]),
+            "safetensors"
+        );
+        // Delegated to modelpack::has_openvino_ir_pair: unsafe paths and non-file entries do not pair.
+        assert_eq!(
+            non_gguf_format(&[file("../model.xml", 1), file("../model.bin", 1)]),
+            "safetensors"
+        );
+        let mut dir_entry = file("FP16/Model.bin", 1);
+        dir_entry.kind = "directory".to_string();
+        assert_eq!(
+            non_gguf_format(&[file("FP16/Model.xml", 1), dir_entry]),
             "safetensors"
         );
     }
