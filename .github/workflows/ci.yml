@@ -508,10 +508,14 @@ jobs:
         with:
           targets: riscv64gc-unknown-linux-gnu
 
+      # The runner image is in the key: rust-cache's own key has no OS
+      # version, and C objects built against 24.04's glibc headers (e.g.
+      # aws-lc-sys calling __isoc23_strtol, glibc 2.38+) fail to link
+      # against 22.04's.
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: riscv64gc-unknown-linux-gnu
+          key: riscv64gc-unknown-linux-gnu-ubuntu-22.04
 
       # qemu-user runs the binary below; binfmt is not needed, since it is
       # invoked explicitly.

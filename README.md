@@ -64,7 +64,8 @@ curl -fsSL https://llmmanorg.github.io/install.sh | sh
 ```
 
 **Linux:** glibc 2.28 or newer. `--runtime bin` needs more
-([docs/backends.md](docs/backends.md#llamacpp)); on an older host use `--runtime docker`.
+([docs/backends.md](docs/backends.md#llamacpp)); on an older host use `--runtime docker`. The riscv64
+binary (best effort) needs glibc 2.35.
 
 **Windows (PowerShell):**
 
