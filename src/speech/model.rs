@@ -86,35 +86,40 @@ pub struct CanaryHParams {
 }
 
 /// A required key: `None` from `pick` is missing or the wrong type.
-fn kv<T>(info: &Info, key: &str, what: &str, pick: impl FnOnce(&Value) -> Option<T>) -> Result<T> {
+pub(super) fn kv<T>(
+    info: &Info,
+    key: &str,
+    what: &str,
+    pick: impl FnOnce(&Value) -> Option<T>,
+) -> Result<T> {
     info.metadata
         .get(key)
         .and_then(pick)
         .ok_or_else(|| anyhow!("{key}: missing or not {what}"))
 }
 
-fn kv_u64(info: &Info, key: &str) -> Result<u64> {
+pub(super) fn kv_u64(info: &Info, key: &str) -> Result<u64> {
     info.u64(key)
         .ok_or_else(|| anyhow!("{key}: missing or not an integer"))
 }
 
-fn kv_bool(info: &Info, key: &str) -> Result<bool> {
+pub(super) fn kv_bool(info: &Info, key: &str) -> Result<bool> {
     kv(info, key, "a bool", Value::as_bool)
 }
 
-fn kv_string(info: &Info, key: &str) -> Result<String> {
+pub(super) fn kv_string(info: &Info, key: &str) -> Result<String> {
     kv(info, key, "a string", |v| v.as_str().map(str::to_owned))
 }
 
 /// `f_min`, `f_max` and `pre_emphasis` are F32 in the file.
-fn kv_f32(info: &Info, key: &str) -> Result<f32> {
+pub(super) fn kv_f32(info: &Info, key: &str) -> Result<f32> {
     kv(info, key, "an F32", |v| match v {
         Value::F32(f) => Some(*f),
         _ => None,
     })
 }
 
-fn kv_strings(info: &Info, key: &str) -> Result<Vec<String>> {
+pub(super) fn kv_strings(info: &Info, key: &str) -> Result<Vec<String>> {
     kv(info, key, "a string array", |v| match v {
         Value::Array(items) => items
             .iter()

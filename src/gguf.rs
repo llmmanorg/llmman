@@ -174,12 +174,28 @@ impl Info {
         })
     }
 
-    /// Whether this is a Canary speech model: `general.architecture` is
-    /// `canary`, the header `speech::model::load` requires. Such a GGUF
-    /// transcribes audio and nothing else, so listings, `/api/show` and
-    /// the daemon's refusals all read this one answer.
+    /// Whether the speech worker runs this GGUF: a Canary model (`general.architecture` is
+    /// `canary`) or [`Info::is_streaming_asr`]. Listings, `/api/show` and daemon refusals share this answer.
     pub fn is_speech(&self) -> bool {
-        self.architecture() == Some("canary")
+        self.architecture() == Some("canary") || self.is_streaming_asr()
+    }
+
+    /// Whether this is a Nemotron streaming ASR model in NeMo-Speech.cpp's layout: `asr`
+    /// architecture, RNNT head, cache-aware encoder. Parakeet CTC/TDT share the architecture name.
+    pub fn is_streaming_asr(&self) -> bool {
+        self.architecture() == Some("asr")
+            && self.str("asr.head_type") == Some("rnnt")
+            && self
+                .metadata
+                .get("asr.encoder.cache_supported")
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
+    /// Whether this is another runtime's Nemotron ASR layout (community
+    /// `cstr/nemotron-3.5-asr-streaming-0.6b-GGUF`: `nemotron` with `nemotron.n_mels`), which llmman does not read.
+    pub fn is_foreign_asr_layout(&self) -> bool {
+        self.architecture() == Some("nemotron") && self.metadata.contains_key("nemotron.n_mels")
     }
 
     /// `{architecture}.block_count` (i.e. number of transformer layers).
@@ -765,6 +781,60 @@ mod tests {
         assert!(!info(&[("llama.decision.type", "")]).is_decision());
         // Another architecture's key says nothing about this one.
         assert!(!info(&[("clef.decision.type", "clef")]).is_decision());
+    }
+
+    fn asr_info(arch: &str, head: &str, cache: Option<bool>) -> Info {
+        let mut info = Info::default();
+        let s = |v: &str| Value::String(v.to_owned());
+        info.metadata.insert("general.architecture".into(), s(arch));
+        info.metadata.insert("asr.head_type".into(), s(head));
+        if let Some(c) = cache {
+            info.metadata
+                .insert("asr.encoder.cache_supported".into(), Value::Bool(c));
+        }
+        info
+    }
+
+    /// NeMo-Speech.cpp's `asr` architecture also holds Parakeet CTC/TDT, which are not claimed.
+    #[test]
+    fn is_streaming_asr_needs_the_asr_architecture_an_rnnt_head_and_a_cache() {
+        let yes = asr_info("asr", "rnnt", Some(true));
+        assert!(yes.is_streaming_asr());
+        assert!(yes.is_speech());
+        for no in [
+            asr_info("asr", "ctc", Some(true)),
+            asr_info("asr", "tdt", Some(true)),
+            asr_info("asr", "rnnt", Some(false)),
+            asr_info("asr", "rnnt", None),
+            asr_info("llama", "rnnt", Some(true)),
+            asr_info("nemotron", "rnnt", Some(true)),
+        ] {
+            assert!(!no.is_streaming_asr(), "{:?}", no.metadata);
+            assert!(!no.is_speech());
+        }
+        // the model name is no evidence
+        let mut named = asr_info("llama", "", None);
+        named.metadata.insert(
+            "general.name".into(),
+            Value::String("nemotron-speech-streaming-en-0.6b".into()),
+        );
+        assert!(!named.is_speech());
+    }
+
+    #[test]
+    fn another_runtimes_asr_layout_is_told_apart_from_the_text_architecture() {
+        let mut other = Info::default();
+        other.metadata.insert(
+            "general.architecture".into(),
+            Value::String("nemotron".into()),
+        );
+        // llama.cpp's own `nemotron` is a text model
+        assert!(!other.is_foreign_asr_layout());
+        other
+            .metadata
+            .insert("nemotron.n_mels".into(), Value::U32(128));
+        assert!(other.is_foreign_asr_layout());
+        assert!(!other.is_speech());
     }
 
     #[test]

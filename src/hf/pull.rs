@@ -38,7 +38,9 @@ async fn pull_from(
     let (host, owner, repo, tag) = api::parse_hf_ref(reference)?;
 
     oci::ensure_layout(layout_dir)?;
-    if oci::report_cached(layout_dir, reference) {
+    if !cached_primary_is_skipped(layout_dir, reference)
+        && oci::report_cached(layout_dir, reference)
+    {
         return Ok(());
     }
 
@@ -93,6 +95,14 @@ async fn pull_from(
             } else {
                 api::select_mmproj(&files)
             };
+            let encoder = if diffusion {
+                None
+            } else {
+                api::select_audio_encoder(&files, &shards[0])
+            };
+            let draft = encoder
+                .as_ref()
+                .and_then(|enc| api::select_speculative_draft(&files, &shards[0], enc));
             let license = api::select_license_file(&files);
             // what a diffusion model takes from other repositories, resolved before
             // anything downloads so the space check covers it too
@@ -122,6 +132,7 @@ async fn pull_from(
                 .chain(plan.iter().flat_map(|p| p.sidecars.iter().map(|(_, f)| f)))
                 .chain(borrowed.iter().map(|(_, b)| &b.file))
                 .chain(mmproj.iter())
+                .chain(encoder.iter())
                 .chain(license.iter())
                 .collect();
             ensure_room(reference, layout_dir, &wanted)?;
@@ -196,6 +207,45 @@ async fn pull_from(
                 );
                 meta.vision = true;
             }
+            if let Some(enc) = encoder {
+                let d = download_layer(
+                    &dl_client,
+                    &head_client,
+                    &endpoint,
+                    &owner,
+                    &repo,
+                    &commit,
+                    &enc,
+                    token.as_deref(),
+                    layout_dir,
+                    progress_key,
+                )
+                .await?;
+                layers.push(api::borrowed_layer(d, &enc, oci::ROLE_AUDIO_ENCODER));
+            }
+            // optional: a failed download leaves the model without its draft
+            if let Some(dft) = draft {
+                match download_layer(
+                    &dl_client,
+                    &head_client,
+                    &endpoint,
+                    &owner,
+                    &repo,
+                    &commit,
+                    &dft,
+                    token.as_deref(),
+                    layout_dir,
+                    progress_key,
+                )
+                .await
+                {
+                    Ok(d) => layers.push(api::borrowed_layer(d, &dft, oci::ROLE_SPECULATIVE_DRAFT)),
+                    Err(e) => eprintln!(
+                        "[llmman] the optional draft model {} was not stored: {e:#}",
+                        dft.path
+                    ),
+                }
+            }
             if let Some(lic) = license {
                 let mut d = download_layer(
                     &dl_client,
@@ -227,9 +277,24 @@ async fn pull_from(
         // be a hard error, not a silent format switch.
         Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
         Err(_) => {
+            // refuse a GGUF-less NeMo ASR checkpoint before fetching its unusable weights
+            if api::may_be_nemo_asr_checkpoint(&files) {
+                if let Some(model_type) = api::fetch_nemo_asr_model_type(
+                    &head_client,
+                    &endpoint,
+                    &owner,
+                    &repo,
+                    &commit,
+                    token.as_deref(),
+                )
+                .await
+                {
+                    return Err(api::nemo_asr_without_gguf(&owner, &repo, &model_type));
+                }
+            }
             let to_download = api::select_downloadable_hf_files(&files);
             if to_download.is_empty() {
-                anyhow::bail!("no model files found in repository {owner}/{repo}");
+                anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
             }
             meta.format = api::non_gguf_format(&to_download).to_string();
             ensure_room(
@@ -296,6 +361,38 @@ async fn pull_from(
     };
 
     oci::write_manifest_ref(layout_dir, reference, manifest_desc)
+}
+
+/// Whether the manifest's primary GGUF is one [`api::select_gguf`] now skips (e.g. a DFlash
+/// draft stored by an older selector). Reads only the local layout, so a cached pull stays offline.
+fn stored_primary_is_skipped(layout_dir: &Path, manifest_digest: &str) -> bool {
+    let Ok(data) = oci::read_blob(layout_dir, manifest_digest) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<oci::Manifest>(&data) else {
+        return false;
+    };
+    manifest
+        .layers
+        .first()
+        .and_then(|l| {
+            [oci::ANNOTATION_FILEPATH, oci::ANNOTATION_TITLE]
+                .into_iter()
+                .find_map(|key| l.annotation(key))
+        })
+        .is_some_and(api::is_skipped_gguf)
+}
+
+/// Whether a stored Hugging Face model must be pulled again ([`stored_primary_is_skipped`]);
+/// other sources are served as stored.
+pub fn is_stale_stored_model(layout_dir: &Path, model: &str, manifest_digest: &str) -> bool {
+    super::is_known_hf_host(model.split('/').next().unwrap_or(model))
+        && stored_primary_is_skipped(layout_dir, manifest_digest)
+}
+
+fn cached_primary_is_skipped(layout_dir: &Path, reference: &str) -> bool {
+    oci::read_manifest_ref(layout_dir, reference)
+        .is_ok_and(|d| stored_primary_is_skipped(layout_dir, &d.digest))
 }
 
 /// Fails before anything downloads when `files` won't fit on the store's
@@ -800,6 +897,247 @@ mod tests {
             .as_ref()
             .is_none_or(|a| !a.contains_key(oci::ANNOTATION_REVISION)));
         assert!(config["descriptor"].get("revision").is_none());
+    }
+
+    /// A Hub serving repository `o/r` at `SHA` with exactly `files`.
+    async fn mock_repo(files: &'static [(&'static str, &'static [u8])]) -> String {
+        let tree = serde_json::Value::Array(
+            files
+                .iter()
+                .map(|(path, body)| {
+                    serde_json::json!({"type": "file", "path": path, "size": body.len()})
+                })
+                .collect(),
+        )
+        .to_string();
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/r",
+                axum::routing::get(|| async { format!("{{\"sha\":\"{SHA}\"}}") }),
+            )
+            .route(
+                &format!("/api/models/o/r/tree/{SHA}"),
+                axum::routing::get(move || {
+                    let tree = tree.clone();
+                    async move { tree }
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri| async move {
+                let served = uri
+                    .path()
+                    .strip_prefix(&format!("/o/r/resolve/{SHA}/"))
+                    .and_then(|path| files.iter().find(|(f, _)| *f == path));
+                match served {
+                    Some((_, body)) => (axum::http::StatusCode::OK, body.to_vec()),
+                    None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        endpoint
+    }
+
+    const DFLASH: &str = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf";
+
+    const DFLASH_ONLY: &[(&str, &[u8])] = &[
+        (DFLASH, b"draft"),
+        ("README.md", b"# card"),
+        ("config.json", b"{}"),
+        ("LICENSE", b"license"),
+    ];
+
+    #[tokio::test]
+    async fn a_pull_of_a_repo_with_only_a_dflash_draft_fails_and_stores_nothing() {
+        let endpoint = mock_repo(DFLASH_ONLY).await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = pull_from(
+            "hf.co/o/r:latest",
+            dir.path(),
+            "hf-pull-dflash-only",
+            |_| endpoint.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no model weight files"), "{err:#}");
+        assert!(oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest").is_err());
+    }
+
+    const NEMO_ASR_NO_GGUF: &[(&str, &[u8])] = &[
+        ("README.md", b"# card"),
+        ("config.json", br#"{"model_type": "nemotron3_5_asr"}"#),
+        ("processor_config.json", b"{}"),
+        ("model.safetensors", b"weights"),
+        ("nemotron-3.5-asr-streaming-0.6b.nemo", b"archive"),
+    ];
+
+    #[tokio::test]
+    async fn a_pull_of_a_nemo_asr_checkpoint_without_a_gguf_says_where_the_gguf_is() {
+        let endpoint = mock_repo(NEMO_ASR_NO_GGUF).await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-nemo-asr", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("model_type nemotron3_5_asr"), "{msg}");
+        assert!(msg.contains("convert_model.py o/r"), "{msg}");
+        assert!(msg.contains("q8_0.gguf"), "{msg}");
+        assert!(oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_nemo_archive_with_another_model_type_still_pulls_as_safetensors() {
+        const FILES: &[(&str, &[u8])] = &[
+            ("config.json", br#"{"model_type": "llama"}"#),
+            ("processor_config.json", b"{}"),
+            ("model.safetensors", b"weights"),
+            ("x.nemo", b"archive"),
+        ];
+        let endpoint = mock_repo(FILES).await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-nemo-llama", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap();
+        let (_, config) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        assert_eq!(config["config"]["format"], "safetensors");
+    }
+
+    #[tokio::test]
+    async fn a_pull_of_a_safetensors_repo_still_stores_it() {
+        const FILES: &[(&str, &[u8])] = &[
+            ("README.md", b"# card"),
+            ("config.json", b"{}"),
+            ("model.safetensors", b"weights"),
+        ];
+        let endpoint = mock_repo(FILES).await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_from(
+            "hf.co/o/r:latest",
+            dir.path(),
+            "hf-pull-safetensors",
+            |_| endpoint.clone(),
+        )
+        .await
+        .unwrap();
+        let (manifest, config) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        assert_eq!(config["config"]["format"], "safetensors");
+        assert_eq!(manifest.layers.len(), 3);
+    }
+
+    /// Stores `primary` as the one GGUF layer of `hf.co/o/r:latest`.
+    fn cache_primary(dir: &Path, primary: &str) {
+        oci::ensure_layout(dir).unwrap();
+        let mut layer = oci::write_blob(dir, oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, b"cached").unwrap();
+        layer.annotations = Some(BTreeMap::from([(
+            oci::ANNOTATION_FILEPATH.to_string(),
+            primary.to_string(),
+        )]));
+        let manifest = oci::build_cncf_manifest(
+            dir,
+            &ModelMeta {
+                format: "gguf".to_string(),
+                ..Default::default()
+            },
+            "o/r",
+            primary,
+            "",
+            vec![layer],
+        )
+        .unwrap();
+        oci::write_manifest_ref(dir, "hf.co/o/r:latest", manifest).unwrap();
+    }
+
+    fn first_layer_name(dir: &Path) -> String {
+        let (manifest, _) = oci::read_manifest_and_config(dir, "hf.co/o/r:latest");
+        manifest.layers[0]
+            .annotation(oci::ANNOTATION_FILEPATH)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_cached_dflash_primary_is_refreshed_by_the_next_pull() {
+        const FILES: &[(&str, &[u8])] = &[(DFLASH, b"draft"), ("m-IQ4_NL.gguf", b"decoder")];
+        let endpoint = mock_repo(FILES).await;
+        let dir = tempfile::tempdir().unwrap();
+        cache_primary(dir.path(), DFLASH);
+        pull_from(
+            "hf.co/o/r:latest",
+            dir.path(),
+            "hf-pull-stale-dflash",
+            |_| endpoint.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_layer_name(dir.path()), "m-IQ4_NL.gguf");
+    }
+
+    #[tokio::test]
+    async fn a_cached_dflash_primary_is_not_reported_cached_when_nothing_replaces_it() {
+        let endpoint = mock_repo(DFLASH_ONLY).await;
+        let dir = tempfile::tempdir().unwrap();
+        cache_primary(dir.path(), DFLASH);
+        assert!(
+            pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-stale-only", |_| {
+                endpoint.clone()
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    /// What `cmd::serve::pull_checked` asks before serving a stored model.
+    #[test]
+    fn only_a_stored_hugging_face_dflash_primary_is_stale() {
+        let stale = tempfile::tempdir().unwrap();
+        cache_primary(stale.path(), DFLASH);
+        let digest = oci::read_manifest_ref(stale.path(), "hf.co/o/r:latest")
+            .unwrap()
+            .digest;
+        for model in ["hf.co/o/r:latest", "huggingface.co/o/r:latest"] {
+            assert!(
+                is_stale_stored_model(stale.path(), model, &digest),
+                "{model}"
+            );
+        }
+        for model in ["docker.io/ai/r:latest", "/models/r", "ms://o/r"] {
+            assert!(
+                !is_stale_stored_model(stale.path(), model, &digest),
+                "{model}"
+            );
+        }
+        assert!(!is_stale_stored_model(
+            stale.path(),
+            "hf.co/o/r:latest",
+            "sha256:absent"
+        ));
+
+        let fine = tempfile::tempdir().unwrap();
+        cache_primary(fine.path(), "m-IQ4_NL.gguf");
+        let digest = oci::read_manifest_ref(fine.path(), "hf.co/o/r:latest")
+            .unwrap()
+            .digest;
+        assert!(!is_stale_stored_model(
+            fine.path(),
+            "hf.co/o/r:latest",
+            &digest
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cached_pull_of_a_real_model_makes_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        cache_primary(dir.path(), "m-IQ4_NL.gguf");
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-cached", |_| {
+            panic!("a cached pull resolved the Hub")
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_layer_name(dir.path()), "m-IQ4_NL.gguf");
     }
 
     #[tokio::test]

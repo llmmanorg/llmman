@@ -15,6 +15,8 @@ already exists for the model format it finds, and runs it unmodified.
 | safetensors | [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | macOS: llmman's own `uv`-installed copy, installed when the daemon starts, or the one on your `PATH` — per `--runtime`, as for `llama-server`; preferred over `vllm` |
 | GGUF diffusion (LTX-2) | llmman itself, on ggml | The `libggml`/`libllama` next to `llama-server`; see [the blog post](https://llmmanorg.github.io/blog/image-audio-and-video-generation/) |
 | GGUF diffusion (FLUX.2 [klein]) | llmman itself, on ggml | The same libraries; see [below](#flux2-klein) |
+| GGUF streaming ASR (Nemotron Speech Streaming, Nemotron 3.5 ASR Streaming) | llmman itself, on ggml | The same libraries (GPU when there is one, `LLMMAN_ASR_CPU=1` for the CPU); see [below](#nemotron-streaming-asr) |
+| GGUF speech-LM (Nemotron 3.5 Transcribe) | llmman itself: its audio encoder on ggml, the decoder in `libllama` | The same libraries; see [below](#nemotron-transcribe) |
 | Diffusers safetensors or GGUF (Qwen-Image 2.1) | llmman itself, on ggml | The same libraries; see [below](#qwen-image-21) |
 | Diffusers safetensors | [`vllm serve --omni`](https://github.com/vllm-project/vllm-omni) | Your `PATH`'s `vllm` with the `vllm-omni` package installed |
 | Diffusers safetensors | `vllm serve --omni` in a container | `--runtime docker` / `podman` (Linux only): the `vllm/vllm-omni` image (CUDA only) |
@@ -200,8 +202,10 @@ use `--runtime docker` or `path`.
 On riscv64 Linux, llama.cpp publishes neither a prebuilt release asset nor
 a server image, so `bin`, `docker` and `podman` have nothing to run: use
 `--runtime path` with a `llama-server` you built yourself on `PATH` (`auto`
-falls back to it). llmman builds for riscv64 (CI cross-compiles it, best
-effort) but ships no riscv64 release binary.
+falls back to it). llmman itself ships a riscv64 release binary,
+`llmman-riscv64gc-unknown-linux-gnu`: cross-compiled in CI on a best-effort
+basis, so a release can lack it, and built against glibc 2.35, not the
+2.28 of the other Linux binaries.
 
 ### Mirroring the llama.cpp release
 
@@ -393,9 +397,9 @@ llmman run qwen-image-2.1-turbo:q8_0 "A manatee in a sunlit lagoon"
 ```
 
 1024x1024 RGBA PNGs; 40 steps, or Turbo's own 8. The GGUFs also edit: pass
-reference images as `images` on `/v1/images/generations` (they are fitted
-to the output's area). The text encoder and the transformer load on first
-use and take turns when both do not fit.
+reference images as `images` on `/v1/images/generations`, or with `--image`
+on `llmman run` (they are fitted to the output's area). The text encoder and
+the transformer load on first use and take turns when both do not fit.
 
 ### FLUX.2 [klein]
 
@@ -408,10 +412,200 @@ llmman run flux.2-klein:9b-q8_0 "A manatee in a sunlit lagoon"
 ```
 
 Text to image and editing: pass up to 8 reference images (PNG or JPEG, base64
-or data URLs) as `images` on `/v1/images/generations`. The distilled models
+or data URLs) as `images` on `/v1/images/generations`, or with `--image` on
+`llmman run`. The distilled models
 default to 4 steps without CFG, the base models to 50 steps at CFG 4. Up to
 2048x2048; reference images are scaled to about the output's area, at most
 about 1024x1024 (their sides are rounded to multiples of 16).
+
+### Nemotron streaming ASR
+
+`nvidia/nemotron-speech-streaming-en-0.6b` (English) and
+`nvidia/nemotron-3.5-asr-streaming-0.6b` (40 language-locales, conditioned on a
+language-ID prompt) are 0.6B cache-aware FastConformer encoders with an RNN-T decoder.
+Their repositories ship a `q8_0.gguf` next to the safetensors and `.nemo` files, written
+by NeMo-Speech.cpp's converter (`general.architecture` is `asr`, `asr.head_type` `rnnt`,
+`asr.encoder.cache_supported` true). llmman runs them itself on `libggml`: front end,
+encoder, prediction and joint networks, greedy decoding and tokenizer are Rust in this
+repository. No NeMo-Speech.cpp code or binary is used.
+
+`llmman pull hf.co/nvidia/nemotron-speech-streaming-en-0.6b` (700 MB) and
+`llmman pull hf.co/nvidia/nemotron-3.5-asr-streaming-0.6b` (742 MB) store the GGUF as the
+repository's one model (the 2.5 GB safetensors and the `.nemo` archive are not fetched:
+the usual GGUF pull selection). A model is recognised by its GGUF header, never its name:
+the `asr` architecture with an RNN-T head over a cache-aware encoder is a speech model
+(`/api/show` reports `audio`; chat, completion and embeddings get a `400`, as for
+Canary). Parakeet CTC and TDT files share the architecture name and are not claimed.
+`LLMMAN_ASR_CPU=1` keeps the worker off the GPU.
+
+A repository of such a checkpoint (`model_type` `nemotron_asr_streaming` or
+`nemotron3_5_asr` in its `config.json`, with a `.nemo` archive) that has **no** GGUF is
+refused by `pull` and `transfer` before any weights are fetched. The error names the way
+out: NVIDIA's GGUF repositories above, or NeMo-Speech.cpp's converter,
+
+```
+python3 convert_model.py nvidia/nemotron-3.5-asr-streaming-0.6b --outfile model.gguf --outtype q8_0
+mkdir ctx && mv model.gguf ctx/ && llmman build -t local/nemotron-asr:q8 --raw ctx
+```
+
+The model is then `local/nemotron-asr:q8` (stored as `hf.co/local/nemotron-asr:q8`). A GGUF
+built this way from NVIDIA's q8_0 file transcribed the test clip as the pulled one does.
+The converter itself (Python with NeMo's dependencies) was not run here: NVIDIA's q8_0
+files are its output. `--outtype f16` and `bf16` are also read; any linear-layer type of
+the CPU `mul_mat` works.
+
+The community `cstr/nemotron-3.5-asr-streaming-0.6b-GGUF` is the same weights in a
+different layout (`general.architecture` is `nemotron` with `nemotron.n_mels`, other
+tensor names: `encoder.layers.N.attn.q`, `decoder.lstm.0.w_ih`, ...), not
+NeMo-Speech.cpp's converter output. It is never fetched on behalf of another repository;
+pulled by name it is stored, then refused with a `400` that names NVIDIA's GGUF.
+
+How it runs:
+
+- Front end: NeMo's log-mel (128 bins, 25 ms window, 10 ms hop, no normalisation), then a
+  causal 8x convolutional subsampler.
+- Encoder: 24 FastConformer layers with relative-position attention over the last `L`
+  frames (70 English, 56 multilingual) and a chunk of `1 + R` frames of 80 ms. The keys
+  and values of the last `L` frames and the last 8 inputs of every depthwise convolution
+  are carried from chunk to chunk; a chunk's frames see their whole chunk (the lookahead)
+  and every cached frame.
+- Right context `R` (as the model cards list): 0, 1, 6, 13 = 80, 160, 560, 1120 ms; the
+  multilingual model also has 3 = 320 ms.
+- The multilingual model fuses a one-hot of the language prompt into each frame before the
+  joint network.
+- Decoder: a two-layer LSTM prediction network and a joint network over the vocabulary
+  (1,024 pieces; 13,087 multilingual) do NeMo's greedy frame-synchronous decoding, at most
+  ten symbols per frame.
+- A file is read the same way, in 1120 ms chunks (`chunk_ms` changes that): streaming and
+  offline recognition are one code path. The end of a stream is padded with zero features
+  for one more chunk of lookahead, as NeMo's streaming buffer does.
+- Languages: the multilingual model's 121 prompt keys (40 language-locales, among them
+  `en-US`, `es-ES`, `fr-FR`, `de-DE`, `ja-JP`, `zh-CN`, `ru-RU`). The cards call 32 of them
+  transcription-ready and the rest "adaptation-ready" (they need fine-tuning).
+
+Measured with the q8_0 files:
+
+- Harvard sentences list 1 (33.6 s and 100.9 s clips), WER at 1120 ms: 3.7% / 3.7%
+  English model, 2.5% / 3.7% multilingual. At 160 ms: 2.5% / 2.5%.
+- FLEURS, 4 clips each in German, French, Spanish, Italian, Russian and Japanese with
+  `auto`: WER 3.2%, 14%, 4.3%, 6.7%, 4.8% (German to Russian) and CER 12.4% (Japanese).
+  Tags correct for 4 of 4 German, Spanish, Italian and Russian clips, none wrong.
+- GB10: one hour of audio (3530 s) takes 58 s (61x real time; 1.3 GB of memory, 1.2 GB of
+  GPU memory), WER 3.1%. A 33.6 s file takes 0.6 s.
+- `/v1/realtime` at real-time pace: a chunk's text arrives about 20 ms (Spark), 35 ms
+  (Windows, CUDA or CPU) or 70 to 110 ms (Mac, debug build) after the audio it needs.
+  Final transcripts agree with the offline ones to 0 to 2 words of 81 (4 at 320 ms).
+- Worker memory stays under 1 GB on a Mac (Metal or CPU) and on Windows (CUDA or CPU).
+
+Not done:
+
+- batching of several streams in one step (each takes a turn at the model);
+- word times from a forced alignment (the times are emission times);
+- punctuation or text normalisation beyond what the model writes;
+- Parakeet CTC and TDT models;
+- a container image for the worker: it runs on the host, like the Nemotron Transcribe
+  worker. The container arm exists as for the other speech models and was not run.
+
+### Nemotron Transcribe
+
+`hf.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF` is a speech-LM: an audio
+encoder (GGUF architecture `pee`) feeds one embedding per 80 ms into the prompt of a
+Nemotron-H mixture-of-experts decoder (`nemotron_h_moe`), which writes the transcript.
+llama.cpp's own server cannot load the encoder, so llmman runs it itself: the encoder is
+Rust on `libggml`, the decoder runs in `libllama` fed those embeddings, both from the
+llama.cpp release `llama-server` comes from. A GPU build uses the GPU; the CPU build
+works, slowly.
+
+`llmman pull hf.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF` stores three
+files as one model:
+
+- the `IQ4_NL` decoder (20.4 GB);
+- the `...-Encoder-F16.gguf` every decoder of the repository shares (1.7 GB; it also holds
+  the speaker branch and the CTC timestamp head);
+- the optional `...-DFlash2-BF16.gguf` draft model (1.1 GB).
+
+An explicit tag picks another decoder (`:NVFP4`, 22.8 GB, for Blackwell GPUs) and stores
+the same encoder and draft. The draft is a sidecar: if the repository has none, or its
+download fails, the model is stored without it and everything else works unchanged.
+`llmman resolve` prints the paths (`path`, `audio_encoder`, `speculative_draft`). A model
+with this encoder is a speech model: `/api/show` reports `audio`; chat, completion and
+embedding requests get a `400`, as for Canary.
+
+It answers `POST /v1/audio/transcriptions`, `/v1/audio/translations` and the
+[`/v1/realtime`](api.md) WebSocket with the Canary worker's errors (`400`, `413`, `415`)
+and fields beyond Canary's, listed in [the API](api.md). Behaviour:
+
+- Audio goes in whole and the worker windows it. The daemon relays the worker's `413`
+  (the worker reads the rest of a refused body first, so the connection is not reset
+  under the proxy).
+- `prompt` works as NeMo-Speech.cpp's `--instruction`; it is not OpenAI's "text to
+  continue from". "Transcribe with punctuation and capitalization. Context terms: CUDA,
+  NVLink." fixed "park" for "parked" on the test clip; "Transcribe word for word without
+  punctuation." drops punctuation. `<spk:N>`, `<ev:...>` and `<sty:...>` tags are allowed.
+  A blank prompt is no prompt: the output is the default's, byte for byte.
+- `language`: an empty or unknown value adds nothing and the model works the language out
+  (`en`, `fr`, `de_DE`, ... are listed ones).
+- Translation: the model translates by prompt ("Translate the audio into German."); the
+  route is the same worker with that instruction.
+- Speakers: `diarization=true` sends the served speaker instruction (lowercase, no
+  punctuation, numbers as spoken, as NeMo-Speech.cpp's `--diarize` does). The labelling is
+  the speech-LM's own: audio over 40 s is encoded in windows of 40 s with 4 s of context on
+  each side, and the encoder's speaker branch sees each window alone (NeMo's streaming
+  speaker cache is not run). A speaker's identity is not carried across windows of a long
+  recording, so a voice can land in another speaker column; only the speaker labels depend
+  on that. No separate diarization model is used.
+- Timestamps (`verbose_json`, `srt`, `vtt`): the encoder file's CTC head (a 2-layer
+  Transformer over the encoder's states, 40 ms frames, a 23,862-piece SentencePiece BPE
+  vocabulary) gives the probability of every piece per frame. The transcript is tokenized
+  with that vocabulary and forced through the frames (max-sum CTC path, banded between the
+  unique token trigrams the head's greedy output shares with the transcript, as NeMo's
+  alignment does). A word starts at its first token and ends 150 ms after its last
+  non-punctuation token (the head places a token where its sound begins), never after the
+  next word. Against an energy voice-activity estimate of the Harvard-sentences clips,
+  sentence starts are within 150 ms (mean -21 ms) and ends within 340 ms (mean -52 ms). A
+  51-minute file aligns in 14 s. A transcript with no unique token trigram (the same
+  minute repeated for an hour) can fail to align: the text then comes back without times.
+  Chinese, Japanese and Thai are timed per whitespace-delimited run, not per character.
+- Silence, noise and tones give an empty `text` without running the decoder.
+- Repeat guard: a decode that falls into a token cycle (a phrase four times, 32 equal
+  tokens) is cut after one copy. One that replays its own output after writing more than
+  3.5 tokens per second of audio is stopped. When it ended at that or at the token budget,
+  the CTC head's word count of the audio trims what ran on past it (a plain transcription
+  only: not a translation or a request with its own `prompt`). Such a reply carries
+  `x-llmman-decode-stop`. Speech that really repeats (a chorus, an announcement) is not
+  cut before the audio is used up.
+- Draft model: with the draft stored, the decoder runs speculative decoding through
+  `libllama` (the draft decodes a block of 16 positions from the decoder's own hidden
+  states, the decoder checks it greedily in one batch). The transcript is the same as
+  without it, byte for byte on both test clips. On the GB10 it is 2.4x faster end to end:
+  the 33.6 s clip 2.4 s to 1.0 s, the 100.9 s clip 6.9 s to 2.9 s (88% and 76% of drafted
+  tokens accepted). It needs a llama.cpp release with the `dflash` architecture (the
+  pinned one has it) and is skipped, with a log line, when the draft cannot be paired. A
+  draft that fails while decoding is dropped and the request is decoded again without it.
+- Concurrency: one request runs at a time through the model; eight are held (one running,
+  seven waiting, in order). On the GB10, four and eight parallel clients get the serial
+  outputs back unchanged, at the serial throughput (about one 33.6 s request per second).
+  Requests are not batched into one `libllama` batch: eight plain sequences decode at 167
+  tokens/s against 52 for one, but the draft model already gives a single sequence 124 to
+  130, so batching would pay only beyond eight clients.
+- Realtime: the worker re-decodes the buffered utterance as audio arrives. Streamed at
+  real-time pace through the daemon, finals arrive 0.4 s (0.6 s at most) after the
+  commit, 0.7 s of silence after the end of the speech with the default turn detection.
+  Word error rate is 0.0% (33.6 s clip, 10 utterances) and 0.8% (100.9 s clip, 29
+  utterances).
+- The decoder's context is 73,728 tokens: 12.5 per second of audio plus at most 6 per
+  second of transcript, so an hour fits.
+- Memory: about 21 GB (GPU, or host memory where the GPU shares it) for the `IQ4_NL`
+  model: decoder, encoder and a request's context. The draft adds about 1.5 GB and the CTC
+  head (loaded by the first request that wants times) 0.2 GB. Without a GPU the worker
+  runs on the CPU (`CUDA_VISIBLE_DEVICES=` hides it): the 33.6 s clip takes 52 s on the
+  GB10's CPU cores with the same transcript.
+- Under `--runtime docker` the worker runs in the GPU image the host would run a diffusion
+  model in. Docker was not available to test that arm on the GB10 (its service is masked
+  there); the worker's own command line inside that image's layout was tested.
+- On other hardware: the Rust encoder and the CTC head ran on an 8 GB Apple M1 (Metal and
+  CPU, 2.2 GB peak) and a 6 GB RTX PRO 500 laptop GPU. The 20 GB decoder did not, so the
+  whole path ran on neither.
 
 ### Seeds
 

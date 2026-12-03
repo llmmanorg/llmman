@@ -16,7 +16,7 @@ use super::test_support::{
     headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
     serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
-    test_state_with_budget, ws_upgrade, Part, HOSTED, PAIR, SHELL_TOKEN,
+    test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
 };
 use super::*;
 
@@ -8569,6 +8569,12 @@ async fn a_decision_model_is_refused_before_it_loads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_speech_lm_decoder_runs_its_worker_where_a_diffusion_model_does_and_canary_on_the_cpu() {
+    assert_eq!(speech_workload(true), Workload::General);
+    assert_eq!(speech_workload(false), Workload::CpuOnly);
+}
+
 /// `general.architecture = canary` marks a speech model. The test writer's
 /// later key replaces its default `llama` (`Info::metadata` is a map).
 #[test]
@@ -8582,6 +8588,60 @@ fn is_speech_model_keys_off_the_canary_architecture() {
     let canary = info(&[("general.architecture", "canary")]);
     assert!(is_speech_model(&canary));
     assert!(!is_speech_model(&info(&[])));
+    // a CTC file of the same architecture is not streaming ASR
+    let mut asr = info(&[("general.architecture", "asr")]);
+    assert!(!is_speech_model(&asr));
+    let s = |v: &str| crate::gguf::Value::String(v.to_owned());
+    asr.metadata.insert("asr.head_type".into(), s("rnnt"));
+    asr.metadata.insert(
+        "asr.encoder.cache_supported".into(),
+        crate::gguf::Value::Bool(true),
+    );
+    assert!(is_speech_model(&asr));
+    asr.metadata.insert("asr.head_type".into(), s("ctc"));
+    assert!(!is_speech_model(&asr));
+}
+
+/// The community `nemotron` + `nemotron.n_mels` ASR GGUF is refused with a 400 naming NVIDIA's own GGUF.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_runtimes_nemotron_asr_gguf_is_refused_with_the_way_out() {
+    let dir = fresh_store_dir("asr-foreign");
+    let state = test_state_at(dir.clone());
+    let path = crate::gguf::write_test_gguf_with_strings(
+        &[("nemotron.n_mels", 128)],
+        &[("general.architecture", "nemotron")],
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    store_one_model(
+        &OciStore::open(&dir).unwrap(),
+        "asrforeign",
+        "application/vnd.docker.ai.gguf.v3",
+        "model.gguf",
+        &bytes,
+    );
+    for task in [Task::Generate, Task::Embed, Task::Other] {
+        let Err(err) = ensure_model_for(
+            &state,
+            "docker.io/ai/asrforeign",
+            None,
+            LoadOptions::default(),
+            task,
+        )
+        .await
+        else {
+            panic!("{task:?} must be refused");
+        };
+        assert_eq!(err.1, StatusCode::BAD_REQUEST);
+        let message = format!("{:#}", err.0);
+        assert!(message.contains("another runtime's layout"), "{message}");
+        assert!(
+            message.contains("nvidia/nemotron-3.5-asr-streaming-0.6b"),
+            "{message}"
+        );
+    }
+    assert!(state.0.manager.lock().await.running.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A Canary GGUF generates no text and no embeddings and serves no
@@ -8851,20 +8911,11 @@ const TRANSCRIPTION_AUDIO: &[u8] = b"RIFF\x00\xff\r\n--not-the-boundary\r\n\x00\
 /// POSTs a transcription of [`TRANSCRIPTION_AUDIO`] for `model` to the
 /// daemon at `base`.
 async fn post_transcription(base: &str, model: &str) -> reqwest::Response {
-    post_form(
-        base,
-        &[
-            ("model", None, model.as_bytes()),
-            ("file", Some(("a.wav", "audio/wav")), TRANSCRIPTION_AUDIO),
-            ("language", None, b"en"),
-        ],
-    )
-    .await
-}
-
-/// POSTs a multipart form of `parts` to the daemon's transcription route.
-async fn post_form(base: &str, parts: &[Part<'_>]) -> reqwest::Response {
-    let (body, headers) = multipart_upload(parts);
+    let (body, headers) = multipart_upload(&[
+        ("model", None, model.as_bytes()),
+        ("file", Some(("a.wav", "audio/wav")), TRANSCRIPTION_AUDIO),
+        ("language", None, b"en"),
+    ]);
     stand_in_client()
         .post(format!("{base}/v1/audio/transcriptions"))
         .header("content-type", headers["content-type"].clone())
@@ -8910,6 +8961,40 @@ async fn a_speech_worker_gets_the_transcription_as_sent() {
         }
         assert_eq!(forwarded, expected, "{engine:?}");
     }
+}
+
+async fn post_translation(base: &str, model: &str) -> reqwest::Response {
+    let (body, headers) = multipart_upload(&[
+        ("model", None, model.as_bytes()),
+        ("file", Some(("a.wav", "audio/wav")), TRANSCRIPTION_AUDIO),
+    ]);
+    stand_in_client()
+        .post(format!("{base}/v1/audio/translations"))
+        .header("content-type", headers["content-type"].clone())
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A peer with the model answers a translation; a local non-speech model gets a 404.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_translation_reaches_a_peer_and_a_local_text_model_gets_a_404() {
+    let (origin, seen) = mock_peer(node(8 << 30, &["docker.io/ai/m:latest"], &[])).await;
+    let base = serve_router(state_with_peers(vec![origin], 0)).await;
+    let resp = post_translation(&base, "docker.io/ai/m").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = seen.lock().await;
+    assert_eq!(
+        seen.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>(),
+        ["/v1/audio/translations"]
+    );
+
+    let state = test_state();
+    mark_loaded(&state, "text", Engine::LlamaServer, 1).await;
+    let base = serve_router(state).await;
+    let resp = post_translation(&base, "text").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 /// A loaded Canary model's realtime target is its worker: the relay dials
@@ -9002,160 +9087,6 @@ async fn a_speech_workers_reply_passes_through_unchanged() {
         assert_eq!(resp.status(), status);
         assert_eq!(resp.json::<serde_json::Value>().await.unwrap(), body);
     }
-}
-
-/// A stand-in llama-server answering transcription `n` (from 1) with
-/// `chunk <n>` as JSON, but request `fail_on` with a 500. Returns its port
-/// and the size of the file part of each request.
-async fn fake_llama_transcriber(
-    fail_on: Option<usize>,
-) -> (u16, Arc<std::sync::Mutex<Vec<usize>>>) {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = seen.clone();
-    let app = Router::new()
-        .route("/props", get(|| async { Json(serde_json::json!({})) }))
-        .route(
-            "/v1/audio/transcriptions",
-            post(move |headers: HeaderMap, body: Bytes| {
-                let log = log.clone();
-                async move {
-                    let parts = multipart_parts(&body, &headers).await;
-                    let file = parts.iter().find(|p| p.0 == "file").unwrap();
-                    let n = {
-                        let mut log = log.lock().unwrap();
-                        log.push(file.3.len());
-                        log.len()
-                    };
-                    if fail_on == Some(n) {
-                        let error = serde_json::json!({"error": {"message": "decode failed"}});
-                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-                    }
-                    Json(serde_json::json!({
-                        "type": "transcript.text.done",
-                        "text": format!("chunk {n}"),
-                        "usage": {"type": "tokens", "input_tokens": 100, "output_tokens": 2},
-                    }))
-                    .into_response()
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (port, seen)
-}
-
-/// POSTs `secs` of 8 kHz audio to the daemon for the llama-server `model`.
-async fn post_long_transcription(
-    base: &str,
-    secs: usize,
-    extra: &[(&str, &str)],
-) -> reqwest::Response {
-    let pcm: Vec<f32> = (0..secs * 8000)
-        .map(|i| (i as f32 * 0.05).sin() * 0.3)
-        .collect();
-    let wav = crate::mediagen::encode::wav(&pcm, 1, 8000);
-    let mut parts: Vec<Part> = vec![
-        ("model", None, b"voxtral"),
-        ("file", Some(("a.wav", "audio/wav")), &wav),
-    ];
-    for (name, value) in extra {
-        parts.push((name, None, value.as_bytes()));
-    }
-    post_form(base, &parts).await
-}
-
-/// What the stand-in joins `n` chunks' replies into.
-fn joined_chunks(n: usize) -> String {
-    (1..=n)
-        .map(|i| format!("chunk {i}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Audio past the window goes to a llama-server in order, in chunks, and
-/// comes back as one transcript; a short clip is one request as before.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_long_transcription_is_chunked_and_joined() {
-    let (port, seen) = fake_llama_transcriber(None).await;
-    let state = test_state();
-    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
-    let base = serve_router(state).await;
-
-    let window = super::audio_chunks::WINDOW_SECS;
-    let long = 4 * window + 10;
-    let resp = post_long_transcription(&base, long, &[]).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["type"], "transcript.text.done");
-    let bytes: Vec<usize> = std::mem::take(&mut *seen.lock().unwrap());
-    let chunks = bytes.len();
-    assert!(chunks >= long.div_ceil(window), "{bytes:?}");
-    assert_eq!(body["text"], joined_chunks(chunks));
-    assert_eq!(body["usage"]["input_tokens"], 100 * chunks);
-    assert_eq!(body["usage"]["output_tokens"], 2 * chunks);
-    assert_eq!(bytes.iter().sum::<usize>(), long * 8000 * 2 + chunks * 44);
-    assert!(
-        bytes.iter().all(|b| *b <= window * 8000 * 2 + 44),
-        "{bytes:?}"
-    );
-
-    let resp = post_long_transcription(&base, window / 2, &[]).await;
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["text"], "chunk 1");
-    assert_eq!(body["usage"]["input_tokens"], 100);
-    assert_eq!(seen.lock().unwrap().len(), 1);
-}
-
-/// A format that is not chunked, and a stream, are one request with the
-/// whole audio.
-#[tokio::test(flavor = "multi_thread")]
-async fn other_formats_are_sent_whole() {
-    let (port, seen) = fake_llama_transcriber(None).await;
-    let state = test_state();
-    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
-    let base = serve_router(state).await;
-
-    let long = 4 * super::audio_chunks::WINDOW_SECS + 10;
-    for extra in [
-        ("response_format", "text"),
-        ("response_format", "verbose_json"),
-        ("response_format", "srt"),
-        ("response_format", "vtt"),
-        ("stream", "true"),
-    ] {
-        let resp = post_long_transcription(&base, long, &[extra]).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{extra:?}");
-        let sent = std::mem::take(&mut *seen.lock().unwrap());
-        assert_eq!(sent, [long * 8000 * 2 + 44], "{extra:?}");
-    }
-}
-
-/// A chunk the backend refuses is the reply, not a transcript of the rest.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_chunk_is_the_backends_error() {
-    let (port, seen) = fake_llama_transcriber(Some(2)).await;
-    let state = test_state();
-    mark_loaded(&state, "voxtral", Engine::LlamaServer, port).await;
-    let base = serve_router(state).await;
-
-    let resp = post_long_transcription(&base, 70, &[]).await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["message"], "decode failed");
-    assert_eq!(seen.lock().unwrap().len(), 2, "no chunk after the failure");
-}
-
-/// Only a llama-server is sent chunks: a speech worker clips its own.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_speech_worker_is_sent_long_audio_whole() {
-    let (port, seen) = fake_llama_transcriber(None).await;
-    let state = test_state();
-    mark_loaded(&state, "voxtral", Engine::Speech, port).await;
-    let base = serve_router(state).await;
-    let resp = post_long_transcription(&base, 70, &[]).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(*seen.lock().unwrap(), [70 * 8000 * 2 + 44]);
 }
 
 async fn get_json(base: &str, path_and_query: &str) -> (StatusCode, serde_json::Value) {

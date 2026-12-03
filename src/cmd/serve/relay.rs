@@ -62,7 +62,7 @@ async fn send_proxied(
     Ok(refusal.into())
 }
 
-pub(super) async fn post_proxied(
+async fn post_proxied(
     client: &Client,
     target: &Target,
     route: &str,
@@ -73,14 +73,37 @@ pub(super) async fn post_proxied(
     // through (reqwest::Body: From<Bytes>) avoids an extra full-size
     // allocation that `body.to_vec()` would add on top of it, which
     // matters most for large multipart audio uploads.
+    let body_len = body.len();
     let mut req = target.authorize(client.post(target.url(route)).body(body));
     if let Some(ct) = headers.get("content-type") {
         req = req.header("content-type", ct);
     }
-    Ok(target
-        .send(req)
-        .await
-        .with_context(|| format!("proxy request to {}", target.describe()))?)
+    match target.send(req).await {
+        Ok(resp) => Ok(resp),
+        Err(e) if body_len > 0 && closed_during_upload(&e) => Err(AppError::status(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "the {} closed the connection while the {body_len}-byte request body was being \
+                 sent: it answered without reading all of it, which a body over its size limit \
+                 or a full queue does",
+                target.describe()
+            ),
+        )),
+        Err(e) => Err(e)
+            .with_context(|| format!("proxy request to {}", target.describe()))
+            .map_err(AppError::from),
+    }
+}
+
+/// Whether `e` is the connection dying (broken pipe or reset) while the body was still being
+/// written; any answer was lost with it.
+pub(super) fn closed_during_upload(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.kind(), BrokenPipe | ConnectionReset | ConnectionAborted))
+    })
 }
 
 pub(super) async fn proxy(
@@ -533,5 +556,135 @@ mod tests {
         });
         set_response_model(&mut event, "mine");
         assert_eq!(event["message"]["model"], "mine");
+    }
+
+    /// A backend that answers 413 after the headers (and the whole body if `drain`), then
+    /// closes; without `drain` it hangs up before answering, resetting the client's write.
+    async fn early_refusing_backend(drain: bool) -> Target {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // a small receive buffer keeps the client writing while the answer goes out
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    if !drain {
+                        return;
+                    }
+                    {
+                        // read the whole body first
+                        let text = String::from_utf8_lossy(&head).to_lowercase();
+                        let len: usize = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        let start = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        let mut got = head.len() - start;
+                        while got < len {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => got += n,
+                            }
+                        }
+                    }
+                    let msg = br#"{"error":{"code":413,"message":"too big","type":"invalid_request_error"}}"#;
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                msg.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = sock.write_all(msg).await;
+                    // closing with part of the body unread resets the connection
+                });
+            }
+        });
+        Target::Local(port)
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_refuses_a_large_body_without_reading_it_is_a_502_not_a_broken_pipe() {
+        let state = super::super::test_support::test_state();
+        let target = early_refusing_backend(false).await;
+        let body = Bytes::from(vec![7u8; 32 << 20]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "multipart/form-data; boundary=x".parse().unwrap(),
+        );
+        let activity =
+            super::super::sched::begin_activity(ActivityGuard::new(&state, "m"), None).await;
+        let err = proxy(
+            &state.0.client,
+            &target,
+            "/v1/audio/transcriptions",
+            &headers,
+            body,
+            activity,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, StatusCode::BAD_GATEWAY, "{:?}", err.0);
+        let msg = format!("{:#}", err.0);
+        assert!(msg.contains("33554432-byte request body"), "{msg}");
+        assert!(!msg.contains("Broken pipe"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_reads_the_body_before_refusing_gets_its_413_relayed() {
+        let state = super::super::test_support::test_state();
+        let target = early_refusing_backend(true).await;
+        let body = Bytes::from(vec![7u8; 32 << 20]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "multipart/form-data; boundary=x".parse().unwrap(),
+        );
+        let activity =
+            super::super::sched::begin_activity(ActivityGuard::new(&state, "m"), None).await;
+        let resp = proxy(
+            &state.0.client,
+            &target,
+            "/v1/audio/transcriptions",
+            &headers,
+            body,
+            activity,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("too big"));
+    }
+
+    #[test]
+    fn only_a_connection_dying_mid_write_counts_as_a_closed_upload() {
+        let reset = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context("proxy request");
+        assert!(closed_during_upload(&reset));
+        let refused =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(!closed_during_upload(&refused));
+        assert!(!closed_during_upload(&anyhow::anyhow!("something else")));
     }
 }

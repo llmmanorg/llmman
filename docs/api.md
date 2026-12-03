@@ -196,16 +196,58 @@ llama-server's `timings` need no asking.
 audio support (an `--mmproj` projector, supplied when the model image
 carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
-which have their own).
+which have their own). A Canary speech model, the Nemotron streaming ASR models and
+Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
+`file`, `model`, `language` and `response_format=json` only. Nemotron Transcribe takes
+more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 
-A llama-server loses most of a clip longer than about 20 s, with no error, so
-an upload over 15 s is cut into chunks of at most 15 s (at the quietest point
-in each one's last 3 s) and answered as one transcript: texts joined, `usage`
-summed. Each chunk is sent with `temperature` 0 and `reasoning_effort` `none`
-unless the request sets them. Only `json` (the default) `response_format` is
-chunked, for PCM WAV and, with `ffmpeg`, mp3, m4a, ogg, webm, flac and aac;
-other formats, audio over an hour, a `stream` and a speech worker (Canary)
-get the upload whole.
+| Field | |
+|---|---|
+| `file`, `model` | required |
+| `language` | a hint: a language the model lists (`en`, `fr-CA`) adds "The speech is in French." to the prompt; anything else adds nothing (never a `400`) |
+| `prompt` | replaces the default instruction of the model's chat turn ("Context terms: ...", "Transcribe without punctuation", ...); the language sentence is not added to it. Any special token of the model, the audio marker included, is a `400` |
+| `response_format` | `json` (`{"text": ...}`), `text`, `verbose_json`, `srt`, `vtt` |
+| `timestamp_granularities[]` | `word` and/or `segment` (default `segment`), with `verbose_json` |
+| `diarization` | `true` asks for `<spk:N>` speaker tags: they stay in `text`, and segments and words carry `"speaker": "spk:N"` |
+
+`verbose_json` has `task`, `language` (the request's, `und` when none), `duration`,
+`text`, and `words` (`word`, `start`, `end`) and/or `segments` (`id`, `seek`: 0,
+`start`, `end`, `text`), times in seconds to the millisecond. The model reports no token
+ids, log-probabilities or language, so none are sent. Times come from the encoder file's
+CTC head aligned with the model's transcript. If alignment fails, `verbose_json` carries
+the text without times and the header `x-llmman-timestamps: unavailable`; `srt`/`vtt`
+answer a `500`.
+
+`POST /v1/audio/translations` has the model translate: same fields plus
+`target_language` (English by default); `response_format` is `json` or `text` only. A
+reply cut short by the decode guard (a repeating tail, or the token budget) carries
+`x-llmman-decode-stop: repetition` or `token-budget`.
+
+Limits: eight requests at once (a ninth gets a `429` with `Retry-After: 5`); a request
+that waits more than five minutes for the model gets a `503`; a body over 112 MiB a
+`413`; audio over an hour or under 20 ms a `400`. See [backends](backends.md#nemotron-transcribe).
+
+The Nemotron streaming ASR models (`nvidia/nemotron-speech-streaming-en-0.6b`,
+`nvidia/nemotron-3.5-asr-streaming-0.6b`) take Canary's fields, any `response_format`,
+`timestamp_granularities[]` and `chunk_ms`. The file is 16 kHz mono PCM16 WAV of up to an hour and 112 MiB, sent
+whole (read in chunks, caches carried across them):
+
+| Field | |
+|---|---|
+| `file`, `model` | required |
+| `language` | the multilingual model's language prompt: a locale from its dictionary (`es-ES`, `ja-JP`), a bare code (`es`, `ja`; a code with several locales takes the lowest slot) or `auto` (also when absent). Under `auto` the model detects the language and writes a `<xx-XX>` tag after the transcript's closing punctuation; the tag is removed from `text` and reported as `language`. An unknown value is a `400` listing the 121 keys. The English model takes nothing, `auto`, `en`, `en-US` or `en-GB`; any other language is a `400` |
+| `chunk_ms` | streaming chunk, the lookahead settings of the model cards: `80`, `160`, `560`, `1120` (also `320` for the multilingual model); `1120`, the most accurate, when absent. Anything else is a `400` |
+
+`response_format` and `timestamp_granularities[]` are as for Nemotron Transcribe above.
+`prompt`, `diarization`, `target_language` and `/v1/audio/translations` are `400`s (the
+model has none). Word times are emission times at the 80 ms of one encoder frame (a
+transducer emits a token when the frame that completes it arrives), so a word at the very
+end of the audio can have a zero length; they are not a forced alignment. The language is
+in `verbose_json`'s `language` and the `x-llmman-language` header: `und` when `auto`
+found none (a transcript the model ended without a closing mark carries no tag).
+Silence, a tone or inaudible audio give `{"text": ""}`; audio of under 20 ms is a `400`.
+Eight requests at once (a ninth gets a `429`); a request waits five minutes for the
+model at most (`503`). See [backends](backends.md#nemotron-streaming-asr).
 
 `/v1/audio/speech` and `/tts` are pass-throughs to the text-to-speech models
 llama-server serves: LFM3-Omni, LFM3-Audio, Soprano, Qwen3-TTS, Chatterbox,
@@ -239,6 +281,41 @@ pings do not count; a session whose commit is still running is not closed as
 idle until the commit finishes, and the 60 s start over from its reply. A
 session whose client stops reading is dropped once a server event waits 10 s to
 be written.
+
+A Nemotron Transcribe model answers it with the same events and more:
+`conversation.item.input_audio_transcription.delta` events carry the words of the
+utterance in progress that two successive decodes agree on (never taken back; the
+`completed` text is authoritative). `session.audio.input.turn_detection` of
+`{"type": "server_vad", "silence_duration_ms": 700}` (200 to 5000; energy based) commits
+an utterance after that much silence, or at the quietest point near 30 s of speech;
+without it the client commits. A session buffers up to 300 s, gets deltas for the first
+30 s of an utterance and accepts any language string (a hint). Four sessions per worker,
+60 s idle.
+
+A Nemotron streaming ASR model answers as a streaming session: audio goes straight into
+the cache-aware encoder as it arrives, and each chunk that adds text sends a
+`conversation.item.input_audio_transcription.delta` at once (text the model has decided
+on, never taken back; an item's deltas add up to its `completed` text). Extension fields
+on it: `audio_end_ms` (the audio the chunk ended at) and `compute_ms` (encoder and
+decoder time).
+
+- `input_audio_buffer.commit` finishes the item: the stream is flushed (a transducer's
+  last words come a few frames late) and `...transcription.completed` carries the whole
+  transcript, `audio_ms` and, as an extension, `language` (the multilingual model's own
+  detection under `auto`). The next audio starts a new item on a fresh stream.
+- `turn_detection` of `{"type": "server_vad", "silence_duration_ms": 700}` (200 to 5000)
+  commits an item after that much silence following speech; without it the client commits.
+- `session.update` takes `audio.input.transcription.language` (as above) and, as an
+  extension, `chunk_ms` (as above; default 1120 ms for the English model, 320 ms for the
+  multilingual one). Both apply to the next item; a value the model does not take is an
+  `error` event.
+- A session holds at most 60 s of audio the worker has not taken yet and 3600 s per
+  item; four sessions per worker, 60 s idle.
+- A worker failure mid-batch sends the transcripts that had completed, then an `error`,
+  and closes the session.
+
+Realtime sessions take their turn between the 4 s blocks of a long file being
+transcribed, so a file does not starve them.
 
 `/v1/systemone` answers typed questions about a `state` with a decision model
 (a GGUF with a `<arch>.decision.type`, such as Clef), with a probability for

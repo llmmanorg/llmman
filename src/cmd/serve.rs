@@ -36,7 +36,6 @@ use crate::storage::OciStore;
 
 mod aggregation;
 mod anthropic;
-mod audio_chunks;
 mod auth;
 mod backend;
 mod config;
@@ -94,8 +93,8 @@ use ollama::{
 use openai::{
     handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
     handle_openai_models, handle_openai_speech, handle_openai_systemone,
-    handle_openai_transcriptions, handle_openai_video_get, handle_openai_videos, handle_tts,
-    local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
+    handle_openai_transcriptions, handle_openai_translations, handle_openai_video_get,
+    handle_openai_videos, handle_tts, local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
 use relay::proxy;
 pub use runtime::Runtime;
@@ -931,7 +930,11 @@ pub(crate) async fn pull_checked(
     store_path: &std::path::Path,
     model: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let existing = OciStore::open(store_path).and_then(|s| s.find(model)).ok();
+    let existing = OciStore::open(store_path)
+        .and_then(|s| s.find(model))
+        .ok()
+        // a stale Hugging Face model (skipped GGUF as primary) is pulled again, not served
+        .filter(|desc| !crate::hf::pull::is_stale_stored_model(store_path, model, &desc.digest));
     // In the store is not the same as trusted: it may predate the
     // policy, or have come in under `warn`. Classification first so
     // a malformed llmman.conf can't break a cached non-OCI model no
@@ -2342,9 +2345,17 @@ impl Task {
     }
 }
 
-/// Whether `info` is a Canary speech model (`Info::is_speech`, which the
-/// listings read too). Such a GGUF runs in the speech worker
-/// ([`Engine::Speech`]), not llama-server or ds4.
+/// A Canary worker computes on the CPU, so it takes the CPU-only runtime; speech-LM
+/// and streaming ASR workers use the GPU when there is one.
+fn speech_workload(gpu: bool) -> Workload {
+    if gpu {
+        Workload::General
+    } else {
+        Workload::CpuOnly
+    }
+}
+
+/// Whether `info` runs in the speech worker ([`Engine::Speech`]), not llama-server or ds4.
 fn is_speech_model(info: &crate::gguf::Info) -> bool {
     info.is_speech()
 }
@@ -2622,11 +2633,37 @@ async fn resolve_target(
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
     // Both refused before anything is evicted or spawned.
     let decision = gguf_info.as_ref().is_some_and(|info| info.is_decision());
-    let speech = gguf_info.as_ref().is_some_and(is_speech_model);
+    // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
+    let speech_lm = match (&model_path, mounted) {
+        (ModelPath::Gguf(..), None) => crate::modelpack::resolve_audio_encoder(
+            &state.0.store_path,
+            &state.0.cache_path,
+            &load_ref,
+        )
+        .with_context(|| format!("resolve model {model_ref}"))?
+        .is_some(),
+        _ => false,
+    };
+    let speech = speech_lm || gguf_info.as_ref().is_some_and(is_speech_model);
+    // these workers need the GPU the Canary CPU image lacks
+    let speech_gpu = speech_lm || gguf_info.as_ref().is_some_and(|i| i.is_streaming_asr());
     let thinking_controls = gguf_info
         .as_ref()
         .and_then(|info| info.str("tokenizer.chat_template"))
         .map(crate::chat_template::thinking_controls);
+    if gguf_info
+        .as_ref()
+        .is_some_and(|i| i.is_foreign_asr_layout())
+    {
+        return Err(AppError::status(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{model_ref} is a Nemotron ASR GGUF in another runtime's layout (architecture \
+                 `nemotron`), which llmman does not read; pull NVIDIA's own GGUF, \
+                 nvidia/nemotron-3.5-asr-streaming-0.6b or nvidia/nemotron-speech-streaming-en-0.6b"
+            ),
+        ));
+    }
     if decision {
         if let Some(refusal) = task.refuse_decision(model_ref) {
             return Err(refusal);
@@ -2751,7 +2788,11 @@ async fn resolve_target(
         let ociman = if ds4 {
             None
         } else if speech {
-            state.0.runtime.ociman_for(Workload::CpuOnly).await?
+            state
+                .0
+                .runtime
+                .ociman_for(speech_workload(speech_gpu))
+                .await?
         } else {
             state.0.runtime.ociman().await?
         };
@@ -2781,7 +2822,11 @@ async fn resolve_target(
                     (GgufArm::Speech { container: true }, Some(ociman)) => {
                         let mut child = crate::container::spawn_mediagen(
                             ociman,
-                            crate::container::SPEECH_BACKEND,
+                            if speech_gpu {
+                                crate::container::detect_backend()
+                            } else {
+                                crate::container::SPEECH_BACKEND
+                            },
                             &load_ref,
                             &state.0.store_path,
                             &state.0.cache_path,
@@ -2794,9 +2839,14 @@ async fn resolve_target(
                         ModelProcess::Container(ociman, Engine::Speech, child)
                     }
                     (GgufArm::Speech { .. }, _) => {
-                        let (child, tail) =
-                            spawn_mediagen_backend(&load_ref, None, port, state, Workload::CpuOnly)
-                                .await?;
+                        let (child, tail) = spawn_mediagen_backend(
+                            &load_ref,
+                            None,
+                            port,
+                            state,
+                            speech_workload(speech_gpu),
+                        )
+                        .await?;
                         stderr_tail = Some(tail);
                         ModelProcess::Local(Engine::Speech, child, None)
                     }
@@ -4580,8 +4630,9 @@ fn cors_layer() -> tower_http::cors::CorsLayer {
 // llama-server binary resolution
 // ---------------------------------------------------------------------------
 
-/// `crate::mediagen`'s debugging knobs, forwarded to the backend it spawns.
-pub const MEDIAGEN_ENV_PASSTHROUGH_VARS: &[&str] = &["MEDIAGEN_DUMP", "MEDIAGEN_VAE_TILE"];
+/// `crate::mediagen` debugging knobs and the ASR worker's CPU switch, forwarded to the spawned backend.
+pub const MEDIAGEN_ENV_PASSTHROUGH_VARS: &[&str] =
+    &["MEDIAGEN_DUMP", "MEDIAGEN_VAE_TILE", "LLMMAN_ASR_CPU"];
 
 // ---------------------------------------------------------------------------
 // Metrics
@@ -4942,17 +4993,33 @@ async fn model_backend(model_ref: &str, port: u16, args: &ServeArgs) -> anyhow::
     match resolve_model(&store_path, &cache_path, model_ref)? {
         ModelPath::Diffusion(paths) => mediagen_backend(model_ref, paths, port, args).await,
         ModelPath::Gguf(path, _) => {
-            if !is_speech_model(&crate::gguf::read_info(&path)?) {
+            if let Some(encoder) =
+                crate::modelpack::resolve_audio_encoder(&store_path, &cache_path, model_ref)?
+            {
+                let draft = crate::modelpack::resolve_speculative_draft(
+                    &store_path,
+                    &cache_path,
+                    model_ref,
+                )?;
+                return salm_backend(model_ref, &path, &encoder, draft, port, args).await;
+            }
+            let info = crate::gguf::read_info(&path)?;
+            if !is_speech_model(&info) {
                 anyhow::bail!(
-                    "{model_ref} is a GGUF for llama-server, not a Canary GGUF; \
-                     `llmman serve MODEL --port PORT` runs only a diffusion model or a Canary GGUF"
+                    "{model_ref} is a GGUF for llama-server, not a Canary, Nemotron streaming \
+                     ASR or Nemotron Transcribe GGUF; `llmman serve MODEL --port PORT` runs \
+                     only a diffusion model, a Canary or streaming ASR GGUF or a speech-LM \
+                     decoder with its audio encoder"
                 );
+            }
+            if info.is_streaming_asr() {
+                return asr_backend(model_ref, &path, port, args).await;
             }
             speech_backend(model_ref, &path, port, args).await
         }
         other => anyhow::bail!(
             "{model_ref} is a {} model; `llmman serve MODEL --port PORT` runs only \
-             a diffusion model or a Canary GGUF",
+             a diffusion model, a Canary GGUF or a speech-LM decoder",
             other.format()
         ),
     }
@@ -5098,6 +5165,92 @@ async fn speech_backend(
     crate::mediagen::http::serve("speech", router, (args.host, port).into()).await
 }
 
+/// The [`Engine::Speech`] worker of a Nemotron streaming ASR GGUF: serves
+/// `/v1/audio/transcriptions` and `/v1/realtime` on `port`.
+async fn asr_backend(
+    model_ref: &str,
+    path: &Path,
+    port: u16,
+    args: &ServeArgs,
+) -> anyhow::Result<()> {
+    let (api, lib_dir) = load_ggml_api(args).await?;
+    let n_threads = backend_threads();
+    let model_path = path.to_path_buf();
+    let worker = tokio::task::spawn_blocking(move || {
+        let info = crate::gguf::read_info(&model_path)?;
+        let hp = crate::speech::asr::AsrHParams::from_info(&info)
+            .with_context(|| model_path.display().to_string())?;
+        // the scheduler must hold the largest encoder graph or ggml aborts
+        let max_nodes = crate::speech::asr_encoder::graph_nodes(hp.n_layers);
+        // LLMMAN_ASR_CPU=1 keeps the model off the GPU
+        let gpu = std::env::var_os("LLMMAN_ASR_CPU").is_none_or(|v| v.is_empty() || v == "0");
+        let be = crate::mediagen::backend::Backend::new(api, gpu, n_threads, max_nodes)?;
+        let model = crate::speech::asr::load(&model_path, &be)?;
+        Ok::<_, anyhow::Error>(crate::speech::asr_server::AsrWorker::new(be, model))
+    })
+    .await?
+    .with_context(|| {
+        format!(
+            "loading {} with the llama.cpp libraries in {}",
+            path.display(),
+            lib_dir.display()
+        )
+    })?;
+    let router = crate::speech::asr_server::router(
+        worker,
+        model_ref.to_string(),
+        path.to_string_lossy().into_owned(),
+    );
+    crate::mediagen::http::serve("asr", router, (args.host, port).into()).await
+}
+
+/// The [`Engine::Speech`] worker of a Nemotron Transcribe decoder and its audio encoder:
+/// serves `/v1/audio/transcriptions` on `port`.
+async fn salm_backend(
+    model_ref: &str,
+    decoder: &Path,
+    encoder: &Path,
+    draft: Option<PathBuf>,
+    port: u16,
+    args: &ServeArgs,
+) -> anyhow::Result<()> {
+    let (api, lib_dir) = load_ggml_api(args).await?;
+    let n_threads = backend_threads();
+    let (decoder_path, encoder_path) = (decoder.to_path_buf(), encoder.to_path_buf());
+    let worker = tokio::task::spawn_blocking(move || {
+        let info = crate::gguf::read_info(&encoder_path)?;
+        let hp = crate::speech::pee::PeeHParams::from_info(&info)
+            .with_context(|| encoder_path.display().to_string())?;
+        // the scheduler must hold the largest encoder graph or ggml aborts
+        let max_nodes = crate::speech::ctc::scheduler_nodes(&info, &hp);
+        let be = crate::mediagen::backend::Backend::new(api, true, n_threads, max_nodes)?;
+        let pee = crate::speech::pee::Pee::load(&encoder_path, &be)?;
+        let dec = crate::speech::salm::Decoder::load(
+            api,
+            &decoder_path,
+            draft.as_deref(),
+            !be.gpu.is_null(),
+            n_threads,
+        )?;
+        crate::speech::salm_server::SalmWorker::new(be, pee, dec, encoder_path)
+    })
+    .await?
+    .with_context(|| {
+        format!(
+            "loading {} and {} with the llama.cpp libraries in {}",
+            decoder.display(),
+            encoder.display(),
+            lib_dir.display()
+        )
+    })?;
+    let router = crate::speech::salm_server::router(
+        worker,
+        model_ref.to_string(),
+        decoder.to_string_lossy().into_owned(),
+    );
+    crate::mediagen::http::serve("salm", router, (args.host, port).into()).await
+}
+
 /// The `serve MODEL --port PORT` head of a worker's argv. `model_ref`
 /// is passed through verbatim: the child resolves it on its own, so
 /// the caller hands it the digest-pinned spelling `verify_layers_found`
@@ -5219,6 +5372,14 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         .route(
             "/audio/transcriptions",
             upload_route(handle_openai_transcriptions),
+        )
+        .route(
+            "/v1/audio/translations",
+            upload_route(handle_openai_translations),
+        )
+        .route(
+            "/audio/translations",
+            upload_route(handle_openai_translations),
         )
         // OpenAI media generation (crate::mediagen::server)
         // reference images / conditioning video arrive as base64 in the body
@@ -5416,9 +5577,9 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
         // the host's GPU; every other GGUF in llama-server's.
         crate::modelpack::ModelFormat::Gguf => {
             let speech = match resolve_model(&store_path, &crate::default_cache()?, &model_ref)? {
-                ModelPath::Gguf(path, _) => {
-                    crate::gguf::read_info(&path).is_ok_and(|info| is_speech_model(&info))
-                }
+                // streaming ASR needs the GPU, not the CPU image
+                ModelPath::Gguf(path, _) => crate::gguf::read_info(&path)
+                    .is_ok_and(|info| is_speech_model(&info) && !info.is_streaming_asr()),
                 _ => false,
             };
             if speech {
