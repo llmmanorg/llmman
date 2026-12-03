@@ -37,8 +37,9 @@ pub struct ImageOptions {
     /// `--fps`; 0 = server default.
     pub fps: f32,
     pub flow_shift: Option<f32>,
-    /// `--image`: conditioning image for image-to-video / an action run.
-    pub image: Option<PathBuf>,
+    /// `--image`: an image edit's references, or the one conditioning
+    /// image of image-to-video / an action run.
+    pub images: Vec<PathBuf>,
     /// `--input-video`: a video-to-video or action run's conditioning clip.
     pub input_video: Option<PathBuf>,
     /// `--condition-frames`: comma-separated latent frame indexes.
@@ -91,6 +92,21 @@ impl ImageOptions {
         }
     }
 
+    /// The `/v1/images/generations` request: an edit when `--image` gave
+    /// reference images.
+    fn image_request(&self, model: &str, prompt: &str) -> Result<serde_json::Value> {
+        let mut req = self.request(model, prompt);
+        if !self.images.is_empty() {
+            req["images"] = self
+                .images
+                .iter()
+                .map(b64)
+                .collect::<Result<Vec<_>>>()?
+                .into();
+        }
+        Ok(req)
+    }
+
     /// The `/v1/videos` request: no streaming, the mp4 is fetched from
     /// the job's `content_url` afterwards.
     fn video_request(&self, model: &str, prompt: &str) -> Result<serde_json::Value> {
@@ -106,12 +122,10 @@ impl ImageOptions {
         if let Some(f) = self.flow_shift {
             req["flow_shift"] = f.into();
         }
-        let b64 = |path: &PathBuf| -> Result<String> {
-            let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-        };
-        if let Some(p) = &self.image {
-            req["image"] = b64(p)?.into();
+        match self.images.as_slice() {
+            [] => {}
+            [p] => req["image"] = b64(p)?.into(),
+            _ => anyhow::bail!("a video takes one --image"),
         }
         if let Some(p) = &self.input_video {
             req["video"] = b64(p)?.into();
@@ -165,6 +179,12 @@ impl ImageOptions {
         }
         req
     }
+}
+
+/// A file's bytes as base64, as the media routes take images and videos.
+fn b64(path: &PathBuf) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// `llmman run <image model> ["prompt"]`: one-shot when a prompt was
@@ -402,7 +422,7 @@ fn generate_image(model: &str, prompt: &str, opts: &ImageOptions) -> Result<Path
     let client = client()?;
     let resp = client
         .post(format!("{}/v1/images/generations", crate::daemon::server()))
-        .json(&opts.request(model, prompt))
+        .json(&opts.image_request(model, prompt)?)
         .send()
         .context("request /v1/images/generations")?;
     if !resp.status().is_success() {
@@ -575,6 +595,28 @@ mod tests {
             .display()
             .to_string()
             .ends_with(".mp4"));
+    }
+
+    #[test]
+    fn image_references_make_an_edit_and_a_video_takes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        std::fs::write(&a, b"AB").unwrap();
+        std::fs::write(&b, b"CD").unwrap();
+        let mut opts = ImageOptions::default();
+        assert!(opts
+            .image_request("m", "x")
+            .unwrap()
+            .get("images")
+            .is_none());
+        opts.images = vec![a.clone(), b];
+        let req = opts.image_request("m", "x").unwrap();
+        assert_eq!(req["images"], serde_json::json!(["QUI=", "Q0Q="]));
+        assert!(opts.video_request("m", "x").is_err());
+        opts.images.truncate(1);
+        assert_eq!(opts.video_request("m", "x").unwrap()["image"], "QUI=");
+        opts.images = vec![dir.path().join("missing.png")];
+        assert!(opts.image_request("m", "x").is_err());
     }
 
     #[test]

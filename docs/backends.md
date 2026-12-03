@@ -393,9 +393,9 @@ llmman run qwen-image-2.1-turbo:q8_0 "A manatee in a sunlit lagoon"
 ```
 
 1024x1024 RGBA PNGs; 40 steps, or Turbo's own 8. The GGUFs also edit: pass
-reference images as `images` on `/v1/images/generations` (they are fitted
-to the output's area). The text encoder and the transformer load on first
-use and take turns when both do not fit.
+reference images as `images` on `/v1/images/generations`, or with `--image`
+on `llmman run` (they are fitted to the output's area). The text encoder and
+the transformer load on first use and take turns when both do not fit.
 
 ### FLUX.2 [klein]
 
@@ -408,7 +408,8 @@ llmman run flux.2-klein:9b-q8_0 "A manatee in a sunlit lagoon"
 ```
 
 Text to image and editing: pass up to 8 reference images (PNG or JPEG, base64
-or data URLs) as `images` on `/v1/images/generations`. The distilled models
+or data URLs) as `images` on `/v1/images/generations`, or with `--image` on
+`llmman run`. The distilled models
 default to 4 steps without CFG, the base models to 50 steps at CFG 4. Up to
 2048x2048; reference images are scaled to about the output's area, at most
 about 1024x1024 (their sides are rounded to multiples of 16).

@@ -148,10 +148,12 @@ Without a prompt it opens a `>>> ` loop where `/set width|height|steps|seed|cfg|
 adjusts the settings. The same model answers `/v1/images/generations`, `/v1/videos` and
 `/v1/audio/speech` on `llmman serve`.
 
-Qwen-Image 2.1 runs from its Diffusers-layout safetensors the same way:
+Qwen-Image 2.1 runs from its Diffusers-layout safetensors the same way, and its GGUFs and
+FLUX.2 [klein] also edit: `--image` (repeat it for several) passes reference images.
 
 ```sh
 llmman run qwen-image-2.1 "A manatee in a sunlit lagoon"               # an RGBA png
+llmman run qwen-image-2.1-turbo:q8_0 --image manatee.png "Give the manatee a straw hat"
 ```
 
 Other Diffusers-layout repositories (a root `model_index.json`) are served by
