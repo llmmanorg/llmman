@@ -918,6 +918,16 @@ mod tests {
             &[file_of("model.onnx", 99), file_of(".gitattributes", 1)],
         );
         assert!(none.is_empty());
+        // a skipped DFlash draft plus a README has no weights either
+        let draft_only = hugging_face_variants(
+            "hf.co/o/D",
+            &[
+                file_of("M-DFlash2-BF16.gguf", 99),
+                file_of("README.md", 1),
+                file_of("config.json", 1),
+            ],
+        );
+        assert!(draft_only.is_empty());
 
         let file = file_of;
         let files = [

@@ -156,6 +156,12 @@ pub struct ModelMeta {
 /// Layers without it are the model itself (plus mmproj / license).
 pub const ANNOTATION_ROLE: &str = "org.llmman.role";
 
+/// [`ANNOTATION_ROLE`] of a speech-LM decoder's paired audio encoder GGUF; not a diffusion role.
+pub const ROLE_AUDIO_ENCODER: &str = "audio_encoder";
+
+/// [`ANNOTATION_ROLE`] of the optional DFlash2 draft GGUF; the worker speculates with it when present.
+pub const ROLE_SPECULATIVE_DRAFT: &str = "speculative_draft";
+
 /// Manifest annotation carrying the same source revision as the config's
 /// `descriptor.revision`, so `llmman show` surfaces it without reading
 /// the config blob.

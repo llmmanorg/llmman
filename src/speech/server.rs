@@ -28,6 +28,7 @@ use super::mel::{FeatureExtractor, MelConfig, MelError, Normalize};
 use super::model::{CanaryModel, Frontend};
 use super::prompt::PromptError;
 use super::realtime::{realtime, COMMIT_SECONDS, IDLE_SECONDS, MAX_SESSIONS, WRITE_SECONDS};
+use super::transcript::Format;
 use super::wav::{self, WavError};
 use crate::mediagen::backend::Backend;
 use crate::mediagen::http::{self, Discovery};
@@ -94,7 +95,14 @@ pub enum Error {
     /// 504: a realtime commit did not finish within the deadline
     /// ([`COMMIT_SECONDS`] outside tests); `commit_timeout` on the wire.
     CommitTimeout(std::time::Duration),
+    /// 429: the worker's queue is full; try again later.
+    Busy(String),
+    /// 503: an admitted request waited too long for its turn at the model.
+    Unavailable(String),
 }
+
+/// Seconds a refused client is told to wait (`Retry-After`).
+pub(crate) const RETRY_AFTER_SECONDS: &str = "5";
 
 impl Error {
     /// The message of [`Error::CommitTimeout`].
@@ -111,6 +119,8 @@ impl Error {
             Error::Cancelled => StatusCode::from_u16(499).expect("499 is a valid status code"),
             Error::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::CommitTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            Error::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
+            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -126,8 +136,19 @@ impl IntoResponse for Error {
             Error::Failed(m) => ("server_error", m),
             Error::CommitEmpty => ("input_audio_buffer_commit_empty", COMMIT_EMPTY.to_string()),
             Error::CommitTimeout(limit) => ("server_error", Error::commit_timeout_message(limit)),
+            Error::Busy(m) | Error::Unavailable(m) => ("server_error", m),
         };
-        http::error_response(status, ty, &msg)
+        let mut res = http::error_response(status, ty, &msg);
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            res.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
+            );
+        }
+        res
     }
 }
 
@@ -166,20 +187,76 @@ fn once<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), Error> {
     Ok(())
 }
 
-/// Parses a `multipart/form-data` transcription body.
+pub(crate) struct Form {
+    pub(crate) file: Bytes,
+    /// As sent; `None` when absent or empty.
+    pub(crate) language: Option<String>,
+    /// `None` when absent or blank; only [`Dialect::Extended`] accepts it.
+    pub(crate) prompt: Option<String>,
+    /// As sent; Canary has it checked here (`json` alone), the others leave it to the route.
+    pub(crate) response_format: Option<String>,
+    pub(crate) granularities: Vec<String>,
+    pub(crate) diarization: bool,
+    pub(crate) target_language: Option<String>,
+    /// `None` when absent or empty; only [`Dialect::Streaming`] accepts it.
+    pub(crate) chunk_ms: Option<String>,
+}
+
+/// The set of fields a worker takes; anything outside it is a 400.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// `file`, `model`, `language` and `response_format=json`: Canary.
+    Canary,
+    /// The speech-LM worker's: Canary's plus `prompt`, `diarization` and the rest of its own.
+    Extended,
+    /// The streaming ASR worker's: `chunk_ms` is the streaming chunk in ms; no prompt, diarization
+    /// or translation.
+    Streaming,
+}
+
+impl Dialect {
+    fn fields(self) -> &'static str {
+        match self {
+            Dialect::Canary => "file, model, language and response_format",
+            Dialect::Extended => {
+                "file, model, language, prompt, response_format, timestamp_granularities[], \
+                 diarization and target_language"
+            }
+            Dialect::Streaming => {
+                "file, model, language, response_format, timestamp_granularities[] and chunk_ms"
+            }
+        }
+    }
+}
+
+/// Longest `prompt` taken, in bytes: an instruction, not a document.
+const MAX_PROMPT_BYTES: usize = 8 << 10;
+
+/// `prompt` if the decoder can take it as an instruction.
+fn check_prompt(prompt: String) -> Result<String, Error> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(Error::Invalid(format!(
+            "prompt is {} bytes, the limit is {MAX_PROMPT_BYTES}",
+            prompt.len()
+        )));
+    }
+    if prompt.contains('\0') {
+        return Err(Error::Invalid("prompt must not contain a NUL byte".into()));
+    }
+    Ok(prompt)
+}
+
+/// Parses a `multipart/form-data` transcription body into its fields.
 ///
-/// The fields are those of OpenAI's transcription request this worker
-/// honours: `file` (the WAV bytes) and `model` are required, `language`
-/// defaults to `en`, `response_format` accepts `json` alone. Any other
-/// field name is rejected, so a client learns at once that `prompt` or
-/// `temperature` does not reach the model. The body length is checked
-/// against `limits.max_body` before parsing and the WAV against
-/// `limits.max_file`.
-pub async fn parse_transcription(
+/// `file` and `model` are required. A field outside the [`Dialect`]'s set is rejected, so a
+/// client learns at once that e.g. `temperature` does not reach the model. The body length is
+/// checked against `limits.max_body` before parsing.
+pub(crate) async fn parse_form(
     body: &[u8],
     content_type: &str,
     limits: &Limits,
-) -> Result<Request, Error> {
+    dialect: Dialect,
+) -> Result<Form, Error> {
     check_body_len(body.len(), limits)?;
     let boundary = multer::parse_boundary(content_type)
         .map_err(|_| Error::Invalid("the body must be multipart/form-data".into()))?;
@@ -192,6 +269,11 @@ pub async fn parse_transcription(
     let mut model: Option<String> = None;
     let mut language: Option<String> = None;
     let mut response_format: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut granularities: Vec<String> = Vec::new();
+    let mut diarization: Option<String> = None;
+    let mut target_language: Option<String> = None;
+    let mut chunk_ms: Option<String> = None;
     while let Some(field) = multipart.next_field().await.map_err(malformed)? {
         let name = field
             .name()
@@ -206,32 +288,88 @@ pub async fn parse_transcription(
                 &name,
                 field.text().await.map_err(malformed)?,
             )?,
+            "prompt" if dialect == Dialect::Extended => {
+                once(&mut prompt, &name, field.text().await.map_err(malformed)?)?
+            }
+            "timestamp_granularities[]" | "timestamp_granularities"
+                if dialect != Dialect::Canary =>
+            {
+                granularities.push(field.text().await.map_err(malformed)?)
+            }
+            "diarization" if dialect == Dialect::Extended => once(
+                &mut diarization,
+                &name,
+                field.text().await.map_err(malformed)?,
+            )?,
+            "target_language" if dialect == Dialect::Extended => once(
+                &mut target_language,
+                &name,
+                field.text().await.map_err(malformed)?,
+            )?,
+            "chunk_ms" if dialect == Dialect::Streaming => {
+                once(&mut chunk_ms, &name, field.text().await.map_err(malformed)?)?
+            }
             other => {
                 return Err(Error::Invalid(format!(
-                    "unknown field \"{other}\": the accepted fields are file, model, language and response_format"
+                    "unknown field \"{other}\": the accepted fields are {}",
+                    dialect.fields()
                 )))
             }
         }
     }
     let file = file.ok_or_else(|| Error::Invalid("field \"file\" is required".into()))?;
     model.ok_or_else(|| Error::Invalid("field \"model\" is required".into()))?;
-    if let Some(format) = response_format.filter(|f| !f.is_empty()) {
+    let response_format = response_format.filter(|f| !f.is_empty());
+    if let (Dialect::Canary, Some(format)) = (dialect, &response_format) {
         if format != "json" {
             return Err(Error::Invalid(format!(
                 "response_format {format:?} is not supported, only json is"
             )));
         }
     }
-    let language = language
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned());
+    let diarization = match diarization.as_deref().map(str::trim) {
+        None | Some("") | Some("false") | Some("0") => false,
+        Some("true") | Some("1") => true,
+        Some(other) => {
+            return Err(Error::Invalid(format!(
+                "diarization {other:?} is not true or false"
+            )))
+        }
+    };
+    Ok(Form {
+        file,
+        language: language.filter(|l| !l.is_empty()),
+        prompt: prompt
+            .filter(|p| !p.trim().is_empty())
+            .map(check_prompt)
+            .transpose()?,
+        response_format,
+        granularities,
+        diarization,
+        target_language: target_language.filter(|l| !l.trim().is_empty()),
+        chunk_ms: chunk_ms.filter(|c| !c.trim().is_empty()),
+    })
+}
 
-    let samples = wav::parse(&file, limits.max_file).map_err(|e| match e {
+/// The PCM16 mono 16 kHz samples of a WAV `file`, at most `limits.max_file` bytes.
+pub(crate) fn decode_wav(file: &[u8], limits: &Limits) -> Result<Vec<i16>, Error> {
+    wav::parse(file, limits.max_file).map_err(|e| match e {
         WavError::TooLarge => {
             Error::TooLarge(format!("the audio file exceeds {} bytes", limits.max_file))
         }
         e => Error::UnsupportedMedia(format!("the file must be a PCM16 mono 16 kHz WAV: {e}")),
-    })?;
+    })
+}
+
+/// Parses a Canary transcription body ([`parse_form`]); `language` defaults to `en`.
+pub async fn parse_transcription(
+    body: &[u8],
+    content_type: &str,
+    limits: &Limits,
+) -> Result<Request, Error> {
+    let form = parse_form(body, content_type, limits, Dialect::Canary).await?;
+    let samples = decode_wav(&form.file, limits)?;
+    let language = form.language.unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned());
     Ok(Request { samples, language })
 }
 
@@ -239,7 +377,7 @@ pub async fn parse_transcription(
 /// set, so a compute failure is the stop the client asked for by
 /// leaving. The handler rejects an unsupported language before the
 /// pipeline runs, so a prompt error here is a model-file fault.
-fn compute_error(e: anyhow::Error, cancelled: bool) -> Error {
+pub(crate) fn compute_error(e: anyhow::Error, cancelled: bool) -> Error {
     if cancelled && e.downcast_ref::<PromptError>().is_none() {
         return Error::Cancelled;
     }
@@ -455,9 +593,46 @@ pub(crate) struct Guard {
     pub(crate) gone: Arc<AtomicBool>,
 }
 
+impl Guard {
+    pub(crate) fn new() -> Guard {
+        Guard {
+            gone: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The turn at the model, waited for at most `wait`: first come, first served; a client that
+/// leaves while waiting drops this future and its place.
+pub(crate) async fn take_turn(
+    turn: &Arc<Semaphore>,
+    wait: std::time::Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+    match tokio::time::timeout(wait, turn.clone().acquire_owned()).await {
+        Ok(Ok(turn)) => Ok(turn),
+        Ok(Err(e)) => Err(Error::Failed(format!("the queue is closed: {e}"))),
+        Err(_) => Err(Error::Unavailable(format!(
+            "the request waited {} s for the model, try again later",
+            wait.as_secs()
+        ))),
+    }
+}
+
+/// The `response_format` field, `json` when absent.
+pub(crate) fn response_format(field: Option<&str>) -> Result<Format, Error> {
+    match field {
+        None => Ok(Format::Json),
+        Some(f) => Format::parse(f).ok_or_else(|| {
+            Error::Invalid(format!(
+                "response_format {f:?} is not supported, the formats are {}",
+                Format::ALL
+            ))
+        }),
     }
 }
 
@@ -475,13 +650,13 @@ pub(crate) fn run_locked(
     worker.transcribe(&req.samples, &req.language, gone.clone())
 }
 
-/// What the daemon learns about the model from the discovery routes.
-fn discovery(model_name: String, model_path: String) -> Discovery {
+/// What the daemon learns from the discovery routes; `family` is the listing's `details.family`.
+pub(crate) fn discovery(family: &'static str, model_name: String, model_path: String) -> Discovery {
     Discovery {
         model_name,
         model_path,
         capabilities: vec!["audio"],
-        family: "canary",
+        family,
         modalities: json!({
             "vision": false, "video": false, "audio": true,
             "image_generation": false, "video_generation": false, "audio_generation": false,
@@ -491,32 +666,113 @@ fn discovery(model_name: String, model_path: String) -> Discovery {
 }
 
 /// The 400 for the text routes.
-const NOT_SUPPORTED: &str = "the loaded model transcribes audio, use /v1/audio/transcriptions";
+pub(crate) const NOT_SUPPORTED: &str =
+    "the loaded model transcribes audio, use /v1/audio/transcriptions";
 
-/// Reads at most `limits.max_body` bytes of `body`. A larger declared
-/// length is refused before reading; a larger stream stops at the cap.
-/// Both answer the JSON 413 rather than axum's plain-text one.
+/// Most bytes and seconds spent reading and discarding a refused body: replying and closing while
+/// the client is still sending resets the connection, so the daemon's proxy would report a 500
+/// instead of the 413 or 429. The limit is the daemon's own 200 MiB cap.
+const DRAIN_LIMIT: usize = 200 << 20;
+const DRAIN_SECONDS: u64 = 30;
+
+pub(crate) async fn drain(body: Body) {
+    drain_stream(body.into_data_stream()).await;
+}
+
+async fn drain_stream<E>(mut stream: impl futures::Stream<Item = Result<Bytes, E>> + Unpin) {
+    use futures::StreamExt as _;
+    let mut seen = 0usize;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(DRAIN_SECONDS), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            seen += chunk.len();
+            if seen > DRAIN_LIMIT {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Reads at most `limits.max_body` bytes. An over-limit declared length or stream is drained
+/// ([`drain`]) before the refusal, which is the JSON 413 rather than axum's plain-text one.
 async fn read_body(headers: &HeaderMap, body: Body, limits: &Limits) -> Result<Bytes, Error> {
+    use futures::StreamExt as _;
     if let Some(len) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
     {
-        check_body_len(len, limits)?;
+        if let Err(e) = check_body_len(len, limits) {
+            drain(body).await;
+            return Err(e);
+        }
     }
-    match axum::body::to_bytes(body, limits.max_body).await {
-        Ok(bytes) => Ok(bytes),
-        // axum reports the cap through http_body_util's LengthLimitError,
-        // whose message names the limit; any other read failure is the
-        // client's stream ending early.
-        Err(e) if e.to_string().contains("length limit") => Err(Error::TooLarge(format!(
-            "the request body exceeds {} bytes",
-            limits.max_body
-        ))),
-        Err(e) => Err(Error::Invalid(format!(
-            "could not read the request body: {e}"
-        ))),
+    let mut stream = body.into_data_stream();
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| Error::Invalid(format!("could not read the request body: {e}")))?;
+        if out.len() + chunk.len() > limits.max_body {
+            // what is already read counts against the drain
+            drain_stream(stream).await;
+            return Err(Error::TooLarge(format!(
+                "the request body exceeds {} bytes",
+                limits.max_body
+            )));
+        }
+        out.extend_from_slice(&chunk);
     }
+    Ok(Bytes::from(out))
+}
+
+/// Waits for a permit of `inflight` (held by the caller until its compute ends), then reads the
+/// body within `limits`.
+pub(crate) async fn read_transcription(
+    inflight: &Arc<Semaphore>,
+    headers: &HeaderMap,
+    body: Body,
+    limits: &Limits,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, Bytes, String), Error> {
+    read_transcription_with(inflight, headers, body, limits, false).await
+}
+
+/// [`read_transcription`]; with `reject_when_full` a request finding every permit taken gets a
+/// 429 at once, which bounds the bodies held and the clients kept waiting.
+pub(crate) async fn read_transcription_with(
+    inflight: &Arc<Semaphore>,
+    headers: &HeaderMap,
+    body: Body,
+    limits: &Limits,
+    reject_when_full: bool,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, Bytes, String), Error> {
+    // Owned, so it can move into the blocking task of the handler and
+    // outlive its future when the client leaves; the semaphore is never
+    // closed.
+    let permit = if reject_when_full {
+        match inflight.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                drain(body).await;
+                return Err(Error::Busy(format!(
+                    "the worker has {} requests queued, try again later",
+                    limits.max_inflight
+                )));
+            }
+        }
+    } else {
+        inflight
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| Error::Failed(format!("admission failed: {e}")))?
+    };
+    let body = read_body(headers, body, limits).await?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Error::Invalid("the body must be multipart/form-data".into()))?
+        .to_owned();
+    Ok((permit, body, content_type))
 }
 
 /// POST /v1/audio/transcriptions: admitted by `inflight`, then the parsed
@@ -527,28 +783,15 @@ async fn transcriptions(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, Error> {
-    // Owned, so it can move into the blocking task below and outlive this
-    // future when the client leaves; the semaphore is never closed.
-    let permit = s
-        .inflight
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|e| Error::Failed(format!("admission failed: {e}")))?;
-    let body = read_body(&headers, body, &s.limits).await?;
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Error::Invalid("the body must be multipart/form-data".into()))?;
-    let req = parse_transcription(&body, content_type, &s.limits).await?;
+    let (permit, body, content_type) =
+        read_transcription(&s.inflight, &headers, body, &s.limits).await?;
+    let req = parse_transcription(&body, &content_type, &s.limits).await?;
     if !s.languages.contains(&req.language) {
         return Err(Error::Invalid(
             PromptError::UnsupportedLanguage(req.language).to_string(),
         ));
     }
-    let guard = Guard {
-        gone: Arc::new(AtomicBool::new(false)),
-    };
+    let guard = Guard::new();
     let gone = guard.gone.clone();
     let text = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -586,7 +829,9 @@ pub fn router(worker: Worker, model_name: String, model_path: String) -> Router 
         )
         .route("/v1/realtime", get(realtime))
         .with_state(s)
-        .merge(http::discovery_routes(discovery(model_name, model_path)))
+        .merge(http::discovery_routes(discovery(
+            "canary", model_name, model_path,
+        )))
         .merge(http::text_routes_refused(NOT_SUPPORTED))
 }
 
@@ -709,6 +954,95 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert!(matches!(err, Error::Invalid(m) if m.contains("unknown field \"prompt\"")));
+    }
+
+    #[tokio::test]
+    async fn the_extended_dialect_takes_a_prompt_and_canary_does_not() {
+        let mut parts = good_parts();
+        parts.push(part("prompt", None, b"  Context terms: canoe.  "));
+        let body = multipart(&parts);
+        let form = parse_form(&body, &content_type(), &small_limits(), Dialect::Extended)
+            .await
+            .unwrap();
+        assert_eq!(form.prompt.as_deref(), Some("  Context terms: canoe.  "));
+        let err = parse_form(&body, &content_type(), &small_limits(), Dialect::Canary)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m)
+            if m.contains("file, model, language and response_format")),
+            "{err:?}"
+        );
+        let mut blank = good_parts();
+        blank.push(part("prompt", None, b" \n"));
+        let form = parse_form(
+            &multipart(&blank),
+            &content_type(),
+            &small_limits(),
+            Dialect::Extended,
+        )
+        .await
+        .unwrap();
+        assert_eq!(form.prompt, None);
+        let mut twice = good_parts();
+        twice.push(part("prompt", None, b"a"));
+        twice.push(part("prompt", None, b"b"));
+        assert!(parse_form(
+            &multipart(&twice),
+            &content_type(),
+            &small_limits(),
+            Dialect::Extended
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_extended_dialect_takes_timestamps_diarization_and_a_target() {
+        let mut parts = good_parts();
+        parts.push(part("response_format", None, b"verbose_json"));
+        parts.push(part("timestamp_granularities[]", None, b"word"));
+        parts.push(part("timestamp_granularities[]", None, b"segment"));
+        parts.push(part("diarization", None, b"true"));
+        parts.push(part("target_language", None, b"de"));
+        let form = parse_form(
+            &multipart(&parts),
+            &content_type(),
+            &small_limits(),
+            Dialect::Extended,
+        )
+        .await
+        .unwrap();
+        assert_eq!(form.response_format.as_deref(), Some("verbose_json"));
+        assert_eq!(form.granularities, vec!["word", "segment"]);
+        assert!(form.diarization);
+        assert_eq!(form.target_language.as_deref(), Some("de"));
+        for (name, value) in [
+            ("response_format", "verbose_json"),
+            ("timestamp_granularities[]", "word"),
+            ("diarization", "true"),
+            ("target_language", "de"),
+        ] {
+            let mut parts = good_parts();
+            parts.push(part(name, None, value.as_bytes()));
+            let err = parse(&multipart(&parts), &small_limits())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{name}");
+        }
+        let mut bad = good_parts();
+        bad.push(part("diarization", None, b"maybe"));
+        let err = parse_form(
+            &multipart(&bad),
+            &content_type(),
+            &small_limits(),
+            Dialect::Extended,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid(m) if m.contains("diarization")));
     }
 
     #[tokio::test]
@@ -988,6 +1322,117 @@ pub(crate) mod tests {
         addr
     }
 
+    /// A body of `chunks` chunks of `size` bytes, counting what is read.
+    fn counting_body(
+        chunks: usize,
+        size: usize,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Body {
+        use futures::StreamExt as _;
+        let stream = futures::stream::iter(0..chunks).map(move |_| {
+            read.fetch_add(size, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![0u8; size]))
+        });
+        Body::from_stream(stream)
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_is_read_to_the_end_before_the_refusal() {
+        use futures::StreamExt as _;
+        let limits = Limits {
+            max_file: 8,
+            max_body: 100,
+            max_inflight: 1,
+        };
+        // over the cap while streaming: the whole 1000 bytes are read first
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = read_body(
+            &HeaderMap::new(),
+            counting_body(10, 100, read.clone()),
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::TooLarge(_)), "{err:?}");
+        assert_eq!(read.load(Ordering::SeqCst), 1000);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, "1000".parse().unwrap());
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = read_body(&headers, counting_body(10, 100, read.clone()), &limits)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(read.load(Ordering::SeqCst), 1000);
+        let inflight = Arc::new(Semaphore::new(1));
+        let _held = inflight.clone().try_acquire_owned().unwrap();
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = read_transcription_with(
+            &inflight,
+            &HeaderMap::new(),
+            counting_body(5, 100, read.clone()),
+            &limits,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Busy(_)));
+        assert_eq!(read.load(Ordering::SeqCst), 500);
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ok = read_body(&HeaderMap::new(), counting_body(2, 50, read), &limits)
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 100);
+        let _ = futures::stream::empty::<()>().next().await;
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_is_a_429_and_a_long_wait_a_503_with_retry_after() {
+        let limits = Limits {
+            max_file: 8,
+            max_body: 4096,
+            max_inflight: 1,
+        };
+        let inflight = Arc::new(Semaphore::new(1));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=x".parse().unwrap(),
+        );
+        let (permit, body, _) =
+            read_transcription_with(&inflight, &headers, Body::from(vec![0u8; 4]), &limits, true)
+                .await
+                .unwrap();
+        assert_eq!(body.len(), 4);
+        let refused =
+            read_transcription_with(&inflight, &headers, Body::from(vec![0u8; 4]), &limits, true)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&refused, Error::Busy(m) if m.contains("1 requests queued")),
+            "{refused:?}"
+        );
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let res = refused.into_response();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], RETRY_AFTER_SECONDS);
+        drop(permit);
+        assert!(read_transcription_with(
+            &inflight,
+            &headers,
+            Body::from(vec![0u8; 4]),
+            &limits,
+            true
+        )
+        .await
+        .is_ok());
+        let late = Error::Unavailable("waited".into());
+        assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            late.into_response().headers()[header::RETRY_AFTER],
+            RETRY_AFTER_SECONDS
+        );
+    }
+
     #[tokio::test]
     async fn read_body_caps_the_stream_and_the_declared_length() {
         let limits = Limits {
@@ -1016,5 +1461,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(ok.len(), 16);
+    }
+
+    #[test]
+    fn a_prompt_with_a_nul_or_over_the_limit_is_a_400() {
+        assert_eq!(
+            check_prompt("Context: canoe.".into()).unwrap(),
+            "Context: canoe."
+        );
+        for bad in ["a\0b".to_string(), "x".repeat(MAX_PROMPT_BYTES + 1)] {
+            assert!(matches!(check_prompt(bad), Err(Error::Invalid(_))));
+        }
+        assert!(check_prompt("x".repeat(MAX_PROMPT_BYTES)).is_ok());
     }
 }

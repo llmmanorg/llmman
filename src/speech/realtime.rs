@@ -51,6 +51,27 @@ pub const WRITE_SECONDS: u64 = 10;
 /// aborted at its next check.
 pub const COMMIT_SECONDS: u64 = 120;
 
+/// Realtime session slots and the idle, write and commit timeouts.
+#[derive(Clone)]
+pub struct Config {
+    pub sessions: Arc<Semaphore>,
+    pub idle: std::time::Duration,
+    pub write: std::time::Duration,
+    pub commit: std::time::Duration,
+}
+
+impl Config {
+    pub fn new(commit_seconds: u64) -> Config {
+        let secs = std::time::Duration::from_secs;
+        Config {
+            sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            idle: secs(IDLE_SECONDS),
+            write: secs(WRITE_SECONDS),
+            commit: secs(commit_seconds),
+        }
+    }
+}
+
 /// A client event of the `/v1/realtime` transcription session, the subset
 /// llama-server's `server-realtime.cpp` handles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,13 +93,13 @@ pub enum ClientEvent {
 }
 
 /// The one `audio.input.format.type` a session accepts, llama-server's.
-const PCM_FORMAT: &str = "audio/pcm";
+pub(super) const PCM_FORMAT: &str = "audio/pcm";
 
 /// The `key` member of `v`, an object: a missing one reads as an empty
 /// object, so its members are omitted; a value of any other type is
 /// refused, not read as omitted. `v["key"]["member"]` alone would turn
 /// the string `"audio/pcmu"` under `format` into no format at all.
-fn object<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Error> {
+pub(super) fn object<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Error> {
     match &v[key] {
         Value::Null | Value::Object(_) => Ok(&v[key]),
         other => Err(Error::Invalid(format!(
@@ -89,7 +110,7 @@ fn object<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Error> {
 
 /// Longest base64 text that can decode to `samples` PCM16 samples: two
 /// bytes each, every three bytes four characters, padded.
-const fn base64_len(samples: usize) -> usize {
+pub(super) const fn base64_len(samples: usize) -> usize {
     (samples * 2).div_ceil(3) * 4
 }
 
@@ -98,6 +119,11 @@ impl ClientEvent {
     /// capacity in samples: an `audio` text longer than its base64 form
     /// is refused before decoding, so a frame costs at most one buffer.
     pub fn parse(text: &str, room: usize) -> Result<ClientEvent, Error> {
+        ClientEvent::parse_with_limit(text, room, BUFFER_SAMPLES)
+    }
+
+    /// [`ClientEvent::parse`] with a buffer of `limit` samples, as its error message says.
+    pub fn parse_with_limit(text: &str, room: usize, limit: usize) -> Result<ClientEvent, Error> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))?;
         let Some(ty) = v["type"].as_str() else {
@@ -144,7 +170,7 @@ impl ClientEvent {
                 };
                 if audio.len() > base64_len(room) {
                     return Err(Error::TooLarge(format!(
-                        "the audio buffer holds at most {BUFFER_SAMPLES} samples"
+                        "the audio buffer holds at most {limit} samples"
                     )));
                 }
                 use base64::Engine as _;
@@ -276,7 +302,7 @@ impl Session {
 }
 
 /// A fresh `event_<n>` for a server event, unique within the process.
-fn event_id() -> String {
+pub(super) fn event_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!("event_{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
@@ -299,6 +325,7 @@ pub fn error_event(e: &Error) -> Option<Value> {
             Some("commit_timeout"),
             Error::commit_timeout_message(*limit),
         ),
+        Error::Busy(m) | Error::Unavailable(m) => ("server_error", None, m.clone()),
         Error::Cancelled => return None,
     };
     Some(json!({
@@ -310,7 +337,14 @@ pub fn error_event(e: &Error) -> Option<Value> {
 
 /// The `session` object of `session.created` and `session.updated`. The
 /// daemon's relay rewrites `model` to the name the client asked for.
-fn session_object(id: &str, model: &str, session: &Session) -> Value {
+/// `turn_detection` is `null` or the server VAD's object.
+pub fn session_object(
+    id: &str,
+    model: &str,
+    rate: u32,
+    language: &str,
+    turn_detection: Value,
+) -> Value {
     json!({
         "id": id,
         "object": "realtime.transcription_session",
@@ -318,28 +352,30 @@ fn session_object(id: &str, model: &str, session: &Session) -> Value {
         "model": model,
         "audio": {
             "input": {
-                "format": {"type": PCM_FORMAT, "rate": session.rate},
-                "transcription": {"model": model, "language": session.language},
-                "turn_detection": null,
+                "format": {"type": PCM_FORMAT, "rate": rate},
+                "transcription": {"model": model, "language": language},
+                "turn_detection": turn_detection,
             }
         },
     })
 }
 
+pub fn session_event(ty: &str, session: Value) -> Value {
+    json!({"type": ty, "event_id": event_id(), "session": session})
+}
+
 pub fn session_created(id: &str, model: &str, session: &Session) -> Value {
-    json!({
-        "type": "session.created",
-        "event_id": event_id(),
-        "session": session_object(id, model, session),
-    })
+    session_event(
+        "session.created",
+        session_object(id, model, session.rate, &session.language, Value::Null),
+    )
 }
 
 pub fn session_updated(id: &str, model: &str, session: &Session) -> Value {
-    json!({
-        "type": "session.updated",
-        "event_id": event_id(),
-        "session": session_object(id, model, session),
-    })
+    session_event(
+        "session.updated",
+        session_object(id, model, session.rate, &session.language, Value::Null),
+    )
 }
 
 pub fn buffer_committed(previous_item_id: Option<&str>, item_id: &str) -> Value {
@@ -348,6 +384,16 @@ pub fn buffer_committed(previous_item_id: Option<&str>, item_id: &str) -> Value 
         "event_id": event_id(),
         "previous_item_id": previous_item_id,
         "item_id": item_id,
+    })
+}
+
+pub fn transcription_delta(item_id: &str, delta: &str) -> Value {
+    json!({
+        "type": "conversation.item.input_audio_transcription.delta",
+        "event_id": event_id(),
+        "item_id": item_id,
+        "content_index": 0,
+        "delta": delta,
     })
 }
 
@@ -370,17 +416,17 @@ pub fn buffer_cleared() -> Value {
 /// decode ends. One buffer's base64 plus framing; a frame past it is
 /// refused with an error event. Every frame is charged its length plus
 /// [`QUEUE_EVENT_OVERHEAD`], so the entry count is bounded too.
-const QUEUE_BYTES: usize = base64_len(BUFFER_SAMPLES) + FRAMING_ALLOWANCE;
+pub(super) const QUEUE_BYTES: usize = base64_len(BUFFER_SAMPLES) + FRAMING_ALLOWANCE;
 
 /// Bytes charged per queued frame on top of its text: the `String` header
 /// and its `VecDeque` slot, and the error event an unparsable frame costs
 /// when drained. Without it an empty frame would be free and a flood of
 /// them would grow the queue past [`QUEUE_BYTES`].
-const QUEUE_EVENT_OVERHEAD: usize = 64;
+pub(super) const QUEUE_EVENT_OVERHEAD: usize = 64;
 
 /// Admits `text` to the mid-commit queue, or returns the error event that
 /// refuses it. `queued_bytes` is the charge of what `queued` holds.
-fn queue_event(
+pub(super) fn queue_event(
     queued: &mut VecDeque<String>,
     queued_bytes: &mut usize,
     text: String,
@@ -427,14 +473,14 @@ where
 /// is only reached by the daemon's relay, which sends no `Origin` and
 /// applies the origin policy itself, so an `Origin` here means a page
 /// hit the worker directly.
-fn direct_hit(headers: &HeaderMap) -> bool {
+pub(super) fn direct_hit(headers: &HeaderMap) -> bool {
     headers.contains_key(header::ORIGIN)
 }
 
 /// Caps a frame and a message at [`QUEUE_BYTES`], so no text larger than
 /// the queue admits is read into memory or parsed. A frame past the cap
 /// surfaces as `Err` from `recv()` and the session ends.
-fn capped(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+pub(super) fn capped(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.max_message_size(QUEUE_BYTES).max_frame_size(QUEUE_BYTES)
 }
 
@@ -442,20 +488,20 @@ fn capped(ws: WebSocketUpgrade) -> WebSocketUpgrade {
 /// write that misses it fails like a gone client: the caller returns and
 /// the socket is dropped, so a client that stops reading cannot hold the
 /// session task, and its slot, once the socket buffers fill.
-struct Conn {
-    socket: WebSocket,
+pub(super) struct Conn {
+    pub(super) socket: WebSocket,
     /// The write deadline; [`WRITE_SECONDS`] outside tests.
-    write: std::time::Duration,
+    pub(super) write: std::time::Duration,
 }
 
 impl Conn {
-    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+    pub(super) async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
         self.socket.recv().await
     }
 
     /// Writes one frame within the deadline; `Err` means the client is
     /// gone or has stopped reading.
-    async fn write(&mut self, msg: Message) -> Result<(), ()> {
+    pub(super) async fn write(&mut self, msg: Message) -> Result<(), ()> {
         match tokio::time::timeout(self.write, self.socket.send(msg)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(()),
@@ -463,12 +509,12 @@ impl Conn {
     }
 
     /// Sends one server event.
-    async fn send(&mut self, event: Value) -> Result<(), ()> {
+    pub(super) async fn send(&mut self, event: Value) -> Result<(), ()> {
         self.write(Message::Text(event.to_string())).await
     }
 
     /// Sends the error event for `e`, if it has one.
-    async fn send_error(&mut self, e: &Error) -> Result<(), ()> {
+    pub(super) async fn send_error(&mut self, e: &Error) -> Result<(), ()> {
         match error_event(e) {
             Some(event) => self.send(event).await,
             None => Ok(()),
@@ -477,7 +523,7 @@ impl Conn {
 
     /// Sends the error event for `e`, then the close frame. The caller
     /// returns either way.
-    async fn refuse(&mut self, e: &Error) {
+    pub(super) async fn refuse(&mut self, e: &Error) {
         if self.send_error(e).await.is_ok() {
             let _ = self.write(Message::Close(None)).await;
         }
@@ -487,7 +533,10 @@ impl Conn {
 /// Takes a session permit, or tells the client the worker is full and
 /// closes. Decided after the upgrade so the refusal is an event the client
 /// reads, not a handshake failure the relay turns into a 502.
-async fn admit(conn: &mut Conn, sessions: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+pub(super) async fn admit(
+    conn: &mut Conn,
+    sessions: &Arc<Semaphore>,
+) -> Option<OwnedSemaphorePermit> {
     match sessions.clone().try_acquire_owned() {
         Ok(permit) => Some(permit),
         Err(_) => {
@@ -501,13 +550,13 @@ async fn admit(conn: &mut Conn, sessions: &Arc<Semaphore>) -> Option<OwnedSemaph
 }
 
 /// A fresh `sess_<n>`, unique within the process.
-fn session_id() -> String {
+pub(super) fn session_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!("sess_{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// What the session loop got from the socket.
-enum Received {
+pub(super) enum Received {
     /// A JSON text frame; `last_event` was reset.
     Text(String),
     /// A binary frame, which the protocol has no use for.
@@ -521,7 +570,7 @@ enum Received {
 /// The next client event, or why there is none. Pings and pongs are
 /// swallowed and do not count as activity, so a client that only keeps
 /// the connection alive still runs into the idle limit.
-async fn recv_event(
+pub(super) async fn recv_event(
     conn: &mut Conn,
     idle: std::time::Duration,
     last_event: &mut std::time::Instant,
@@ -690,9 +739,7 @@ async fn run_commit(
     commit: std::time::Duration,
     work: impl FnOnce(Arc<AtomicBool>) -> Result<String, Error> + Send + 'static,
 ) -> Option<Result<String, Error>> {
-    let guard = Guard {
-        gone: Arc::new(AtomicBool::new(false)),
-    };
+    let guard = Guard::new();
     let gone = guard.gone.clone();
     let permit = permit.clone();
     let mut task = tokio::task::spawn_blocking(move || {

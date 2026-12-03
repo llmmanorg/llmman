@@ -475,6 +475,37 @@ impl<'o> Graph<'o> {
         }
     }
 
+    /// NeoX (half-split) RoPE of the first `n_dims` of each head of `a`
+    /// (`[head_dim, heads, tokens]`) at the I32 positions `pos`.
+    pub fn rope_neox(
+        &'o self,
+        a: Tensor<'o>,
+        pos: Tensor<'o>,
+        n_dims: i32,
+        freq_base: f32,
+    ) -> Tensor<'o> {
+        unsafe {
+            Tensor::from_raw(
+                (self.ctx.api.ggml_rope_ext)(
+                    self.ctx.raw,
+                    a.as_ptr(),
+                    pos.as_ptr(),
+                    ptr::null_mut(),
+                    n_dims,
+                    ffi::GGML_ROPE_TYPE_NEOX,
+                    0,
+                    freq_base,
+                    1.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                ),
+                self,
+            )
+        }
+    }
+
     /// Asks for F32 accumulation in the matmul (or flash attention) `t`
     /// and returns it; ggml ignores the hint on any other op.
     pub fn prec_f32(&'o self, t: Tensor<'o>) -> Tensor<'o> {

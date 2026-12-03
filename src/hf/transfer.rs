@@ -241,6 +241,52 @@ mod docker {
                     );
                     meta.vision = true;
                 }
+                if let Some(enc) = (!diffusion)
+                    .then(|| api::select_audio_encoder(&files, &shards[0]))
+                    .flatten()
+                {
+                    let d = transfer_layer(
+                        &dl_client,
+                        &head_client,
+                        &endpoint,
+                        &owner,
+                        &repo,
+                        &commit,
+                        &enc,
+                        token.as_deref(),
+                        &session,
+                        &mut changed,
+                    )
+                    .await?;
+                    layers.push(api::borrowed_layer(d, &enc, oci::ROLE_AUDIO_ENCODER));
+                    // optional: a failed transfer leaves the model without its draft
+                    if let Some(dft) = api::select_speculative_draft(&files, &shards[0], &enc) {
+                        match transfer_layer(
+                            &dl_client,
+                            &head_client,
+                            &endpoint,
+                            &owner,
+                            &repo,
+                            &commit,
+                            &dft,
+                            token.as_deref(),
+                            &session,
+                            &mut changed,
+                        )
+                        .await
+                        {
+                            Ok(d) => layers.push(api::borrowed_layer(
+                                d,
+                                &dft,
+                                oci::ROLE_SPECULATIVE_DRAFT,
+                            )),
+                            Err(e) => eprintln!(
+                                "[llmman] the optional draft model {} was not stored: {e:#}",
+                                dft.path
+                            ),
+                        }
+                    }
+                }
                 if let Some(lic) = api::select_license_file(&files) {
                     let mut d = transfer_layer(
                         &dl_client,
@@ -265,10 +311,25 @@ mod docker {
             // exist should be a hard error, not a silent format switch.
             Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
             Err(_) => {
+                // refused as in `pull`
+                if api::may_be_nemo_asr_checkpoint(&files) {
+                    if let Some(model_type) = api::fetch_nemo_asr_model_type(
+                        &head_client,
+                        &endpoint,
+                        &owner,
+                        &repo,
+                        &commit,
+                        token.as_deref(),
+                    )
+                    .await
+                    {
+                        return Err(api::nemo_asr_without_gguf(&owner, &repo, &model_type));
+                    }
+                }
                 meta.format = "safetensors".to_string();
                 let to_download = api::select_downloadable_hf_files(&files);
                 if to_download.is_empty() {
-                    anyhow::bail!("no model files found in repository {owner}/{repo}");
+                    anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
                 }
                 let mut layers = Vec::new();
                 for f in &to_download {
