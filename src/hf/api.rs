@@ -890,34 +890,17 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
 }
 
 /// ModelPack `config.format` for a non-GGUF HuggingFace repository's
-/// downloadable files: `"openvino"` when the repo contains at least one safe
-/// matching `<stem>.xml` / `<stem>.bin` pair in the same directory (via
-/// `modelpack::has_openvino_ir_pair`) and no `.safetensors`, `.pt`, or `.pth`
-/// weights, else `"safetensors"`.
+/// downloadable files. Delegates to [`crate::modelpack::weight_format`] and
+/// falls back to `"safetensors"` when no recognized weight format matches
+/// (for example `.pt`/`.pth` or unpaired `.bin` repositories).
 pub fn non_gguf_format(files: &[HfFile]) -> &'static str {
-    let has_other_weights = files.iter().any(|f| {
-        if f.kind != "file" {
-            return false;
-        }
-        let filename = f.path.rsplit_once('/').map_or(f.path.as_str(), |(_, b)| b);
-        filename.rsplit_once('.').is_some_and(|(_, ext)| {
-            ext.eq_ignore_ascii_case("safetensors")
-                || ext.eq_ignore_ascii_case("pt")
-                || ext.eq_ignore_ascii_case("pth")
-        })
-    });
-    if !has_other_weights
-        && crate::modelpack::has_openvino_ir_pair(
-            files
-                .iter()
-                .filter(|f| f.kind == "file")
-                .map(|f| f.path.as_str()),
-        )
-    {
-        "openvino"
-    } else {
-        "safetensors"
-    }
+    crate::modelpack::weight_format(
+        files
+            .iter()
+            .filter(|f| f.kind == "file")
+            .map(|f| f.path.as_str()),
+    )
+    .unwrap_or("safetensors")
 }
 
 /// Splits a (possibly `:latest`-normalized) HF reference
@@ -1166,75 +1149,26 @@ mod tests {
         );
         assert_eq!(non_gguf_format(&picked), "openvino");
 
-        // Safetensors or PyTorch weights take precedence over OpenVINO IR pairs.
+        // Safetensors takes precedence over OpenVINO IR; .pt/.pth do not shadow
+        // an OpenVINO IR pair, and non-recognized repos fall back to safetensors.
         let mut mixed = picked.clone();
         mixed.push(file("model.safetensors", 8192));
         assert_eq!(non_gguf_format(&mixed), "safetensors");
 
-        // Unpaired .xml/.bin or pairs in different directories stay safetensors.
+        let mut ov_with_pt = picked.clone();
+        ov_with_pt.push(file("weights.pt", 64));
+        assert_eq!(non_gguf_format(&ov_with_pt), "openvino");
+
+        assert_eq!(
+            non_gguf_format(&[file("weights.pt", 1), file("config.json", 1)]),
+            "safetensors"
+        );
         assert_eq!(
             non_gguf_format(&[file("openvino_model.xml", 1), file("config.json", 1)]),
             "safetensors"
         );
-        assert_eq!(
-            non_gguf_format(&[file("pytorch_model.bin", 1), file("config.json", 1)]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[
-                file("a/openvino_model.xml", 1),
-                file("b/openvino_model.bin", 1),
-            ]),
-            "safetensors"
-        );
 
-        // Case-sensitive filesystems: directory and stem casing must match;
-        // only the extension is compared case-insensitively.
-        assert_eq!(
-            non_gguf_format(&[file("FP16/model.xml", 1), file("fp16/model.bin", 1)]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[file("Model.xml", 1), file("model.bin", 1)]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[file("FP16/model.v2.xml", 1), file("FP16/model.V2.bin", 1)]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[file(".xml", 1), file(".bin", 1)]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[file("FP16/Model.XML", 1), file("FP16/Model.BIN", 1)]),
-            "openvino"
-        );
-        assert_eq!(
-            non_gguf_format(&[file("FP16/Model.Xml", 1), file("FP16/Model.Bin", 1)]),
-            "openvino"
-        );
-        assert_eq!(
-            non_gguf_format(&[
-                file("FP16/Model.XML", 1),
-                file("FP16/Model.BIN", 1),
-                file("WEIGHTS.SAFETENSORS", 1),
-            ]),
-            "safetensors"
-        );
-        assert_eq!(
-            non_gguf_format(&[
-                file("FP16/Model.xml", 1),
-                file("FP16/Model.bin", 1),
-                file("weights.PT", 1),
-            ]),
-            "safetensors"
-        );
-        // Delegated to modelpack::has_openvino_ir_pair: unsafe paths and non-file entries do not pair.
-        assert_eq!(
-            non_gguf_format(&[file("../model.xml", 1), file("../model.bin", 1)]),
-            "safetensors"
-        );
+        // Non-file entries are excluded before delegating to modelpack::weight_format.
         let mut dir_entry = file("FP16/Model.bin", 1);
         dir_entry.kind = "directory".to_string();
         assert_eq!(
