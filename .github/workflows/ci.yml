@@ -457,22 +457,34 @@ jobs:
 
   # --------------------------------------------------------------------------
   # riscv64 Linux, best effort (#916): cross-compiled from x86_64, since
-  # GitHub has no hosted riscv64 runner. Build only, no tests or release
-  # asset, and continue-on-error so it cannot block a merge. llama.cpp
-  # ships no riscv64 release asset or server image, so on riscv64 llmman
-  # runs with `--runtime path` and a locally built llama-server
-  # (docs/backends.md). CC_<triple> serves both the cc crate and build.rs,
-  # which hands it to Go's CGO with GOARCH=riscv64.
+  # GitHub has no hosted riscv64 runner. On main it also ships the
+  # llmman-riscv64gc-unknown-linux-gnu release asset (docker backend, like
+  # the other Linux binaries); on a PR it is a debug build only. No unit
+  # tests (they would need a riscv64 host), and continue-on-error, so a
+  # failure here neither blocks a merge nor holds back a release: a release
+  # without the artifact simply has no riscv64 asset. It runs on Ubuntu
+  # 22.04 for that release's cross toolchain, so the binary needs glibc
+  # 2.35 rather than the 2.28 the other Linux assets target: manylinux has
+  # no riscv64 image older than manylinux_2_39. llama.cpp ships no riscv64 release asset or
+  # server image, so on riscv64 llmman runs with `--runtime path` and a
+  # locally built llama-server (docs/backends.md). CC_<triple> serves both
+  # the cc crate and build.rs, which hands it to Go's CGO with
+  # GOARCH=riscv64.
   # --------------------------------------------------------------------------
   build-riscv64:
     name: Build (riscv64gc-unknown-linux-gnu, best effort)
-    runs-on: ubuntu-24.04
+    needs: [llama-digests]
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     continue-on-error: true
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CC_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-gcc
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      # Same as `build`: baked into the release binary, empty on a PR.
+      LLMMAN_LLAMA_IMAGE_DIGESTS: ${{ needs.llama-digests.outputs.digests }}
+      PROFILE_DIR: ${{ github.event_name != 'pull_request' && 'release' || 'debug' }}
+      PROFILE_FLAG: ${{ github.event_name != 'pull_request' && '--release' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -501,21 +513,54 @@ jobs:
         with:
           key: riscv64gc-unknown-linux-gnu
 
-      - name: Install riscv64 cross compiler
+      # qemu-user runs the binary below; binfmt is not needed, since it is
+      # invoked explicitly.
+      - name: Install riscv64 cross compiler and qemu-user
         uses: ./.github/actions/apt-install
         with:
-          packages: gcc-riscv64-linux-gnu
+          packages: gcc-riscv64-linux-gnu qemu-user
 
       - name: Build
-        run: cargo build --target riscv64gc-unknown-linux-gnu
+        run: cargo build ${{ env.PROFILE_FLAG }} --target riscv64gc-unknown-linux-gnu
 
-      - name: Check the binary is riscv64
+      # The same checks the other legs get, as far as an x86_64 host can
+      # run them: the right architecture, the docker backend, glibc no newer
+      # than the toolchain's, and the version the release will carry.
+      - name: Check the binary
         shell: bash
         run: |
           set -euo pipefail
-          bin=target/riscv64gc-unknown-linux-gnu/debug/llmman
+          bin="target/riscv64gc-unknown-linux-gnu/$PROFILE_DIR/llmman"
           file "$bin"
           file "$bin" | grep -q 'UCB RISC-V'
+          grep -aq "go-shim/backend_docker.go" "$bin" || { echo "::error::$bin is not a docker-backend build"; exit 1; }
+          max="$(riscv64-linux-gnu-objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          echo "newest glibc symbol: $max"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$max" | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "::error::needs $max, not 2.35"; exit 1; }
+          out="$(qemu-riscv64 -L /usr/riscv64-linux-gnu "$bin" --version)"
+          echo "$out"
+          case "$out" in
+          "llmman $(packaging/version.sh) ("*")") ;;
+          *) echo "::error::binary reports \"$out\""; exit 1 ;;
+          esac
+          case "$out" in
+          *-dirty*) echo "::error::binary reports a dirty tree: $out"; exit 1 ;;
+          esac
+
+      - name: Stage binary
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p dist-docker
+          cp target/riscv64gc-unknown-linux-gnu/release/llmman dist-docker/llmman
+
+      # Named like the `build` legs' artifacts, so `release` picks it up
+      # with them.
+      - name: Upload binary (docker)
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: llmman-docker-riscv64gc-unknown-linux-gnu
+          path: dist-docker/llmman
 
   # --------------------------------------------------------------------------
   # llmman-desktop (desktop/): its own crate and lockfile, released with
@@ -2828,7 +2873,9 @@ jobs:
     name: Release
     # Everything must be green first. e2e only runs on the same push event
     # this job fires on, so this never waits on a run that will not happen.
-    needs: [tag, build, build-windows-arm, desktop, desktop-windows-arm, desktop-dmg, desktop-msix, android, lint-packaging, lint-rust, csi, webui, e2e]
+    # build-riscv64 is best effort: its continue-on-error makes it count as
+    # a success here, so it only orders this job after its upload.
+    needs: [tag, build, build-riscv64, build-windows-arm, desktop, desktop-windows-arm, desktop-dmg, desktop-msix, android, lint-packaging, lint-rust, csi, webui, e2e]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -2929,6 +2976,9 @@ jobs:
             llmman-desktop.msixbundle; do
             [ -s "$asset" ] || { echo "::error::release asset $asset is missing or empty"; exit 1; }
           done
+          # Best effort (build-riscv64): a warning, not a failure.
+          [ -s llmman-riscv64gc-unknown-linux-gnu ] ||
+            echo "::warning::no riscv64 binary in this release (build-riscv64 failed or was skipped)"
           chmod +x llmman-x86_64-unknown-linux-gnu
           out="$(./llmman-x86_64-unknown-linux-gnu --version)"
           echo "$out"

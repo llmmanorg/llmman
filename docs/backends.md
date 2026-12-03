@@ -200,8 +200,10 @@ use `--runtime docker` or `path`.
 On riscv64 Linux, llama.cpp publishes neither a prebuilt release asset nor
 a server image, so `bin`, `docker` and `podman` have nothing to run: use
 `--runtime path` with a `llama-server` you built yourself on `PATH` (`auto`
-falls back to it). llmman builds for riscv64 (CI cross-compiles it, best
-effort) but ships no riscv64 release binary.
+falls back to it). llmman itself ships a riscv64 release binary,
+`llmman-riscv64gc-unknown-linux-gnu`: cross-compiled in CI on a best-effort
+basis, so a release can lack it, and built against glibc 2.35, not the
+2.28 of the other Linux binaries.
 
 ### Mirroring the llama.cpp release
 
