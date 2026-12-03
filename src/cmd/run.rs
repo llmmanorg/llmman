@@ -127,10 +127,11 @@ pub struct RunArgs {
     /// Media generation models only: length of a --video / --audio clip.
     #[arg(long, hide = true, default_value_t = 0.0)]
     pub seconds: f32,
-    /// Media generation models only: conditioning image (PNG/JPEG) for
-    /// image-to-video, or an action run's first frame.
+    /// Media generation models only: a reference image (PNG/JPEG) for an
+    /// image edit (repeat for several), or the conditioning image of
+    /// image-to-video or an action run's first frame.
     #[arg(long, hide = true, value_name = "PATH")]
-    pub image: Option<std::path::PathBuf>,
+    pub image: Vec<std::path::PathBuf>,
     /// Media generation models only: the conditioning video of a
     /// video-to-video or action run.
     #[arg(long, hide = true, value_name = "PATH")]
@@ -349,7 +350,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
                     seconds: args.seconds,
                     fps: args.fps,
                     flow_shift: args.flow_shift,
-                    image: args.image.clone(),
+                    images: args.image.clone(),
                     input_video: args.input_video.clone(),
                     condition_frames: args.condition_frames.clone(),
                     condition_keep_last: args.condition_keep_last,
