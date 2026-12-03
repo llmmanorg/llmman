@@ -171,12 +171,12 @@ pub(super) fn decode_pcm16(body: &[u8]) -> Result<Vec<i16>, WavError> {
 }
 
 /// Callers check `at + 2 <= bytes.len()` through the chunk length checks.
-pub(crate) fn u16_at(bytes: &[u8], at: usize) -> u16 {
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
 /// Callers check `at + 4 <= bytes.len()` through the chunk length checks.
-pub(crate) fn u32_at(bytes: &[u8], at: usize) -> u32 {
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 

@@ -62,7 +62,7 @@ async fn send_proxied(
     Ok(refusal.into())
 }
 
-pub(super) async fn post_proxied(
+async fn post_proxied(
     client: &Client,
     target: &Target,
     route: &str,
