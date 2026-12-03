@@ -2589,11 +2589,26 @@ async fn resolve_target(
     };
     let digest = desc.digest;
 
+    if mounted.is_none() {
+        let store_path = state.0.store_path.clone();
+        let load_ref_owned = load_ref.clone();
+        let stored_fmt = tokio::task::spawn_blocking(move || {
+            crate::modelpack::stored_format(&store_path, &load_ref_owned)
+        })
+        .await
+        .context("format probe task panicked")?;
+        if matches!(stored_fmt, Ok(crate::modelpack::ModelFormat::OpenVino)) {
+            return Err(openvino_unsupported_error(model_ref).into());
+        }
+    }
     let model_path = match mounted {
         Some(m) => m.resolve()?,
         None => resolve_model(&state.0.store_path, &state.0.cache_path, &load_ref)
             .with_context(|| format!("resolve model {model_ref}"))?,
     };
+    if let ModelPath::OpenVino(_) = &model_path {
+        return Err(openvino_unsupported_error(model_ref).into());
+    }
     let context_shift = supports_context_shift(model_ref);
     // One header read feeds initial_ctx_size, embedding_model_ctx and
     // is_decision; unreadable means "generation model, unknown trained
@@ -2936,6 +2951,9 @@ async fn resolve_target(
                 let pid = child.id();
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }
+            (ModelPath::OpenVino(_), _) => {
+                return Err(openvino_unsupported_error(model_ref).into());
+            }
         };
 
         match wait_for_ready(&state.0.client, port, &mut process, stderr_tail.as_ref()).await {
@@ -2965,7 +2983,9 @@ async fn resolve_target(
                             ModelPath::Gguf(path, _) if spawn != HardenedSpawn::Speech => {
                                 path.parent().unwrap_or(&state.0.store_path)
                             }
-                            ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) => dir,
+                            ModelPath::SafeTensors(dir)
+                            | ModelPath::Omni(dir)
+                            | ModelPath::OpenVino(dir) => dir,
                             ModelPath::Gguf(..) | ModelPath::Diffusion(_) => &state.0.store_path,
                         };
                         let note = crate::container::spawn_hardened_note(spawn, *ociman, mounted);
@@ -3156,7 +3176,7 @@ fn ctx_for_load(request: Option<u32>, model: &ModelPath, ds4: bool) -> Option<u3
     request.filter(|_| match model {
         ModelPath::Gguf(..) => !ds4,
         ModelPath::Diffusion(_) => true,
-        ModelPath::SafeTensors(_) | ModelPath::Omni(_) => false,
+        ModelPath::SafeTensors(_) | ModelPath::Omni(_) | ModelPath::OpenVino(_) => false,
     })
 }
 
@@ -5360,20 +5380,26 @@ fn pull_only_step(
     })
 }
 
+/// Local OCI reference for `--pull-only`, or `None` when no model is named or
+/// it is purely provider-routed (a hybrid pair warms its local half).
+fn pull_only_local_ref(model: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(model) = model
+        .map(crate::hybrid::local_half)
+        .filter(|m| !crate::providers::is_remote_ref(m))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(crate::shortnames::resolve_ollama_api(model)?))
+}
+
 /// Which image `--pull-only` warms up under a container runtime: the one
 /// `ensure_model` would run for `model` (read off its stored manifest),
 /// or llama-server's when no model is named — pulling both would cost a
 /// GGUF-only host the vLLM image's several GB for nothing.
 fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::ContainerEngine> {
-    // Same guard as the pre-load below: a pair warms its local half, a
-    // provider-routed reference has no local weights.
-    let model = model
-        .map(crate::hybrid::local_half)
-        .filter(|m| !crate::providers::is_remote_ref(m));
-    let Some(model) = model else {
+    let Some(model_ref) = pull_only_local_ref(model)? else {
         return Ok(crate::container::ContainerEngine::LlamaServer);
     };
-    let model_ref = crate::shortnames::resolve_ollama_api(model)?;
     let store_path = default_store()?;
     let format = crate::modelpack::stored_format(&store_path, &model_ref).with_context(|| {
         format!("--pull-only: pull {model_ref} first to learn which backend it needs")
@@ -5402,7 +5428,40 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
             }
         }
         crate::modelpack::ModelFormat::Diffusion => crate::container::ContainerEngine::LlamaServer,
+        crate::modelpack::ModelFormat::OpenVino => {
+            return Err(openvino_unsupported_error(&model_ref))
+        }
     })
+}
+
+fn openvino_unsupported_error(model_ref: &str) -> anyhow::Error {
+    anyhow!(
+        "{model_ref} is an OpenVINO IR model, which llmman serve does not run yet; \
+         use `llmman resolve {model_ref}` to extract it for an OpenVINO runtime"
+    )
+}
+
+/// Rejects an already-stored OpenVINO IR model on `--pull-only` across both
+/// native (`--runtime bin`, or `auto` picking local llama.cpp) and container
+/// runtimes. Unstored references and missing stores return `Ok(())` so existing
+/// `--pull-only` behavior for unstored models is unchanged.
+fn reject_stored_openvino_for_pull_only(
+    store_path: &Path,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    if !store_path.join("oci-layout").exists() {
+        return Ok(());
+    }
+    let Ok(Some(model_ref)) = pull_only_local_ref(model) else {
+        return Ok(());
+    };
+    if matches!(
+        crate::modelpack::stored_format(store_path, &model_ref),
+        Ok(crate::modelpack::ModelFormat::OpenVino)
+    ) {
+        return Err(openvino_unsupported_error(&model_ref));
+    }
+    Ok(())
 }
 
 async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
@@ -5421,6 +5480,19 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     }
     // Before the store is touched, so a bad value has no side effects.
     backend::check_extra_args_env()?;
+    // Reject already-stored OpenVINO IR models before warming llama.cpp or
+    // container images so native runtimes (`--runtime bin`, `auto` → native)
+    // surface the same error as container runtimes without altering unstored
+    // reference behavior.
+    if _args.pull_only {
+        let store_path = default_store()?;
+        let model = _args.model.clone();
+        tokio::task::spawn_blocking(move || {
+            reject_stored_openvino_for_pull_only(&store_path, model.as_deref())
+        })
+        .await
+        .context("format probe task panicked")??;
+    }
     let shell_token = shell::token_for(&crate::daemon::bind_addr())?;
     let shell = shell::Policy::from_env(&shell_token)?;
     let llama_cpp_version = runtime::llama_cpp_pin(_args.llama_cpp_version.as_deref());

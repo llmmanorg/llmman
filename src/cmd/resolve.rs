@@ -12,8 +12,10 @@
 //! ```json
 //! {"reference":"ghcr.io/org/model:tag","path":"/abs/path","format":"safetensors"}
 //! ```
-//! `format` is either `"safetensors"` (a directory containing
-//! `config.json`) or `"gguf"` (a single `.gguf` file); a `"gguf"` result
+//! `format` is `"safetensors"` (a directory containing `config.json`),
+//! `"gguf"` (a single `.gguf` file), `"diffusion"`, `"omni"`, or
+//! `"openvino"` (a directory containing matching `.xml` and `.bin` OpenVINO
+//! IR files); a `"gguf"` result
 //! additionally carries `"mmproj":"/abs/path"` when a companion
 //! multimodal projector file (see `modelpack::ModelPath::mmproj`'s doc
 //! comment) was found alongside it, omitted entirely otherwise. Any

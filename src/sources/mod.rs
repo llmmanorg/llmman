@@ -230,8 +230,9 @@ pub fn classify_file(name: &str) -> &'static str {
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
 
     match ext {
+        // "xml": OpenVINO IR network topology paired with its ".bin" weights.
         "safetensors" | "bin" | "pt" | "pth" | "gguf" | "ggml" | "gguf_v2" | "ot" | "engine"
-        | "trt" | "onnx" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        | "trt" | "onnx" | "xml" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
         // "jinja": a standalone chat_template.jinja file.
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
@@ -423,6 +424,11 @@ fn weight_format(files: &[PackFile]) -> Option<&'static str> {
             format = Some("safetensors");
         }
     }
+    if format.is_none()
+        && crate::modelpack::has_openvino_ir_pair(files.iter().map(|f| f.relative_path.as_str()))
+    {
+        return Some("openvino");
+    }
     format
 }
 
@@ -481,6 +487,20 @@ mod tests {
             oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
         );
         assert_eq!(
+            classify_file("openvino_model.xml"),
+            oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+        );
+        let pack = |rel: &str| PackFile {
+            local_path: PathBuf::from(rel),
+            relative_path: rel.to_string(),
+            owned: false,
+        };
+        assert_eq!(
+            weight_format(&[pack("openvino_model.xml"), pack("openvino_model.bin")]),
+            Some("openvino")
+        );
+        assert_eq!(weight_format(&[pack("pytorch_model.bin")]), None);
+        assert_eq!(
             classify_file("config.json"),
             oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
         );
@@ -518,6 +538,8 @@ mod tests {
             "model.gguf",
             "model.ggml",
             "model.onnx",
+            "openvino_model.xml",
+            "openvino_model.bin",
             "model.engine",
             "model.trt",
             "model.safetensors",

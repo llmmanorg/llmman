@@ -7213,6 +7213,7 @@ async fn num_ctx_is_applied_as_ollama_applies_it() {
     for other in [
         ModelPath::SafeTensors(PathBuf::from("m")),
         ModelPath::Omni(PathBuf::from("m")),
+        ModelPath::OpenVino(PathBuf::from("m")),
     ] {
         assert_eq!(ctx_for_load(Some(4096), &other, false), None);
     }
@@ -9683,6 +9684,73 @@ fn pull_only_step_classifies_only_after_a_container_engine_was_picked() {
     assert_eq!(
         pull_only_step(&container, || Ok(ContainerEngine::Sglang)).unwrap(),
         PullOnlyStep::PullEngine(ContainerEngine::Sglang)
+    );
+}
+
+#[test]
+fn pull_only_rejects_stored_openvino_while_leaving_unstored_and_servable_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_store = dir.path().join("missing-store");
+    reject_stored_openvino_for_pull_only(&missing_store, Some("docker.io/test/missing:v1"))
+        .unwrap();
+    assert!(!missing_store.exists());
+
+    let store_path = dir.path().join("store");
+    let store = OciStore::open(&store_path).unwrap();
+
+    // Unstored reference is left alone (native runtime warms llama.cpp;
+    // container runtime reports "pull first" in pull_only_engine).
+    reject_stored_openvino_for_pull_only(&store_path, Some("docker.io/test/not-pulled:v1"))
+        .unwrap();
+    reject_stored_openvino_for_pull_only(&store_path, None).unwrap();
+    reject_stored_openvino_for_pull_only(
+        &store_path,
+        Some("llmman.provider/anthropic/claude-sonnet-4"),
+    )
+    .unwrap();
+
+    // Stored safetensors model passes.
+    let st_src = tempfile::tempdir().unwrap();
+    std::fs::write(st_src.path().join("config.json"), b"{}").unwrap();
+    std::fs::write(st_src.path().join("model.safetensors"), b"weights").unwrap();
+    store
+        .build(
+            st_src.path(),
+            "docker.io/test/st:v1",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    reject_stored_openvino_for_pull_only(&store_path, Some("docker.io/test/st:v1")).unwrap();
+
+    // Stored OpenVINO IR model (direct or local half of a hybrid pair) is rejected.
+    let ov_src = tempfile::tempdir().unwrap();
+    std::fs::write(ov_src.path().join("openvino_model.xml"), b"<net/>").unwrap();
+    std::fs::write(ov_src.path().join("openvino_model.bin"), b"ov-weights").unwrap();
+    store
+        .build(
+            ov_src.path(),
+            "docker.io/test/ov:v1",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let err = reject_stored_openvino_for_pull_only(&store_path, Some("docker.io/test/ov:v1"))
+        .unwrap_err();
+    assert!(err.to_string().contains("OpenVINO IR"), "{err:#}");
+    assert!(
+        err.to_string()
+            .contains("llmman resolve docker.io/test/ov:v1"),
+        "{err:#}"
+    );
+    let hybrid_err = reject_stored_openvino_for_pull_only(
+        &store_path,
+        Some("llmman.hybrid/docker.io/test/ov:v1,anthropic/claude-sonnet-4"),
+    )
+    .unwrap_err();
+    assert!(
+        hybrid_err.to_string().contains("OpenVINO IR"),
+        "{hybrid_err:#}"
     );
 }
 
