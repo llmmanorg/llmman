@@ -344,7 +344,7 @@ async fn pull_from_scoped(
                                 progress_key,
                             )
                             .await?;
-                            d.media_type = api::safetensors_media_type(&f.path).to_string();
+                            d.media_type = crate::sources::classify_file(&f.path).to_string();
                             d.annotations = Some(BTreeMap::from([(
                                 oci::ANNOTATION_FILEPATH.to_string(),
                                 f.path.clone(),
