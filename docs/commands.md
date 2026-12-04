@@ -30,6 +30,22 @@ reference; this is the one-line summary of each subcommand.
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
 
+## Model references
+
+Every command and API that takes a model reads it by one rule:
+
+| You type | It means |
+|----------|----------|
+| `qwen3.5:0.8b` (no slash) | Docker's curated models: `docker.io/ai/qwen3.5:0.8b` |
+| `unsloth/Qwen4-35B-A3B-GGUF` (one slash, no host) | Hugging Face: `hf.co/unsloth/Qwen4-35B-A3B-GGUF` |
+| `registry.example.com/org/model:tag` | That registry, as written |
+| `hf://owner/repo` | Hugging Face, even without a slash |
+| `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written |
+| an `[aliases]` name | Its target ([configuration.md](configuration.md#short-name-aliases)) |
+
+So `ai/qwen3.5:0.8b` is the Hugging Face owner `ai`; write `qwen3.5:0.8b`.
+A miss names what the reference resolved to.
+
 A client command talks to whatever answers at `LLMMAN_HOST`, a llmman daemon
 or an Ollama alike, whatever its version, and starts a local `llmman serve`
 only when nothing does (with `LLMMAN_NO_AUTOSTART` set, never: a command

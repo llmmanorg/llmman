@@ -1261,7 +1261,7 @@ pub(super) async fn would_use_mlx(state: &AppState, model_ref: &str) -> Option<S
     let model_ref = match mounted {
         Some(m) => m.name.clone(),
         None => {
-            let resolved = crate::shortnames::resolve_ollama_api(model_ref).ok()?;
+            let resolved = crate::shortnames::resolve(model_ref).ok()?;
             canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
         }
     };

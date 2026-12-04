@@ -127,11 +127,9 @@ pub(super) fn resolve(
         super::check_provider_supported(integration)?;
     }
     // Fallible: it validates the raw reference first (see shortnames::validate_reference).
-    // resolve_ollama_api, not resolve: every integration talks to serve's compat surfaces, which
-    // resolve names the same way (see ensure_model in cmd::serve), so a bare name must match what
-    // the daemon resolves it to at request time.
+    // Matches what the daemon resolves at request time (see ensure_model in cmd::serve).
     let local = match (provider, model_flag) {
-        (None, Some(model)) => Some(crate::shortnames::resolve_ollama_api(model)?),
+        (None, Some(model)) => Some(crate::shortnames::resolve(model)?),
         _ => None,
     };
     // Preloading the requested model, so the first request finds it warm. Nothing for a
@@ -321,7 +319,7 @@ pub(super) fn pair(
     let model = args
         .model
         .as_deref()
-        .map(crate::shortnames::resolve_ollama_api)
+        .map(crate::shortnames::resolve)
         .transpose()?
         .unwrap_or_default();
     crate::daemon::ensure_server(&model)?;

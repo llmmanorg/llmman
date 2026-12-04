@@ -9,6 +9,11 @@ Default locations:
 | Linux, macOS | `~/.local/share/llmman/store` |
 | Windows | `%LOCALAPPDATA%\llmman\store` |
 
+On Unix an absolute `$XDG_DATA_HOME` replaces `~/.local/share`. On Windows
+without a Local AppData folder, `%LOCALAPPDATA%` then
+`%USERPROFILE%\AppData\Local` are used. If none resolves, llmman says which
+to set.
+
 Set `LLMMAN_MODELS` to change this (matching Ollama's `OLLAMA_MODELS`).
 Commands that read or write the local store directly (`list`, `rm`, `cp`,
 `show`, `build`, `serve`, `log`) all honor it. Commands that go through the
@@ -373,8 +378,9 @@ so a new definition needs a restart. See
 ### Short-name aliases
 
 `[aliases]` maps a short name to a full reference, so `llmman pull gemma4`
-resolves to whatever you point it at. An alias for `name` answers `name:latest`
-too, unless `name:latest` has an alias of its own.
+resolves to whatever you point it at (without one, see
+[Model references](commands.md#model-references)). An alias for `name` answers
+`name:latest` too, unless `name:latest` has an alias of its own.
 
 Nothing is compiled into the binary but two Ollama names that Docker's `ai/`
 namespace has no model for, used when `[aliases]` has nothing for them:

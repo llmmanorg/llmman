@@ -480,22 +480,18 @@ pub fn fuzz_check_validate_reference(reference: &str) {
     }
 }
 
-/// Fuzz-target entry point (see `fuzz/fuzz_targets/resolve_ollama_api.rs`).
-/// Checks that [`resolve_ollama_api`] and [`validate_reference`] never
-/// disagree on whether a reference is valid: both start by calling the same
-/// [`validate_reference_parsed`] internally, so an Ok/Err split between them
-/// would mean one of the two stopped sharing that validation. Panics
-/// showing both results when they disagree.
+/// Fuzz-target entry point (see `fuzz/fuzz_targets/resolve.rs`): panics if
+/// [`resolve`] and [`validate_reference`] disagree on validity.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
-pub fn fuzz_check_resolve_ollama_api(reference: &str) {
-    let resolved = resolve_ollama_api(reference);
+pub fn fuzz_check_resolve(reference: &str) {
+    let resolved = resolve(reference);
     let validated = validate_reference(reference);
     assert_eq!(
         resolved.is_ok(),
         validated.is_ok(),
-        "{reference:?}: resolve_ollama_api() and validate_reference() disagree: \
-         resolve_ollama_api={resolved:?}, validate_reference={validated:?}"
+        "{reference:?}: resolve() and validate_reference() disagree: \
+         resolve={resolved:?}, validate_reference={validated:?}"
     );
 }
 
@@ -520,11 +516,9 @@ pub fn validate_reference(reference: &str) -> Result<(), InvalidReference> {
     validate_reference_parsed(reference).map(|_| ())
 }
 
-/// The body of [`validate_reference`], additionally returning the
-/// [`ParsedRef`] produced by branch (c) so callers that go on to resolve the
-/// reference (`resolve`, `resolve_ollama_api`) don't have to parse it again.
-/// `None` for the (a) absolute-path and (b) passthrough-scheme branches,
-/// neither of which calls [`parse_registry_ref`].
+/// The body of [`validate_reference`], also returning the [`ParsedRef`] of
+/// branch (c) so [`resolve`] need not parse again. `None` for the
+/// absolute-path and passthrough-scheme branches.
 fn validate_reference_parsed(reference: &str) -> Result<Option<ParsedRef<'_>>, InvalidReference> {
     let reject = |detail: &str| {
         Err(InvalidReference(format!(
@@ -563,36 +557,81 @@ fn validate_reference_parsed(reference: &str) -> Result<Option<ParsedRef<'_>>, I
     parse_registry_ref(reference).map(Some)
 }
 
-/// Resolve `reference` through the short-name alias table, then default the
-/// registry to `hf.co` when no host is present.
+/// The one place a user-typed model reference becomes the reference that is
+/// stored, pulled and served. Every command and API handler uses it.
 ///
-/// URI scheme handling (processed before alias lookup):
-///   hf:// huggingface://  → strip scheme, continue as bare owner/repo
-///   ms:// modelscope://   → normalise to ms:// (crate::sources routes to ModelScope)
-///   ngc:// s3:// gs://    → pass through verbatim (crate::sources handles natively)
-///   /absolute/path        → pass through verbatim (local directory import)
+/// Passed through as is: `ngc://`, `s3://`, `gs://`, absolute paths.
+/// `hf://` is Hugging Face, `ms://` ModelScope. Everything else, in order:
+///   1. `[aliases]` entry (or an [`OLLAMA_NAMES`] entry for a bare name)
+///   2. explicit registry host: as is
+///   3. no slash (`gemma4`, `qwen3.5:0.8b`): `docker.io/ai/<ref>`
+///   4. one slash (`owner/repo`, `ai/x`): `hf.co/<ref>`
 ///
-/// Resolution order for everything else:
-///   1. Exact alias match  → return the mapped value
-///   2. Has a registry host → return as-is
-///   3. No host            → prepend `hf.co/`
+/// So `ai/qwen3.5:0.8b` is the Hugging Face owner `ai`; write `qwen3.5:0.8b`.
 pub fn resolve(reference: &str) -> Result<String, InvalidReference> {
     let parsed = validate_reference_parsed(reference)?;
-    Ok(resolve_inner(reference, parsed))
+    Ok(resolve_inner(reference, parsed, aliases()))
 }
 
-/// The resolution body of [`resolve`] without validation. Callers that have
-/// already validated the reference (or that validate a bare shortcut first,
-/// like [`resolve_ollama_api`]) use this to avoid validating twice. `parsed`
-/// is the [`ParsedRef`] [`validate_reference_parsed`] already produced for
-/// `reference` (registry-grammar branch only; `None` for the passthrough and
-/// absolute-path branches, which return before it would be consulted) so the
-/// host check below doesn't call [`parse_registry_ref`] a second time.
-fn resolve_inner(reference: &str, parsed: Option<ParsedRef<'_>>) -> String {
-    // ── URI schemes that bypass alias lookup and hf.co defaulting ─────────
-    // Local absolute paths and object-store URIs are forwarded as-is to
-    // crate::sources, which dispatches them to the appropriate source
-    // handler.
+/// Docker's curated model namespace, where a bare name is looked up.
+const DOCKER_AI_PREFIX: &str = "docker.io/ai/";
+const HF_AI_PREFIX: &str = "hf.co/ai/";
+
+/// The `<name>` of `<prefix><name>`, only if it is a single path component.
+fn direct_child<'a>(resolved: &'a str, prefix: &str) -> Option<&'a str> {
+    resolved
+        .strip_prefix(prefix)
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+}
+
+/// `resolved` as a user would type it: without `docker.io/ai/`, if the
+/// shorter name resolves back to `resolved`; otherwise unchanged.
+pub fn display_name(resolved: &str) -> &str {
+    match direct_child(resolved, DOCKER_AI_PREFIX) {
+        Some(name) if resolve(name).is_ok_and(|back| back == resolved) => name,
+        _ => resolved,
+    }
+}
+
+/// Prefix of [`not_found_message`], so a caller can tell it from a raw error.
+pub const NOT_FOUND_PREFIX: &str = "model not found: ";
+
+/// The "no such model" message for a `resolved` reference that [`resolve`]
+/// defaulted to `docker.io/ai/<name>` or `hf.co/ai/<name>`, with the spelling
+/// the user likely meant. `None` for any other reference.
+pub fn not_found_message(resolved: &str) -> Option<String> {
+    if direct_child(resolved, DOCKER_AI_PREFIX).is_some() {
+        return Some(format!(
+            "{NOT_FOUND_PREFIX}{resolved} (a bare name is looked up in docker.io/ai; \
+             use owner/repo for Hugging Face)"
+        ));
+    }
+    let name = direct_child(resolved, HF_AI_PREFIX)?;
+    Some(format!(
+        "{NOT_FOUND_PREFIX}{resolved} ('ai/{name}' is a Hugging Face reference; \
+         for Docker's curated model write '{name}')"
+    ))
+}
+
+/// `err` as [`not_found_message`] where the source said `resolved` does not
+/// exist, else untouched.
+pub fn explain_missing(resolved: &str, err: anyhow::Error) -> anyhow::Error {
+    match not_found_message(resolved) {
+        Some(message) if crate::storage::oci::is_source_not_found(&err) => {
+            crate::storage::oci::source_not_found(anyhow::anyhow!("{message}"))
+        }
+        _ => err,
+    }
+}
+
+/// [`resolve`] without validation. `parsed` comes from
+/// [`validate_reference_parsed`]; `aliases` is injected for tests.
+fn resolve_inner(
+    reference: &str,
+    parsed: Option<ParsedRef<'_>>,
+    aliases: &HashMap<String, String>,
+) -> String {
+    // URI schemes that bypass alias lookup and the namespace defaults.
     for passthrough in PASSTHROUGH_SCHEMES {
         if reference.starts_with(passthrough) {
             return reference.to_owned();
@@ -602,79 +641,39 @@ fn resolve_inner(reference: &str, parsed: Option<ParsedRef<'_>>) -> String {
         return reference.to_owned();
     }
 
-    // ── Normalise well-known URI schemes to canonical form ─────────────────
-    // hf:// and huggingface:// are stripped; the remainder is treated as a
-    // bare HuggingFace owner/repo reference through the normal path below.
-    let reference = if let Some(r) = reference
+    // hf:// is Hugging Face even without a slash.
+    let (reference, explicit_hf) = if let Some(r) = reference
         .strip_prefix("hf://")
         .or_else(|| reference.strip_prefix("huggingface://"))
     {
-        r
-    }
-    // ms:// and modelscope:// are normalised to ms:// so crate::sources can
-    // detect the scheme and route to the ModelScope download path.
-    else if let Some(r) = reference.strip_prefix("modelscope://") {
+        (r, true)
+    } else if let Some(r) = reference.strip_prefix("modelscope://") {
         return format!("ms://{r}");
     } else if reference.starts_with("ms://") {
         return reference.to_owned();
     } else {
-        reference
+        (reference, false)
     };
 
-    // ── Alias lookup → hf.co default ──────────────────────────────────────
-    if let Some(mapped) = alias_for(aliases(), reference) {
+    if let Some(mapped) = alias_for(aliases, reference) {
         return mapped.to_string();
     }
     if parsed.is_some_and(|p| p.host.is_some()) {
         return reference.to_owned();
     }
+    if !explicit_hf && is_bare(reference) {
+        return match ollama_name(reference) {
+            Some(target) => target.to_string(),
+            None => format!("{DOCKER_AI_PREFIX}{reference}"),
+        };
+    }
     format!("hf.co/{reference}")
 }
 
-/// Returns true if `reference` is bare: no "/" at all, i.e. no owner/repo
-/// or registry-host structure — just a single path component, optionally
-/// with a ":tag". Dots are deliberately *not* checked here (unlike a
-/// stricter earlier version of this function): a dotted version number
-/// such as "3.5" in "qwen3.5:0.8B" is just part of the name/tag, not a
-/// registry host, and real ollama makes the same distinction purely on
-/// "/" — it never treats embedded dots specially. Since a single bare
-/// component (with or without dots) can never satisfy HuggingFace's
-/// required host/owner/repo shape anyway, sending it to `resolve`'s
-/// hf.co default would be a guaranteed dead end; docker.io/ai/<reference>
-/// below is the only default that's ever actually resolvable for it.
+/// Whether `reference` has no "/". Dots are not checked: "3.5" in
+/// "qwen3.5:0.8B" is part of the name, not a host.
 fn is_bare(reference: &str) -> bool {
     !reference.contains('/')
-}
-
-/// Resolve `reference` the way every Ollama-API-facing path in `cmd::serve`
-/// does (handle_pull, handle_show, handle_delete, ensure_model, and the
-/// `--model` preload in serve_async): identical to `resolve`, except a
-/// *bare* reference — no "/" anywhere, e.g. "gemma4" or "qwen3.5:0.8B" —
-/// defaults to Docker's official curated-model namespace on Docker Hub,
-/// `docker.io/ai/<reference>` (e.g. "gemma4" -> "docker.io/ai/gemma4",
-/// "qwen3.5:0.8B" -> "docker.io/ai/qwen3.5:0.8B"), instead of `resolve`'s
-/// general `hf.co/<reference>` default. Dots in the name or tag don't
-/// disqualify this — only a "/" does — since `resolve`'s hf.co default
-/// requires a host/owner/repo shape that a single bare component can never
-/// satisfy anyway. Any reference with a "/" (an owner/repo path, a URI
-/// scheme, an explicit host) is left to `resolve`'s normal rules unchanged.
-///
-/// CLI subcommands that talk to a local server over the Ollama API (pull,
-/// push) go through this same resolution server-side, so the docker.io/ai/
-/// default is consistent regardless of whether a bare name reaches llmman
-/// via the CLI or directly over HTTP.
-pub fn resolve_ollama_api(reference: &str) -> Result<String, InvalidReference> {
-    // Validate up front: the bare-name branch below returns without calling
-    // resolve, so validation cannot be deferred to it.
-    let parsed = validate_reference_parsed(reference)?;
-    if is_bare(reference) {
-        if let Some(target) = alias_for(aliases(), reference).or_else(|| ollama_name(reference)) {
-            return Ok(target.to_string());
-        }
-        return Ok(format!("docker.io/ai/{reference}"));
-    }
-    // Already validated: use the non-validating body so we don't validate twice.
-    Ok(resolve_inner(reference, parsed))
 }
 
 #[cfg(test)]
@@ -949,13 +948,10 @@ mod tests {
         assert!(seeds > 0, "seed corpus at {dir:?} is empty");
     }
 
-    /// Sanity-runs the `fuzz_check_resolve_ollama_api` oracle against the
-    /// checked-in seed corpus on every `cargo test`. Mirrors the fuzz
-    /// target's logic inline, same reason as the sibling test above.
+    /// Replays the `fuzz_check_resolve` oracle on the seed corpus.
     #[test]
-    fn resolve_ollama_api_oracle_holds_on_the_seed_corpus() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/resolve_ollama_api");
+    fn resolve_oracle_holds_on_the_seed_corpus() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/resolve");
         let mut seeds = 0usize;
         for entry in std::fs::read_dir(&dir).expect("read the seed corpus directory") {
             let path = entry.expect("read a corpus directory entry").path();
@@ -965,41 +961,16 @@ mod tests {
                 continue;
             };
             assert_eq!(
-                resolve_ollama_api(s).is_ok(),
+                resolve(s).is_ok(),
                 validate_reference(s).is_ok(),
-                "{s:?}: resolve_ollama_api() and validate_reference() disagree"
+                "{s:?}: resolve() and validate_reference() disagree"
             );
         }
         assert!(seeds > 0, "seed corpus at {dir:?} is empty");
     }
 
     #[test]
-    fn resolve_ollama_api_defaults_bare_names_to_docker_ai() {
-        assert_eq!(resolve_ollama_api("gemma4").unwrap(), "docker.io/ai/gemma4");
-        // A tag with no dot is still "bare" by this rule (only "/"
-        // disqualifies it): matches the ai/<name>:<tag> shape on Docker Hub.
-        assert_eq!(
-            resolve_ollama_api("gemma4:e4b").unwrap(),
-            "docker.io/ai/gemma4:e4b"
-        );
-        // Dots in the name and/or tag don't disqualify "bare" either — only
-        // a "/" does. Regression test: this used to fall through unchanged
-        // (neither hf.co- nor docker.io/ai-prefixed) because has_host()
-        // mistook the dotted version number for an explicit registry host,
-        // and dead-ended in the Go shim's HF-only parser with a misleading
-        // "invalid HuggingFace reference" error instead.
-        assert_eq!(
-            resolve_ollama_api("qwen3.5").unwrap(),
-            "docker.io/ai/qwen3.5"
-        );
-        assert_eq!(
-            resolve_ollama_api("qwen3.5:0.8B").unwrap(),
-            "docker.io/ai/qwen3.5:0.8B"
-        );
-    }
-
-    #[test]
-    fn resolve_ollama_api_maps_the_ollama_embedding_names() {
+    fn resolve_maps_the_ollama_embedding_names() {
         for (name, target) in [
             ("nomic-embed-text", "docker.io/ai/nomic-embed-text-v1.5"),
             (
@@ -1015,7 +986,7 @@ mod tests {
             ),
             ("bge-m3-large", "docker.io/ai/bge-m3-large"),
         ] {
-            assert_eq!(resolve_ollama_api(name).unwrap(), target, "{name}");
+            assert_eq!(resolve(name).unwrap(), target, "{name}");
         }
     }
 
@@ -1038,34 +1009,220 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_ollama_api_leaves_structured_references_to_resolve() {
-        // Owner/repo (has a "/") falls back to resolve()'s hf.co default.
-        assert_eq!(
-            resolve_ollama_api("unsloth/Qwen3.5-0.8B-GGUF").unwrap(),
-            resolve("unsloth/Qwen3.5-0.8B-GGUF").unwrap()
-        );
-        // Already has an explicit host.
-        assert_eq!(
-            resolve_ollama_api("hf.co/foo/bar").unwrap(),
-            "hf.co/foo/bar"
-        );
-        assert_eq!(
-            resolve_ollama_api("docker.io/ai/gemma4").unwrap(),
-            "docker.io/ai/gemma4"
-        );
+    fn resolve_with(reference: &str, aliases: &HashMap<String, String>) -> String {
+        let parsed = validate_reference_parsed(reference).unwrap();
+        resolve_inner(reference, parsed, aliases)
     }
 
     #[test]
-    fn resolve_ollama_api_matches_resolve_for_uri_schemes_and_paths() {
+    fn resolve_follows_one_rule_for_every_shape_of_reference() {
+        let aliases = HashMap::from([
+            ("mymodel".to_string(), "hf.co/acme/custom".to_string()),
+            (
+                "team/pinned".to_string(),
+                "registry.example.com/team/pinned:1".to_string(),
+            ),
+        ]);
+        for (reference, want) in [
+            // No slash: docker.io/ai/<ref>.
+            ("gemma4", "docker.io/ai/gemma4"),
+            ("gemma4:latest", "docker.io/ai/gemma4:latest"),
+            ("gemma4:e4b", "docker.io/ai/gemma4:e4b"),
+            ("qwen3.5", "docker.io/ai/qwen3.5"),
+            ("qwen3.5:0.8b", "docker.io/ai/qwen3.5:0.8b"),
+            ("qwen3.5:0.8B", "docker.io/ai/qwen3.5:0.8B"),
+            ("nomic-embed-text", "docker.io/ai/nomic-embed-text-v1.5"),
+            (
+                "nomic-embed-text:latest",
+                "docker.io/ai/nomic-embed-text-v1.5",
+            ),
+            ("bge-m3", "hf.co/ggml-org/bge-m3-Q8_0-GGUF"),
+            // One slash, no host: Hugging Face, `ai/` included.
+            (
+                "unsloth/Qwen4-35B-A3B-GGUF",
+                "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+            ),
+            (
+                "unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                "hf.co/unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M",
+            ),
+            ("ai/qwen3.5:0.8b", "hf.co/ai/qwen3.5:0.8b"),
+            ("a/b/c", "hf.co/a/b/c"),
+            // Explicit host: as is.
+            ("hf.co/foo/bar", "hf.co/foo/bar"),
+            ("docker.io/ai/gemma4", "docker.io/ai/gemma4"),
+            ("docker.io/ai/gemma4:latest", "docker.io/ai/gemma4:latest"),
+            ("localhost:5000/foo/bar:tag", "localhost:5000/foo/bar:tag"),
+            ("example.com/ns/model", "example.com/ns/model"),
+            // URI schemes.
+            (
+                "hf://unsloth/Qwen4-35B-A3B-GGUF",
+                "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+            ),
+            ("huggingface://owner/repo", "hf.co/owner/repo"),
+            ("hf://gemma4", "hf.co/gemma4"),
+            ("ms://owner/repo", "ms://owner/repo"),
+            ("modelscope://owner/repo", "ms://owner/repo"),
+            ("ngc://org/team/model", "ngc://org/team/model"),
+            ("s3://bucket/key/", "s3://bucket/key/"),
+            ("gs://bucket/key", "gs://bucket/key"),
+            // Absolute paths.
+            ("/abs/path/model.gguf", "/abs/path/model.gguf"),
+            ("/models/My Model/x.gguf", "/models/My Model/x.gguf"),
+            // Aliases win over the defaults, exact and by slash.
+            ("mymodel", "hf.co/acme/custom"),
+            ("mymodel:latest", "hf.co/acme/custom"),
+            ("team/pinned", "registry.example.com/team/pinned:1"),
+        ] {
+            assert_eq!(resolve_with(reference, &aliases), want, "{reference}");
+        }
+    }
+
+    #[test]
+    fn resolve_is_idempotent() {
+        for reference in [
+            "gemma4",
+            "qwen3.5:0.8b",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "ai/qwen3.5:0.8b",
+            "hf.co/foo/bar:tag",
+            "hf://owner/repo",
+            "ms://owner/repo",
+            "s3://bucket/key",
+            "/abs/path",
+            "nomic-embed-text",
+            "bge-m3",
+        ] {
+            let once = resolve(reference).unwrap();
+            assert_eq!(resolve(&once).unwrap(), once, "{reference}");
+        }
+    }
+
+    #[test]
+    fn display_name_inverts_the_bare_name_default_only() {
+        for (resolved, shown) in [
+            ("docker.io/ai/qwen3.5:0.8b", "qwen3.5:0.8b"),
+            ("docker.io/ai/gemma4", "gemma4"),
+            (
+                "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+                "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+            ),
+            // Shortened, these would resolve to something else.
+            ("docker.io/ai/a/b", "docker.io/ai/a/b"),
+            ("docker.io/other/gemma4", "docker.io/other/gemma4"),
+            ("docker.io/ai/bge-m3", "docker.io/ai/bge-m3"),
+            (
+                "docker.io/ai/nomic-embed-text",
+                "docker.io/ai/nomic-embed-text",
+            ),
+            (
+                "docker.io/ai/nomic-embed-text-v1.5",
+                "nomic-embed-text-v1.5",
+            ),
+        ] {
+            assert_eq!(display_name(resolved), shown);
+        }
+        for name in ["gemma4", "qwen3.5:0.8b", "gemma4:e4b"] {
+            let resolved = resolve(name).unwrap();
+            assert_eq!(display_name(&resolved), name);
+        }
+    }
+
+    #[test]
+    fn a_miss_in_the_ai_namespace_or_the_ai_owner_says_what_was_looked_up() {
         assert_eq!(
-            resolve_ollama_api("hf://unsloth/Qwen3.5-0.8B-GGUF").unwrap(),
-            resolve("hf://unsloth/Qwen3.5-0.8B-GGUF").unwrap()
+            not_found_message("docker.io/ai/qwen4").as_deref(),
+            Some(
+                "model not found: docker.io/ai/qwen4 (a bare name is looked up in docker.io/ai; \
+                 use owner/repo for Hugging Face)"
+            )
         );
         assert_eq!(
-            resolve_ollama_api("/abs/path/model.gguf").unwrap(),
-            "/abs/path/model.gguf"
+            not_found_message("hf.co/ai/qwen3.5:0.8b").as_deref(),
+            Some(
+                "model not found: hf.co/ai/qwen3.5:0.8b ('ai/qwen3.5:0.8b' is a Hugging Face \
+                 reference; for Docker's curated model write 'qwen3.5:0.8b')"
+            )
         );
+        for other in [
+            "docker.io/ai/team/model",
+            "hf.co/ai/team/model",
+            "docker.io/ai/",
+            "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+            "registry.example.com/ai/x",
+            "ghcr.io/ai/x",
+        ] {
+            assert_eq!(not_found_message(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn explain_missing_rewrites_only_a_source_not_found() {
+        use crate::storage::oci::{is_source_not_found, source_not_found};
+        let denied = "resolve: pull access denied, repository does not exist or may require \
+                      authorization: server message: insufficient_scope: authorization failed";
+        // Docker Hub's anonymous answer for a nonexistent docker.io/ai repo,
+        // as the shim marks it.
+        let err = explain_missing(
+            "docker.io/ai/qwen4",
+            source_not_found(anyhow::anyhow!(denied)),
+        );
+        assert!(is_source_not_found(&err));
+        assert_eq!(
+            format!("{err:#}"),
+            "model not found: docker.io/ai/qwen4 (a bare name is looked up in docker.io/ai; \
+             use owner/repo for Hugging Face)"
+        );
+        // An authenticated denial is not marked: the original text stays.
+        let err = explain_missing("docker.io/ai/qwen4", anyhow::anyhow!(denied));
+        assert_eq!(format!("{err:#}"), denied);
+        // Another registry keeps its own words, marked or not.
+        let err = explain_missing(
+            "registry.example.com/ai/qwen4",
+            source_not_found(anyhow::anyhow!(denied)),
+        );
+        assert_eq!(format!("{err:#}"), denied);
+    }
+
+    /// Only [`resolve`] builds a default namespace; `search` prints hits that
+    /// already carry their host.
+    #[test]
+    fn no_other_code_defaults_a_namespace_by_hand() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rust_files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut offenders = Vec::new();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if matches!(name.as_str(), "shortnames.rs" | "tests.rs" | "search.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            for needle in [
+                "\"docker.io/ai/\"",
+                "format!(\"docker.io/ai/",
+                "format!(\"hf.co/",
+                "resolve_ollama_api",
+            ] {
+                if code.contains(needle) {
+                    offenders.push(format!("{}: {needle}", path.display()));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "{offenders:#?}");
     }
 
     #[test]
@@ -1082,22 +1239,12 @@ mod tests {
     }
 
     /// Ported from ollama's types/model/name_test.go (TestParseNameParts /
-    /// TestNameparseNameDefault): ollama fills an unqualified name out to
-    /// registry.ollama.ai/library/<model>:latest; llmman's equivalents are
-    /// resolve_ollama_api's docker.io/ai/<name> default for bare names and
-    /// resolve's hf.co/<owner>/<repo> default for host-less paths, while
-    /// anything already carrying a host passes through untouched.
+    /// TestNameparseNameDefault).
     #[test]
     fn resolve_fills_in_default_registry_like_ollama_parse_name() {
         // Bare model name (ollama: "model" -> registry.ollama.ai/library/model:latest).
-        assert_eq!(
-            resolve_ollama_api("mistral").unwrap(),
-            "docker.io/ai/mistral"
-        );
-        assert_eq!(
-            resolve_ollama_api("mistral:7b").unwrap(),
-            "docker.io/ai/mistral:7b"
-        );
+        assert_eq!(resolve("mistral").unwrap(), "docker.io/ai/mistral");
+        assert_eq!(resolve("mistral:7b").unwrap(), "docker.io/ai/mistral:7b");
         // namespace/model (ollama: -> registry.ollama.ai/namespace/model).
         assert_eq!(resolve("namespace/model").unwrap(), "hf.co/namespace/model");
         // Fully-qualified references pass through untouched...
@@ -1150,10 +1297,12 @@ mod tests {
     #[test]
     fn resolve_requires_a_slash_to_treat_a_component_as_a_host() {
         // No "/" at all: a dotted version number must not be mistaken for
-        // an explicit host, no matter how host-like the dot looks. So
-        // resolve() prepends the hf.co default instead of leaving it as-is.
-        assert_eq!(resolve("qwen3.5:0.8B").unwrap(), "hf.co/qwen3.5:0.8B");
-        assert_eq!(resolve("qwen3.5").unwrap(), "hf.co/qwen3.5");
+        // an explicit host, so the bare-name default applies instead.
+        assert_eq!(
+            resolve("qwen3.5:0.8B").unwrap(),
+            "docker.io/ai/qwen3.5:0.8B"
+        );
+        assert_eq!(resolve("qwen3.5").unwrap(), "docker.io/ai/qwen3.5");
         // With a "/", the first component is genuinely checked for a host.
         // A host-shaped first component passes through untouched.
         assert_eq!(resolve("hf.co/foo/bar").unwrap(), "hf.co/foo/bar");
@@ -1185,14 +1334,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_and_resolve_ollama_api_reject_invalid_references() {
+    fn resolve_rejects_invalid_references() {
         assert!(resolve("hf:///foo").is_err());
         assert!(resolve("hf.co//foo").is_err());
-        assert!(resolve_ollama_api("hf.co//foo").is_err());
-        assert!(resolve_ollama_api("ms:///x").is_err());
+        assert!(resolve("hf.co//foo").is_err());
+        assert!(resolve("ms:///x").is_err());
         // Valid references still resolve to the expected value.
         assert_eq!(resolve("hf://owner/repo").unwrap(), "hf.co/owner/repo");
-        assert_eq!(resolve_ollama_api("gemma4").unwrap(), "docker.io/ai/gemma4");
+        assert_eq!(resolve("gemma4").unwrap(), "docker.io/ai/gemma4");
     }
 
     #[test]

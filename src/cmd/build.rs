@@ -34,7 +34,7 @@ pub struct BuildArgs {
 pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
     // Resolved the way run/rm/show look it up (see cp.rs), before
     // touching the store so a bad tag never creates the store tree.
-    let tag = crate::shortnames::resolve_ollama_api(&args.tag)?;
+    let tag = crate::shortnames::resolve(&args.tag)?;
 
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;

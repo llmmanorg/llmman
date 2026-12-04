@@ -38,7 +38,8 @@ landing in your local store.
   against a local model or any hosted provider (`--provider baseten`,
   `--provider groq`, ...). One endpoint, one agent config, local or hosted.
 - **Registry agnostic.** `llmman run qwen3.8` pulls straight from Docker
-  Hub; `llmman run hf.co/org/model` pulls straight from Hugging Face. Or
+  Hub; `llmman run org/model` pulls straight from Hugging Face
+  ([rules](docs/commands.md#model-references)). Or
   package a model as a plain OCI artifact and push it to GHCR, quay, Harbor
   or a self-hosted mirror, then `llmman run` it from there. No curated
   library, no account with llmman, no gatekeeper.

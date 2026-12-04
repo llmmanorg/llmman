@@ -34,6 +34,20 @@ async fn pull_from(
     progress_key: &str,
     endpoint: impl FnOnce(&str) -> String,
 ) -> Result<()> {
+    progress::scoped(
+        progress_key,
+        pull_from_scoped(reference, layout_dir, progress_key, endpoint),
+    )
+    .await
+}
+
+/// [`pull_from`]'s body, scoped so rate limits reach `progress_key`.
+async fn pull_from_scoped(
+    reference: &str,
+    layout_dir: &Path,
+    progress_key: &str,
+    endpoint: impl FnOnce(&str) -> String,
+) -> Result<()> {
     let _guard = progress::DoneGuard(progress_key);
     let (host, owner, repo, tag) = api::parse_hf_ref(reference)?;
 

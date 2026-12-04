@@ -931,6 +931,16 @@ pub(crate) async fn pull_checked(
     store_path: &std::path::Path,
     model: &str,
 ) -> anyhow::Result<Vec<String>> {
+    pull_unexplained(store_path, model)
+        .await
+        .map_err(|e| crate::shortnames::explain_missing(model, e))
+}
+
+/// [`pull_checked`] with the source's own words for a miss.
+async fn pull_unexplained(
+    store_path: &std::path::Path,
+    model: &str,
+) -> anyhow::Result<Vec<String>> {
     let existing = OciStore::open(store_path)
         .and_then(|s| s.find(model))
         .ok()
@@ -1005,6 +1015,10 @@ pub(crate) async fn pull_checked(
 /// repository from a private one; any other failure is a 500.
 fn pull_failure(requested: &str, e: anyhow::Error) -> AppError {
     if crate::storage::oci::is_source_not_found(&e) {
+        // Already `shortnames::explain_missing`'s message.
+        if format!("{e}").starts_with(crate::shortnames::NOT_FOUND_PREFIX) {
+            return AppError(e, StatusCode::NOT_FOUND);
+        }
         return AppError(
             anyhow!("model '{requested}' not found: {e:#}"),
             StatusCode::NOT_FOUND,
@@ -1118,8 +1132,7 @@ fn running_key(state: &AppState, model_ref: &str) -> String {
     if let Some(m) = state.0.mounted.find(model_ref) {
         return m.name.clone();
     }
-    let resolved =
-        crate::shortnames::resolve_ollama_api(model_ref).unwrap_or_else(|_| model_ref.to_string());
+    let resolved = crate::shortnames::resolve(model_ref).unwrap_or_else(|_| model_ref.to_string());
     canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
 }
 
@@ -1163,7 +1176,7 @@ fn load_identity(
     if crate::providers::is_remote_ref(model) {
         return Ok(model.to_string());
     }
-    let resolved = crate::shortnames::resolve_ollama_api(model)?;
+    let resolved = crate::shortnames::resolve(model)?;
     let (without_digest, digest) = crate::storage::split_ref_digest(&resolved);
     if digest.is_some() {
         if let Some(tag) = stored_tag_for_digest(store_path, &resolved) {
@@ -1217,8 +1230,7 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
     let canonical = if mounted.is_some() || crate::providers::is_remote_ref(model) {
         lock_key
     } else {
-        let resolved =
-            crate::shortnames::resolve_ollama_api(model).map_err(AppError::bad_request)?;
+        let resolved = crate::shortnames::resolve(model).map_err(AppError::bad_request)?;
         canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
     };
     if state
@@ -2416,10 +2428,10 @@ async fn resolve_target(
     };
     let model_ref = hybrid_side.as_deref().unwrap_or(model_ref);
 
-    // Before `resolve_ollama_api`, deliberately: a provider-routed
+    // Before `resolve`, deliberately: a provider-routed
     // reference names a model on someone else's servers, so none of the
     // shortname aliasing, tag defaulting, store lookup, or pull below
-    // applies to it — and `resolve_ollama_api` would rewrite it into a
+    // applies to it, and `resolve` would rewrite it into a
     // registry path it is not.
     //
     // The guard is a real one even though nothing is running: every
@@ -2455,8 +2467,7 @@ async fn resolve_target(
     let model_ref = match mounted {
         Some(m) => m.name.clone(),
         None => {
-            let resolved =
-                crate::shortnames::resolve_ollama_api(model_ref).map_err(AppError::bad_request)?;
+            let resolved = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
             // Default the tag before the store lookups: otherwise "gemma4" and
             // "gemma4:latest" reach the store, and the pull, as two spellings. A
             // `@digest` stays on, unlike in the lock key, so `find` can resolve
@@ -5414,7 +5425,7 @@ fn pull_only_local_ref(model: Option<&str>) -> anyhow::Result<Option<String>> {
     else {
         return Ok(None);
     };
-    Ok(Some(crate::shortnames::resolve_ollama_api(model)?))
+    Ok(Some(crate::shortnames::resolve(model)?))
 }
 
 /// Which image `--pull-only` warms up under a container runtime: the one
@@ -5861,7 +5872,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // If a model was given on the command line, start loading it immediately
     // so the first request finds it already warm.
     // A provider-routed model has nothing to pre-load — there is no local
-    // weight to warm, and `resolve_ollama_api` below would rewrite its
+    // weight to warm, and `resolve` below would rewrite its
     // reference into a registry path it isn't. `cmd::launch` already
     // declines to pass one; this is the daemon's own guard for anyone
     // running `llmman serve <ref>` by hand. A hybrid pair warms its
@@ -5872,7 +5883,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         .map(crate::hybrid::local_half)
         .filter(|m| !crate::providers::is_remote_ref(m))
     {
-        match crate::shortnames::resolve_ollama_api(model) {
+        match crate::shortnames::resolve(model) {
             Ok(model) => {
                 let state_clone = state.clone();
                 tokio::spawn(async move {

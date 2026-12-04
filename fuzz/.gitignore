@@ -6,4 +6,4 @@ coverage
 corpus/*
 !corpus/parse_registry_ref/
 !corpus/validate_reference/
-!corpus/resolve_ollama_api/
+!corpus/resolve/

@@ -66,7 +66,7 @@ fn qwen_model<'a>(model: &'a str, models: &'a ModelList, extra_args: &'a [String
     let Some(forwarded) = common::forwarded_model(extra_args) else {
         return model;
     };
-    let resolved = crate::shortnames::resolve_ollama_api(forwarded).ok();
+    let resolved = crate::shortnames::resolve(forwarded).ok();
     models
         .entries()
         .iter()
@@ -652,7 +652,7 @@ mod tests {
     /// that Qwen Code is started on, so its entry is the one that applies.
     #[test]
     fn qwen_runs_the_forwarded_model_as_the_row_it_names() {
-        let resolved = crate::shortnames::resolve_ollama_api("gemma4:12b").unwrap();
+        let resolved = crate::shortnames::resolve("gemma4:12b").unwrap();
         let list = ModelList::of(vec![entry(None, &resolved), entry(Some("alpha"), "agent")]);
         let forwarded = |m: &str| vec![String::from("--model"), String::from(m)];
         let cases = [

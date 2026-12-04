@@ -61,33 +61,47 @@ pub(super) fn launch_opencode(
     if let Some(path) = &catalog {
         env.push(("OPENCODE_CONFIG", path));
     }
-    let standalone = std::process::Command::new(&bin)
-        .arg("--help")
-        .output()
-        .is_ok_and(|out| offers_standalone(&String::from_utf8_lossy(&out.stdout)));
-    exec_with_env(&bin, &opencode_args(standalone, extra_args), &env)
+    let help = std::process::Command::new(&bin).arg("--help").output().ok();
+    let offers = |flags: &[&str]| {
+        help.as_ref()
+            .is_some_and(|out| help_lists(&out.stdout, &out.stderr, flags))
+    };
+    let model_flag = offers(&["--model", "-m"]).then(|| opencode_model_ref(effective_model));
+    let args = opencode_args(offers(&["--standalone"]), model_flag.as_deref(), extra_args);
+    exec_with_env(&bin, &args, &env)
 }
 
-/// Whether `opencode --help` lists `--standalone`: opencode 2 sends every
-/// start to one background service, which keeps the config of the launch that
-/// started it, so a later launch (another model, provider or key) would show
-/// and use the earlier one's. `--standalone` runs a server for this start alone.
-fn offers_standalone(help: &str) -> bool {
-    help.lines()
-        .any(|line| line.trim_start().starts_with("--standalone"))
+/// Whether `opencode --help`, on either stream, lists any of `flags`.
+fn help_lists(stdout: &[u8], stderr: &[u8], flags: &[&str]) -> bool {
+    [stdout, stderr].iter().any(|help| {
+        String::from_utf8_lossy(help).lines().any(|line| {
+            line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '='))
+                .any(|word| flags.contains(&word))
+        })
+    })
 }
 
-/// opencode's arguments: the caller's, led by `--standalone` where opencode
-/// has it, unless the caller chose a server (`--server`, which it cannot be
-/// combined with) or already asked for one of its own.
-fn opencode_args(standalone: bool, extra_args: &[String]) -> Vec<String> {
-    let chosen = extra_args
-        .iter()
-        .take_while(|arg| *arg != "--")
+/// The caller's arguments, led by `--standalone` (a private server, since
+/// opencode 2's shared one keeps the first launch's config) and `--model`
+/// (opencode 2.4.2 on Linux ignores the config's `model`), each only where
+/// opencode has it. Neither repeats the caller's own; `--model` also skips a
+/// subcommand, whose flags may differ.
+fn opencode_args(standalone: bool, model: Option<&str>, extra_args: &[String]) -> Vec<String> {
+    let flags = || extra_args.iter().take_while(|arg| *arg != "--");
+    let chosen = flags()
         .any(|arg| arg == "--standalone" || arg == "--server" || arg.starts_with("--server="));
+    let picked = flags().any(|arg| {
+        matches!(arg.as_str(), "--model" | "-m")
+            || arg.starts_with("--model=")
+            || arg.starts_with("-m=")
+    });
+    let subcommand = extra_args.first().is_some_and(|arg| !arg.starts_with('-'));
     let mut args = Vec::new();
     if standalone && !chosen {
         args.push("--standalone".to_string());
+    }
+    if let (Some(model), false, false) = (model, picked, subcommand) {
+        args.extend(["--model".to_string(), model.to_string()]);
     }
     args.extend_from_slice(extra_args);
     args
@@ -140,7 +154,7 @@ fn strip_trailing_commas(json: &str) -> String {
     let (mut in_string, mut escaped) = (false, false);
     for (i, &c) in chars.iter().enumerate() {
         if in_string {
-            in_string = !(c == '"' && !escaped);
+            in_string = c != '"' || escaped;
             escaped = c == '\\' && !escaped;
         } else if c == '"' {
             in_string = true;
@@ -1012,38 +1026,100 @@ mod tests {
     /// opencode 2's background service keeps the config of the launch that
     /// started it, and a later launch attached to it started on that launch's
     /// model: the header showed the earlier model whatever was asked for.
+    fn strings(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_flags_are_found_in_either_layout() {
+        let standalone = &["--standalone"];
+        let help = b"FLAGS\n  --standalone  Private server\n  --server string  Connect\n";
+        assert!(help_lists(help, b"", standalone));
+        assert!(help_lists(b"", help, standalone));
+        assert!(help_lists(
+            b"  -s, --standalone  Private\n",
+            b"",
+            standalone
+        ));
+        assert!(help_lists(
+            b"opencode [--standalone] [--server url]\n",
+            b"",
+            standalone
+        ));
+        assert!(!help_lists(
+            b"  --server string  Connect\n",
+            b"",
+            standalone
+        ));
+        assert!(!help_lists(
+            b"  --standalone-port  Port\n",
+            b"  --print-logs\n",
+            standalone
+        ));
+        assert!(!help_lists(b"", b"", standalone));
+
+        let model = &["--model", "-m"];
+        assert!(help_lists(b"  -m, --model string  Model\n", b"", model));
+        assert!(help_lists(b"  --model=<id>  Model\n", b"", model));
+        assert!(help_lists(b"opencode [-m model]\n", b"", model));
+        assert!(!help_lists(
+            b"  --models  List\n  --model-dir d\n",
+            b"",
+            model
+        ));
+    }
+
     #[test]
     fn a_launch_gets_a_server_of_its_own_where_opencode_has_one() {
-        let help = "USAGE\n  opencode <subcommand> [flags]\n\nFLAGS\n  --standalone            Run with a private server instead of the background service\n  --server string         Connect to a server URL\n";
-        assert!(offers_standalone(help));
-        assert!(!offers_standalone(
-            "FLAGS\n  --server string  Connect\n  --print-logs\n"
-        ));
-        assert!(!offers_standalone(""));
-        let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(opencode_args(true, &[]), ["--standalone"]);
+        assert_eq!(opencode_args(true, None, &[]), ["--standalone"]);
         assert_eq!(
-            opencode_args(true, &strings(&["run", "hi"])),
+            opencode_args(true, None, &strings(&["run", "hi"])),
             ["--standalone", "run", "hi"]
         );
         assert_eq!(
-            opencode_args(false, &strings(&["run", "hi"])),
+            opencode_args(false, None, &strings(&["run", "hi"])),
             ["run", "hi"]
         );
-        assert_eq!(opencode_args(false, &[]), Vec::<String>::new());
-        // The caller's own choice of server stays theirs.
+        assert_eq!(opencode_args(false, None, &[]), Vec::<String>::new());
         for chosen in [
             strings(&["--standalone"]),
             strings(&["--server", "http://h:1"]),
             strings(&["run", "--server=http://h:1", "hi"]),
         ] {
-            assert_eq!(opencode_args(true, &chosen), chosen);
+            assert_eq!(opencode_args(true, None, &chosen), chosen);
         }
         // After `--` it is the message's text.
         assert_eq!(
-            opencode_args(true, &strings(&["run", "--", "--server"])),
+            opencode_args(true, None, &strings(&["run", "--", "--server"])),
             ["--standalone", "run", "--", "--server"]
         );
+    }
+
+    #[test]
+    fn the_launch_model_is_passed_unless_the_caller_picked_one() {
+        let model = Some("ollama/docker.io/ai/qwen4:latest");
+        let pick = ["--model", "ollama/docker.io/ai/qwen4:latest"];
+        assert_eq!(opencode_args(false, model, &[]), pick);
+        assert_eq!(
+            opencode_args(true, model, &strings(&["--continue"])),
+            ["--standalone", "--model", pick[1], "--continue"]
+        );
+        for theirs in [
+            strings(&["--model", "x/y"]),
+            strings(&["-m", "x/y"]),
+            strings(&["--model=x/y"]),
+            strings(&["-m=x/y"]),
+            strings(&["--continue", "-m", "x/y"]),
+        ] {
+            assert_eq!(opencode_args(false, model, &theirs), theirs);
+        }
+        assert_eq!(
+            opencode_args(false, model, &strings(&["--prompt", "--", "-m"])),
+            ["--model", pick[1], "--prompt", "--", "-m"]
+        );
+        for sub in [strings(&["auth", "login"]), strings(&["run", "hi"])] {
+            assert_eq!(opencode_args(false, model, &sub), sub);
+        }
     }
 
     #[test]

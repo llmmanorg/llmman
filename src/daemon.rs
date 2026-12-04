@@ -5,7 +5,7 @@
 //! Used by any CLI subcommand that acts as a client of that API rather than
 //! calling the FFI/model-management logic directly — `pull`, `push`,
 //! `run`, `ps`, `stop`, `launch`, and `providers` — so bare model-name
-//! resolution (see `shortnames::resolve_ollama_api`), the local model
+//! resolution (see `shortnames::resolve`), the local model
 //! store, any already-loaded models, and the provider catalog (see
 //! [`providers`]) are always the daemon's, never duplicated
 //! per-invocation.
@@ -747,9 +747,9 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     }
     let exe = std::env::current_exe().context("could not resolve own executable")?;
 
-    let log_path = crate::default_store()
-        .ok()
-        .and_then(|store| store.parent().map(|p| p.join("serve.log")));
+    let (log_path, in_temp) =
+        serve_log_path(crate::default_store().ok().as_deref(), std::env::temp_dir());
+    let log_path = Some(log_path);
 
     // create_dir_all the log's parent (e.g. ~/.local/share/llmman) before
     // ever trying to open it below: `OpenOptions::create(true)` only
@@ -803,7 +803,7 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     // needs to know still can — see log_path above / `llmman serve.log`.
     match log_path
         .as_ref()
-        .and_then(|p| std::fs::File::create(p).ok())
+        .and_then(|p| open_serve_log(p, in_temp))
         .and_then(|f| f.try_clone().ok().map(|f2| (f, f2)))
     {
         Some((out, err)) => {
@@ -893,6 +893,34 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
         STARTUP_BUDGET.as_secs(),
         log_tail(log_path.as_deref())
     )
+}
+
+/// Where a spawned daemon's output goes: `serve.log` beside the store, else
+/// (`true`) a file in `temp` for the error to quote.
+fn serve_log_path(
+    store: Option<&std::path::Path>,
+    temp: std::path::PathBuf,
+) -> (std::path::PathBuf, bool) {
+    match store.and_then(|store| store.parent()) {
+        Some(dir) => (dir.join("serve.log"), false),
+        None => (
+            temp.join(format!("llmman-serve-{}.log", std::process::id())),
+            true,
+        ),
+    }
+}
+
+/// Opens the daemon's log. A shared-temp-dir log is created exclusively, so a
+/// planted file or symlink makes the open fail rather than be followed.
+fn open_serve_log(path: &std::path::Path, exclusive: bool) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    options.open(path).ok()
 }
 
 /// How long [`ensure_server`] waits for a freshly spawned daemon that is
@@ -1832,7 +1860,7 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
 /// The tag is defaulted on both sides: `/api/ps` answers under the
 /// reference `ensure_model` loaded the model as, which it ran through
 /// `default_tag` first, while a caller's own spelling is untagged
-/// (`resolve_ollama_api` leaves `gemma4` as `docker.io/ai/gemma4`). An
+/// (`resolve` leaves `gemma4` as `docker.io/ai/gemma4`). An
 /// exact match therefore finds nothing and reports no window at all.
 fn ps_window(models: Vec<PsWindow>, reference: &str) -> Option<u64> {
     let local = crate::storage::default_tag(crate::hybrid::local_half(reference));
@@ -3037,6 +3065,64 @@ mod tests {
         assert_eq!(excerpt, "two\nthree\nfour\nfive\nsix", "got: {tail}");
     }
 
+    #[test]
+    fn the_serve_log_falls_back_to_the_temp_dir_without_a_store() {
+        let temp = std::path::PathBuf::from("/tmp/t");
+        let store = std::path::Path::new("/data/llmman/store");
+        assert_eq!(
+            serve_log_path(Some(store), temp.clone()),
+            (std::path::PathBuf::from("/data/llmman/serve.log"), false)
+        );
+        let (fallback, in_temp) = serve_log_path(None, temp.clone());
+        assert!(in_temp);
+        assert_eq!(fallback.parent(), Some(temp.as_path()));
+        assert!(fallback
+            .to_string_lossy()
+            .contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn a_temp_dir_serve_log_is_never_truncated_or_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("llmman-serve.log");
+        assert!(open_serve_log(&log, true).is_some());
+        std::fs::write(&log, "kept").unwrap();
+        assert!(open_serve_log(&log, true).is_none());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.log");
+            std::os::unix::fs::symlink(&log, &link).unwrap();
+            assert!(open_serve_log(&link, true).is_none());
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept");
+        }
+        assert!(open_serve_log(&log, false).is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_exits_during_startup_has_its_own_message_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("startup.log");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo 'Error: could not determine local data directory: set HOME' >&2; exit 1",
+        ]);
+        cmd.stderr(std::fs::File::create(&log).unwrap());
+        let mut child = cmd.spawn().unwrap();
+        child.wait().unwrap();
+        let err = check_child_startup(&mut child, Some(&log), || false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exited during startup"), "{err}");
+        assert!(
+            err.contains("could not determine local data directory: set HOME"),
+            "{err}"
+        );
+    }
+
     /// A group signal must never degrade into `kill(0, sig)` or
     /// `kill(-1, sig)`. Signal 0 is a no-op probe, so a regression fails
     /// the assertion rather than the machine.
@@ -3138,7 +3224,7 @@ mod tests {
 
     /// The window is found under the caller's own spelling, not only
     /// the one the daemon loaded the model under. The untagged form
-    /// `resolve_ollama_api` hands `llmman launch` is the common case.
+    /// `resolve` hands `llmman launch` is the common case.
     #[test]
     fn a_loaded_window_is_found_however_its_reference_is_tagged() {
         let loaded = || {
@@ -3484,6 +3570,29 @@ mod tests {
         );
         let pulled = pull_stream("m:1", &[]);
         assert!(pulled.result.is_err());
+    }
+
+    /// A relayed rate limit reaches stderr without ending the pull.
+    #[test]
+    fn a_rate_limit_notice_mid_pull_is_shown_and_the_pull_goes_on() {
+        let pulled = pull_stream(
+            "hf.co/o/m",
+            &[
+                r#"{"status":"pulling","total":100,"completed":0}"#,
+                r#"{"notice":"huggingface.co rate limited this IP, retrying in 61s; run `llmman login hf.co` or set HF_TOKEN where `llmman serve` runs for higher limits"}"#,
+                r#"{"status":"pulling","total":100,"completed":100}"#,
+                r#"{"status":"success"}"#,
+            ],
+        );
+        assert!(
+            pulled
+                .err
+                .starts_with("[llmman] huggingface.co rate limited this IP, retrying in 61s;"),
+            "{}",
+            pulled.err
+        );
+        assert!(pulled.err.contains("llmman login hf.co") && pulled.err.contains("HF_TOKEN"));
+        assert!(pulled.result.is_ok());
     }
 
     /// Ollama's layer-by-layer stream, with concurrent layers.

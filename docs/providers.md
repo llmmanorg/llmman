@@ -606,7 +606,7 @@ installed:
 | Name | Integration | `--provider` |
 |------|-------------|--------------|
 | `claude` | Claude Code | yes |
-| `opencode` | OpenCode (`--standalone` where it has it, since its background service keeps the config of the launch that started it) | yes |
+| `opencode` | OpenCode (`--standalone` where it has it, since its background service keeps the config of the launch that started it; `--model` too, unless you pass one) | yes |
 | `codex` | OpenAI Codex CLI | yes (below) |
 | `pi` | Pi coding agent | yes, but the daemon holds the key (below) |
 | `aider` | Aider | yes |

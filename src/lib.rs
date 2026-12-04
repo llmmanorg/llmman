@@ -202,7 +202,7 @@ pub fn default_store() -> anyhow::Result<PathBuf> {
     Ok(data_root()?.join("store"))
 }
 
-/// `~/.local/share/llmman` (`%LOCALAPPDATA%\llmman` on Windows): the
+/// `$XDG_DATA_HOME/llmman` or `~/.local/share/llmman` (`%LOCALAPPDATA%\llmman` on Windows): the
 /// parent of the default store and of everything else llmman keeps on
 /// disk for itself — the `llama.cpp` release (`llama_release`), the
 /// `uv` binary and `mlx-lm` environment (`mlx_release`), each in the
@@ -211,13 +211,38 @@ pub fn default_store() -> anyhow::Result<PathBuf> {
 #[cfg(feature = "daemon")]
 pub fn data_root() -> anyhow::Result<PathBuf> {
     #[cfg(not(target_os = "windows"))]
-    let base = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?
-        .join(".local")
-        .join("share");
+    let known = dirs::home_dir();
     #[cfg(target_os = "windows")]
-    let base = dirs::data_local_dir()
-        .ok_or_else(|| anyhow::anyhow!("could not determine local data directory"))?;
+    let known = dirs::data_local_dir();
+    data_root_from(cfg!(windows), known, |name| std::env::var_os(name))
+}
+
+/// [`data_root`] with the platform and environment injected. `known` is the
+/// OS-reported home (Unix) or Local AppData folder (Windows). Windows tries
+/// `LOCALAPPDATA`, then `USERPROFILE\AppData\Local`; Unix tries an absolute
+/// `XDG_DATA_HOME` first, then `<known>/.local/share`.
+#[cfg(feature = "daemon")]
+fn data_root_from(
+    windows: bool,
+    known: Option<PathBuf>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> anyhow::Result<PathBuf> {
+    let absolute = |name: &str| env_dir_from(&env, name).filter(|p| p.is_absolute());
+    let base = if windows {
+        known
+            .or_else(|| absolute("LOCALAPPDATA"))
+            .or_else(|| absolute("USERPROFILE").map(|home| home.join("AppData").join("Local")))
+    } else {
+        absolute("XDG_DATA_HOME").or_else(|| known.map(|home| home.join(".local").join("share")))
+    };
+    let base = base.ok_or_else(|| {
+        let names = if windows {
+            "LOCALAPPDATA or USERPROFILE"
+        } else {
+            "HOME or XDG_DATA_HOME"
+        };
+        anyhow::anyhow!("could not determine local data directory: set {names}")
+    })?;
     Ok(base.join("llmman"))
 }
 
@@ -340,6 +365,75 @@ mod tests {
         assert_eq!(env_dir_from(env, "SET"), Some(PathBuf::from("/d")));
         assert_eq!(env_dir_from(env, "EMPTY"), None);
         assert_eq!(env_dir_from(env, "UNSET"), None);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn data_root_follows_the_environment_in_order() {
+        // A path without a drive is not absolute on Windows.
+        let abs = |p: &str| {
+            PathBuf::from(if cfg!(windows) {
+                format!("C:{p}")
+            } else {
+                p.into()
+            })
+        };
+        let root = |windows, known: Option<&str>, vars: &[(&str, &str)]| {
+            let vars: Vec<(String, std::ffi::OsString)> = vars
+                .iter()
+                .map(|(k, v)| {
+                    let v = if v.starts_with('/') {
+                        abs(v).into()
+                    } else {
+                        (*v).into()
+                    };
+                    (k.to_string(), v)
+                })
+                .collect();
+            data_root_from(windows, known.map(abs), move |key| {
+                vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+            })
+        };
+        let llmman = |p: &str| abs(p).join("llmman");
+        let from_home = abs("/h").join(".local").join("share").join("llmman");
+        let from_profile = abs("/up").join("AppData").join("Local").join("llmman");
+
+        assert_eq!(root(false, Some("/h"), &[]).unwrap(), from_home);
+        assert_eq!(
+            root(false, Some("/h"), &[("XDG_DATA_HOME", "/x")]).unwrap(),
+            llmman("/x")
+        );
+        assert_eq!(
+            root(false, Some("/h"), &[("XDG_DATA_HOME", "rel")]).unwrap(),
+            from_home
+        );
+        assert_eq!(
+            root(false, None, &[("XDG_DATA_HOME", "/x")]).unwrap(),
+            llmman("/x")
+        );
+        assert!(root(false, None, &[("XDG_DATA_HOME", "rel")]).is_err());
+
+        assert_eq!(
+            root(true, Some("/local"), &[("LOCALAPPDATA", "/env")]).unwrap(),
+            llmman("/local")
+        );
+        let both = [("LOCALAPPDATA", "/la"), ("USERPROFILE", "/up")];
+        assert_eq!(root(true, None, &both).unwrap(), llmman("/la"));
+        assert_eq!(
+            root(true, None, &[("LOCALAPPDATA", ""), ("USERPROFILE", "/up")]).unwrap(),
+            from_profile
+        );
+
+        let win = root(true, None, &[]).unwrap_err().to_string();
+        assert!(
+            win.contains("LOCALAPPDATA") && win.contains("USERPROFILE"),
+            "{win}"
+        );
+        let unix = root(false, None, &[]).unwrap_err().to_string();
+        assert!(
+            unix.contains("HOME") && unix.contains("XDG_DATA_HOME"),
+            "{unix}"
+        );
     }
 
     #[cfg(feature = "daemon")]

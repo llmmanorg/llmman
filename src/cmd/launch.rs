@@ -1622,7 +1622,7 @@ mod tests {
     #[test]
     fn local_models_are_unaffected_by_the_remote_prefix() {
         for local in ["qwen3.5:0.8b", "hf.co/unsloth/Qwen3.5-0.8B-GGUF"] {
-            let resolved = crate::shortnames::resolve_ollama_api(local).unwrap();
+            let resolved = crate::shortnames::resolve(local).unwrap();
             assert!(
                 !providers::is_remote_ref(&resolved),
                 "{local} resolved to a provider-routed reference: {resolved}"
