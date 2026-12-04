@@ -2,6 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "Renovate only opens PRs that fix security vulnerabilities, driven by GitHub Dependabot alerts.",
+    "The one exception is ggml-org/llama.cpp, whose releases are always proposed.",
     "To restrict these to critical CVEs, set a Dependabot auto-triage rule that dismisses low, moderate and high severity alerts."
   ],
   "extends": [
@@ -28,8 +29,9 @@
   ],
   "packageRules": [
     {
-      "description": "Own PR; group:all's inherited groupSlug would merge it into the rest",
+      "description": "Security fixes plus llama.cpp releases are the only updates Renovate opens: enabled overrides security:only-security-updates, which disables every other dependency. Own PR; group:all's inherited groupSlug would merge it into the rest",
       "matchDepNames": ["ggml-org/llama.cpp"],
+      "enabled": true,
       "groupName": "llama.cpp",
       "groupSlug": "llama-cpp"
     },
