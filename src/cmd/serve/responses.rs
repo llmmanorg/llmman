@@ -67,6 +67,8 @@ pub(super) async fn handle_openai_responses(
 /// The generating Responses route, the one Codex talks to.
 pub(super) const RESPONSES_ROUTE: &str = "/v1/responses";
 
+pub(super) const RESPONSES_INPUT_TOKENS_ROUTE: &str = "/v1/responses/input_tokens";
+
 /// `/v1/responses` for a remote provider: natively when the provider has
 /// it, as a translated chat completion when it doesn't.
 ///
@@ -213,113 +215,11 @@ pub(super) async fn handle_openai_responses_input_tokens(
 ) -> Result<Response, AppError> {
     // A token-counting call, not a generation request — repeat_penalty has
     // nothing to apply to here.
-    proxy_openai_passthrough(&state, &headers, body, "/v1/responses/input_tokens").await
+    proxy_openai_passthrough(&state, &headers, body, RESPONSES_INPUT_TOKENS_ROUTE).await
 }
 
-/// Applies both request-shape workarounds below to a local
-/// `/v1/responses/input_tokens` body already parsed by
-/// `resolve_openai_request`.
-///
-/// Local targets only, and applied after the target is known rather than
-/// on the way in: both are workarounds for what *llama-server's*
-/// Responses routes cannot accept. A provider that implements the
-/// Responses API natively accepts the request Codex actually sent, and
-/// forwarding a stripped one would silently cost it `web_search` and
-/// every other non-function tool.
-pub(super) fn sanitize_responses_request(req: &mut serde_json::Value) {
-    filter_non_function_tools(req);
-    consolidate_responses_instructions(req);
-}
-
-/// The routes [`sanitize_responses_request`] applies to.
 pub(super) fn is_responses_route(llama_path: &str) -> bool {
     llama_path.starts_with("/v1/responses")
-}
-
-/// Strips any entry from the request's top-level `tools` array whose
-/// `"type"` isn't `"function"` before proxying to llama-server, which
-/// refuses the whole request over one (Codex's `web_search` and
-/// `namespace` tools, for example) rather than skipping it.
-pub(super) fn filter_non_function_tools(req: &mut serde_json::Value) {
-    if let Some(tools) = req.get_mut("tools").and_then(|t| t.as_array_mut()) {
-        tools.retain(|t| t.get("type").and_then(|v| v.as_str()) == Some("function"));
-    }
-}
-
-/// Folds every `developer`/`system`-role item out of the request's `input`
-/// array into the top-level `instructions` string, removing them from
-/// `input`, before proxying to llama-server.
-///
-/// llama-server's own `/v1/responses` → chat-completions conversion
-/// (`server_chat_convert_responses_to_chatcmpl` in llama.cpp's
-/// `tools/server/server-chat.cpp`) unconditionally prepends one
-/// `system`-role chat message built from `instructions`, but otherwise
-/// forwards every `input` item's `role` field untouched. A later,
-/// model-agnostic pass in llama.cpp's own chat-template layer
-/// (`workaround::map_developer_role_to_system` in `common/chat.cpp`) then
-/// unconditionally rewrites *every* remaining `role: "developer"` message
-/// to `role: "system"`, wherever it sits in the array, with no
-/// repositioning or merging. Real Codex requests routinely carry a
-/// `developer`-role item further into `input` (permissions/skills
-/// instructions) alongside the top-level `instructions` string, which
-/// after that rewrite leaves two `system`-role messages in the
-/// chat-completions request llama-server builds — the second one not at
-/// index 0, which strict chat templates (Qwen3.5's included) reject
-/// outright with "System message must be at the beginning". This is a
-/// confirmed, currently-unresolved upstream llama.cpp gap (e.g.
-/// ggml-org/llama.cpp#20733, ggml-org/llama.cpp#23423; a fix was proposed
-/// and abandoned in ggml-org/llama.cpp#20079) rather than anything this
-/// module's own /v1/messages-style message-building does, so it can't be
-/// fixed the same way: this request goes to llama-server as sent. Folding
-/// every developer/system input item into `instructions` here instead
-/// keeps the request in a shape llama-server can never turn into more than
-/// one system message, regardless of that upstream gap.
-pub(super) fn consolidate_responses_instructions(req: &mut serde_json::Value) {
-    let mut instructions = req
-        .get("instructions")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    if let Some(input) = req.get_mut("input").and_then(|v| v.as_array_mut()) {
-        input.retain(|item| {
-            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role != "developer" && role != "system" {
-                return true;
-            }
-            if let Some(text) = responses_input_item_text(item) {
-                if !text.is_empty() {
-                    if !instructions.is_empty() {
-                        instructions.push_str("\n\n");
-                    }
-                    instructions.push_str(&text);
-                }
-            }
-            false
-        });
-    }
-
-    if !instructions.is_empty() {
-        req["instructions"] = serde_json::Value::String(instructions);
-    }
-}
-
-/// Extracts the plain text of a Responses-API `input` message item —
-/// `content` is either a bare string or an array of blocks (each with a
-/// `"text"` field, e.g. `{"type":"input_text","text":"..."}`), the same
-/// two shapes Anthropic's own message content takes.
-pub(super) fn responses_input_item_text(item: &serde_json::Value) -> Option<String> {
-    match item.get("content")? {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Array(blocks) => Some(
-            blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join(""),
-        ),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

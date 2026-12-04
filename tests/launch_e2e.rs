@@ -82,14 +82,15 @@
 //!     entries llama-server's `/v1/responses` rejects outright
 //!     (`"'type' of tool must be 'function'"` for a `"namespace"`-typed
 //!     sub-agent tool bundle, and for the bare `{"type":"web_search"}`
-//!     entry) — fixed in
-//!     `cmd::serve::responses::filter_non_function_tools`. Real `codex
-//!     exec` also always carries a `developer`-role item alongside its
-//!     top-level `instructions`, which llama-server's own Responses
-//!     conversion turns into a second, misplaced `system`-role chat
-//!     message (a confirmed, unresolved upstream llama.cpp gap — see
-//!     ggml-org/llama.cpp#20733/#23423) — fixed in
-//!     `cmd::serve::responses::consolidate_responses_instructions`.
+//!     entry). Real `codex exec` also always carries a `developer`-role
+//!     item alongside its top-level `instructions`, which llama-server's
+//!     own Responses conversion turns into a second, misplaced
+//!     `system`-role chat message (a confirmed, unresolved upstream
+//!     llama.cpp gap — see ggml-org/llama.cpp#20733/#23423). Both are
+//!     fixed because llama-server never gets a Responses request:
+//!     `wire::responses::from_responses_request` translates it to a chat
+//!     completion, and `wire::openai::consolidate_chat_system_messages`
+//!     merges its system messages into one.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};

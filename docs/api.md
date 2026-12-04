@@ -155,7 +155,9 @@ the Anthropic Messages API it goes on from there to `/v1/messages` (see
 `namespace` tool is offered to the model as a function of its own, and
 a call to it comes back with its `namespace`. Fields outside the
 Responses API, such as `repeat_penalty` or `top_k`, still reach a local
-model.
+model. For a model served by llama-server, `/v1/responses/input_tokens`
+counts the translated chat completion, so the count matches what the
+request costs.
 
 The `model` in a `/v1/chat/completions`, `/v1/completions` or `/v1/responses`
 reply (every streamed chunk too) is the one the client asked for, not the

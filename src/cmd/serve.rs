@@ -1958,6 +1958,8 @@ impl Target {
 /// the only place the wire is consulted for generation.
 const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 
+const CHAT_INPUT_TOKENS_ROUTE: &str = "/v1/chat/completions/input_tokens";
+
 /// The header opencode's Go gateway routes a conversation by.
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 

@@ -25,7 +25,9 @@ use reqwest::Client;
 use super::openai::merged_after_refusal;
 use super::sched::ActivityGuard;
 use super::stream::bytes_to_lines;
-use super::{AppError, ChatBody, ChatUpstream, Target, CHAT_COMPLETIONS_ROUTE};
+use super::{
+    AppError, ChatBody, ChatUpstream, Target, CHAT_COMPLETIONS_ROUTE, CHAT_INPUT_TOKENS_ROUTE,
+};
 use crate::wire::LineConverter;
 
 /// POSTs `body` to `route` on `target` with the caller's `content-type`;
@@ -39,7 +41,7 @@ async fn send_proxied(
     body: Bytes,
 ) -> Result<reqwest::Response, AppError> {
     let resp = post_proxied(client, target, route, headers, body.clone()).await?;
-    if route != CHAT_COMPLETIONS_ROUTE
+    if !matches!(route, CHAT_COMPLETIONS_ROUTE | CHAT_INPUT_TOKENS_ROUTE)
         || !matches!(target, Target::Local(_))
         || resp.status() != StatusCode::BAD_REQUEST
     {
