@@ -57,7 +57,7 @@ pub(super) async fn handle_search(
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
     if want_fit(params.fit.as_deref()) {
-        let fits = search::fits_for_memory(&models, state.0.memory).await;
+        let fits = search::fits_cached(&models, &state.0.fit_memory).await;
         search::attach_fits(&mut models, &fits);
     }
     Ok(Json(SearchResponse { models }))
@@ -81,7 +81,7 @@ pub(super) async fn handle_popular(
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
     if want_fit(params.fit.as_deref()) {
-        let fits = search::fits_for_memory(&models, state.0.memory).await;
+        let fits = search::fits_cached(&models, &state.0.fit_memory).await;
         search::attach_fits(&mut models, &fits);
     }
     Ok(Json(SearchResponse { models }))
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_with_fit_serializes_size_and_fit() {
+    fn a_hit_with_fit_serializes_size_fit_and_optional_fit_error() {
         let mut models = vec![
             crate::cmd::search::Hit {
                 name: "hf.co/unsloth/Qwen3.5-0.8B-GGUF".into(),
@@ -214,6 +214,20 @@ mod tests {
                 updated: None,
                 fit: None,
             },
+            crate::cmd::search::Hit {
+                name: "hf.co/org/failed".into(),
+                pulls: Some(10),
+                likes: None,
+                updated: None,
+                fit: None,
+            },
+            crate::cmd::search::Hit {
+                name: "hf.co/org/slow".into(),
+                pulls: Some(5),
+                likes: None,
+                updated: None,
+                fit: None,
+            },
         ];
         crate::cmd::search::attach_fits(
             &mut models,
@@ -221,8 +235,19 @@ mod tests {
                 crate::cmd::search::FitInfo {
                     size: Some(600),
                     fit: Some(60),
+                    fit_error: None,
                 },
                 crate::cmd::search::FitInfo::default(),
+                crate::cmd::search::FitInfo {
+                    size: None,
+                    fit: None,
+                    fit_error: Some(crate::cmd::search::FitError::LookupFailed),
+                },
+                crate::cmd::search::FitInfo {
+                    size: None,
+                    fit: None,
+                    fit_error: Some(crate::cmd::search::FitError::Timeout),
+                },
             ],
         );
         assert_eq!(
@@ -243,9 +268,34 @@ mod tests {
                     "updated": null,
                     "size": null,
                     "fit": null,
+                },
+                {
+                    "name": "hf.co/org/failed",
+                    "pulls": 10,
+                    "likes": null,
+                    "updated": null,
+                    "size": null,
+                    "fit": null,
+                    "fit_error": "lookup_failed",
+                },
+                {
+                    "name": "hf.co/org/slow",
+                    "pulls": 5,
+                    "likes": null,
+                    "updated": null,
+                    "size": null,
+                    "fit": null,
+                    "fit_error": "timeout",
                 }
             ]})
         );
+    }
+
+    #[test]
+    fn peerless_state_defers_fit_memory_instead_of_trusting_ram_fallback() {
+        let state = test_state();
+        assert!(state.0.peers.is_empty());
+        assert!(state.0.fit_memory.get().is_none());
     }
 
     #[test]

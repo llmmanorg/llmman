@@ -436,9 +436,14 @@ caps the rows per registry as `--limit` does (default 25, at most 64).
 By default it leaves out the FIT lookups `llmman search` runs, which
 cost a registry request per row; the web UI shows fit on a model's card.
 Passing `fit=1` (or `fit=true`) opts into the same lookups against this
-node's model memory and adds `size` (bytes of the default download, or
-`null`) and `fit` (percent of model memory, rounded up, or `null`) to
-each row, matching `llmman search --json`.
+node's model memory (GPU VRAM when present, else system RAM — probed once
+and cached on first use when no aggregation peers are configured) and adds
+`size` (bytes of the default download, or `null`) and `fit` (percent of
+model memory, rounded up, or `null`) to each row, matching
+`llmman search --json`. When a row's size lookup fails or exceeds the
+shared 10-second budget, `size` and `fit` are `null` and `fit_error` is
+set to `"lookup_failed"` or `"timeout"` (omitted when the size is known or
+genuinely absent).
 `/llmman/search/popular` has the same shape and options (`limit`, `fit`)
 and needs no query: Docker Hub's most pulled models, then Hugging Face's
 most downloaded GGUF text-generation repos.

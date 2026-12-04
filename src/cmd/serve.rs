@@ -349,6 +349,11 @@ struct Inner {
     peers: Vec<String>,
     // See hostgpu::memory_bytes; what `aggregation` weighs this node by.
     memory: u64,
+    // Model memory for `/llmman/search?fit=1` (GPU VRAM when present, else
+    // system RAM). Seeded from `memory` when startup already probed with
+    // aggregation peers; otherwise probed lazily on the first `?fit=1`
+    // request so peerless daemon startup stays probe-free.
+    fit_memory: tokio::sync::OnceCell<u64>,
     store_path: PathBuf,
     cache_path: PathBuf,
     // LLMMAN_MODEL_DIRS: model directories served in place.
@@ -5650,6 +5655,10 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // what the environment said.
     let hybrid_local_bytes_env = std::env::var("LLMMAN_HYBRID_LOCAL_BYTES").ok();
     let memory = crate::hostgpu::memory_bytes(vram);
+    let fit_memory = tokio::sync::OnceCell::new();
+    if !peers.is_empty() {
+        let _ = fit_memory.set(memory);
+    }
     if !peers.is_empty() {
         eprintln!(
             "[llmman] aggregation peers: {} (this node: {} of model memory)",
@@ -5802,6 +5811,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         max_loaded_models: max_loaded_models_from_env(),
         peers,
         memory,
+        fit_memory,
         store_path,
         cache_path,
         mounted,
