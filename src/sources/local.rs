@@ -68,6 +68,13 @@ pub(crate) fn pull(local_path: &str, target: &Target<'_>) -> Result<()> {
         });
     }
 
+    let keep: std::collections::HashSet<String> =
+        super::packable_paths(packed.iter().map(|f| f.relative_path.as_str()))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    packed.retain(|f| keep.contains(&f.relative_path));
+
     if packed.is_empty() {
         anyhow::bail!("no model files found in {local_path}");
     }
@@ -127,8 +134,9 @@ mod tests {
         std::fs::write(src.join("model.safetensors"), b"weights").unwrap();
         std::fs::create_dir_all(src.join("nested")).unwrap();
         std::fs::write(src.join("nested").join("tokenizer.json"), b"{}").unwrap();
-        // Filtered out by should_pack.
+        // Filtered out by should_pack / unpaired OpenVINO .xml filter.
         std::fs::write(src.join(".gitattributes"), b"x").unwrap();
+        std::fs::write(src.join("stray.xml"), b"<note/>").unwrap();
 
         let reference = src.to_str().unwrap().to_string();
         oci::ensure_layout(&layout).unwrap();

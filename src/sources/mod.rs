@@ -284,6 +284,15 @@ pub(crate) fn should_pack(path: &str) -> bool {
             || base.ends_with(".md"))
 }
 
+/// Filters `paths` down to the ones [`should_pack`] accepts while dropping any
+/// `.xml` file that lacks a sibling `.bin` in the same directory so stray `.xml`
+/// files are neither downloaded nor stored as weight layers.
+pub(crate) fn packable_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashSet<&'a str> {
+    crate::modelpack::keep_paired_xml_paths(paths.into_iter().filter(|p| should_pack(p)))
+}
+
 // ---------------------------------------------------------------------------
 // Generic CNCF ModelPack packager
 // ---------------------------------------------------------------------------
@@ -544,6 +553,34 @@ mod tests {
     fn should_pack_skips_dotfiles_and_unknown_binaries() {
         for f in [".gitattributes", ".DS_Store", "weights.tflite", "cache.db"] {
             assert!(!should_pack(f), "{f} should not be packed");
+        }
+    }
+
+    #[test]
+    fn packable_paths_skips_unpaired_xml_and_keeps_openvino_pairs() {
+        let kept = packable_paths([
+            "openvino_model.xml",
+            "openvino_model.bin",
+            "fp16/Model.XML",
+            "fp16/Model.BIN",
+            "stray.xml",
+            "a/split.xml",
+            "b/split.bin",
+            "config.json",
+            ".gitattributes",
+        ]);
+        for expected in [
+            "openvino_model.xml",
+            "openvino_model.bin",
+            "fp16/Model.XML",
+            "fp16/Model.BIN",
+            "b/split.bin",
+            "config.json",
+        ] {
+            assert!(kept.contains(expected), "{expected} should be packed");
+        }
+        for dropped in ["stray.xml", "a/split.xml", ".gitattributes"] {
+            assert!(!kept.contains(dropped), "{dropped} should be skipped");
         }
     }
 

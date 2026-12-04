@@ -55,12 +55,16 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
     if keys.is_empty() {
         anyhow::bail!("no objects found at s3://{bucket}/{prefix}");
     }
+    let packable = super::packable_paths(
+        keys.iter()
+            .filter_map(|(key, _)| super::relative_to_prefix(key, prefix)),
+    );
     super::ensure_room(
         reference,
         target,
         keys.iter()
             .filter(|(key, _)| {
-                super::relative_to_prefix(key, prefix).is_some_and(super::should_pack)
+                super::relative_to_prefix(key, prefix).is_some_and(|p| packable.contains(p))
             })
             .map(|(_, size)| *size),
     )?;
@@ -70,7 +74,7 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
         let Some(rel_path) = super::relative_to_prefix(key, prefix) else {
             continue;
         };
-        if !super::should_pack(rel_path) {
+        if !packable.contains(rel_path) {
             continue;
         }
         let object = client

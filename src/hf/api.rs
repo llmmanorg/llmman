@@ -1042,15 +1042,17 @@ fn weight_family(path: &str) -> (&str, String, Shard) {
 
 /// Filters `files` down to the plain files `should_download_safetensors`
 /// accepts, ignoring directories. Pickle weights are dropped when a complete
-/// safetensors set beside them replaces them. Empty unless one is a weight
-/// file (safetensors, bin, pt, pth): a README, configs or lone `.xml` is not a model.
+/// safetensors set beside them replaces them, and any `.xml` file lacking a
+/// sibling `.bin` in the same directory is dropped so stray `.xml` files are
+/// not downloaded or stored as weights. Empty unless one is a weight file
+/// (safetensors, bin, pt, pth): a README, configs or lone `.xml` is not a model.
 pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
     let mut safetensors: HashMap<(&str, String), HashSet<Shard>> = HashMap::new();
-    let picked: Vec<&HfFile> = files
+    let candidates: Vec<&HfFile> = files
         .iter()
         .filter(|f| f.kind == "file" && should_download_safetensors(&f.path))
         .collect();
-    for f in picked
+    for f in candidates
         .iter()
         .filter(|f| extension(&f.path) == "safetensors")
     {
@@ -1067,9 +1069,14 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
                     .any(|&(_, n)| n > 0 && (1..=n).all(|i| set.contains(&Some((i, n)))))
         })
     };
-    let picked: Vec<HfFile> = picked
+    let remaining: Vec<&HfFile> = candidates
         .into_iter()
         .filter(|f| !(is_pickle_weight(&f.path) && replaced(&f.path)))
+        .collect();
+    let keep = crate::modelpack::keep_paired_xml_paths(remaining.iter().map(|f| f.path.as_str()));
+    let picked: Vec<HfFile> = remaining
+        .into_iter()
+        .filter(|f| keep.contains(f.path.as_str()))
         .cloned()
         .collect();
     let has_weights = picked.iter().any(|f| {
@@ -1581,6 +1588,10 @@ mod tests {
             "pytorch_model-00002-of-00002.bin",
         ];
         assert_eq!(picked(&duplicate_index), duplicate_index);
+        assert_eq!(
+            picked(&["config.json", "model.safetensors", "model.bin", "model.xml"]),
+            ["config.json", "model.safetensors"]
+        );
     }
 
     #[test]
@@ -1607,6 +1618,20 @@ mod tests {
             file("openvino_model.bin", 4096),
             file("fp16/openvino_tokenizer.XML", 64),
             file("fp16/openvino_tokenizer.BIN", 512),
+            file("stray.xml", 32),
+            file("a/split.xml", 32),
+            file("b/split.bin", 64),
+            file("Case.xml", 32),
+            file("case.bin", 64),
+            file("../escape.xml", 32),
+            file("../escape.bin", 64),
+            file("dir_only.xml", 32),
+            HfFile {
+                path: "dir_only.bin".to_string(),
+                size: 0,
+                kind: "directory".to_string(),
+                lfs: None,
+            },
             file("config.json", 32),
             file("README.md", 16),
             file(".hidden.xml", 8),
@@ -1627,6 +1652,9 @@ mod tests {
                 "openvino_model.bin",
                 "fp16/openvino_tokenizer.XML",
                 "fp16/openvino_tokenizer.BIN",
+                "b/split.bin",
+                "case.bin",
+                "../escape.bin",
                 "config.json",
                 "README.md",
             ]
