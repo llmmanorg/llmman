@@ -32,8 +32,8 @@ choose the starting model only:
 
 `--variant` is checked against the starting model in every case.
 
-Two agents take one model and ignore the list: GitHub Copilot CLI and
-Gemini CLI (its `/model` does not change the model). And only claude, codex,
+One agent takes one model and ignores the list: Gemini CLI (its `/model`
+does not change the model). And only claude, codex,
 opencode, hermes and openclaw keep a model llmman can read, so only for them
 does "the model the agent last ran" apply to a launch with neither flag; the
 others go straight to the pulled model or provider. A bare `llmman launch kimi`
@@ -51,9 +51,10 @@ list as one config written for the launch (yours is never changed).
 
 The list is thousands of rows, so it travels in a file in the agent's own
 state directory (mode 0600, no secret in it, removed when the agent exits),
-never in an environment variable or an argument. An agent with a real limit
-gets the front of the list (start, its provider, pulled models, providers
-with a key) and one line saying what was left out.
+never in an environment variable or an argument. Copilot's file holds the
+launch's key, so it is in a private temporary directory instead. An agent with
+a real limit gets the front of the list (start, its provider, pulled models,
+providers with a key) and one line saying what was left out.
 
 **Keys.** An agent that can switch provider cannot hold one provider's key:
 the daemon would send it to whichever provider the next request names. So
@@ -62,7 +63,9 @@ under its own provider (`POST /llmman/sessions`, in the daemon's memory
 only, dropped when the agent exits or after 12 idle hours) and hands the
 agent a session token instead. A request is served with the key registered
 for the provider it names and no other; a provider with no key falls back
-to the daemon's own, or fails with a message naming the variable to set.
+to the daemon's own (an `api_key_command` or a login there; `launch` says so
+only with `LLMMAN_DEBUG=1`), or is refused with an HTTP 403 and a message
+naming the variable to set. Not a 401, which Claude Code retries ten times.
 The variable a key is read from is the one the launcher itself ties to the
 provider (`llmman.conf`, a built-in endpoint, or the cached provider catalog),
 never one the daemon names, and for a loopback daemon no more than a remote
@@ -603,7 +606,7 @@ installed:
 | Name | Integration | `--provider` |
 |------|-------------|--------------|
 | `claude` | Claude Code | yes |
-| `opencode` | OpenCode | yes |
+| `opencode` | OpenCode (`--standalone` where it has it, since its background service keeps the config of the launch that started it) | yes |
 | `codex` | OpenAI Codex CLI | yes (below) |
 | `pi` | Pi coding agent | yes, but the daemon holds the key (below) |
 | `aider` | Aider | yes |
@@ -616,11 +619,11 @@ installed:
 | `vibe` | Mistral Vibe CLI | yes |
 | `muse` | Meta Muse Code (also `muse-code`; its session, `resume` and `exec`; run its other subcommands with `muse` directly; offered the first 300 models, or as many as fit on its command line) | yes |
 | `hermes` | Hermes Agent | yes, but the daemon holds the key (below) |
-| `agy` | Antigravity CLI | yes |
+| `agy` | Antigravity CLI (offered in the list's order: the launched provider's models first) | yes |
 | `gemini` | Gemini CLI (one model: `/model` does not change it) | yes: its model calls go to `llmman serve`, and it holds a session token or the daemon's own key, never a provider key |
 | `cline` | Cline | yes |
 | `kimi` | Kimi Code CLI (the end-of-life Python kimi-cli takes pulled models only) | yes |
-| `copilot` | GitHub Copilot CLI (`copilot`, BYOK; one model: its list is ignored) | yes: it holds a session token, never a provider key |
+| `copilot` | GitHub Copilot CLI (`copilot`, BYOK; up to 256 models in `/model`, below) | yes: it holds a session token, never a provider key |
 | `openclaw` | OpenClaw | yes, but the daemon holds the key (below) |
 | `omp` | OMP coding agent (pulled models only) | no: it stops at startup on a model id that names two vendors, such as `llmman.provider/amazon-bedrock/openai.gpt-5.4` |
 
@@ -658,8 +661,31 @@ the model's default.
 - `claude`: Claude Code's `/effort <low|medium|high|xhigh|max>`, sent as
   spelled; a level the template rejects is a 400.
 - `codex`: `model_reasoning_effort`, e.g. `-- -c
-  model_reasoning_effort=high`; its `/model` picker lists only OpenAI's
-  catalog.
+  model_reasoning_effort=high`; its `/model` picker lists every model of
+  the launch with the levels llmman knows for it. Only OpenAI's own models
+  (`gpt-5*`, `o3*`, `o4*`, the `openai` provider) are told they take a
+  verbosity: other hosted models answer HTTP 400 to the `text.verbosity`
+  codex would send.
+- `copilot`: `/model` lists the launch's models under their providers with
+  the levels llmman knows (`none` to `max`); `--variant` and
+  `--reasoning-effort` start it at one. Copilot sends every declared model in
+  each prompt and warns past 256, so at most 256 are declared, fewer where the
+  starting model's window holds fewer (stderr says how many): the launched
+  model first, then the launch's order. To reach a model that is not in
+  `/model`, start on it: `llmman launch copilot --model X` puts `X` first. A
+  launch that cannot give Copilot a file (an image `--sandbox`) gets the one
+  model it starts on.
+- `openclaw`: `/think <level>` and `--thinking`. A model whose levels llmman
+  knows has exactly those (and `off`); a provider's model whose levels nobody
+  knows gets `off`, `low`, `medium` and `high`; a local one of that kind is
+  left to openclaw. `ultra` is openclaw's own planning mode. `--variant` is
+  refused.
+- `hermes`: `/reasoning <level>`.
+- `agy`: has `--effort` and an effort control in `/model`, which it sends as
+  `generationConfig.thinkingConfig.thinkingLevel` (`LOW` to `MAX`, or
+  `thinkingBudget: -1` with none chosen); llmman's Gemini-compatible API passes
+  it on as the reasoning effort (budget `0` is off, a positive one the level it
+  covers). The control offers AGY's own levels, and `--variant` is refused.
 
 `--variant`, as on opencode's `run`, picks one of those up front:
 `llmman run qwen3.8 --variant xhigh` sends it as is; `llmman launch`
@@ -670,7 +696,8 @@ such as one models.dev does not list yet, takes any effort level.
 | Integration | As | Takes |
 |---|---|---|
 | `opencode` | the model's default options and its saved variant | every variant |
-| `claude`, `copilot` | `--effort` | `low` to `max` |
+| `claude` | `--effort` | `low` to `max` |
+| `copilot` | `--reasoning-effort` | `low` to `max` |
 | `codex` | `-c model_reasoning_effort=` | all |
 | `pi`, `omp` | `--thinking` | `none`, `minimal` to `high` (omp: `xhigh`) |
 | `cline` | `--thinking` | `none`, `low` to `high` |

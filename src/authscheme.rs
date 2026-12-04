@@ -12,8 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use http::header::{HeaderName, HeaderValue};
 
+#[cfg(feature = "client")]
 use crate::credentials::{Resolved, Style};
 use crate::providers::Wire;
 
@@ -28,6 +29,9 @@ pub enum Scheme {
     Bearer,
     /// `x-api-key: <key>`.
     XApiKey,
+    /// `Authorization: <prefix> <key>`, for a provider whose scheme is not
+    /// `Bearer`: `Api-Key`, `Token`.
+    Authorization(String),
     /// `<name>: <key>` — Azure's `api-key`, Google's `x-goog-api-key`.
     Header(String),
     /// `?<name>=<key>`.
@@ -84,18 +88,68 @@ impl Scheme {
             Self::Default => "default",
             Self::Bearer => "bearer",
             Self::XApiKey => "x-api-key",
+            Self::Authorization(_) => "authorization",
             Self::Header(_) => "header",
             Self::Query(_) => "query",
         }
     }
 
-    /// [`Scheme::Default`] resolved against `wire`.
-    fn effective(&self, wire: Wire) -> Self {
+    /// Where `secret` goes on a request to a provider speaking `wire`, as
+    /// names and values: what [`Auth::apply`] puts on a request, for a caller
+    /// that builds its own. The value is not checked as a header value.
+    pub fn place(&self, wire: Wire, secret: &str) -> Placement {
+        match self.effective(wire) {
+            Self::Bearer | Self::Default => Placement::Header {
+                name: "authorization".to_string(),
+                value: format!("Bearer {secret}"),
+            },
+            Self::XApiKey => Placement::Header {
+                name: "x-api-key".to_string(),
+                value: secret.to_string(),
+            },
+            Self::Authorization(prefix) => Placement::Header {
+                name: "authorization".to_string(),
+                value: format!("{prefix} {secret}"),
+            },
+            Self::Header(name) => Placement::Header {
+                name,
+                value: secret.to_string(),
+            },
+            Self::Query(name) => Placement::Query {
+                name,
+                value: secret.to_string(),
+            },
+        }
+    }
+
+    /// [`Scheme::Default`] resolved against `wire`: the wire's own scheme.
+    pub fn effective(&self, wire: Wire) -> Self {
         match (self, wire) {
             (Self::Default, Wire::OpenAi) => Self::Bearer,
             (Self::Default, Wire::Anthropic) => Self::XApiKey,
             (other, _) => other.clone(),
         }
+    }
+}
+
+/// A credential put where a [`Scheme`] says ([`Scheme::place`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// A request header.
+    Header { name: String, value: String },
+    /// A query parameter.
+    Query { name: String, value: String },
+}
+
+impl std::fmt::Debug for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, name) = match self {
+            Self::Header { name, .. } => ("Header", name),
+            Self::Query { name, .. } => ("Query", name),
+        };
+        f.debug_struct(kind)
+            .field("name", name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -169,6 +223,7 @@ impl Auth {
     ///
     /// Every value is marked sensitive, so no `Debug` of the request
     /// prints one.
+    #[cfg(feature = "client")]
     pub fn apply(
         &self,
         wire: Wire,
@@ -190,18 +245,13 @@ impl Auth {
         if cred.signer.is_some() {
             return req;
         }
-        let secret = cred.secret.expose();
         let scheme = match cred.style {
             Style::Bearer => Scheme::Bearer,
-            Style::Key => self.scheme.effective(wire),
+            Style::Key => self.scheme.clone(),
         };
-        match scheme {
-            Scheme::Bearer | Scheme::Default => {
-                with_header(req, AUTHORIZATION.as_str(), &format!("Bearer {secret}"))
-            }
-            Scheme::XApiKey => with_header(req, "x-api-key", secret),
-            Scheme::Header(name) => with_header(req, &name, secret),
-            Scheme::Query(name) => req.query(&[(name, secret)]),
+        match scheme.place(wire, cred.secret.expose()) {
+            Placement::Header { name, value } => with_header(req, &name, &value),
+            Placement::Query { name, value } => req.query(&[(name, value)]),
         }
     }
 }
@@ -210,6 +260,7 @@ impl Auth {
 /// covers the request as built — its URL, headers and exact body bytes —
 /// so it is made after everything else is set, on the request that goes out.
 /// Without a signer this is `req.send()`.
+#[cfg(feature = "client")]
 pub async fn send(
     req: reqwest::RequestBuilder,
     signer: Option<&dyn crate::credentials::RequestSigner>,
@@ -230,6 +281,7 @@ pub async fn send(
 /// `req` with `name: value`, the value marked sensitive. A value that is
 /// not a legal header value is left for reqwest to report when the
 /// request is built, as it always has for a key with a stray newline.
+#[cfg(feature = "client")]
 fn with_header(req: reqwest::RequestBuilder, name: &str, value: &str) -> reqwest::RequestBuilder {
     match HeaderValue::from_str(value) {
         Ok(mut value) => {
@@ -378,7 +430,7 @@ fn fit(name: &str, value: &str, position: Position) -> Result<String, String> {
     };
     match position {
         Position::Whole => {
-            let Ok(url) = reqwest::Url::parse(value) else {
+            let Ok(url) = url::Url::parse(value) else {
                 return refused();
             };
             if url.scheme() != "https"
@@ -443,6 +495,7 @@ fn fit(name: &str, value: &str, position: Position) -> Result<String, String> {
 /// strips `Authorization` when a redirect changes host, but not `x-api-key`,
 /// `api-key` or a key in the query — and a provider's credential must not
 /// follow a `Location` to somewhere else whichever way it travels.
+#[cfg(feature = "client")]
 pub fn same_origin_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let same = attempt.previous().last().is_some_and(|from| {
@@ -460,6 +513,7 @@ pub fn same_origin_redirects() -> reqwest::redirect::Policy {
 }
 
 /// Percent-encodes `text` (RFC 3986's unreserved set stays).
+#[cfg(feature = "daemon")]
 pub(crate) fn url_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
@@ -475,6 +529,7 @@ pub(crate) fn url_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "client")]
     use crate::credentials::Secret;
 
     fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -486,6 +541,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")]
     fn resolved(secret: &str, style: Style) -> Resolved {
         Resolved {
             secret: Secret::new(secret.to_string()),
@@ -499,6 +555,7 @@ mod tests {
     }
 
     /// Builds the request a scheme produces, for inspection.
+    #[cfg(feature = "client")]
     fn built(auth: &Auth, wire: Wire, cred: Option<&Resolved>) -> reqwest::Request {
         let client = reqwest::Client::new();
         auth.apply(wire, client.post("https://example.test/v1/chat"), cred)
@@ -507,6 +564,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "client")]
     fn the_default_scheme_is_each_wires_own() {
         let auth = Auth::default();
         let cred = resolved("sk-1", Style::Key);
@@ -527,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "client")]
     fn scheme_only_drops_static_headers_and_query_but_keeps_the_placement() {
         let auth = Auth {
             scheme: Scheme::XApiKey,
@@ -545,6 +604,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "client")]
     fn each_scheme_puts_the_credential_where_it_says() {
         let cred = resolved("sk-2", Style::Key);
         let with = |scheme| Auth {
@@ -578,6 +638,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "client")]
     fn static_headers_and_query_ride_along_with_or_without_a_credential() {
         let auth = Auth {
             scheme: Scheme::Header("api-key".into()),
@@ -599,6 +660,7 @@ mod tests {
     /// A login's token is always a bearer, whatever the provider's own
     /// scheme says: it is not the provider's API key.
     #[test]
+    #[cfg(feature = "client")]
     fn a_bearer_style_credential_overrides_the_scheme() {
         let auth = Auth {
             scheme: Scheme::Header("api-key".into()),
@@ -667,6 +729,55 @@ mod tests {
             ..Auth::default()
         };
         assert_eq!(base.overlaid(&named).scheme, Scheme::Bearer);
+    }
+
+    #[test]
+    fn the_default_scheme_resolves_to_the_wires_own() {
+        assert_eq!(Scheme::Default.effective(Wire::OpenAi), Scheme::Bearer);
+        assert_eq!(Scheme::Default.effective(Wire::Anthropic), Scheme::XApiKey);
+        assert_eq!(Scheme::XApiKey.effective(Wire::OpenAi), Scheme::XApiKey);
+    }
+
+    #[test]
+    fn a_scheme_places_the_credential_by_wire() {
+        let place = |scheme: Scheme, wire| scheme.place(wire, "sk-9");
+        let header = |name: &str, value: &str| Placement::Header {
+            name: name.into(),
+            value: value.into(),
+        };
+        assert_eq!(
+            place(Scheme::Default, Wire::OpenAi),
+            header("authorization", "Bearer sk-9")
+        );
+        assert_eq!(
+            place(Scheme::Default, Wire::Anthropic),
+            header("x-api-key", "sk-9")
+        );
+        assert_eq!(
+            place(Scheme::Bearer, Wire::Anthropic),
+            header("authorization", "Bearer sk-9")
+        );
+        assert_eq!(
+            place(Scheme::XApiKey, Wire::OpenAi),
+            header("x-api-key", "sk-9")
+        );
+        assert_eq!(
+            place(Scheme::Authorization("Api-Key".into()), Wire::OpenAi),
+            header("authorization", "Api-Key sk-9")
+        );
+        assert_eq!(
+            place(Scheme::Header("api-key".into()), Wire::OpenAi),
+            header("api-key", "sk-9")
+        );
+        assert_eq!(
+            place(Scheme::Query("key".into()), Wire::OpenAi),
+            Placement::Query {
+                name: "key".into(),
+                value: "sk-9".into()
+            }
+        );
+        let printed = format!("{:?}", place(Scheme::Bearer, Wire::OpenAi));
+        assert!(!printed.contains("sk-9"), "{printed}");
     }
 
     #[test]
@@ -755,6 +866,7 @@ mod tests {
         assert!(err.contains('V') && !err.contains("evil"), "{err}");
     }
 
+    #[cfg(feature = "client")]
     #[tokio::test]
     async fn a_transport_error_omits_the_query_credential() {
         let req = reqwest::Client::new()

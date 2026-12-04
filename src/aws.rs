@@ -18,23 +18,21 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{future, ProvideCredentials};
 use aws_credential_types::Credentials;
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
-use aws_sigv4::http_request::{sign, SignableBody, SignableRequest, SigningSettings};
-use aws_sigv4::sign::v4;
-use aws_smithy_runtime_api::client::identity::Identity;
 use aws_types::region::Region;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::credentials::{RequestSigner, Resolved, Secret, Status, Style};
+pub(crate) use crate::endpoints::aws::region_ok;
+pub use crate::endpoints::aws::{
+    dns_suffix, mantle_base, region_of_host, runtime_base, DEFAULT_REGION,
+};
+use crate::sigv4;
 use crate::tokensvc::{cache_key, Cache, Expiring};
 
 /// How long before a temporary credential expires it is renewed. The SDK's
 /// own `DEFAULT_BUFFER_TIME`.
 const RENEW_BEFORE_MS: u64 = 5 * 60 * 1000;
-
-/// The region when nothing names one: opencode `bedrock-auth.ts`
-/// `resolveRegion`, litellm `BEDROCK_MANTLE_DEFAULT_REGION`.
-pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// The SigV4 signing name of `bedrock-runtime`: litellm
 /// `llms/bedrock/chat/chat_completions/transformation.py`
@@ -98,73 +96,6 @@ impl AwsChain {
     }
 }
 
-pub(crate) fn region_ok(region: &str) -> Result<(), String> {
-    if !region.is_empty()
-        && region.len() <= 32
-        && region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !region.starts_with('-')
-    {
-        Ok(())
-    } else {
-        Err(format!("region: {region:?} is not an AWS region name"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Endpoints
-// ---------------------------------------------------------------------------
-
-/// The DNS suffix of `region`'s partition. litellm
-/// `litellm_core_utils/aws_partition.py`.
-pub fn dns_suffix(region: &str) -> &'static str {
-    const PARTITIONS: &[(&str, &str)] = &[
-        ("cn-", "amazonaws.com.cn"),
-        ("us-gov-", "amazonaws.com"),
-        ("us-isob-", "sc2s.sgov.gov"),
-        ("us-isof-", "csp.hci.ic.gov"),
-        ("us-iso-", "c2s.ic.gov"),
-        ("eu-isoe-", "cloud.adc-e.uk"),
-    ];
-    PARTITIONS
-        .iter()
-        .find(|(prefix, _)| region.starts_with(prefix))
-        .map_or("amazonaws.com", |(_, suffix)| suffix)
-}
-
-/// `bedrock-runtime`'s OpenAI-compatible Chat Completions base:
-/// `https://bedrock-runtime.{region}.amazonaws.com/openai/v1` — AWS's
-/// "Responses API" guide for Bedrock lists it as the recommended
-/// endpoint; litellm `llms/bedrock/chat/chat_completions/transformation.py`.
-pub fn runtime_base(region: &str) -> String {
-    format!(
-        "https://bedrock-runtime.{region}.{}/openai/v1",
-        dns_suffix(region)
-    )
-}
-
-/// `bedrock-mantle`'s: `https://bedrock-mantle.{region}.api.aws/v1`
-/// (opencode `providers/amazon-bedrock-mantle.ts`).
-pub fn mantle_base(region: &str) -> String {
-    format!("https://bedrock-mantle.{region}.api.aws/v1")
-}
-
-/// The region a Bedrock endpoint's host names, which is the region its
-/// requests must be signed for.
-pub fn region_of_host(url: &str) -> Option<String> {
-    let host = reqwest::Url::parse(url)
-        .ok()?
-        .host_str()?
-        .to_ascii_lowercase();
-    let rest = host
-        .strip_prefix("bedrock-runtime-fips.")
-        .or_else(|| host.strip_prefix("bedrock-runtime."))
-        .or_else(|| host.strip_prefix("bedrock-mantle."))?;
-    let region = rest.split('.').next()?;
-    region_ok(region).ok().map(|_| region.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // The environment the chain reads
 // ---------------------------------------------------------------------------
@@ -215,13 +146,7 @@ impl Runtime {
     }
 
     fn get(&self, name: &str) -> Option<String> {
-        match &self.env {
-            Some(fixed) => fixed
-                .get(name)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
-            None => crate::providers::key_from_env(name),
-        }
+        crate::providers::env_var(self.env.as_ref(), name)
     }
 
     fn home(&self) -> Option<PathBuf> {
@@ -796,30 +721,29 @@ impl SigV4 {
         headers: &[(String, String)],
         body: &[u8],
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let identity: Identity = self.credentials.clone().into();
-        let params = v4::SigningParams::builder()
-            .identity(&identity)
-            .region(&self.region)
-            .name(&self.service)
-            .time(self.at.unwrap_or_else(SystemTime::now))
-            .settings(SigningSettings::default())
-            .build()
-            .map_err(|e| anyhow!("SigV4 parameters: {e}"))?
-            .into();
-        let signable = SignableRequest::new(
-            method,
-            url,
-            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            SignableBody::Bytes(body),
-        )
-        .map_err(|e| anyhow!("SigV4 cannot sign this request: {e}"))?;
-        let (instructions, _) = sign(signable, &params)
-            .map_err(|e| anyhow!("SigV4 signing failed: {e}"))?
-            .into_parts();
-        Ok(instructions
-            .headers()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect())
+        let keys = sigv4::Keys {
+            access_key_id: self.credentials.access_key_id(),
+            secret_access_key: self.credentials.secret_access_key(),
+            session_token: self.credentials.session_token(),
+        };
+        let signed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        Ok(sigv4::headers(
+            &keys,
+            &sigv4::Scope {
+                region: &self.region,
+                service: &self.service,
+                at: self.at.unwrap_or_else(SystemTime::now),
+            },
+            &sigv4::Request {
+                method,
+                url,
+                signed: &signed,
+                body,
+            },
+        )?)
     }
 }
 

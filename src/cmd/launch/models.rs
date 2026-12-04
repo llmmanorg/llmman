@@ -11,7 +11,6 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 
-use super::PORTABLE_THINKING_LEVELS;
 use crate::daemon::{LaunchModels, LocalModel, ModelCost, ProviderDetail, ProviderModel};
 use crate::providers;
 
@@ -95,15 +94,10 @@ impl ModelEntry {
     }
 
     /// The variants the model takes, in cycle order: what the catalog or
-    /// template says, else [`PORTABLE_THINKING_LEVELS`], which every wire
+    /// template says, else [`crate::reasoning::PORTABLE_VARIANTS`], which every wire
     /// accepts.
     pub(super) fn variants(&self) -> Vec<String> {
-        self.thinking.clone().unwrap_or_else(|| {
-            PORTABLE_THINKING_LEVELS
-                .iter()
-                .map(|level| level.to_string())
-                .collect()
-        })
+        crate::reasoning::variants(self.thinking.as_deref())
     }
 
     /// The variants `integration` has a word for (`spell_variant`), in
@@ -600,6 +594,82 @@ pub(super) fn write_transient(
     Ok(path)
 }
 
+/// Directories [`write_in_private_dir`] made, removed by [`finish`].
+static PRIVATE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Writes `contents` as `<stem>.<ext>` in a private directory of its own in the
+/// temporary directory, for a file that may hold a credential and should not
+/// be in the integration's own state (which a `--sandbox` mounts). [`finish`]
+/// removes both; a killed launch's, once a day old, the next launch does.
+pub(super) fn write_in_private_dir(
+    stem: &str,
+    ext: &str,
+    contents: &str,
+) -> anyhow::Result<PathBuf> {
+    let prefix = format!("llmman-{stem}-");
+    sweep_private_dirs(&prefix, stem, ext);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}{}-{nanos}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    PRIVATE_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(dir.clone());
+    write_transient(&dir, stem, ext, contents)
+}
+
+/// [`remove_private_dirs`] for one directory, so a test does not end every
+/// other test's.
+#[cfg(test)]
+pub(super) fn remove_private_dir(dir: &Path) {
+    PRIVATE_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|d| d != dir);
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Removes the directories [`write_in_private_dir`] made, once the files in
+/// them are gone.
+pub(super) fn remove_private_dirs() {
+    for dir in PRIVATE_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Removes the directories of `prefix` that a killed launch left in the
+/// temporary directory: a day old, and holding nothing a running launch has
+/// the lock of (see [`sweep`]).
+fn sweep_private_dirs(prefix: &str, stem: &str, ext: &str) {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if old && entry.file_name().to_string_lossy().starts_with(prefix) {
+            sweep(&entry.path(), stem, ext);
+            // Only an empty directory goes, so one still in use stays.
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 /// Removes what a killed launch left in `dir`: files of the name
 /// [`write_transient`] gives that are old and that no running launch holds
 /// the lock of (one that has run for a day is not a stale one).
@@ -627,12 +697,15 @@ fn sweep(dir: &Path, stem: &str, ext: &str) {
 }
 
 /// Ends what a launch set up for its agent: the files [`write_transient`]
-/// wrote, and the session holding its keys (see [`super::keys`]).
+/// wrote, the key claude was told it may use (see [`super::claude`]), and the
+/// session holding its keys (see [`super::keys`]).
 pub(super) fn finish() {
+    super::claude::forget_approved_key();
     for (path, held) in WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         drop(held);
         let _ = std::fs::remove_file(path);
     }
+    remove_private_dirs();
     super::keys::close();
 }
 

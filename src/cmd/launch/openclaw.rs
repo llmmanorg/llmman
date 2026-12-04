@@ -4,26 +4,8 @@ use std::path::PathBuf;
 
 use super::models::{ModelEntry, ModelList};
 use super::{common, exec_with_env, find_on_path, run_with_env, server};
+use crate::chat_template::EFFORT_LEVELS;
 use crate::providers;
-
-/// openclaw's own onboarding independently re-verifies/pulls whatever
-/// `--custom-model-id` names against its configured endpoint, and
-/// mishandles llmman's own `docker.io/ai/<name>` form: it treats
-/// "docker.io/ai/" as a container registry path (real observed failure:
-/// "pull failed: copy image: docker.io/ai/0.8b ... requested access to
-/// the resource is denied", mangling "qwen3.5:0.8b" down to "0.8b" in
-/// the process). Stripping that prefix back to the bare short name —
-/// what a real user would actually type — matches what its pull
-/// verification expects. `"default"` when there's nothing left to strip
-/// to (no `--model` given at all).
-fn openclaw_model_id(model: &str) -> &str {
-    let bare = model.strip_prefix("docker.io/ai/").unwrap_or(model);
-    if bare.is_empty() {
-        "default"
-    } else {
-        bare
-    }
-}
 
 /// `.clawdbot` is openclaw's name before its rename. openclaw is node, so its
 /// home is the one `os.homedir()` reads, `%USERPROFILE%` on Windows, which
@@ -39,7 +21,27 @@ fn onboarded_config() -> Option<PathBuf> {
     .find(|path| path.exists())
 }
 
-/// Onboarding is given `{server}/v1` and stores it without the `/v1`.
+/// What first-run onboarding is given: config, gateway and workspace, and no
+/// model provider. Any other `--auth-choice` verifies a model against its
+/// endpoint and may pull one itself (a multi-GB download for a hosted
+/// launch); `skip` contacts nothing. [`with_models`] writes the provider on
+/// every launch.
+fn onboarding_args() -> Vec<String> {
+    [
+        "onboard",
+        "--non-interactive",
+        "--accept-risk",
+        "--auth-choice",
+        "skip",
+        "--skip-health",
+        "--skip-channels",
+        "--skip-skills",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// The provider's `baseUrl` is the daemon's address without the `/v1`.
 fn base_url(url: &str) -> &str {
     let url = url.trim_end_matches('/');
     url.strip_suffix("/v1").unwrap_or(url)
@@ -88,11 +90,49 @@ fn openclaw_model(entry: &ModelEntry) -> serde_json::Value {
     }
     if let Some(thinking) = &entry.thinking {
         model["reasoning"] = (!thinking.is_empty()).into();
+    } else if hosted_levels_unknown(entry) {
+        model["reasoning"] = true.into();
     }
     if let Some(tools) = entry.tools {
         model["compat"] = serde_json::json!({ "supportsTools": tools });
     }
+    if let Some(levels) = thinking_level_map(entry) {
+        model["thinkingLevelMap"] = levels;
+    }
     model
+}
+
+/// Whether the row is a provider's model that the catalog says nothing about
+/// the thinking levels of.
+fn hosted_levels_unknown(entry: &ModelEntry) -> bool {
+    entry.thinking.is_none() && entry.provider.is_some()
+}
+
+/// The `thinkingLevelMap` that makes openclaw's `/think` offer exactly the
+/// levels llmman knows (and `off`): each is sent as spelled and the others are
+/// `null`, which hides them (`compat.supportedReasoningEfforts` is not read
+/// for `api: ollama`). A switch-only template's `thinking` is `medium`. `None`
+/// for a model that does not think and for a local one whose levels nobody
+/// knows, which stays openclaw's to guess. A hosted model whose levels nobody
+/// knows gets [`crate::reasoning::PORTABLE_VARIANTS`], as pi does.
+fn thinking_level_map(entry: &ModelEntry) -> Option<serde_json::Value> {
+    if entry.thinking.as_ref().is_none_or(Vec::is_empty) && !hosted_levels_unknown(entry) {
+        return None;
+    }
+    let variants = entry.variants();
+    let offered = |level: &str| {
+        variants
+            .iter()
+            .any(|v| v == level || (v == "thinking" && level == "medium"))
+    };
+    let map: serde_json::Map<String, serde_json::Value> = EFFORT_LEVELS
+        .iter()
+        .map(|level| {
+            let sent = offered(level).then(|| serde_json::Value::from(*level));
+            (level.to_string(), sent.unwrap_or(serde_json::Value::Null))
+        })
+        .collect();
+    Some(map.into())
 }
 
 /// `config` with the `ollama` provider holding every model of the list at `server` and the first
@@ -162,11 +202,10 @@ pub(super) fn remembered_model() -> Option<String> {
     )
 }
 
-/// openclaw: runs its non-interactive onboarding (once) against our
-/// /v1 endpoint, then on every launch writes a provider holding the whole
-/// model list with the starting model as its primary one, and hands off to
-/// it directly. The real gateway/TUI/channel-setup lifecycle a full setup
-/// wizard also manages is left to openclaw's own defaults.
+/// openclaw: runs its non-interactive onboarding once ([`onboarding_args`]),
+/// then on every launch writes a provider holding the whole model list with
+/// the starting model as primary, and hands off to it. The gateway, TUI and
+/// channel setup are left to openclaw's own defaults.
 pub(super) fn launch_openclaw(
     model: &str,
     models: &ModelList,
@@ -176,31 +215,8 @@ pub(super) fn launch_openclaw(
         find_on_path("openclaw").ok_or_else(|| anyhow::anyhow!("openclaw is not installed"))?;
 
     if onboarded_config().is_none() {
-        // Onboarding verifies the model against the endpoint, which a
-        // provider-routed reference is not for it to pull: a stored one
-        // is, and with none it picks its own.
-        let stored = models.entries().iter().find(|e| e.provider.is_none());
-        let mut onboard = vec![
-            "onboard",
-            "--non-interactive",
-            "--accept-risk",
-            "--auth-choice",
-            "ollama",
-            "--custom-base-url",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>();
-        onboard.push(format!("{}/v1", server()));
-        if let Some(stored) = stored {
-            onboard.extend([
-                "--custom-model-id".into(),
-                openclaw_model_id(&stored.reference).into(),
-            ]);
-        }
-        onboard.extend(["--skip-health", "--skip-channels", "--skip-skills"].map(String::from));
         // Through run_with_env so a --sandbox onboards the copy it runs.
-        let code = run_with_env(&bin, &onboard, &[])?;
+        let code = run_with_env(&bin, &onboarding_args(), &[])?;
         anyhow::ensure!(code == 0, "openclaw onboarding failed");
     }
     if let (false, Some(config)) = (model.is_empty(), onboarded_config()) {
@@ -219,21 +235,29 @@ pub(super) fn launch_openclaw(
 mod tests {
     use super::*;
 
-    /// Regression test for the real openclaw onboarding failure
-    /// described on `openclaw_model_id`'s own doc comment.
+    /// Onboarding with `--auth-choice ollama` and no `--custom-model-id` had
+    /// openclaw pick gemma4 and pull it (over 5 GB) before the launch went on.
+    /// `skip` registers no provider and so verifies and pulls nothing.
     #[test]
-    fn openclaw_model_id_strips_the_docker_ai_prefix() {
-        assert_eq!(
-            openclaw_model_id("docker.io/ai/qwen3.5:0.8b"),
-            "qwen3.5:0.8b"
-        );
-        assert_eq!(openclaw_model_id("qwen3.5:0.8b"), "qwen3.5:0.8b");
-        assert_eq!(
-            openclaw_model_id("hf.co/unsloth/Qwen3.5-0.8B-GGUF"),
-            "hf.co/unsloth/Qwen3.5-0.8B-GGUF"
-        );
-        assert_eq!(openclaw_model_id(""), "default");
-        assert_eq!(openclaw_model_id("docker.io/ai/"), "default");
+    fn onboarding_registers_no_model_provider_and_so_pulls_nothing() {
+        let args = onboarding_args();
+        assert_eq!(args[0], "onboard");
+        let value_of = |flag: &str| {
+            let at = args.iter().position(|a| a == flag).expect(flag);
+            args[at + 1].as_str()
+        };
+        assert_eq!(value_of("--auth-choice"), "skip");
+        for flag in ["--non-interactive", "--accept-risk", "--skip-health"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
+        for flag in [
+            "--custom-base-url",
+            "--custom-model-id",
+            "--custom-provider-id",
+            "--install-daemon",
+        ] {
+            assert!(!args.iter().any(|a| a == flag), "{flag}");
+        }
     }
 
     const SERVER: &str = "http://127.0.0.1:17434";
@@ -351,5 +375,68 @@ mod tests {
         let text =
             serde_json::to_string(&with_models(&serde_json::json!({}), SERVER, &list())).unwrap();
         assert!(!text.contains("session") && !text.contains("sk-"));
+    }
+
+    /// openclaw's `/think` offers the levels the row's map leaves.
+    #[test]
+    fn a_thinking_row_maps_exactly_the_levels_llmman_knows_for_openclaws_think() {
+        let with = |thinking: Option<&[&str]>| ModelEntry {
+            thinking: thinking.map(|t| t.iter().map(|l| l.to_string()).collect()),
+            ..ModelEntry::unlisted("llmman.provider/alpha/m")
+        };
+        let map = |entry: &ModelEntry| openclaw_model(entry)["thinkingLevelMap"].clone();
+        // Sent as spelled; a level llmman does not know is hidden; `none` is
+        // `off`, which is always there.
+        assert_eq!(
+            map(&with(Some(&[
+                "none", "low", "medium", "high", "xhigh", "max"
+            ]))),
+            serde_json::json!({
+                "minimal": null, "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "xhigh", "max": "max"
+            })
+        );
+        assert_eq!(
+            map(&with(Some(&["low", "medium", "xhigh"]))),
+            serde_json::json!({
+                "minimal": null, "low": "low", "medium": "medium",
+                "high": null, "xhigh": "xhigh", "max": null
+            })
+        );
+        // A switch-only template's `thinking` is `medium`.
+        assert_eq!(
+            map(&with(Some(&["none", "thinking"]))),
+            serde_json::json!({
+                "minimal": null, "low": null, "medium": "medium",
+                "high": null, "xhigh": null, "max": null
+            })
+        );
+        // Not for a model that does not think, nor a local one nobody knows
+        // the levels of: openclaw's own choice for it stands.
+        let local = ModelEntry {
+            provider: None,
+            ..with(None)
+        };
+        for unmapped in [with(Some(&[])), local] {
+            assert!(openclaw_model(&unmapped).get("thinkingLevelMap").is_none());
+        }
+        assert_eq!(openclaw_model(&with(Some(&[])))["reasoning"], false);
+        // A provider's model with no reasoning data gets the ladder pi gets.
+        let row = openclaw_model(&with(None));
+        assert_eq!(row["reasoning"], true);
+        assert_eq!(
+            row["thinkingLevelMap"],
+            serde_json::json!({
+                "minimal": null, "low": "low", "medium": "medium",
+                "high": "high", "xhigh": null, "max": null
+            })
+        );
+        // Beside what else the row says.
+        let mut tools = with(Some(&["low"]));
+        tools.tools = Some(true);
+        let row = openclaw_model(&tools);
+        assert_eq!(row["compat"]["supportsTools"], true);
+        assert_eq!(row["reasoning"], true);
+        assert_eq!(row["thinkingLevelMap"]["low"], "low");
     }
 }

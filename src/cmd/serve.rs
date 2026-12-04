@@ -33,6 +33,7 @@ use crate::metrics::{self, UnloadReason};
 use crate::modelpack::{resolve_model, ModelPath};
 use crate::providers::Wire;
 use crate::storage::OciStore;
+use crate::wire::anthropic as upstream_anthropic;
 
 mod aggregation;
 mod anthropic;
@@ -44,7 +45,6 @@ mod gemini;
 mod hybrid;
 mod managed;
 mod media;
-mod messages;
 pub(crate) mod mounted;
 mod ollama;
 mod openai;
@@ -64,6 +64,7 @@ mod types;
 mod usage;
 mod webui;
 
+use crate::wire::gemini::gemini_method;
 use backend::{
     backend_json, ds4_context_length, find_free_port, gguf_arm, gguf_engine_from_env,
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
@@ -83,7 +84,7 @@ use config::{
     threads_from_env_or_host, tls_from_env, whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
-use gemini::{gemini_method, handle_pinned_gemini, routed_model};
+use gemini::{handle_pinned_gemini, routed_model};
 use hybrid::resolve_hybrid_side;
 use ollama::{
     handle_blob_head, handle_blob_upload, handle_copy, handle_create, handle_delete, handle_embed,
@@ -1797,7 +1798,7 @@ struct RemoteTarget {
     /// provider segment stripped back off.
     model: String,
     /// The catalog's output ceiling, for a wire that requires
-    /// `max_tokens` (see [`anthropic::DEFAULT_MAX_TOKENS`]).
+    /// `max_tokens` (see [`upstream_anthropic::DEFAULT_MAX_TOKENS`]).
     max_output: Option<u32>,
     /// The catalog's price, for the usage ledger.
     cost: Option<crate::providers::Cost>,
@@ -1887,7 +1888,7 @@ impl Target {
             Self::Remote(remote) => {
                 let req = match remote.wire {
                     Wire::OpenAi => req,
-                    Wire::Anthropic => req.header("anthropic-version", anthropic::VERSION),
+                    Wire::Anthropic => req.header("anthropic-version", upstream_anthropic::VERSION),
                 };
                 let req = remote
                     .auth
@@ -2194,7 +2195,10 @@ async fn resolve_remote_target(
                             .to_string()
                     }
                 ),
-                StatusCode::UNAUTHORIZED,
+                // Not 401, which claude takes for a key that may yet be refreshed
+                // and retries ten times: this one is fixed only by the caller
+                // setting a key, so an agent should show it at once.
+                StatusCode::FORBIDDEN,
             ));
         }
     };
@@ -3332,143 +3336,20 @@ fn repeat_penalty_applies(target: &Target) -> bool {
     !target.is_remote()
 }
 
-/// llama-server's own request fields, which a provider has no notion of
-/// and a strict one (OpenAI, Mistral, Groq) rejects the whole request
-/// over. `top_k` and `min_p` are here too: common on local backends,
-/// absent from the OpenAI schema.
-const LLAMA_FIELDS: &[&str] = &[
-    "repeat_penalty",
-    "chat_template_kwargs",
-    "top_k",
-    "min_p",
-    "typical_p",
-    "n_probs",
-    "cache_prompt",
-    "samplers",
-    "id_slot",
-    "n_keep",
-    "n_indent",
-    "dynatemp_range",
-    "dynatemp_exponent",
-    "mirostat",
-    "mirostat_tau",
-    "mirostat_eta",
-    "dry_multiplier",
-    "dry_base",
-    "dry_allowed_length",
-    "dry_penalty_last_n",
-    "dry_sequence_breakers",
-    "xtc_probability",
-    "xtc_threshold",
-    "top_n_sigma",
-    "penalty_last_n",
-    "repeat_last_n",
-    "n_predict",
-    "grammar",
-    "grammar_lazy",
-    "grammar_triggers",
-    "preserved_tokens",
-    "json_schema",
-    "reasoning_format",
-    "reasoning_budget",
-    "thinking_forced_open",
-    "return_progress",
-    "return_tokens",
-    "timings_per_token",
-    "post_sampling_probs",
-    "response_fields",
-    "min_keep",
-    "t_max_predict_ms",
-    "t_max_prompt_ms",
-    "ignore_eos",
-    "lora",
-];
-
-/// Removes [`LLAMA_FIELDS`] from a request bound for a provider.
-fn strip_llama_fields(req: &mut serde_json::Value) {
-    if let Some(o) = req.as_object_mut() {
-        for field in LLAMA_FIELDS {
-            o.remove(*field);
-        }
-    }
-}
-
-/// Makes a chat completion acceptable to the provider it is bound for.
-///
-/// Ollama's `think` travels as llama-server's `chat_template_kwargs`;
-/// a provider reads `reasoning_effort` instead. An explicit level maps
-/// to it for every wire; a bare `true`/`false` only for the Anthropic
-/// wire, which has a budget to turn on or off, since an OpenAI provider
-/// 400s `reasoning_effort` on a model that does not reason. OpenAI's
-/// reasoning models then take `max_completion_tokens`, not `max_tokens`,
-/// and reject sampling overrides (litellm's o-series and gpt-5 rules);
-/// so do the newer Claude models ([`anthropic::sampling_compat`]).
+/// Makes a chat completion acceptable to the provider it is bound for; the
+/// work is [`crate::wire::openai::provider_compat`], which `remote` and what
+/// is known of its model ([`Facts::for_provider`]) say how to do.
 fn provider_compat(remote: &RemoteTarget, req: &mut serde_json::Value) {
-    let Some(o) = req.as_object_mut() else {
-        return;
-    };
-    if let Some(kwargs) = o.remove("chat_template_kwargs") {
-        let level = kwargs.get("reasoning_effort").and_then(|v| v.as_str());
-        let enabled = kwargs.get("enable_thinking").and_then(|v| v.as_bool());
-        let effort = match (level, enabled, remote.wire) {
-            (Some(level), _, _) => Some(level.to_string()),
-            (None, Some(true), Wire::Anthropic) => Some("medium".to_string()),
-            (None, Some(false), Wire::Anthropic) => Some("none".to_string()),
-            _ => None,
-        };
-        if let Some(effort) = effort {
-            o.entry("reasoning_effort")
-                .or_insert(serde_json::Value::String(effort));
-        }
-    }
-    for field in LLAMA_FIELDS {
-        o.remove(*field);
-    }
-    if remote.refuses_stream_options() {
-        o.remove("stream_options");
-    }
-    if remote.wire == Wire::Anthropic {
-        anthropic::sampling_compat(&remote.model, o);
-    }
-    if remote.provider != "openai" {
-        return;
-    }
-    if !openai_reasoning_model(&remote.model) {
-        o.remove("reasoning_effort");
-        return;
-    }
-    if let Some(max) = o.remove("max_tokens") {
-        o.entry("max_completion_tokens").or_insert(max);
-    }
-    if o.get("temperature").and_then(|t| t.as_f64()) != Some(1.0) {
-        o.remove("temperature");
-    }
-    for field in [
-        "top_p",
-        "presence_penalty",
-        "frequency_penalty",
-        "logprobs",
-        "top_logprobs",
-    ] {
-        o.remove(field);
-    }
-    if remote.model.contains("gpt-5") || remote.model.contains("gpt-6") {
-        for field in ["stop", "logit_bias", "modalities", "prediction", "audio"] {
-            o.remove(field);
-        }
-    }
-}
-
-/// OpenAI's reasoning models, as litellm tells them apart: `o<digit>...`
-/// and the `gpt-5`/`gpt-6` families, bar `gpt-5-chat`.
-fn openai_reasoning_model(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model);
-    let o_series = name
-        .strip_prefix('o')
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_digit());
-    let gpt = (name.contains("gpt-5") || name.contains("gpt-6")) && !name.starts_with("gpt-5-chat");
-    o_series || gpt
+    crate::wire::openai::provider_compat(
+        req,
+        &crate::wire::openai::Upstream {
+            provider: &remote.provider,
+            model: &remote.model,
+            wire: remote.wire,
+            refuses_stream_options: remote.refuses_stream_options(),
+        },
+        &crate::reasoning::Facts::for_provider(&remote.provider, &remote.model),
+    );
 }
 
 /// A chat completion's body from any target: OpenAI-shaped bytes,
@@ -3530,8 +3411,8 @@ async fn collect_body(mut body: ChatBody) -> Vec<u8> {
 ///
 /// An OpenAI target, local backend or peer gets `req` as-is on
 /// [`CHAT_COMPLETIONS_ROUTE`]. An Anthropic target gets it translated by
-/// [`anthropic::from_chat_request`] onto [`anthropic::MESSAGES_ROUTE`]
-/// and the reply translated back by [`anthropic::StreamConverter`]:
+/// [`upstream_anthropic::from_chat_request`] onto [`upstream_anthropic::MESSAGES_ROUTE`]
+/// and the reply translated back by [`upstream_anthropic::StreamConverter`]:
 /// streamed when the caller streams, folded into one object otherwise.
 /// `response_model` is the name that translation echoes back.
 ///
@@ -3565,40 +3446,23 @@ async fn send_chat_completion<T: Serialize + ?Sized>(
         return Ok(ChatUpstream::relay(resp));
     }
 
-    let streaming = req
-        .get("stream")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    // The API 400s a `max_tokens` above the model's ceiling; agents ask
-    // every model for the same large number.
-    if let Some(ceiling) = remote.max_output {
-        for key in ["max_tokens", "max_completion_tokens"] {
-            if req
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|n| n > u64::from(ceiling))
-            {
-                req[key] = serde_json::json!(ceiling);
-            }
-        }
-    }
-    let default_max_tokens = remote.max_output.unwrap_or(anthropic::DEFAULT_MAX_TOKENS);
-    let messages_req = anthropic::from_chat_request(&req, default_max_tokens)
+    let messages_req = upstream_anthropic::upstream_request(&req, remote.max_output)
         .map_err(|e| AppError(e, StatusCode::BAD_REQUEST))?;
-    let mut upstream = target.authorize(client.post(target.url(anthropic::MESSAGES_ROUTE)));
-    if anthropic::manual_thinking(&messages_req) {
-        upstream = upstream.header("anthropic-beta", anthropic::INTERLEAVED_THINKING_BETA);
+    let streaming = messages_req.streaming;
+    let mut upstream =
+        target.authorize(client.post(target.url(upstream_anthropic::MESSAGES_ROUTE)));
+    if let Some(beta) = messages_req.beta {
+        upstream = upstream.header("anthropic-beta", beta);
     }
     let resp = target
-        .send(upstream.json(&messages_req))
+        .send(upstream.json(&messages_req.body))
         .await
         .with_context(|| format!("send to {}", target.describe()))?;
     if !resp.status().is_success() {
         return Ok(ChatUpstream::relay(resp));
     }
 
-    let mut converter =
-        anthropic::StreamConverter::new(response_model).json_tool(anthropic::json_tool_name(&req));
+    let mut converter = messages_req.converter(response_model);
     if !streaming {
         let headers = ChatUpstream::translated(&resp, "application/json");
         let lines: Vec<String> = bytes_to_lines(resp.bytes_stream()).collect().await;

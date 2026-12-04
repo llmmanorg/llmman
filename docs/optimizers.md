@@ -247,8 +247,8 @@ instruction files and settings are all kept:
 - Not with `--sandbox`.
 - Not with instructions of your own that the prompt would replace:
   `--append-system-prompt` or `--append-system-prompt-file` after `--` for
-  claude; `developer_instructions` in `~/.codex/config.toml`,
-  `~/.codex/llmman.config.toml` or a `-c` before `--` for codex. Put them in `CLAUDE.md` or `AGENTS.md`, or launch
+  claude; `developer_instructions` in `~/.codex/config.toml`
+  or a `-c` before `--` for codex. Put them in `CLAUDE.md` or `AGENTS.md`, or launch
   without `--optimizer`.
 - opencode: see the note on its background server under `tk`.
 - It is a request, not a guarantee: a model may follow it loosely, and how

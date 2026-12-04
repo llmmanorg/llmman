@@ -135,9 +135,9 @@ fn vars_of(id: &str) -> impl Fn(&str) -> Option<String> + '_ {
 // ---------------------------------------------------------------------------
 
 /// The ids whose chain is built in.
-pub const BEDROCK: &str = "amazon-bedrock";
+pub const BEDROCK: &str = crate::endpoints::aws::PROVIDER_ID;
 pub const BEDROCK_MANTLE: &str = "amazon-bedrock-mantle";
-pub const VERTEX: &str = "google-vertex";
+pub const VERTEX: &str = crate::endpoints::gcp::PROVIDER_ID;
 
 /// A provider's own profile.
 ///

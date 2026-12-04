@@ -1,0 +1,724 @@
+//! The OpenAI chat-completions dialect: normalizations a strict chat template
+//! needs on the way to a local engine, and the quirks of a provider.
+
+use serde_json::Value;
+
+use super::anthropic::sampling_compat;
+use super::messages::content_text;
+use crate::providers::Wire;
+use crate::reasoning::{apply_to_chat, Facts, Target};
+
+/// The OpenAI chat-completions route, appended to a provider's base URL.
+pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
+
+/// Merges every `system` and `developer` message into one leading `system`
+/// message, joined by a blank line, since strict chat templates refuse one
+/// anywhere but index 0. Callers pass local targets only; a provider gets the
+/// array as written.
+pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
+    fn role(message: &serde_json::Value) -> &str {
+        message.get("role").and_then(|v| v.as_str()).unwrap_or("")
+    }
+    fn leads(message: &serde_json::Value) -> bool {
+        matches!(role(message), "system" | "developer")
+    }
+
+    let Some(messages) = req.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    // One leading system message already: leave it, as rebuilding flattens blocks.
+    let conforming = messages
+        .iter()
+        .enumerate()
+        .all(|(i, m)| !leads(m) || i == 0)
+        && messages.first().map(role) != Some("developer");
+    if conforming {
+        return;
+    }
+    let mut merged = MergedInstructions::default();
+    messages.retain(|message| {
+        if !leads(message) {
+            return true;
+        }
+        merged.push(message.get("content").unwrap_or(&serde_json::Value::Null));
+        false
+    });
+    let Some(content) = merged.finish() else {
+        return;
+    };
+    messages.insert(
+        0,
+        serde_json::json!({ "role": "system", "content": content }),
+    );
+}
+
+/// Merges each run of adjacent `user` messages, and of `assistant` ones, into
+/// one, as Ollama's `template.collate` does. A message with anything beside
+/// `role` and `content` is left alone. Returns whether anything merged.
+pub fn merge_adjacent_roles(req: &mut serde_json::Value) -> bool {
+    fn mergeable_role(message: &serde_json::Value) -> Option<&str> {
+        let message = message.as_object()?;
+        let role = message.get("role")?.as_str()?;
+        (matches!(role, "user" | "assistant")
+            && message.keys().all(|key| key == "role" || key == "content"))
+        .then_some(role)
+    }
+
+    let Some(messages) = req.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let mut merged_any = false;
+    let mut merged = Vec::with_capacity(messages.len());
+    let mut pending = std::mem::take(messages).into_iter().peekable();
+    while let Some(first) = pending.next() {
+        let Some(role) = mergeable_role(&first).map(str::to_owned) else {
+            merged.push(first);
+            continue;
+        };
+        let mut run = vec![first];
+        while let Some(next) = pending.next_if(|m| mergeable_role(m) == Some(role.as_str())) {
+            run.push(next);
+        }
+        if run.len() == 1 {
+            merged.extend(run);
+            continue;
+        }
+        merged_any = true;
+        let mut content = MergedInstructions::default();
+        for message in &run {
+            content.push(message.get("content").unwrap_or(&serde_json::Value::Null));
+        }
+        merged.push(serde_json::json!({
+            "role": role,
+            "content": content.finish().unwrap_or_else(|| serde_json::json!("")),
+        }));
+    }
+    *messages = merged;
+    merged_any
+}
+
+/// Merged message content: one entry per message (its text parts joined by a
+/// newline), entries joined by a blank line. A non-text block closes the run
+/// and is kept, making the result a block array.
+#[derive(Default)]
+struct MergedInstructions {
+    blocks: Vec<serde_json::Value>,
+    text: Vec<String>,
+}
+
+impl MergedInstructions {
+    fn push(&mut self, content: &serde_json::Value) {
+        match content {
+            serde_json::Value::Array(parts) => {
+                // One entry per message, so parts and messages join differently.
+                let mut run: Vec<&str> = Vec::new();
+                for part in parts {
+                    if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        // An empty part would add a stray newline.
+                        let text = part.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        if !text.is_empty() {
+                            run.push(text);
+                        }
+                    } else {
+                        // A non-text block ends the run it interrupts.
+                        self.push_run(&mut run);
+                        self.flush_text();
+                        self.blocks.push(part.clone());
+                    }
+                }
+                self.push_run(&mut run);
+            }
+            other => self.push_text(&content_text(other)),
+        }
+    }
+
+    /// Takes `run`'s text parts as one instruction.
+    fn push_run(&mut self, run: &mut Vec<&str>) {
+        if run.is_empty() {
+            return;
+        }
+        self.push_text(&std::mem::take(run).join("\n"));
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.text.push(text.to_string());
+        }
+    }
+
+    fn flush_text(&mut self) {
+        if !self.text.is_empty() {
+            let text = std::mem::take(&mut self.text).join("\n\n");
+            self.blocks
+                .push(serde_json::json!({"type": "text", "text": text}));
+        }
+    }
+
+    /// A plain string when the instructions are text alone.
+    fn finish(mut self) -> Option<serde_json::Value> {
+        self.flush_text();
+        match self.blocks.len() {
+            0 => None,
+            1 if self.blocks[0].get("type").and_then(|v| v.as_str()) == Some("text") => {
+                self.blocks[0].get("text").cloned()
+            }
+            _ => Some(serde_json::Value::Array(self.blocks)),
+        }
+    }
+}
+
+/// llama-server's own request fields, which a strict provider (OpenAI, Mistral,
+/// Groq) rejects the whole request over.
+pub const LLAMA_FIELDS: &[&str] = &[
+    "repeat_penalty",
+    "chat_template_kwargs",
+    "top_k",
+    "min_p",
+    "typical_p",
+    "n_probs",
+    "cache_prompt",
+    "samplers",
+    "id_slot",
+    "n_keep",
+    "n_indent",
+    "dynatemp_range",
+    "dynatemp_exponent",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
+    "dry_sequence_breakers",
+    "xtc_probability",
+    "xtc_threshold",
+    "top_n_sigma",
+    "penalty_last_n",
+    "repeat_last_n",
+    "n_predict",
+    "grammar",
+    "grammar_lazy",
+    "grammar_triggers",
+    "preserved_tokens",
+    "json_schema",
+    "reasoning_format",
+    "reasoning_budget",
+    "thinking_forced_open",
+    "return_progress",
+    "return_tokens",
+    "timings_per_token",
+    "post_sampling_probs",
+    "response_fields",
+    "min_keep",
+    "t_max_predict_ms",
+    "t_max_prompt_ms",
+    "ignore_eos",
+    "lora",
+];
+
+/// Removes [`LLAMA_FIELDS`] from a request bound for a provider.
+pub fn strip_llama_fields(req: &mut serde_json::Value) {
+    if let Some(o) = req.as_object_mut() {
+        for field in LLAMA_FIELDS {
+            o.remove(*field);
+        }
+    }
+}
+
+/// The field a provider takes the output limit in: `max_completion_tokens` for
+/// OpenAI, whose reasoning models refuse `max_tokens`; `max_tokens` elsewhere.
+pub fn output_limit_field(provider: &str) -> &'static str {
+    if provider == "openai" {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    }
+}
+
+/// The provider a chat completion is bound for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Upstream<'a> {
+    /// The provider's id (`openai`, `groq`, ...).
+    pub provider: &'a str,
+    /// The model id it is asked for.
+    pub model: &'a str,
+    /// What it speaks.
+    pub wire: Wire,
+    /// Whether it refuses `stream_options` (Cohere does).
+    pub refuses_stream_options: bool,
+}
+
+/// Makes a chat completion acceptable to the provider it is bound for: the
+/// thinking request is mapped ([`crate::reasoning::apply_to_chat`]),
+/// llama-server's fields and an unwanted `stream_options` are removed,
+/// `safety_identifier` goes only to OpenAI, and OpenAI's reasoning models get
+/// `max_completion_tokens` and lose sampling overrides, as do newer Claude
+/// models ([`sampling_compat`]).
+pub fn provider_compat(req: &mut Value, upstream: &Upstream<'_>, facts: &Facts) {
+    if !req.is_object() {
+        return;
+    }
+    apply_to_chat(
+        req,
+        &Target::hosted(upstream.provider, upstream.model, upstream.wire),
+        facts,
+    );
+    strip_llama_fields(req);
+    let Some(o) = req.as_object_mut() else {
+        return;
+    };
+    if upstream.refuses_stream_options {
+        o.remove("stream_options");
+    }
+    // Only OpenAI documents it; others reject an unknown field.
+    if upstream.provider != "openai" {
+        o.remove("safety_identifier");
+    }
+    if upstream.wire == Wire::Anthropic {
+        sampling_compat(upstream.model, o);
+    }
+    if upstream.provider != "openai" || !facts.reasons.unwrap_or(false) {
+        return;
+    }
+    if let Some(max) = o.remove("max_tokens") {
+        o.entry(output_limit_field(upstream.provider))
+            .or_insert(max);
+    }
+    if o.get("temperature").and_then(|t| t.as_f64()) != Some(1.0) {
+        o.remove("temperature");
+    }
+    for field in [
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "logprobs",
+        "top_logprobs",
+    ] {
+        o.remove(field);
+    }
+    if upstream.model.contains("gpt-5") || upstream.model.contains("gpt-6") {
+        for field in ["stop", "logit_bias", "modalities", "prediction", "audio"] {
+            o.remove(field);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_openai_takes_max_completion_tokens() {
+        assert_eq!(output_limit_field("openai"), "max_completion_tokens");
+        for provider in ["groq", "openai-compatible", "anthropic", ""] {
+            assert_eq!(output_limit_field(provider), "max_tokens", "{provider}");
+        }
+    }
+
+    /// `safety_identifier` is OpenAI's own field on chat completions; any
+    /// other provider rejects a field it does not know.
+    #[test]
+    fn a_safety_identifier_goes_only_to_openai() {
+        for (provider, kept) in [("openai", true), ("groq", false), ("acme", false)] {
+            let mut req = serde_json::json!({
+                "model": "m", "safety_identifier": "user-1",
+                "messages": [{ "role": "user", "content": "hi" }],
+            });
+            let upstream = Upstream {
+                provider,
+                model: "m",
+                wire: Wire::OpenAi,
+                refuses_stream_options: false,
+            };
+            provider_compat(&mut req, &upstream, &Facts::default());
+            assert_eq!(req.get("safety_identifier").is_some(), kept, "{provider}");
+        }
+    }
+
+    /// An agent runner sends one `system` message per toolset, which a
+    /// strict template refuses past the first.
+    #[test]
+    fn consolidate_chat_system_messages_merges_them_into_one_leading_message() {
+        let mut req = serde_json::json!({
+            "model": "docker.io/ai/qwen3.5:0.8b",
+            "messages": [
+                {"role": "system", "content": "you are a helpful assistant"},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "## Shell Tools"},
+                {"role": "developer", "content": [{"type": "text", "text": "## Filesystem Tools"}]}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content":
+                    "you are a helpful assistant\n\n## Shell Tools\n\n## Filesystem Tools"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+    }
+
+    /// The common shape, and the one every ordinary request pays for:
+    /// already-leading system message, returned byte for byte.
+    #[test]
+    fn consolidate_chat_system_messages_leaves_a_single_leading_one_alone() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "you are a helpful assistant"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let before = req.clone();
+        consolidate_chat_system_messages(&mut req);
+        assert_eq!(req, before);
+    }
+
+    /// Rebuilding a conforming request would flatten its content to text
+    /// and drop every block that isn't.
+    #[test]
+    fn consolidate_chat_system_messages_keeps_block_content_when_conforming() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "be terse"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let before = req.clone();
+        consolidate_chat_system_messages(&mut req);
+        assert_eq!(req, before);
+    }
+
+    /// Folding content to text drops every block that isn't text, which
+    /// forwards a truncated prompt with no error.
+    #[test]
+    fn consolidate_chat_system_messages_keeps_non_text_blocks_while_merging() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "be terse"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]},
+                {"role": "user", "content": "hi"},
+                {"role": "developer", "content": "and cite sources"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": [
+                    {"type": "text", "text": "be terse"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                    {"type": "text", "text": "and cite sources"}
+                ]},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+    }
+
+    /// The blank line separates messages, so one message's own parts must
+    /// not use it too, two parts would read as two instructions.
+    #[test]
+    fn consolidate_chat_system_messages_keep_a_messages_own_parts_off_the_blank_line() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "part one"},
+                    {"type": "text", "text": "part two"}
+                ]},
+                {"role": "user", "content": "hi"},
+                // Without this the request conforms and is returned as written.
+                {"role": "developer", "content": "developer instruction"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"][0]["content"],
+            "part one\npart two\n\ndeveloper instruction"
+        );
+    }
+
+    /// A non-text block ends the run it interrupts: parts before it stay one
+    /// instruction, parts after it start another. The image is the object
+    /// shape an OpenAI client sends, asserted back whole, `push` clones a
+    /// non-text block rather than reading it, so its shape does not matter.
+    #[test]
+    fn consolidate_chat_system_messages_let_a_non_text_block_end_the_run() {
+        let image = serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}
+        });
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "before one"},
+                    {"type": "text", "text": "before two"},
+                    image,
+                    {"type": "text", "text": "after"}
+                ]},
+                {"role": "user", "content": "hi"},
+                {"role": "developer", "content": "and cite sources"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "before one\nbefore two"},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}},
+                {"type": "text", "text": "after\n\nand cite sources"}
+            ])
+        );
+        // Non-instruction turns are left alone.
+        assert_eq!(
+            req["messages"][1],
+            serde_json::json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(req["messages"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// An empty part is dropped, not joined: it would otherwise leave a
+    /// stray newline at either end of the run, or a blank line mid-message.
+    #[test]
+    fn consolidate_chat_system_messages_drop_empty_parts_from_the_run() {
+        let cases = [
+            // Leading, trailing and lone empties leave no trace.
+            (
+                serde_json::json!([{"type": "text", "text": "a"},
+                                {"type": "text", "text": ""}]),
+                "a\n\ndev",
+            ),
+            (
+                serde_json::json!([{"type": "text", "text": ""},
+                                {"type": "text", "text": "b"}]),
+                "b\n\ndev",
+            ),
+            (
+                serde_json::json!([{"type": "text", "text": ""},
+                                {"type": "text", "text": ""}]),
+                "dev",
+            ),
+            // One between two real parts does not split them.
+            (
+                serde_json::json!([{"type": "text", "text": "a"},
+                                {"type": "text", "text": ""},
+                                {"type": "text", "text": "b"}]),
+                "a\nb\n\ndev",
+            ),
+        ];
+        for (content, want) in cases {
+            let mut req = serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": content},
+                    {"role": "user", "content": "hi"},
+                    {"role": "developer", "content": "dev"}
+                ]
+            });
+            consolidate_chat_system_messages(&mut req);
+            assert_eq!(req["messages"][0]["content"], want);
+        }
+    }
+
+    /// A late system turn is the shape templates reject, so it moves, and
+    /// reorders relative to the user turn before it, as `/v1/messages` does.
+    #[test]
+    fn consolidate_chat_system_messages_moves_a_late_lone_system_turn_to_the_front() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "a mid-conversation reminder"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "a mid-conversation reminder"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+    }
+
+    /// A request with no system message must not gain one.
+    #[test]
+    fn consolidate_chat_system_messages_is_a_no_op_without_any() {
+        let mut req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let before = req.clone();
+        consolidate_chat_system_messages(&mut req);
+        assert_eq!(req, before);
+
+        // An embeddings-shaped body has no `messages` at all.
+        let mut input_only = serde_json::json!({"input": "hi"});
+        let before = input_only.clone();
+        consolidate_chat_system_messages(&mut input_only);
+        assert_eq!(input_only, before);
+    }
+
+    /// An empty system message must not join a blank line into the merge.
+    #[test]
+    fn consolidate_chat_system_messages_drops_empty_ones() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": ""},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "the only real instruction"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "the only real instruction"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+    }
+
+    /// The shapes from the report: a second user turn in a row, whether
+    /// after the system prompt or deep in a conversation.
+    #[test]
+    fn merge_adjacent_roles_joins_a_run_into_one_turn() {
+        let mut req = serde_json::json!({
+            "model": "gemma3:1b",
+            "messages": [
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": [{"type": "text", "text": "b"}]},
+            ]
+        });
+        assert!(merge_adjacent_roles(&mut req));
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": "a\n\nb"},
+            ])
+        );
+        assert_eq!(req["model"], "gemma3:1b", "only the messages change");
+
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "assistant", "content": "a2"},
+                {"role": "user", "content": "q2"},
+                {"role": "user", "content": "q3"},
+                {"role": "user", "content": "q4"},
+            ]
+        });
+        assert!(merge_adjacent_roles(&mut req));
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "a1\n\na2"},
+                {"role": "user", "content": "q2\n\nq3\n\nq4"},
+            ])
+        );
+    }
+
+    /// Nothing to merge is no change, and no claim of one.
+    #[test]
+    fn merge_adjacent_roles_leaves_an_alternating_request_alone() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": [{"type": "text", "text": "a"}]},
+                {"role": "assistant", "content": "b"},
+                {"role": "user", "content": "c"},
+            ]
+        });
+        let before = req.clone();
+        assert!(!merge_adjacent_roles(&mut req));
+        assert_eq!(req, before);
+
+        let mut no_messages = serde_json::json!({"input": "hi"});
+        assert!(!merge_adjacent_roles(&mut no_messages));
+    }
+
+    /// Tool turns are not two plain turns of one speaker: parallel results
+    /// are separate `tool` messages with their own ids, and a call carries
+    /// fields a merge would lose.
+    #[test]
+    fn merge_adjacent_roles_keeps_tool_turns_apart() {
+        let call = serde_json::json!([{"id": "c1", "type": "function",
+            "function": {"name": "f", "arguments": "{}"}}]);
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": call},
+                {"role": "assistant", "content": "calling"},
+                {"role": "assistant", "content": "again"},
+                {"role": "tool", "tool_call_id": "c1", "content": "1"},
+                {"role": "tool", "tool_call_id": "c2", "content": "2"},
+                {"role": "user", "content": "x", "name": "alice"},
+                {"role": "user", "content": "y"},
+            ]
+        });
+        assert!(merge_adjacent_roles(&mut req));
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": call},
+                {"role": "assistant", "content": "calling\n\nagain"},
+                {"role": "tool", "tool_call_id": "c1", "content": "1"},
+                {"role": "tool", "tool_call_id": "c2", "content": "2"},
+                {"role": "user", "content": "x", "name": "alice"},
+                {"role": "user", "content": "y"},
+            ])
+        );
+    }
+
+    /// An image between two texts is kept in place rather than folded away,
+    /// as when system messages merge.
+    #[test]
+    fn merge_adjacent_roles_keeps_non_text_blocks() {
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "user", "content": [image, {"type": "text", "text": "what is it"}]},
+            ]
+        });
+        assert!(merge_adjacent_roles(&mut req));
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                image,
+                {"type": "text", "text": "what is it"},
+            ]}])
+        );
+
+        // Two empty turns are still a turn, not a missing one.
+        let mut req = serde_json::json!({
+            "messages": [{"role": "user", "content": ""}, {"role": "user", "content": null}]
+        });
+        assert!(merge_adjacent_roles(&mut req));
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([{"role": "user", "content": ""}])
+        );
+    }
+}

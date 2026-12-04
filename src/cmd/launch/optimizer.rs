@@ -140,7 +140,7 @@ impl Optimizer {
         }
         if self == Optimizer::Hdrm {
             let url = hdrm::start(&super::server())?;
-            // codex's profile file is shared by every launch; a `-c` is not.
+            // A `-c`, which only this launch sees: overlapping launches do not share a proxy.
             return Ok(match integration {
                 "codex" => Addition {
                     args: vec!["-c".into(), codex::server_override(&url)],

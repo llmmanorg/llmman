@@ -1,5 +1,5 @@
-//! Inbound Anthropic Messages for backends that speak only OpenAI chat
-//! completions: llama-server and every [`crate::providers::Wire::OpenAi`]
+//! The Anthropic Messages client dialect, for backends that speak only OpenAI
+//! chat completions: llama-server and every [`crate::providers::Wire::OpenAi`]
 //! provider. Tools go both ways, since Claude Code declares them on every
 //! request and replays `tool_use`/`tool_result` on every later turn. The
 //! backend always streams; `stream: false` folds the stream into one
@@ -10,14 +10,16 @@ use std::collections::BTreeMap;
 use anyhow::anyhow;
 use serde_json::{json, Value};
 
-use super::anthropic::{portable_efforts, sanitize_id};
+use super::anthropic::sanitize_id;
+use super::ids::gen_id;
+use crate::reasoning::Request;
 
 /// OpenAI's limit on a function name; Claude Code's MCP tool names
 /// (`mcp__<server>__<tool>`) can exceed it.
 const MAX_TOOL_NAME: usize = 64;
 
 /// Truncated tool names back to the ones the client declared.
-pub(super) type ToolNames = BTreeMap<String, String>;
+pub type ToolNames = BTreeMap<String, String>;
 
 // ---------------------------------------------------------------------------
 // Request: Messages -> chat completion
@@ -27,10 +29,7 @@ pub(super) type ToolNames = BTreeMap<String, String>;
 /// name, plus the tool names it had to shorten. System-role turns, which
 /// Claude Code injects mid-conversation and llama.cpp's templates reject
 /// anywhere but index 0, merge into one leading system message.
-pub(super) fn from_messages_request(
-    req: &Value,
-    wire_model: &str,
-) -> anyhow::Result<(Value, ToolNames)> {
+pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(Value, ToolNames)> {
     let messages = req
         .get("messages")
         .and_then(Value::as_array)
@@ -115,31 +114,10 @@ pub(super) fn from_messages_request(
     }
     // Providers read `reasoning_effort`; llama-server's templates read
     // `chat_template_kwargs`, which a provider-bound request loses.
-    // `output_config.effort` (Claude Code's `/effort`) names the level
-    // outright and beats one guessed from `budget_tokens`; `adaptive`
-    // without one leaves the model's default.
-    let named = output_effort(req);
-    let effort = match req.get("thinking").map(|t| &t["type"]) {
-        Some(Value::String(kind)) if kind == "enabled" => {
-            Some(named.unwrap_or_else(|| reasoning_effort(&req["thinking"])))
-        }
-        Some(Value::String(kind)) if kind == "adaptive" => named,
-        Some(Value::String(kind)) if kind == "disabled" => {
-            object.insert(
-                "chat_template_kwargs".to_string(),
-                json!({ "enable_thinking": false }),
-            );
-            None
-        }
-        _ => None,
-    };
-    if let Some(effort) = effort {
-        object.insert("reasoning_effort".to_string(), json!(effort));
-        object.insert(
-            "chat_template_kwargs".to_string(),
-            json!({ "enable_thinking": true, "reasoning_effort": effort }),
-        );
-    }
+    let thinking = Request::from_messages(req);
+    thinking.write_chat(&mut chat);
+    thinking.write_template_kwargs(&mut chat);
+    let object = chat.as_object_mut().expect("json! object");
     if let Some(format) = req
         .get("output_format")
         .or_else(|| req.get("output_config").and_then(|c| c.get("format")))
@@ -166,7 +144,7 @@ pub(super) fn from_messages_request(
 }
 
 /// Whether the request asks to stream; a non-boolean value is an error.
-pub(super) fn streaming(req: &Value) -> anyhow::Result<bool> {
+pub fn streaming(req: &Value) -> anyhow::Result<bool> {
     match req.get("stream") {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -183,7 +161,7 @@ fn push_system_text(system: &mut Vec<String>, content: &Value) {
 
 /// Text blocks of string-or-blocks content, one per line; other blocks
 /// are not text.
-pub(super) fn content_text(content: &Value) -> String {
+pub fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => text_lines(blocks),
@@ -414,34 +392,6 @@ fn convert_tool_choice(
     })
 }
 
-/// The request's `output_config.effort`, when it is one of
-/// [`crate::chat_template::EFFORT_LEVELS`].
-fn output_effort(req: &Value) -> Option<&'static str> {
-    let effort = req
-        .get("output_config")
-        .and_then(|c| c.get("effort"))
-        .and_then(Value::as_str)?
-        .trim();
-    crate::chat_template::EFFORT_LEVELS
-        .iter()
-        .copied()
-        .find(|level| *level == effort)
-}
-
-/// An enabled `thinking` budget as the largest portable
-/// `reasoning_effort` level it covers.
-fn reasoning_effort(thinking: &Value) -> &'static str {
-    let budget = thinking["budget_tokens"].as_u64().unwrap_or(0);
-    let levels = portable_efforts();
-    levels
-        .iter()
-        .rev()
-        .find(|(_, tokens)| u64::from(*tokens) <= budget)
-        .or(levels.first())
-        .map(|(level, _)| *level)
-        .expect("portable_efforts is not empty")
-}
-
 /// An `output_format` JSON schema as OpenAI's strict `response_format`,
 /// the same guarantee Anthropic gives. Strict mode wants every object
 /// closed and every property required, which Anthropic also demands;
@@ -518,7 +468,7 @@ enum Open {
 /// Translates a chat-completion SSE stream into a Messages SSE stream,
 /// streaming text and tool input as they arrive, or folds it into one
 /// message.
-pub(super) struct StreamConverter {
+pub struct StreamConverter {
     message_id: String,
     model: String,
     names: ToolNames,
@@ -539,8 +489,8 @@ pub(super) struct StreamConverter {
 impl StreamConverter {
     /// `model` is echoed back as the Messages API does; `names` restores
     /// the tool names [`from_messages_request`] shortened.
-    pub(super) fn new(model: &str, names: ToolNames) -> Self {
-        Self::with_id(model, names, &format!("msg_{}", super::gen_id()))
+    pub fn new(model: &str, names: ToolNames) -> Self {
+        Self::with_id(model, names, &format!("msg_{}", gen_id()))
     }
 
     fn with_id(model: &str, names: ToolNames, message_id: &str) -> Self {
@@ -563,7 +513,7 @@ impl StreamConverter {
     }
 
     /// Translates one upstream SSE line, line ending already stripped.
-    pub(super) fn line(&mut self, line: &str) -> String {
+    pub fn line(&mut self, line: &str) -> String {
         if self.done {
             return String::new();
         }
@@ -630,7 +580,7 @@ impl StreamConverter {
 
     /// End of upstream stream: completes after a `finish_reason`, else
     /// fails, since `[DONE]` or EOF alone is not proof of completion.
-    pub(super) fn finish(&mut self) -> String {
+    pub fn finish(&mut self) -> String {
         if self.done {
             return String::new();
         }
@@ -644,13 +594,13 @@ impl StreamConverter {
     }
 
     /// Whether the stream ended in an `error` event.
-    pub(super) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.error.is_some()
     }
 
     /// The one message a `stream: false` caller expects, or the Messages
     /// API's error object.
-    pub(super) fn fold<I, S>(&mut self, lines: I) -> Value
+    pub fn fold<I, S>(&mut self, lines: I) -> Value
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -800,7 +750,7 @@ impl StreamConverter {
         let id = call
             .id
             .clone()
-            .unwrap_or_else(|| format!("toolu_{}", super::gen_id()));
+            .unwrap_or_else(|| format!("toolu_{}", gen_id()));
         let name = self
             .names
             .get(&call.name)
@@ -1059,7 +1009,7 @@ mod tests {
             (50000, "high"),
         ] {
             assert_eq!(
-                reasoning_effort(&json!({"budget_tokens": budget})),
+                crate::reasoning::portable_effort(&json!({"budget_tokens": budget})),
                 level,
                 "budget {budget}"
             );

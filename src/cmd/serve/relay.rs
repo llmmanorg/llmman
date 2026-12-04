@@ -7,7 +7,7 @@
 //! far enough to put the canonical name back in the `"model"` field a
 //! backend addressed by another name echoes (see `backend_wire_model`);
 //! [`convert_upstream`] rebuilds the whole stream through an
-//! [`SseConverter`], so a chat-completions answer can come back on
+//! [`LineConverter`], so a chat-completions answer can come back on
 //! `/v1/messages` or `/v1/responses`.
 //!
 //! Each of them moves the [`ActivityGuard`] into the stream it returns
@@ -25,9 +25,8 @@ use reqwest::Client;
 use super::openai::merged_after_refusal;
 use super::sched::ActivityGuard;
 use super::stream::bytes_to_lines;
-use super::{
-    messages, responses, AppError, ChatBody, ChatUpstream, Target, CHAT_COMPLETIONS_ROUTE,
-};
+use super::{AppError, ChatBody, ChatUpstream, Target, CHAT_COMPLETIONS_ROUTE};
+use crate::wire::LineConverter;
 
 /// POSTs `body` to `route` on `target` with the caller's `content-type`;
 /// the request half of every `proxy*` helper. A local chat template that
@@ -393,42 +392,13 @@ pub(super) fn relay_chat_upstream(upstream: ChatUpstream, activity: ActivityGuar
     builder.body(Body::from_stream(stream)).unwrap()
 }
 
-/// A converter of one upstream SSE stream into another, line by line:
-/// `responses::StreamConverter` and `messages::StreamConverter`.
-pub(super) trait SseConverter: Send + 'static {
-    fn line(&mut self, line: &str) -> String;
-    fn finish(&mut self) -> String;
-    fn failed(&self) -> bool;
-    fn fold(&mut self, lines: Vec<String>) -> serde_json::Value;
-}
-
-macro_rules! sse_converter {
-    ($($t:ty),*) => {$(
-        impl SseConverter for $t {
-            fn line(&mut self, line: &str) -> String {
-                Self::line(self, line)
-            }
-            fn finish(&mut self) -> String {
-                Self::finish(self)
-            }
-            fn failed(&self) -> bool {
-                Self::failed(self)
-            }
-            fn fold(&mut self, lines: Vec<String>) -> serde_json::Value {
-                Self::fold(self, lines)
-            }
-        }
-    )*};
-}
-sse_converter!(responses::StreamConverter, messages::StreamConverter);
-
 /// `body` translated by `converter`: streamed as SSE, with a trailing
 /// `None` so the converter can close a stream ended without `[DONE]`, or
 /// folded into one JSON object (502 when the converter failed).
 pub(super) async fn convert_upstream(
     body: ChatBody,
     activity: ActivityGuard,
-    mut converter: impl SseConverter,
+    mut converter: impl LineConverter,
     streaming: bool,
 ) -> Response {
     if !streaming {

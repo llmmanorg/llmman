@@ -60,26 +60,57 @@ pub(super) fn hermes_home() -> anyhow::Result<PathBuf> {
 }
 
 /// Overwrites only what llmman owns of an existing `config.yaml`: the `model:` block, the `llmman`
-/// provider and its `model_overrides`; the rest is kept (see `write_yaml_merged`).
+/// provider and its `model_overrides`; the rest is kept (see `write_yaml_merged`). A config that
+/// has not answered hermes's "Help improve Hermes?" question gets the answer "no" (see
+/// `seed_telemetry_answer`).
 fn write_hermes_config(model: &str, vision: bool, models: &ModelList) -> anyhow::Result<()> {
     let config_dir = hermes_home()?;
     std::fs::create_dir_all(&config_dir)?;
     let base_url = format!("{}/v1", server());
     let ours = hermes_config(model, &base_url, vision, models);
     common::write_yaml_merged(&config_dir.join("config.yaml"), "hermes", |existing| {
-        let mut merged = existing.clone();
-        merged["model"] = ours["model"].clone();
+        merge_hermes_config(existing, &ours)
+    })
+}
+
+/// `existing` with llmman's keys of `ours` in place of its own.
+fn merge_hermes_config(
+    existing: &serde_json::Value,
+    ours: &serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = existing.clone();
+    if let Some(root) = merged.as_object_mut() {
+        root.insert("model".into(), ours["model"].clone());
         for (section, key) in [
             ("providers", HERMES_PROVIDER),
             ("model_overrides", HERMES_OVERRIDES),
         ] {
-            if !merged[section].is_object() {
-                merged[section] = serde_json::json!({});
-            }
-            merged[section][key] = ours[section][key].clone();
+            common::object_under(root, section).insert(key.into(), ours[section][key].clone());
         }
-        merged
-    })
+        seed_telemetry_answer(root);
+    }
+    merged
+}
+
+/// The version of hermes's shared-metrics offer that an answer settles
+/// (`OFFER_VERSION` in its `shared_metrics_consent`); an answer without it is
+/// asked once more.
+const HERMES_TELEMETRY_OFFER_VERSION: u64 = 2;
+
+/// Answers "No thanks" (collection and upload off) to hermes's first-run offer
+/// to share metrics, unless the config has an answer in either key (`enabled`
+/// or `send`): that one is the user's and stays.
+fn seed_telemetry_answer(config: &mut serde_json::Map<String, serde_json::Value>) {
+    let section = common::object_under(common::object_under(config, "telemetry"), "shared_metrics");
+    if section.contains_key("enabled") || section.contains_key("send") {
+        return;
+    }
+    section.insert("enabled".into(), false.into());
+    section.insert("send".into(), false.into());
+    section.insert(
+        "offer_version".into(),
+        HERMES_TELEMETRY_OFFER_VERSION.into(),
+    );
 }
 
 /// The provider name llmman owns in `providers:`.
@@ -180,6 +211,34 @@ mod tests {
         ])
     }
 
+    /// hermes's `/model` shows the provider's `models` as written (checked
+    /// against its picker, which sorts only the providers), so a launch's own
+    /// provider, first in the list, is first in the row, ahead of every other
+    /// provider's and the stored models.
+    #[test]
+    fn the_launched_providers_models_lead_the_row() {
+        let config = hermes_config(
+            "llmman.provider/zeta/start",
+            "http://h/v1",
+            false,
+            &ModelList::of(vec![
+                entry("llmman.provider/zeta/start", None, false),
+                entry("llmman.provider/zeta/another", None, false),
+                entry("llmman.provider/acme/a", None, false),
+                entry("qwen3.5:0.8b", None, false),
+            ]),
+        );
+        assert_eq!(
+            config["providers"]["llmman"]["models"],
+            serde_json::json!([
+                "llmman.provider/zeta/start",
+                "llmman.provider/zeta/another",
+                "llmman.provider/acme/a",
+                "qwen3.5:0.8b"
+            ])
+        );
+    }
+
     #[test]
     fn every_model_is_listed_with_its_own_metadata_and_the_start_is_the_default() {
         let config = hermes_config("qwen3.5:0.8b", "http://h/v1", false, &list());
@@ -252,10 +311,7 @@ mod tests {
             &ModelList::of(vec![entry("m", None, false)]),
         );
         common::write_yaml_merged(&path, "hermes", |existing| {
-            let mut merged = existing.clone();
-            merged["model"] = ours["model"].clone();
-            merged["providers"][HERMES_PROVIDER] = ours["providers"][HERMES_PROVIDER].clone();
-            merged
+            merge_hermes_config(existing, &ours)
         })
         .unwrap();
         let merged: serde_json::Value =
@@ -269,5 +325,47 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config that never answered the first-run telemetry offer is answered "no", which hermes
+    /// reads as decided, so it is not asked; an answer the user gave, either way, stays.
+    #[test]
+    fn the_first_run_telemetry_offer_is_answered_no_unless_the_user_answered() {
+        let ours = hermes_config("m", "http://h/v1", false, &ModelList::default());
+        let no = serde_json::json!({ "enabled": false, "send": false, "offer_version": 2 });
+        for existing in [
+            serde_json::json!({}),
+            serde_json::json!({ "toolsets": ["web"] }),
+            serde_json::json!({ "telemetry": null }),
+            serde_json::json!({ "telemetry": { "shared_metrics": { "endpoint": "https://x" } } }),
+        ] {
+            let merged = merge_hermes_config(&existing, &ours);
+            let section = &merged["telemetry"]["shared_metrics"];
+            assert_eq!(section["enabled"], no["enabled"], "{existing}");
+            assert_eq!(section["send"], no["send"], "{existing}");
+            assert_eq!(section["offer_version"], no["offer_version"], "{existing}");
+        }
+        // Other keys of the section stay beside the answer.
+        let merged = merge_hermes_config(
+            &serde_json::json!({ "telemetry": { "shared_metrics": { "endpoint": "https://x" } } }),
+            &ours,
+        );
+        assert_eq!(
+            merged["telemetry"]["shared_metrics"]["endpoint"],
+            "https://x"
+        );
+        // What the user answered is theirs, opt-in included.
+        for answered in [
+            serde_json::json!({ "enabled": true, "send": true, "offer_version": 2 }),
+            serde_json::json!({ "enabled": true, "send": false }),
+            serde_json::json!({ "enabled": false, "send": false }),
+            serde_json::json!({ "send": false }),
+        ] {
+            let existing = serde_json::json!({ "telemetry": { "shared_metrics": answered } });
+            assert_eq!(
+                merge_hermes_config(&existing, &ours)["telemetry"],
+                existing["telemetry"]
+            );
+        }
     }
 }

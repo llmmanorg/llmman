@@ -74,10 +74,10 @@
 //!     request 500'd and Claude Code retried in a loop until giving up —
 //!     fixed in `cmd::serve::anthropic::handle_anthropic_messages` by
 //!     folding every system-role turn into one leading message.
-//!   - `codex`: the config `codex::write_codex_config` wrote (a `[profiles.llmman]`
+//!   - `codex`: the config an older llmman wrote (a `[profiles.llmman]`
 //!     table in `config.toml`) is a format current codex (0.134+) refuses
-//!     to load at all — fixed by writing the sibling
-//!     `~/.codex/llmman.config.toml` overlay codex now expects instead.
+//!     to load at all, fixed by stripping it (`codex::prepare_codex_config`)
+//!     and passing the provider as `-c` overrides instead.
 //!   - `codex`: real `codex exec` always includes Responses-API tool
 //!     entries llama-server's `/v1/responses` rejects outright
 //!     (`"'type' of tool must be 'function'"` for a `"namespace"`-typed
@@ -3134,7 +3134,7 @@ fn launch_help_and_flags_describe_a_provider_that_needs_no_model() {
     // Said plainly: which agents take one model and which read their own.
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        help.contains("copilot and Gemini CLI, which take one model"),
+        help.contains("except in Gemini CLI, which takes one model"),
         "{help}"
     );
     assert!(

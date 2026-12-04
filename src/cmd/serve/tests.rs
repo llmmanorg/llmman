@@ -3,7 +3,7 @@ use super::backend::would_use_mlx;
 use super::hybrid::{request_pin, resolve_hybrid_side, with_hybrid_fallback};
 use super::openai::{
     apply_default_repeat_penalty, decode_f32s, encode_f32s, handle_tts, proxy_openai_generation_to,
-    DEFAULT_TRANSCRIPTION_PROMPT, EFFORT_BUDGET_MESSAGE,
+    DEFAULT_TRANSCRIPTION_PROMPT,
 };
 use super::refusal::{explain_missing_route, unsupported_on_wire};
 use super::responses::{
@@ -11,7 +11,7 @@ use super::responses::{
     responses_input_item_text, RESPONSES_ROUTE,
 };
 use super::sched::{reap_idle_models_once, DEFAULT_KEEP_ALIVE};
-use super::stream::{fold_ollama_lines, stream_ollama};
+use super::stream::stream_ollama;
 use super::test_support::{
     headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
@@ -19,6 +19,8 @@ use super::test_support::{
     test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
 };
 use super::*;
+use crate::reasoning::EFFORT_BUDGET_MESSAGE;
+use crate::wire::ollama::fold_ollama_lines;
 
 /// The diffusion and speech workers re-resolve the reference they are
 /// handed, so `resolve_target` passes them the digest-pinned spelling
@@ -907,7 +909,10 @@ async fn a_typed_request_to_an_anthropic_provider_speaks_messages() {
     let (path, headers, sent) = &calls[0];
     assert_eq!(path, "/v1/messages");
     assert_eq!(headers["x-api-key"], "sk-test");
-    assert_eq!(headers["anthropic-version"], anthropic::VERSION);
+    assert_eq!(
+        headers["anthropic-version"],
+        crate::wire::anthropic::VERSION
+    );
     assert!(
         headers.get("authorization").is_none(),
         "bearer sent to Anthropic"
@@ -919,7 +924,10 @@ async fn a_typed_request_to_an_anthropic_provider_speaks_messages() {
     // Prompt caching on by default; no thinking, so no beta header.
     assert_eq!(sent["system"][0]["cache_control"]["type"], "ephemeral");
     assert!(headers.get("anthropic-beta").is_none());
-    assert_eq!(sent["max_tokens"], anthropic::DEFAULT_MAX_TOKENS);
+    assert_eq!(
+        sent["max_tokens"],
+        crate::wire::anthropic::DEFAULT_MAX_TOKENS
+    );
     assert_eq!(sent["stream"], true);
     assert!(sent.get("repeat_penalty").is_none(), "{sent}");
 
@@ -1069,7 +1077,7 @@ async fn a_thinking_level_reaches_each_claude_in_its_own_form() {
     assert!(sent.get("output_config").is_none(), "{sent}");
     assert_eq!(
         headers["anthropic-beta"],
-        anthropic::INTERLEAVED_THINKING_BETA
+        crate::reasoning::INTERLEAVED_THINKING_BETA
     );
 }
 
@@ -1248,7 +1256,11 @@ fn provider_compat_applies_openais_reasoning_model_rules() {
         ("gpt-4o", false),
         ("omni", false),
     ] {
-        assert_eq!(openai_reasoning_model(model), reasoning, "{model}");
+        assert_eq!(
+            crate::reasoning::openai_reasoning_model(model),
+            reasoning,
+            "{model}"
+        );
     }
 }
 
@@ -2446,7 +2458,7 @@ fn a_keyless_remote_target_sends_no_credential_header() {
     assert!(anthropic.get("x-api-key").is_none(), "{anthropic:?}");
     assert_eq!(
         anthropic.get("anthropic-version").unwrap(),
-        anthropic::VERSION
+        crate::wire::anthropic::VERSION
     );
     // And with a key, the header is back.
     let keyed = headers(&remote_target_on(

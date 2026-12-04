@@ -14,7 +14,9 @@ use super::{
 /// opencode: a JSON config via OPENCODE_CONFIG_CONTENT pointing at our
 /// /v1 endpoint, with the model's thinking variants, its window and, for
 /// a vision model, image input. `--variant` becomes the model's default
-/// options and its selection in opencode's state.
+/// options and its selection in opencode's state. The config is read when a
+/// server starts, so an opencode with a background service gets a private
+/// server for the launch (see [`opencode_args`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_opencode(
     model: &str,
@@ -34,9 +36,11 @@ pub(super) fn launch_opencode(
     let effective_model = if model.is_empty() { "default" } else { model };
     let variants = opencode_variants(thinking);
     let options = variant.and_then(|v| variants.iter().find(|(name, _)| *name == v));
+    let shown = start_name(models, effective_model);
     let config = opencode_config(
         added.server.as_deref().unwrap_or(&server()),
         effective_model,
+        &shown,
         api_key,
         &variants,
         options.map(|(_, options)| options),
@@ -57,7 +61,45 @@ pub(super) fn launch_opencode(
     if let Some(path) = &catalog {
         env.push(("OPENCODE_CONFIG", path));
     }
-    exec_with_env(&bin, extra_args, &env)
+    let standalone = std::process::Command::new(&bin)
+        .arg("--help")
+        .output()
+        .is_ok_and(|out| offers_standalone(&String::from_utf8_lossy(&out.stdout)));
+    exec_with_env(&bin, &opencode_args(standalone, extra_args), &env)
+}
+
+/// Whether `opencode --help` lists `--standalone`: opencode 2 sends every
+/// start to one background service, which keeps the config of the launch that
+/// started it, so a later launch (another model, provider or key) would show
+/// and use the earlier one's. `--standalone` runs a server for this start alone.
+fn offers_standalone(help: &str) -> bool {
+    help.lines()
+        .any(|line| line.trim_start().starts_with("--standalone"))
+}
+
+/// opencode's arguments: the caller's, led by `--standalone` where opencode
+/// has it, unless the caller chose a server (`--server`, which it cannot be
+/// combined with) or already asked for one of its own.
+fn opencode_args(standalone: bool, extra_args: &[String]) -> Vec<String> {
+    let chosen = extra_args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--standalone" || arg == "--server" || arg.starts_with("--server="));
+    let mut args = Vec::new();
+    if standalone && !chosen {
+        args.push("--standalone".to_string());
+    }
+    args.extend_from_slice(extra_args);
+    args
+}
+
+/// What opencode shows for the model the launch starts on: its row's name in the list, as the
+/// picker shows it (the plain id, `provider/id` where two rows share one), else the model as given.
+fn start_name(models: &ModelList, model: &str) -> String {
+    match models.start() {
+        Some(start) if start.reference == model => models.display_names().swap_remove(0),
+        _ => model.to_string(),
+    }
 }
 
 /// Writes [`opencode_catalog`] where opencode reads `OPENCODE_CONFIG` from, for a launch with
@@ -445,12 +487,14 @@ impl<'a> Model<'a> {
 }
 
 /// The `OPENCODE_CONFIG_CONTENT` for `model` at `server`: the model the launch starts on, exactly
-/// (its `--variant` as options), which outranks its row in [`opencode_catalog`]. No variants leaves
-/// the key out.
+/// (its `--variant` as options), which outranks its row in [`opencode_catalog`], shown as `name`
+/// (the row's, not the routed reference, which opencode would otherwise show in its status line
+/// and recent list). No variants leaves the key out.
 #[allow(clippy::too_many_arguments)]
 fn opencode_config(
     server: &str,
     model: &str,
+    name: &str,
     api_key: &str,
     variants: &[(&str, serde_json::Value)],
     options: Option<&serde_json::Value>,
@@ -460,7 +504,7 @@ fn opencode_config(
 ) -> String {
     let record = [(
         model,
-        Model::new(model, variants, options, vision, context_window, max_output),
+        Model::new(name, variants, options, vision, context_window, max_output),
     )];
     let config = Config {
         schema: "https://opencode.ai/config.json",
@@ -600,6 +644,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// opencode showed the routed reference (`llmman.provider/<provider>/<id>`)
+    /// in its status line and recent list for the model the launch started on,
+    /// while its picker, from the catalog, showed the row's name.
+    #[test]
+    fn the_start_is_shown_by_its_rows_name_not_its_routed_reference() {
+        let reference = "llmman.provider/acme/gpt-5.1";
+        let list = ModelList::of(vec![
+            ModelEntry::unlisted(reference),
+            ModelEntry::unlisted("qwen3.5:0.8b"),
+        ]);
+        assert_eq!(start_name(&list, reference), "gpt-5.1");
+        // Where another provider has the same id, the provider tells them apart.
+        let shared = ModelList::of(vec![
+            ModelEntry::unlisted(reference),
+            ModelEntry::unlisted("llmman.provider/beta/gpt-5.1"),
+        ]);
+        assert_eq!(start_name(&shared, reference), "acme/gpt-5.1");
+        // Not in the list (a forwarded model): as given.
+        assert_eq!(start_name(&list, "other"), "other");
+        assert_eq!(start_name(&ModelList::default(), "default"), "default");
+        let text = opencode_config(
+            "http://h",
+            reference,
+            &start_name(&list, reference),
+            "k",
+            &[],
+            None,
+            false,
+            None,
+            None,
+        );
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let model = &config["provider"]["ollama"]["models"][reference];
+        assert_eq!(model["name"], "gpt-5.1");
+        assert_eq!(config["model"], format!("ollama/{reference}"));
+    }
+
     /// The config points at the daemon's `/v1` and lists the variants in
     /// the order given (a parsed `Value` would re-sort them).
     #[test]
@@ -607,6 +688,7 @@ mod tests {
         let variants = opencode_variants(None);
         let text = opencode_config(
             "http://127.0.0.1:17434",
+            "qwen3.5:0.8b",
             "qwen3.5:0.8b",
             "k",
             &variants,
@@ -638,7 +720,7 @@ mod tests {
             .collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{text}");
 
-        let bare = opencode_config("http://h", "m", "k", &[], None, false, None, None);
+        let bare = opencode_config("http://h", "m", "m", "k", &[], None, false, None, None);
         assert!(!bare.contains("variants"), "{bare}");
     }
 
@@ -650,6 +732,7 @@ mod tests {
         let high = variants.iter().find(|(name, _)| *name == "high").unwrap();
         let text = opencode_config(
             "http://h",
+            "m",
             "m",
             "k",
             &variants,
@@ -665,7 +748,9 @@ mod tests {
             serde_json::json!({ "reasoningEffort": "high" })
         );
 
-        let text = opencode_config("http://h", "m", "k", &variants, None, false, None, None);
+        let text = opencode_config(
+            "http://h", "m", "m", "k", &variants, None, false, None, None,
+        );
         let config: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
         assert!(config["provider"]["ollama"]["models"]["m"]["options"].is_null());
     }
@@ -719,7 +804,7 @@ mod tests {
 
     #[test]
     fn opencode_config_declares_image_input_only_for_a_vision_model() {
-        let text = opencode_config("http://h", "m", "k", &[], None, true, None, None);
+        let text = opencode_config("http://h", "m", "m", "k", &[], None, true, None, None);
         let config: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
         let model = &config["provider"]["ollama"]["models"]["m"];
         assert_eq!(
@@ -728,7 +813,7 @@ mod tests {
         );
         assert_eq!(model["attachment"], true);
 
-        let text_only = opencode_config("http://h", "m", "k", &[], None, false, None, None);
+        let text_only = opencode_config("http://h", "m", "m", "k", &[], None, false, None, None);
         assert!(!text_only.contains("modalities"), "{text_only}");
         assert!(!text_only.contains("attachment"), "{text_only}");
     }
@@ -756,7 +841,17 @@ mod tests {
     /// to travel.
     #[test]
     fn opencode_config_declares_the_window_only_when_it_is_known() {
-        let text = opencode_config("http://h", "m", "k", &[], None, false, Some(8192), None);
+        let text = opencode_config(
+            "http://h",
+            "m",
+            "m",
+            "k",
+            &[],
+            None,
+            false,
+            Some(8192),
+            None,
+        );
         let config: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
         let limit = &config["provider"]["ollama"]["models"]["m"]["limit"];
         assert_eq!(limit["context"], 8192);
@@ -764,7 +859,7 @@ mod tests {
         assert_eq!(limit["output"], 2048);
 
         // No window: the key stays out and opencode keeps its defaults.
-        let unknown = opencode_config("http://h", "m", "k", &[], None, false, None, None);
+        let unknown = opencode_config("http://h", "m", "m", "k", &[], None, false, None, None);
         assert!(!unknown.contains("limit"), "{unknown}");
     }
 
@@ -775,6 +870,7 @@ mod tests {
     fn opencode_config_prefers_the_catalogs_output_ceiling_to_a_derived_one() {
         let hosted = opencode_config(
             "http://h",
+            "m",
             "m",
             "k",
             &[],
@@ -793,7 +889,17 @@ mod tests {
 
         // A local model has no catalog and no ceiling of its own, so the
         // derived reserve still stands.
-        let local = opencode_config("http://h", "m", "k", &[], None, false, Some(128_000), None);
+        let local = opencode_config(
+            "http://h",
+            "m",
+            "m",
+            "k",
+            &[],
+            None,
+            false,
+            Some(128_000),
+            None,
+        );
         let config: serde_json::Value = serde_json::from_str(&local).expect("valid JSON");
         assert_eq!(
             config["provider"]["ollama"]["models"]["m"]["limit"]["output"],
@@ -806,6 +912,7 @@ mod tests {
         let model = "we\"ird/mo\\del";
         let config: serde_json::Value = serde_json::from_str(&opencode_config(
             "http://h",
+            model,
             model,
             "k",
             &[],
@@ -900,6 +1007,43 @@ mod tests {
             r#"{"variants":{"none":1,"low":2,"high":3},"model":"a","instructions":["y.md"],"plugins":["/p"]}"#
         );
         assert_eq!(with_added_config(base, None), base);
+    }
+
+    /// opencode 2's background service keeps the config of the launch that
+    /// started it, and a later launch attached to it started on that launch's
+    /// model: the header showed the earlier model whatever was asked for.
+    #[test]
+    fn a_launch_gets_a_server_of_its_own_where_opencode_has_one() {
+        let help = "USAGE\n  opencode <subcommand> [flags]\n\nFLAGS\n  --standalone            Run with a private server instead of the background service\n  --server string         Connect to a server URL\n";
+        assert!(offers_standalone(help));
+        assert!(!offers_standalone(
+            "FLAGS\n  --server string  Connect\n  --print-logs\n"
+        ));
+        assert!(!offers_standalone(""));
+        let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(opencode_args(true, &[]), ["--standalone"]);
+        assert_eq!(
+            opencode_args(true, &strings(&["run", "hi"])),
+            ["--standalone", "run", "hi"]
+        );
+        assert_eq!(
+            opencode_args(false, &strings(&["run", "hi"])),
+            ["run", "hi"]
+        );
+        assert_eq!(opencode_args(false, &[]), Vec::<String>::new());
+        // The caller's own choice of server stays theirs.
+        for chosen in [
+            strings(&["--standalone"]),
+            strings(&["--server", "http://h:1"]),
+            strings(&["run", "--server=http://h:1", "hi"]),
+        ] {
+            assert_eq!(opencode_args(true, &chosen), chosen);
+        }
+        // After `--` it is the message's text.
+        assert_eq!(
+            opencode_args(true, &strings(&["run", "--", "--server"])),
+            ["--standalone", "run", "--", "--server"]
+        );
     }
 
     #[test]

@@ -63,7 +63,10 @@ fn an_api_key_provider_is_authenticated_exactly_as_before() {
     names.sort_unstable();
     assert_eq!(names, ["anthropic-version", "x-api-key"]);
     assert_eq!(anthropic.headers()["x-api-key"], "sk-test");
-    assert_eq!(anthropic.headers()["anthropic-version"], anthropic::VERSION);
+    assert_eq!(
+        anthropic.headers()["anthropic-version"],
+        crate::wire::anthropic::VERSION
+    );
 }
 
 #[test]
@@ -113,7 +116,10 @@ fn a_providers_scheme_decides_where_the_key_goes() {
     let r = built(&query, "https://p.example/v1/messages");
     assert_eq!(r.url().query(), Some("key=q-key"));
     assert!(r.headers().get("x-api-key").is_none());
-    assert_eq!(r.headers()["anthropic-version"], anthropic::VERSION);
+    assert_eq!(
+        r.headers()["anthropic-version"],
+        crate::wire::anthropic::VERSION
+    );
 
     // x-api-key on the OpenAI wire, bearer on the Anthropic one.
     for (wire, scheme, header) in [
@@ -166,7 +172,10 @@ fn a_login_is_sent_as_a_bearer_with_the_headers_it_needs() {
     assert_eq!(r.headers()["authorization"], "Bearer sk-ant-oat01-x");
     assert!(r.headers().get("x-api-key").is_none());
     assert_eq!(r.headers()["anthropic-beta"], "oauth-2025-04-20");
-    assert_eq!(r.headers()["anthropic-version"], anthropic::VERSION);
+    assert_eq!(
+        r.headers()["anthropic-version"],
+        crate::wire::anthropic::VERSION
+    );
 }
 
 #[test]
@@ -306,7 +315,7 @@ async fn a_credential_is_withheld_from_a_page_on_another_site() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.1, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.1, StatusCode::FORBIDDEN);
     let message = format!("{:#}", err.0);
     assert!(message.contains("another site"), "{message}");
     assert!(!message.contains("sk-daemon-owned"));
@@ -334,7 +343,7 @@ async fn the_placeholder_key_is_never_forwarded() {
     let err = remote(&state, "llmman.provider/credtest/m", Some(&placeholder))
         .await
         .unwrap_err();
-    assert_eq!(err.1, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.1, StatusCode::FORBIDDEN);
     assert!(format!("{:#}", err.0).contains("no API key"));
 
     // With a login on the daemon, that is what is spent — not the placeholder.
@@ -988,7 +997,7 @@ async fn a_session_key_is_sent_to_its_own_provider_and_never_another() {
     let Err(err) = err else {
         panic!("the key of one provider was sent to another");
     };
-    assert_eq!(err.1, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.1, StatusCode::FORBIDDEN);
     let message = err.0.to_string();
     assert!(
         message.contains("openai") && message.contains("OPENAI_API_KEY"),
@@ -1026,7 +1035,7 @@ async fn a_session_holds_one_key_per_provider_and_a_closed_one_holds_none() {
     let err = remote(&state, "llmman.provider/credtest/m", Some(&headers))
         .await
         .unwrap_err();
-    assert_eq!(err.1, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.1, StatusCode::FORBIDDEN);
     assert!(!err.0.to_string().contains(&token));
 }
 

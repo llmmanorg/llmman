@@ -37,76 +37,112 @@ path = "src/lib.rs"
 [[bin]]
 name = "llmman"
 path = "src/main.rs"
+required-features = ["daemon"]
+
+[[bin]]
+name = "llmman-bench"
+path = "src/bin/llmman-bench.rs"
+required-features = ["daemon"]
+
+[[example]]
+name = "provider_gateway"
+path = "examples/provider_gateway.rs"
+required-features = ["gateway", "client"]
+
+[[example]]
+name = "ollama_api_server"
+path = "examples/ollama_api_server.rs"
+required-features = ["gateway", "client"]
+
+[[test]]
+name = "gateway_examples"
+path = "tests/gateway_examples.rs"
+required-features = ["gateway", "client"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "launch_e2e"
+path = "tests/launch_e2e.rs"
+required-features = ["daemon"]
 
 [dependencies]
 # `env`: `serve --runtime` doubles as LLMMAN_RUNTIME (cmd::serve::runtime).
-clap       = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap       = { version = "4", features = ["derive", "env", "wrap_help"], optional = true }
 serde      = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-yaml_serde = "0.10"
-sha2       = "0.10"
-hex        = "0.4"
+yaml_serde = { version = "0.10", optional = true }
+sha2       = { version = "0.10", optional = true }
+hex        = { version = "0.4", optional = true }
+# Ids and image sniffing in the wire translators, so part of the light layer.
 base64     = "0.23"
 getrandom  = "0.4"
 # `llmman run`'s image-path detection is a verbatim port of ollama's
 # extractFileNames regex (cmd/interactive.go) — see cmd::run.
-regex      = "1"
+regex      = { version = "1", optional = true }
 anyhow     = "1"
-walkdir    = "2"
-dunce      = "1"
-chrono     = { version = "0.4", features = ["serde"] }
-dirs       = "7"
-tar        = "0.4"
+walkdir    = { version = "2", optional = true }
+dunce      = { version = "1", optional = true }
+chrono     = { version = "0.4", features = ["serde"], optional = true }
+dirs       = { version = "7", optional = true }
+tar        = { version = "0.4", optional = true }
 # `ws` for the web UI's terminal (`/llmman/shell`, src/cmd/serve/shell.rs).
-axum       = { version = "0.7", features = ["ws"] }
+axum       = { version = "0.7", features = ["ws"], optional = true }
 # The client half of `/v1/realtime` (src/cmd/serve/realtime.rs), at the version
 # axum's `ws` feature pins. `rustls-tls-native-roots` only enables `wss://`; the
 # roots are `auth::root_store`'s (as reqwest's, plus `LLMMAN_TLS_CA`), as a connector.
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
-webpki-roots = "1"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"], optional = true }
+webpki-roots = { version = "1", optional = true }
 # The OS trust store (macOS Keychain, Windows store, `SSL_CERT_FILE`, the
 # distro bundle), where a TLS-intercepting proxy such as Zscaler installs its
 # root. Already compiled for reqwest's `rustls-tls-native-roots` below.
-rustls-native-certs = "0.8"
+rustls-native-certs = { version = "0.8", optional = true }
 # TLS termination for `llmman serve` (LLMMAN_TLS_CERT/LLMMAN_TLS_KEY).
 # `no-provider`: rustls's ring and aws-lc-rs providers are both already
 # in the tree (reqwest's and the AWS SDK's); serve installs ring itself
 # rather than have this pull a preference of its own.
-axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
-rustls     = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-tower-http = { version = "0.7", features = ["cors"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"], optional = true }
+rustls     = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
+tower-http = { version = "0.7", features = ["cors"], optional = true }
 # The pty behind that terminal: one crate for Unix ptys and Windows
 # ConPTY, and its default program is already "the user's login shell".
-portable-pty = "0.9"
-libc       = "0.2"
+portable-pty = { version = "0.9", optional = true }
+libc       = { version = "0.2", optional = true }
 # `llmman pair` draws its QR code in the terminal; no image support.
-qrcode     = { version = "0.14", default-features = false }
-tokio-util = { version = "0.7", features = ["io"] }
-toml       = { version = "0.8", default-features = false, features = ["parse"] }
+qrcode     = { version = "0.14", default-features = false, optional = true }
+tokio-util = { version = "0.7", features = ["io"], optional = true }
+toml       = { version = "0.8", default-features = false, features = ["parse"], optional = true }
 # `llmman config set` edits a file people also hand-edit, so comments and
 # layout have to survive a one-key write; serializing a `Conf` back out
 # would drop both. Already compiled as `toml`'s own parser.
-toml_edit  = "0.25"
-tokio      = { version = "1", features = ["full"] }
+toml_edit  = { version = "0.25", optional = true }
+tokio      = { version = "1", features = ["full"], optional = true }
 # `rustls-tls` trusts the bundled Mozilla roots, `rustls-tls-native-roots`
 # adds the OS store's; reqwest merges the two.
-reqwest    = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "rustls-tls", "rustls-tls-native-roots", "http2", "charset"] }
-futures    = "0.3"
+# Only the `client` feature (in `daemon`) links an HTTP client; the library
+# layer works on `http` and `url` types.
+reqwest    = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"], optional = true }
+http       = "1"
+url        = "2"
+futures    = { version = "0.3", optional = true }
 bytes      = "1"
-indicatif  = "0.18"
-console    = { version = "0.16", default-features = false, features = ["std"] }
-flate2     = "1"
+indicatif  = { version = "0.18", optional = true }
+console    = { version = "0.16", default-features = false, features = ["std"], optional = true }
+flate2     = { version = "1", optional = true }
 # `+zstd` ModelPack layers (src/modelpack.rs). libzstd rather than a pure-Rust
 # decoder: it reads every frame of a stream, skippable frames included.
-zstd       = { version = "0.14", default-features = false }
-zip        = { version = "9", default-features = false, features = ["deflate"] }
-libloading = "0.9"
-multer     = "3"
+zstd       = { version = "0.14", default-features = false, optional = true }
+zip        = { version = "9", default-features = false, features = ["deflate"], optional = true }
+libloading = { version = "0.9", optional = true }
+multer     = { version = "3", optional = true }
 # Cosmos3 prompts are tokenized from the pack's tokenizer.json (mediagen::cosmos3);
 # pure-Rust build, the pre-tokenizer regexes need fancy-regex's lookahead.
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
 # conditioning images for image-to-video and action runs
-image      = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image      = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 # Real Xet-protocol downloads for HuggingFace files too large for the
 # plain-HTTP path to reliably serve — see src/xet_fetch.rs. Its
@@ -115,7 +151,7 @@ image      = { version = "0.25", default-features = false, features = ["png", "j
 # here. Exact-pinned (not "1.6") since it's one of xet-core's own
 # internal workspace crates, not an independently semver-stable API,
 # despite being on crates.io.
-hf-xet = "=1.8.1"
+hf-xet = { version = "=1.8.1", optional = true }
 
 # `s3://` source support (src/sources/s3.rs) — the official SDK rather
 # than a hand-rolled SigV4 signer so the whole credential chain (env
@@ -128,33 +164,100 @@ hf-xet = "=1.8.1"
 # hyper-0.14/rustls-0.21 HTTP client alongside the hyper-1.x/rustls-0.23
 # one `reqwest` already brings in — `default-https-client` selects the
 # latter alone, so there is exactly one TLS stack in the binary.
-aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
-# SigV4 request signing for Bedrock (src/aws.rs) and the types the SDK's credential
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"], optional = true }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+# SigV4 request signing for Bedrock (src/sigv4.rs) and the types the SDK's credential
 # chain hands back. Both are already compiled for the S3 source above.
-aws-sigv4  = "1"
-aws-credential-types = "1"
-aws-runtime = "1"
-aws-smithy-runtime-api = "1"
-aws-types  = "1"
+aws-sigv4  = { version = "1", optional = true }
+aws-credential-types = { version = "1", optional = true }
+aws-runtime = { version = "1", optional = true }
+aws-smithy-runtime-api = { version = "1", optional = true }
+aws-types  = { version = "1", optional = true }
 # RS256/ES256 signing of the JWTs that service-account and jwt-bearer logins
 # send (src/jwt.rs); rustls's own provider, so no new crypto stack.
-ring       = "0.17"
+ring       = { version = "0.17", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-same-file = "1"
+same-file = { version = "1", optional = true }
 
 [features]
-default = ["docker"]
-docker = []
-podman = []
+default = ["docker", "daemon"]
+# Everything the `llmman` binary is; turning it off leaves the library layer
+# that `gateway` names.
+daemon = [
+	"gateway",
+	"client",
+	"sigv4",
+	"dep:clap",
+	"dep:yaml_serde",
+	"dep:sha2",
+	"dep:hex",
+	"dep:regex",
+	"dep:walkdir",
+	"dep:dunce",
+	"dep:chrono",
+	"dep:dirs",
+	"dep:tar",
+	"dep:axum",
+	"dep:tokio-tungstenite",
+	"dep:webpki-roots",
+	"dep:rustls-native-certs",
+	"dep:axum-server",
+	"dep:rustls",
+	"dep:tower-http",
+	"dep:portable-pty",
+	"dep:libc",
+	"dep:qrcode",
+	"dep:tokio-util",
+	"dep:toml",
+	"dep:toml_edit",
+	"dep:tokio",
+	"dep:futures",
+	"dep:indicatif",
+	"dep:console",
+	"dep:flate2",
+	"dep:zstd",
+	"dep:zip",
+	"dep:libloading",
+	"dep:multer",
+	"dep:tokenizers",
+	"dep:image",
+	"dep:hf-xet",
+	"dep:aws-config",
+	"dep:aws-sdk-s3",
+	"dep:aws-runtime",
+	"dep:aws-types",
+	"dep:ring",
+	"dep:same-file",
+	"reqwest/blocking",
+	"reqwest/rustls-tls-native-roots",
+	"reqwest/http2",
+	"reqwest/charset",
+]
+# The library layer alone (docs/library.md): no Go toolchain, web UI, HTTP
+# client or AWS SDK.
+gateway = []
+# The `sigv4` module: AWS SigV4 signing, for a program that calls Bedrock itself.
+sigv4 = ["dep:aws-sigv4", "dep:aws-credential-types", "dep:aws-smithy-runtime-api"]
+# `reqwest`, for `authscheme::Auth::apply`, `authscheme::send` and
+# `credentials::RequestSigner`, which act on reqwest requests.
+client = ["dep:reqwest"]
+# The container backends are daemon code, so naming one brings the daemon.
+docker = ["daemon"]
+podman = ["daemon"]
 # Exposes a #[doc(hidden)] pub wrapper around private parser internals for
 # the fuzz/ crate to call. Never enabled outside fuzzing: it does not
-# change any parsing behavior, only visibility.
-fuzzing = []
+# change any parsing behavior, only visibility. Its parsers are daemon code.
+fuzzing = ["daemon"]
 
 [dev-dependencies]
 tempfile = "3"
+# For `#[tokio::test]` in tests that run without `daemon`, and the examples' listeners.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net"] }
+# The examples and their test are HTTP servers; the library layer is not.
+axum = "0.7"
+futures = "0.3"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 # The AWS credential providers' scripted HTTP client in src/aws.rs tests.
 aws-smithy-async = "1"
 aws-smithy-types = "1"

@@ -245,13 +245,7 @@ impl Runtime {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        match &self.env {
-            Some(fixed) => fixed
-                .get(name)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
-            None => crate::providers::key_from_env(name),
-        }
+        crate::providers::env_var(self.env.as_ref(), name)
     }
 
     /// Where the Azure CLI keeps its login: `AZURE_CONFIG_DIR`, else `~/.azure`.
