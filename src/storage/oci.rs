@@ -630,7 +630,6 @@ impl OciStore {
 
         let mut layers: Vec<Descriptor> = Vec::new();
         let mut rel_paths: Vec<String> = Vec::new();
-        let mut format: Option<&'static str> = None;
 
         // One layer per file in deterministic path order (uncompressed tar,
         // or the file itself with raw; filename preserved via annotations).
@@ -670,22 +669,11 @@ impl OciStore {
                 .to_string_lossy()
                 .replace('\\', "/");
 
-            let (media_type, weight_type) = if raw {
-                (
-                    crate::sources::classify_file(&rel),
-                    crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
-                )
+            let media_type = if raw {
+                crate::sources::classify_file(&rel)
             } else {
-                (classify_model_layer(&rel), WEIGHT_TAR_MEDIA_TYPE)
+                classify_model_layer(&rel)
             };
-            if media_type == weight_type {
-                let lower = rel.to_lowercase();
-                if lower.ends_with(".gguf") || lower.ends_with(".ggml") {
-                    format = Some("gguf");
-                } else if lower.ends_with(".safetensors") && format.is_none() {
-                    format = Some("safetensors");
-                }
-            }
 
             let mut desc = if raw {
                 self.write_blob_file(media_type, &canonical_entry)?
@@ -708,11 +696,7 @@ impl OciStore {
             return Err(anyhow!("no files found in {}", src_dir.display()));
         }
 
-        if format.is_none()
-            && crate::modelpack::has_openvino_ir_pair(rel_paths.iter().map(String::as_str))
-        {
-            format = Some("openvino");
-        }
+        let format = crate::modelpack::weight_format(rel_paths.iter().map(String::as_str));
 
         // `application/vnd.cncf.model.config.v1+json` config. Every layer
         // above is uncompressed (a tar, or the file itself with `raw`), so
@@ -1734,6 +1718,73 @@ mod tests {
             desc.digest
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_records_modelpack_weight_format_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let build_format = |name: &str, files: &[&str]| -> Option<String> {
+            let ctx = dir.path().join(name);
+            fs::create_dir_all(&ctx).unwrap();
+            for rel in files {
+                let p = ctx.join(rel);
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&p, b"data").unwrap();
+            }
+            let desc = store
+                .build(
+                    &ctx,
+                    &format!("example.invalid/{name}:v1"),
+                    &std::collections::HashMap::new(),
+                    true,
+                )
+                .unwrap();
+            let manifest = store.read_manifest(&desc.digest).unwrap();
+            let config: CncfModelConfig =
+                serde_json::from_slice(&store.read_blob(&manifest.config.digest).unwrap()).unwrap();
+            config.config.format
+        };
+
+        assert_eq!(
+            build_format(
+                "gguf-wins",
+                &[
+                    "openvino_model.xml",
+                    "openvino_model.bin",
+                    "model.safetensors",
+                    "model.gguf",
+                ],
+            )
+            .as_deref(),
+            Some("gguf")
+        );
+        assert_eq!(
+            build_format(
+                "safetensors-wins",
+                &[
+                    "openvino_model.xml",
+                    "openvino_model.bin",
+                    "model.safetensors",
+                ],
+            )
+            .as_deref(),
+            Some("safetensors")
+        );
+        assert_eq!(
+            build_format(
+                "openvino-with-pt",
+                &["openvino_model.xml", "openvino_model.bin", "weights.pt"],
+            )
+            .as_deref(),
+            Some("openvino")
+        );
+        assert_eq!(
+            build_format("pt-only", &["weights.pt", "weights.pth"]),
+            None
+        );
     }
 
     #[test]

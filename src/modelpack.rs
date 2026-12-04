@@ -189,9 +189,9 @@ fn is_diffusers_manifest(manifest: &crate::storage::oci::Manifest) -> bool {
         && manifest.layers.iter().any(is_safetensors_layer)
 }
 
-/// If `rel_path` names an OpenVINO IR file (`<dir>/<stem>.xml` or `<dir>/<stem>.bin`),
-/// return `(dir, stem, is_xml)`.
-fn split_openvino_file(rel_path: &str) -> Option<(&str, &str, bool)> {
+/// Split a relative path into `(dir, stem, ext)` when its filename has both a
+/// non-empty stem and an extension.
+fn split_dir_stem_ext(rel_path: &str) -> Option<(&str, &str, &str)> {
     let (dir, filename) = match rel_path.rsplit_once('/') {
         Some((d, f)) => (d, f),
         None => ("", rel_path),
@@ -200,6 +200,13 @@ fn split_openvino_file(rel_path: &str) -> Option<(&str, &str, bool)> {
     if stem.is_empty() {
         return None;
     }
+    Some((dir, stem, ext))
+}
+
+/// If `rel_path` names an OpenVINO IR file (`<dir>/<stem>.xml` or `<dir>/<stem>.bin`),
+/// return `(dir, stem, is_xml)`.
+fn split_openvino_file(rel_path: &str) -> Option<(&str, &str, bool)> {
+    let (dir, stem, ext) = split_dir_stem_ext(rel_path)?;
     if ext.eq_ignore_ascii_case("xml") {
         Some((dir, stem, true))
     } else if ext.eq_ignore_ascii_case("bin") {
@@ -235,8 +242,45 @@ fn openvino_paired_xml_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Ve
 
 /// True if `paths` contains at least one safe `<stem>.xml` / `<stem>.bin` pair
 /// in the same directory.
-pub(crate) fn has_openvino_ir_pair<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+fn has_openvino_ir_pair<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
     !openvino_paired_xml_paths(paths).is_empty()
+}
+
+/// Weight format inferred from a set of relative file paths:
+/// `"gguf"` (`.gguf` / `.ggml`) > `"safetensors"` (`.safetensors`) > `"openvino"`
+/// (a matching `<stem>.xml` / `<stem>.bin` pair in the same directory), or
+/// `None` when no recognized weight format is present (such as PyTorch
+/// `.pt`/`.pth` checkpoints, unpaired `.bin`, `.onnx`, or config-only trees).
+///
+/// `.pt`/`.pth` files are intentionally not treated as `"safetensors"` and do
+/// not shadow a valid OpenVINO IR pair, matching [`manifest_format`].
+/// Unsafe relative paths (per `sources::is_safe_relative_path`) and entries
+/// without a filename stem (e.g. `.gguf`, `.xml`) are ignored. Extensions are
+/// matched ASCII case-insensitively; OpenVINO directory and stem matching is
+/// case-sensitive.
+pub(crate) fn weight_format<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let mut has_safetensors = false;
+    for p in &paths {
+        if !crate::sources::is_safe_relative_path(p) {
+            continue;
+        }
+        let Some((_, _, ext)) = split_dir_stem_ext(p) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("ggml") {
+            return Some("gguf");
+        }
+        has_safetensors |= ext.eq_ignore_ascii_case("safetensors");
+    }
+
+    if has_safetensors {
+        Some("safetensors")
+    } else if has_openvino_ir_pair(paths) {
+        Some("openvino")
+    } else {
+        None
+    }
 }
 
 /// An OpenVINO IR ModelPack manifest: at least one matching `<stem>.xml` and
@@ -3168,5 +3212,100 @@ mod tests {
         .err()
         .unwrap();
         assert!(dir_err4.to_string().contains("OpenVINO IR"), "{dir_err4:#}");
+    }
+
+    #[test]
+    fn weight_format_precedence_casing_and_path_safety() {
+        // Precedence: gguf (.gguf/.ggml) > safetensors > openvino > None.
+        assert_eq!(
+            weight_format([
+                "openvino_model.xml",
+                "openvino_model.bin",
+                "model.safetensors",
+                "model.gguf",
+            ]),
+            Some("gguf")
+        );
+        assert_eq!(
+            weight_format(["model.safetensors", "sub/MODEL.GGML"]),
+            Some("gguf")
+        );
+        assert_eq!(
+            weight_format(["FP16/Model.XML", "FP16/Model.BIN", "WEIGHTS.SAFETENSORS",]),
+            Some("safetensors")
+        );
+        assert_eq!(
+            weight_format(["openvino_model.xml", "openvino_model.bin"]),
+            Some("openvino")
+        );
+
+        // .pt/.pth, unpaired .bin/.xml, .onnx, and config-only files do not
+        // claim a ModelPack weight format on their own, and .pt/.pth do not
+        // shadow a valid OpenVINO IR pair (consistent with manifest_format).
+        for none_case in [
+            vec!["weights.pt"],
+            vec!["weights.pth"],
+            vec!["weights.PT"],
+            vec!["pytorch_model.bin", "config.json"],
+            vec!["openvino_model.xml", "config.json"],
+            vec!["model.onnx"],
+            vec!["config.json"],
+        ] {
+            assert_eq!(weight_format(none_case.clone()), None, "{none_case:?}");
+        }
+        assert_eq!(
+            weight_format(["FP16/Model.xml", "FP16/Model.bin", "weights.pt"]),
+            Some("openvino")
+        );
+        assert_eq!(
+            weight_format(["FP16/Model.xml", "FP16/Model.bin", "weights.PTH"]),
+            Some("openvino")
+        );
+
+        // Case-sensitive filesystems: OpenVINO directory and stem casing must
+        // match; only extensions are compared ASCII case-insensitively.
+        assert_eq!(
+            weight_format(["FP16/Model.XML", "FP16/Model.BIN"]),
+            Some("openvino")
+        );
+        assert_eq!(
+            weight_format(["FP16/Model.Xml", "FP16/Model.Bin"]),
+            Some("openvino")
+        );
+        assert_eq!(weight_format(["FP16/model.xml", "fp16/model.bin"]), None);
+        assert_eq!(weight_format(["Model.xml", "model.bin"]), None);
+        assert_eq!(
+            weight_format(["FP16/model.v2.xml", "FP16/model.V2.bin"]),
+            None
+        );
+        assert_eq!(
+            weight_format(["a/openvino_model.xml", "b/openvino_model.bin"]),
+            None
+        );
+
+        // Empty-stem dotfiles and extensionless names are ignored.
+        assert_eq!(weight_format([".xml", ".bin"]), None);
+        assert_eq!(weight_format([".gguf"]), None);
+        assert_eq!(weight_format([".safetensors"]), None);
+        assert_eq!(weight_format(["gguf", "safetensors"]), None);
+
+        // Unsafe relative paths are ignored for all formats.
+        for unsafe_case in [
+            vec!["../model.gguf"],
+            vec!["/abs/model.gguf"],
+            vec!["../model.safetensors"],
+            vec!["../model.xml", "../model.bin"],
+            vec!["a\\b.gguf"],
+        ] {
+            assert_eq!(weight_format(unsafe_case.clone()), None, "{unsafe_case:?}");
+        }
+        assert_eq!(
+            weight_format([
+                "../model.safetensors",
+                "openvino_model.xml",
+                "openvino_model.bin",
+            ]),
+            Some("openvino")
+        );
     }
 }

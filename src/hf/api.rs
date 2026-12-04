@@ -968,28 +968,42 @@ pub fn select_license_file(files: &[HfFile]) -> Option<HfFile> {
 /// repos ship a standalone chat_template.jinja, and doc-type layers are
 /// dropped before serving, which would silently hide the chat template.
 pub fn safetensors_media_type(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
     match ext.as_str() {
-        "safetensors" | "bin" | "pt" | "pth" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        // "xml": OpenVINO IR network topology paired with its ".bin" weights.
+        "safetensors" | "bin" | "pt" | "pth" | "xml" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
         "json" | "model" | "txt" | "tiktoken" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
         _ => oci::MEDIA_TYPE_MODEL_DOC_RAW,
     }
 }
 
-/// True for files that belong in a local model directory. Deliberately
-/// safetensors-only: a GGUF repo is selected by `select_gguf` in a
-/// separate pass, so weight formats other than safetensors must not be
-/// swept up here. `crate::sources::should_pack` is the wider equivalent
-/// for sources that have no such second pass.
+/// True for files that belong in a local non-GGUF model directory
+/// (safetensors, PyTorch, or OpenVINO IR `.xml`/`.bin` files plus configs and
+/// docs). A GGUF repo is selected by `select_gguf` in a separate pass, so GGUF
+/// weights are not swept up here. `crate::sources::should_pack` is the wider
+/// equivalent for sources that have no such second pass.
 fn should_download_safetensors(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     if base.starts_with('.') {
         return false;
     }
-    let ext = base.rsplit('.').next().unwrap_or("");
+    let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if matches!(
         ext,
-        "safetensors" | "bin" | "pt" | "pth" | "json" | "model" | "txt" | "tiktoken" | "jinja"
+        "safetensors"
+            | "bin"
+            | "pt"
+            | "pth"
+            | "xml"
+            | "json"
+            | "model"
+            | "txt"
+            | "tiktoken"
+            | "jinja"
     ) {
         return true;
     }
@@ -1001,21 +1015,36 @@ fn should_download_safetensors(path: &str) -> bool {
 
 /// Filters `files` down to the plain files `should_download_safetensors`
 /// accepts, ignoring directories. Empty unless one is a weight file (safetensors, bin, pt, pth):
-/// a README and configs alone are not a model.
+/// a README, configs, or an unpaired `.xml` alone are not a model.
 pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
     let picked: Vec<HfFile> = files
         .iter()
         .filter(|f| f.kind == "file" && should_download_safetensors(&f.path))
         .cloned()
         .collect();
-    let has_weights = picked
-        .iter()
-        .any(|f| safetensors_media_type(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW);
+    let has_weights = picked.iter().any(|f| {
+        safetensors_media_type(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+            && !f.path.to_ascii_lowercase().ends_with(".xml")
+    });
     if has_weights {
         picked
     } else {
         Vec::new()
     }
+}
+
+/// ModelPack `config.format` for a non-GGUF HuggingFace repository's
+/// downloadable files. Delegates to [`crate::modelpack::weight_format`] and
+/// falls back to `"safetensors"` when no recognized weight format matches
+/// (for example `.pt`/`.pth` or unpaired `.bin` repositories).
+pub fn non_gguf_format(files: &[HfFile]) -> &'static str {
+    crate::modelpack::weight_format(
+        files
+            .iter()
+            .filter(|f| f.kind == "file")
+            .map(|f| f.path.as_str()),
+    )
+    .unwrap_or("safetensors")
 }
 
 /// Splits a (possibly `:latest`-normalized) HF reference
@@ -1445,6 +1474,84 @@ mod tests {
         assert_eq!(
             safetensors_media_type("chat_template.jinja"),
             oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
+        );
+    }
+
+    #[test]
+    fn openvino_ir_xml_is_selected_classified_as_weight_and_typed_openvino() {
+        assert_eq!(
+            safetensors_media_type("openvino_model.xml"),
+            oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+        );
+        assert_eq!(
+            safetensors_media_type("fp16/OPENVINO_MODEL.XML"),
+            oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+        );
+
+        let ov_files = vec![
+            file("openvino_model.xml", 128),
+            file("openvino_model.bin", 4096),
+            file("fp16/openvino_tokenizer.XML", 64),
+            file("fp16/openvino_tokenizer.BIN", 512),
+            file("config.json", 32),
+            file("README.md", 16),
+            file(".hidden.xml", 8),
+            file("xml", 8),
+            HfFile {
+                path: "openvino.xml".to_string(),
+                size: 0,
+                kind: "directory".to_string(),
+                lfs: None,
+            },
+        ];
+        let picked = select_downloadable_hf_files(&ov_files);
+        let paths: Vec<&str> = picked.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "openvino_model.xml",
+                "openvino_model.bin",
+                "fp16/openvino_tokenizer.XML",
+                "fp16/openvino_tokenizer.BIN",
+                "config.json",
+                "README.md",
+            ]
+        );
+        assert_eq!(non_gguf_format(&picked), "openvino");
+
+        // Safetensors takes precedence over OpenVINO IR; .pt/.pth do not shadow
+        // an OpenVINO IR pair, and non-recognized repos fall back to safetensors.
+        let mut mixed = picked.clone();
+        mixed.push(file("model.safetensors", 8192));
+        assert_eq!(non_gguf_format(&mixed), "safetensors");
+
+        let mut ov_with_pt = picked.clone();
+        ov_with_pt.push(file("weights.pt", 64));
+        assert_eq!(non_gguf_format(&ov_with_pt), "openvino");
+
+        assert_eq!(
+            non_gguf_format(&[file("weights.pt", 1), file("config.json", 1)]),
+            "safetensors"
+        );
+        assert_eq!(
+            non_gguf_format(&[file("openvino_model.xml", 1), file("config.json", 1)]),
+            "safetensors"
+        );
+        // An unpaired `.xml` without weight bytes (`.bin`/`.safetensors`/`.pt`/`.pth`)
+        // does not satisfy the weight-presence guard in select_downloadable_hf_files.
+        assert!(select_downloadable_hf_files(&[
+            file("README.md", 1),
+            file("config.json", 1),
+            file("openvino_model.xml", 1),
+        ])
+        .is_empty());
+
+        // Non-file entries are excluded before delegating to modelpack::weight_format.
+        let mut dir_entry = file("FP16/Model.bin", 1);
+        dir_entry.kind = "directory".to_string();
+        assert_eq!(
+            non_gguf_format(&[file("FP16/Model.xml", 1), dir_entry]),
+            "safetensors"
         );
     }
 

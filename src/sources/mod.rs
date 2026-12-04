@@ -411,25 +411,10 @@ pub(crate) fn pack_as_model_pack(
 }
 
 /// The CNCF `config.format` for a packed set of files, or `None` when no
-/// weight file names one. GGUF wins over safetensors, matching
-/// `storage::oci::build`'s own precedence.
+/// weight file names one. Delegates to [`crate::modelpack::weight_format`] so
+/// all packing and build paths share one precedence rule.
 fn weight_format(files: &[PackFile]) -> Option<&'static str> {
-    let mut format = None;
-    for f in files {
-        let lower = f.relative_path.to_lowercase();
-        if lower.ends_with(".gguf") || lower.ends_with(".ggml") {
-            return Some("gguf");
-        }
-        if lower.ends_with(".safetensors") && format.is_none() {
-            format = Some("safetensors");
-        }
-    }
-    if format.is_none()
-        && crate::modelpack::has_openvino_ir_pair(files.iter().map(|f| f.relative_path.as_str()))
-    {
-        return Some("openvino");
-    }
-    format
+    crate::modelpack::weight_format(files.iter().map(|f| f.relative_path.as_str()))
 }
 
 fn sanitize(s: &str) -> String {
@@ -597,9 +582,22 @@ mod tests {
             Some("gguf")
         );
         assert_eq!(
-            weight_format(&[f("config.json"), f("model.safetensors")]),
+            weight_format(&[
+                f("openvino_model.xml"),
+                f("openvino_model.bin"),
+                f("model.safetensors"),
+            ]),
             Some("safetensors")
         );
+        assert_eq!(
+            weight_format(&[
+                f("openvino_model.xml"),
+                f("openvino_model.bin"),
+                f("weights.pt"),
+            ]),
+            Some("openvino")
+        );
+        assert_eq!(weight_format(&[f("weights.pt"), f("weights.pth")]), None);
         assert_eq!(weight_format(&[f("model.onnx")]), None);
     }
 

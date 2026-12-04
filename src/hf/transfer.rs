@@ -326,11 +326,11 @@ mod docker {
                         return Err(api::nemo_asr_without_gguf(&owner, &repo, &model_type));
                     }
                 }
-                meta.format = "safetensors".to_string();
                 let to_download = api::select_downloadable_hf_files(&files);
                 if to_download.is_empty() {
                     anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
                 }
+                meta.format = api::non_gguf_format(&to_download).to_string();
                 let mut layers = Vec::new();
                 for f in &to_download {
                     let mut d = transfer_layer(
