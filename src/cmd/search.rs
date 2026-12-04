@@ -749,10 +749,162 @@ pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Pending,
+    Resolved(u64),
+    Failed,
+}
+
+#[derive(Default)]
+struct FitMemoryState {
+    /// Cached model memory once a probe completes (or seeded at startup with
+    /// aggregation peers).
+    resolved: Option<u64>,
+    /// Shared broadcast for a currently running probe; cleared only after the
+    /// probe finishes (and, on timeout, after its child is killed and reaped).
+    in_flight: Option<tokio::sync::watch::Receiver<ProbeOutcome>>,
+}
+
+/// Daemon-scoped cache and single-flight coordinator for model-memory probes
+/// (GPU VRAM when present, else system RAM).
+#[derive(Clone, Default)]
+pub(crate) struct FitMemoryCache {
+    state: std::sync::Arc<std::sync::Mutex<FitMemoryState>>,
+}
+
+impl FitMemoryCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn seeded(memory: u64) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(FitMemoryState {
+                resolved: Some(memory),
+                in_flight: None,
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolved
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self, memory: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.resolved.get_or_insert(memory);
+    }
+
+    /// Resolves model memory via at most one in-flight probe at a time.
+    /// Concurrent callers share the active probe instead of spawning extra
+    /// probes; a probe that completes caches its result for future callers,
+    /// while a timeout or failure falls back to `fallback_ram()` without
+    /// poisoning the cache and only clears `in_flight` once the probe task has
+    /// finished cleaning up.
+    async fn resolve_with<P, Fut, F>(
+        &self,
+        deadline: tokio::time::Instant,
+        probe: P,
+        fallback_ram: F,
+    ) -> u64
+    where
+        P: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<u64>> + Send + 'static,
+        F: FnOnce() -> u64,
+    {
+        let mut rx = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = g.resolved {
+                return bytes;
+            }
+            if let Some(existing) = &g.in_flight {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(ProbeOutcome::Pending);
+                g.in_flight = Some(rx.clone());
+                let state = std::sync::Arc::clone(&self.state);
+                tokio::spawn(async move {
+                    struct ClearGuard {
+                        state: std::sync::Arc<std::sync::Mutex<FitMemoryState>>,
+                        tx: tokio::sync::watch::Sender<ProbeOutcome>,
+                        done: bool,
+                    }
+                    impl Drop for ClearGuard {
+                        fn drop(&mut self) {
+                            if !self.done {
+                                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                g.in_flight = None;
+                                let _ = self.tx.send(ProbeOutcome::Failed);
+                            }
+                        }
+                    }
+
+                    let mut guard = ClearGuard {
+                        state,
+                        tx,
+                        done: false,
+                    };
+                    let result = probe().await;
+                    let outcome = {
+                        let mut g = guard.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.in_flight = None;
+                        match result {
+                            Some(bytes) => {
+                                let cached = *g.resolved.get_or_insert(bytes);
+                                ProbeOutcome::Resolved(cached)
+                            }
+                            None => ProbeOutcome::Failed,
+                        }
+                    };
+                    let _ = guard.tx.send(outcome);
+                    guard.done = true;
+                });
+                rx
+            }
+        };
+
+        let wait = rx.wait_for(|o| *o != ProbeOutcome::Pending);
+        let outcome = match tokio::time::timeout_at(deadline, wait).await {
+            Ok(Ok(outcome)) => *outcome,
+            Ok(Err(_)) => {
+                crate::debug_log!("fit memory probe failed; falling back to system RAM");
+                return fallback_ram();
+            }
+            Err(_) => {
+                crate::debug_log!("fit memory probe timed out; falling back to system RAM");
+                return fallback_ram();
+            }
+        };
+        match outcome {
+            ProbeOutcome::Resolved(bytes) => bytes,
+            ProbeOutcome::Failed | ProbeOutcome::Pending => {
+                crate::debug_log!("fit memory probe timed out; falling back to system RAM");
+                fallback_ram()
+            }
+        }
+    }
+}
+
 /// Same lookups as [`fits`], caching the host's model memory (GPU VRAM when
-/// present, else system RAM) in `memory` so a long-lived daemon probes at
-/// most once across `/llmman/search?fit=1` requests.
-pub(crate) async fn fits_cached(hits: &[Hit], memory: &tokio::sync::OnceCell<u64>) -> Vec<FitInfo> {
+/// present, else system RAM) in `memory` and coalescing concurrent probes so a
+/// long-lived daemon never piles up probe subprocesses across
+/// `/llmman/search?fit=1` requests.
+pub(crate) async fn fits_cached(hits: &[Hit], memory: &FitMemoryCache) -> Vec<FitInfo> {
     if hits.is_empty() {
         return Vec::new();
     }
@@ -776,67 +928,31 @@ pub(crate) async fn fits_cached(hits: &[Hit], memory: &tokio::sync::OnceCell<u64
     .await
 }
 
-async fn probe_model_memory(
-    deadline: tokio::time::Instant,
-    cache: Option<&tokio::sync::OnceCell<u64>>,
-) -> u64 {
-    resolve_model_memory(
-        deadline,
-        cache,
-        || async {
-            tokio::task::spawn_blocking(|| hostgpu::memory_bytes(hostgpu::detect_with_vram().1))
-                .await
-                .ok()
-        },
-        || hostgpu::memory_bytes(0),
-    )
-    .await
-}
-
-/// Resolves model memory (GPU VRAM when present, else system RAM), caching a
-/// completed probe in `cache` when supplied. A probe that fails or exceeds
-/// `deadline` falls back to `fallback_ram()` for this call without poisoning
-/// `cache`.
-async fn resolve_model_memory<P, Fut, F>(
-    deadline: tokio::time::Instant,
-    cache: Option<&tokio::sync::OnceCell<u64>>,
-    probe: P,
-    fallback_ram: F,
-) -> u64
-where
-    P: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<u64>>,
-    F: FnOnce() -> u64,
-{
+async fn probe_model_memory(deadline: tokio::time::Instant, cache: Option<&FitMemoryCache>) -> u64 {
     match cache {
-        Some(cell) => {
-            if let Some(&bytes) = cell.get() {
-                return bytes;
-            }
-            let init = cell.get_or_try_init(|| async { probe().await.ok_or(()) });
-            match tokio::time::timeout_at(deadline, init).await {
-                Ok(Ok(&bytes)) => bytes,
-                Ok(Err(())) => {
-                    crate::debug_log!("fit memory probe failed; falling back to system RAM");
-                    fallback_ram()
-                }
-                Err(_) => {
+        Some(cache) => {
+            cache
+                .resolve_with(
+                    deadline,
+                    || async {
+                        hostgpu::detect_with_vram_timeout(FIT_BUDGET)
+                            .await
+                            .map(|(_, vram)| hostgpu::memory_bytes(vram))
+                    },
+                    || hostgpu::memory_bytes(0),
+                )
+                .await
+        }
+        None => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match hostgpu::detect_with_vram_timeout(remaining).await {
+                Some((_, vram)) => hostgpu::memory_bytes(vram),
+                None => {
                     crate::debug_log!("fit memory probe timed out; falling back to system RAM");
-                    fallback_ram()
+                    hostgpu::memory_bytes(0)
                 }
             }
         }
-        None => match tokio::time::timeout_at(deadline, probe()).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                crate::debug_log!("fit memory probe failed; falling back to system RAM");
-                fallback_ram()
-            }
-            Err(_) => {
-                crate::debug_log!("fit memory probe timed out; falling back to system RAM");
-                fallback_ram()
-            }
-        },
     }
 }
 
@@ -1522,88 +1638,325 @@ mod tests {
         assert_eq!(fit_percent(model_bytes, system_ram), Some(19));
 
         // Lazy daemon cache probes once, caches GPU VRAM, and reuses it on subsequent calls.
-        let cache = tokio::sync::OnceCell::new();
+        let cache = FitMemoryCache::new();
         let probes = Arc::new(AtomicUsize::new(0));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
 
         let p1 = probes.clone();
-        let first = resolve_model_memory(
-            deadline,
-            Some(&cache),
-            move || async move {
-                p1.fetch_add(1, Ordering::SeqCst);
-                Some(hostgpu::memory_bytes(gpu_vram))
-            },
-            || system_ram,
-        )
-        .await;
+        let first = cache
+            .resolve_with(
+                deadline,
+                move || async move {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    Some(hostgpu::memory_bytes(gpu_vram))
+                },
+                || system_ram,
+            )
+            .await;
         assert_eq!(first, gpu_vram);
-        assert_eq!(cache.get(), Some(&gpu_vram));
+        assert_eq!(cache.get(), Some(gpu_vram));
+        assert!(!cache.has_in_flight());
         assert_eq!(probes.load(Ordering::SeqCst), 1);
 
         let p2 = probes.clone();
-        let second = resolve_model_memory(
-            deadline,
-            Some(&cache),
-            move || async move {
-                p2.fetch_add(1, Ordering::SeqCst);
-                Some(system_ram)
-            },
-            || system_ram,
-        )
-        .await;
+        let second = cache
+            .resolve_with(
+                deadline,
+                move || async move {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    Some(system_ram)
+                },
+                || system_ram,
+            )
+            .await;
         assert_eq!(second, gpu_vram);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
 
         // CPU-only host (vram = 0) falls back to system RAM and caches that figure.
-        let cpu_cache = tokio::sync::OnceCell::new();
-        let cpu_mem = resolve_model_memory(
-            deadline,
-            Some(&cpu_cache),
-            || async { Some(system_ram) },
-            || system_ram,
-        )
-        .await;
+        let cpu_cache = FitMemoryCache::new();
+        let cpu_mem = cpu_cache
+            .resolve_with(
+                deadline,
+                move || async move { Some(system_ram) },
+                || system_ram,
+            )
+            .await;
         assert_eq!(cpu_mem, system_ram);
         assert_eq!(fit_percent(model_bytes, cpu_mem), Some(19));
-        assert_eq!(cpu_cache.get(), Some(&system_ram));
+        assert_eq!(cpu_cache.get(), Some(system_ram));
     }
 
     #[tokio::test]
-    async fn timed_out_memory_probe_falls_back_to_system_ram_without_poisoning_cache() {
+    async fn concurrent_fit_memory_probes_are_coalesced_even_after_caller_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
         const GIB: u64 = 1024 * 1024 * 1024;
         let gpu_vram = 8 * GIB;
         let system_ram = 64 * GIB;
-        let cache = tokio::sync::OnceCell::new();
+        let cache = FitMemoryCache::new();
+        let probes = Arc::new(AtomicUsize::new(0));
 
-        // A slow probe falls back to system RAM for this call without caching it.
-        let short_deadline = tokio::time::Instant::now() + Duration::from_millis(40);
-        let fallback = resolve_model_memory(
-            short_deadline,
-            Some(&cache),
-            || async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                Some(gpu_vram)
-            },
-            || system_ram,
-        )
-        .await;
-        assert_eq!(fallback, system_ram);
+        // Caller 1 has a short caller deadline while the shared probe takes 120ms.
+        let p1 = probes.clone();
+        let c1 = cache.clone();
+        let h1 = tokio::spawn(async move {
+            c1.resolve_with(
+                tokio::time::Instant::now() + Duration::from_millis(30),
+                move || async move {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Some(gpu_vram)
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        // Caller 2 arrives concurrently; Caller 3 arrives after Caller 1 times out
+        // while probe #1 is still running. None may start a second probe.
+        let p2 = probes.clone();
+        let c2 = cache.clone();
+        let h2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            c2.resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                move || async move {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    Some(system_ram)
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        assert_eq!(h1.await.unwrap(), system_ram);
+        assert!(cache.has_in_flight(), "probe #1 should still be in flight");
+
+        let p3 = probes.clone();
+        let r3 = cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                move || async move {
+                    p3.fetch_add(1, Ordering::SeqCst);
+                    Some(system_ram)
+                },
+                || system_ram,
+            )
+            .await;
+
+        assert_eq!(h2.await.unwrap(), gpu_vram);
+        assert_eq!(r3, gpu_vram);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get(), Some(gpu_vram));
+        assert!(!cache.has_in_flight());
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_releases_in_flight_without_poisoning_cache_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let gpu_vram = 8 * GIB;
+        let system_ram = 64 * GIB;
+        let cache = FitMemoryCache::new();
+        let probes = Arc::new(AtomicUsize::new(0));
+
+        // Two concurrent callers hit a probe that times out internally and
+        // returns `None` after killing/reaping its child.
+        let p1 = probes.clone();
+        let c1 = cache.clone();
+        let t1 = tokio::spawn(async move {
+            c1.resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                move || async move {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    None
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        let p2 = probes.clone();
+        let c2 = cache.clone();
+        let t2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            c2.resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                move || async move {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    Some(gpu_vram)
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        assert_eq!(t1.await.unwrap(), system_ram);
+        assert_eq!(t2.await.unwrap(), system_ram);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
         assert!(
             cache.get().is_none(),
             "timeout must not poison fit_memory cache"
         );
+        assert!(
+            !cache.has_in_flight(),
+            "in_flight must be cleared after probe finishes"
+        );
 
-        // Once the probe succeeds, GPU VRAM is cached for subsequent requests.
-        let ok_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let resolved = resolve_model_memory(
-            ok_deadline,
-            Some(&cache),
-            || async move { Some(gpu_vram) },
-            || system_ram,
-        )
-        .await;
+        // A subsequent retry starts cleanly, succeeds, and caches GPU VRAM.
+        let p3 = probes.clone();
+        let resolved = cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                move || async move {
+                    p3.fetch_add(1, Ordering::SeqCst);
+                    Some(gpu_vram)
+                },
+                || system_ram,
+            )
+            .await;
         assert_eq!(resolved, gpu_vram);
-        assert_eq!(cache.get(), Some(&gpu_vram));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.get(), Some(gpu_vram));
+        assert!(!cache.has_in_flight());
+    }
+
+    #[tokio::test]
+    async fn real_standin_probe_timeout_kills_reaps_coalesces_and_retries() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let system_ram = 64 * GIB;
+        let cache = FitMemoryCache::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let pid_seen = Arc::new(AtomicU32::new(0));
+
+        let spawn_hanging = || {
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("sleep");
+                c.arg("60");
+                c
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("ping");
+                c.args(["-n", "61", "127.0.0.1"]);
+                c
+            };
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            cmd.spawn().expect("spawn hanging stand-in")
+        };
+
+        let s1 = starts.clone();
+        let pid1 = pid_seen.clone();
+        let c1 = cache.clone();
+        let r1 = tokio::spawn(async move {
+            c1.resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                move || async move {
+                    s1.fetch_add(1, Ordering::SeqCst);
+                    let child = spawn_hanging();
+                    if let Some(pid) = child.id() {
+                        pid1.store(pid, Ordering::SeqCst);
+                    }
+                    match hostgpu::run_child_with_timeout(child, Duration::from_millis(80)).await {
+                        Ok(Some(out)) => {
+                            hostgpu::parse_probe_output_with_vram(&String::from_utf8_lossy(&out))
+                                .map(|(_, vram)| hostgpu::memory_bytes(vram))
+                        }
+                        Ok(None) => Some(hostgpu::memory_bytes(0)),
+                        Err(_) => None,
+                    }
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        let s2 = starts.clone();
+        let c2 = cache.clone();
+        let r2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            c2.resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                move || async move {
+                    s2.fetch_add(1, Ordering::SeqCst);
+                    Some(8 * GIB)
+                },
+                || system_ram,
+            )
+            .await
+        });
+
+        assert_eq!(r1.await.unwrap(), system_ram);
+        assert_eq!(r2.await.unwrap(), system_ram);
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "concurrent probes must coalesce"
+        );
+        assert!(cache.get().is_none(), "timeout must not poison cache");
+        assert!(
+            !cache.has_in_flight(),
+            "in_flight must clear after reaping child"
+        );
+
+        #[cfg(unix)]
+        {
+            let pid = pid_seen.load(Ordering::SeqCst);
+            assert_ne!(pid, 0);
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            assert_eq!(rc, -1, "stand-in pid {pid} still alive/unreaped");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+
+        // Retry with a succeeding stand-in child printing 8 GiB CUDA VRAM.
+        let s3 = starts.clone();
+        let resolved = cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    s3.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(unix)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("sh");
+                        c.args(["-c", "printf 'cuda:12\\n8589934592\\n'"]);
+                        c
+                    };
+                    #[cfg(windows)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("cmd");
+                        c.args(["/C", "echo cuda:12& echo 8589934592"]);
+                        c
+                    };
+                    match hostgpu::run_probe_command_with_timeout(cmd, Duration::from_secs(5)).await
+                    {
+                        Ok(Some(out)) => {
+                            hostgpu::parse_probe_output_with_vram(&String::from_utf8_lossy(&out))
+                                .map(|(_, vram)| hostgpu::memory_bytes(vram))
+                        }
+                        Ok(None) => Some(hostgpu::memory_bytes(0)),
+                        Err(_) => None,
+                    }
+                },
+                || system_ram,
+            )
+            .await;
+        assert_eq!(resolved, 8 * GIB);
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.get(), Some(8 * GIB));
+        assert!(!cache.has_in_flight());
     }
 }

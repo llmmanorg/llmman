@@ -1364,7 +1364,7 @@ fn inner_with_peers(peers: Vec<String>, memory: u64) -> Inner {
     inner.peers = peers;
     inner.memory = memory;
     if !inner.peers.is_empty() {
-        let _ = inner.fit_memory.set(memory);
+        inner.fit_memory.set(memory);
     }
     inner
 }

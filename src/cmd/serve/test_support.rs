@@ -103,7 +103,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         max_loaded_models: 0,
         peers: Vec::new(),
         memory: 0,
-        fit_memory: tokio::sync::OnceCell::new(),
+        fit_memory: crate::cmd::search::FitMemoryCache::new(),
         store_path,
         mounted: Default::default(),
         cache_path: {

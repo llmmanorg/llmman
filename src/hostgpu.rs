@@ -270,10 +270,96 @@ fn spawn_probe_subprocess_with_vram() -> Option<(HostGpu, u64)> {
     parse_probe_output_with_vram(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Returned when a probe subprocess exceeds its timeout (after it has been
+/// killed and reaped).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeTimedOut;
+
+/// Runs `cmd` with stdin/stderr discarded and stdout piped, capping its
+/// lifetime at `timeout` and killing + reaping the child if it does not exit
+/// in time.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) async fn run_probe_command_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<Vec<u8>>, ProbeTimedOut> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return Ok(None),
+    };
+    run_child_with_timeout(child, timeout).await
+}
+
+/// Waits for an already-spawned probe child up to `timeout`, draining stdout
+/// concurrently (keeping at most 4 KiB) so a chatty driver cannot deadlock on
+/// a full pipe. On timeout, closes stdout, kills the child, and awaits
+/// `wait()` so the child is always reaped before returning.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) async fn run_child_with_timeout(
+    mut child: tokio::process::Child,
+    timeout: std::time::Duration,
+) -> Result<Option<Vec<u8>>, ProbeTimedOut> {
+    let stdout = child.stdout.take();
+    let wait_and_read = async {
+        let read_stdout = async move {
+            let mut kept = Vec::new();
+            if let Some(mut out) = stdout {
+                use tokio::io::AsyncReadExt;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = out.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if kept.len() < 4096 {
+                        let take = (4096 - kept.len()).min(n);
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+            kept
+        };
+        tokio::join!(child.wait(), read_stdout)
+    };
+
+    match tokio::time::timeout(timeout, wait_and_read).await {
+        Ok((Ok(status), bytes)) if status.success() => Ok(Some(bytes)),
+        Ok(_) => Ok(None),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(ProbeTimedOut)
+        }
+    }
+}
+
+/// Async, bounded counterpart to [`spawn_probe_subprocess_with_vram`]: kills
+/// and reaps the probe child if it does not finish within `timeout`.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn spawn_probe_subprocess_with_vram_timeout(
+    timeout: std::time::Duration,
+) -> Result<Option<(HostGpu, u64)>, ProbeTimedOut> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(PROBE_SUBPROCESS_ARG);
+    let Some(stdout) = run_probe_command_with_timeout(cmd, timeout).await? else {
+        return Ok(None);
+    };
+    Ok(parse_probe_output_with_vram(&String::from_utf8_lossy(
+        &stdout,
+    )))
+}
+
 /// Parses both of [`probe_subprocess_main`]'s output lines — split out,
 /// like [`parse_probe_output`], for testing without spawning a process.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn parse_probe_output_with_vram(stdout: &str) -> Option<(HostGpu, u64)> {
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn parse_probe_output_with_vram(stdout: &str) -> Option<(HostGpu, u64)> {
     let gpu = parse_probe_output(stdout)?;
     let vram = stdout
         .lines()
@@ -288,7 +374,7 @@ fn parse_probe_output_with_vram(stdout: &str) -> Option<(HostGpu, u64)> {
 /// out so parsing is unit-testable without spawning a process. Ignores
 /// any second (VRAM) line; see [`spawn_probe_subprocess_with_vram`] for
 /// that.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn parse_probe_output(stdout: &str) -> Option<HostGpu> {
     let line = stdout.lines().next()?.trim();
     if let Some(major) = line.strip_prefix("cuda:") {
@@ -373,6 +459,35 @@ pub fn detect_with_vram() -> (HostGpu, u64) {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         (HostGpu::None, 0)
+    }
+}
+
+/// Like [`detect_with_vram`], but caps the Linux/Windows probe subprocess to
+/// `timeout` without pinning a blocking thread, killing and reaping the child
+/// if the deadline elapses.
+///
+/// Returns `Some((gpu, vram))` when detection completes (including a GPU-less
+/// host or a crashed probe child, which maps to `(HostGpu::None, 0)`), or
+/// `None` if the probe timed out.
+pub(crate) async fn detect_with_vram_timeout(
+    timeout: std::time::Duration,
+) -> Option<(HostGpu, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = timeout;
+        Some((detect_macos(), apple_unified_memory_bytes().unwrap_or(0)))
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        match spawn_probe_subprocess_with_vram_timeout(timeout).await {
+            Ok(result) => Some(result.unwrap_or((HostGpu::None, 0))),
+            Err(ProbeTimedOut) => None,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = timeout;
+        Some((HostGpu::None, 0))
     }
 }
 
@@ -588,5 +703,104 @@ mod tests {
         // stand-in nonzero exit) hits — confirming that branch exists and
         // behaves as documented without needing to actually crash a
         // subprocess to prove it.
+    }
+
+    fn hanging_standin_command() -> tokio::process::Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("ping");
+            cmd.args(["-n", "61", "127.0.0.1"]);
+            cmd
+        }
+    }
+
+    fn succeeding_standin_command() -> tokio::process::Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "printf 'cuda:12\\n8589934592\\n'"]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "echo cuda:12& echo 8589934592"]);
+            cmd
+        }
+    }
+
+    fn failing_standin_command() -> tokio::process::Command {
+        #[cfg(unix)]
+        {
+            tokio::process::Command::new("false")
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "exit", "1"]);
+            cmd
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_probe_subprocess_kills_and_reaps_hung_child_on_timeout() {
+        let mut cmd = hanging_standin_command();
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn hanging stand-in");
+        #[cfg(unix)]
+        let pid = child.id().expect("child pid");
+
+        let started = std::time::Instant::now();
+        let outcome = run_child_with_timeout(child, std::time::Duration::from_millis(80)).await;
+        assert_eq!(outcome, Err(ProbeTimedOut));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "timeout must kill the stand-in promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // On POSIX, `kill(pid, 0)` still succeeds on an unreaped zombie; ESRCH
+        // proves the child was both killed and reaped before returning.
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            assert_eq!(rc, -1, "hung stand-in pid {pid} still exists after timeout");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "expected ESRCH for reaped child pid {pid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_probe_subprocess_reads_output_and_handles_nonzero_exit() {
+        let stdout = run_probe_command_with_timeout(
+            succeeding_standin_command(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("stand-in should not time out")
+        .expect("stand-in should exit 0");
+        assert_eq!(
+            parse_probe_output_with_vram(&String::from_utf8_lossy(&stdout)),
+            Some((HostGpu::Cuda { major: 12 }, 8 * GIB))
+        );
+
+        let failed = run_probe_command_with_timeout(
+            failing_standin_command(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(failed, Ok(None));
     }
 }

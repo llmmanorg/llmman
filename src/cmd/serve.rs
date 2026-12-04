@@ -351,9 +351,9 @@ struct Inner {
     memory: u64,
     // Model memory for `/llmman/search?fit=1` (GPU VRAM when present, else
     // system RAM). Seeded from `memory` when startup already probed with
-    // aggregation peers; otherwise probed lazily on the first `?fit=1`
-    // request so peerless daemon startup stays probe-free.
-    fit_memory: tokio::sync::OnceCell<u64>,
+    // aggregation peers; otherwise probed lazily (single-flight, bounded) on
+    // the first `?fit=1` request so peerless daemon startup stays probe-free.
+    fit_memory: crate::cmd::search::FitMemoryCache,
     store_path: PathBuf,
     cache_path: PathBuf,
     // LLMMAN_MODEL_DIRS: model directories served in place.
@@ -5655,10 +5655,11 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // what the environment said.
     let hybrid_local_bytes_env = std::env::var("LLMMAN_HYBRID_LOCAL_BYTES").ok();
     let memory = crate::hostgpu::memory_bytes(vram);
-    let fit_memory = tokio::sync::OnceCell::new();
-    if !peers.is_empty() {
-        let _ = fit_memory.set(memory);
-    }
+    let fit_memory = if !peers.is_empty() {
+        crate::cmd::search::FitMemoryCache::seeded(memory)
+    } else {
+        crate::cmd::search::FitMemoryCache::new()
+    };
     if !peers.is_empty() {
         eprintln!(
             "[llmman] aggregation peers: {} (this node: {} of model memory)",
