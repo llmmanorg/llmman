@@ -5642,24 +5642,20 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // The accelerator probe only weighs this node in aggregation, so
     // it's skipped without peers. spawn_blocking: it spawns a subprocess.
     let ctx_size_explicit = context_length_from_env();
-    let vram = if !peers.is_empty() {
-        tokio::task::spawn_blocking(crate::hostgpu::detect_with_vram)
+    let startup_probe = if !peers.is_empty() {
+        tokio::task::spawn_blocking(crate::hostgpu::try_detect_with_vram)
             .await
             .context("hostgpu probe task panicked")?
-            .1
     } else {
-        0
+        None
     };
+    let vram = startup_probe.map_or(0, |(_, vram)| vram);
     let ctx_size = ctx_size_explicit.or(Some(DEFAULT_CTX_SIZE));
     // Read once so the budget and the flag below cannot disagree about
     // what the environment said.
     let hybrid_local_bytes_env = std::env::var("LLMMAN_HYBRID_LOCAL_BYTES").ok();
     let memory = crate::hostgpu::memory_bytes(vram);
-    let fit_memory = if !peers.is_empty() {
-        crate::cmd::search::FitMemoryCache::seeded(memory)
-    } else {
-        crate::cmd::search::FitMemoryCache::new()
-    };
+    let fit_memory = crate::cmd::search::FitMemoryCache::from_startup_probe(startup_probe);
     if !peers.is_empty() {
         eprintln!(
             "[llmman] aggregation peers: {} (this node: {} of model memory)",

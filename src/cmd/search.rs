@@ -787,6 +787,16 @@ impl FitMemoryCache {
         }
     }
 
+    /// Seeds the cache only when a startup GPU probe succeeded (either GPU VRAM
+    /// or a confirmed CPU-only host); leaves the cache empty on probe failure so
+    /// subsequent `/llmman/search?fit=1` requests can retry GPU detection.
+    pub(crate) fn from_startup_probe(probe: Option<(hostgpu::HostGpu, u64)>) -> Self {
+        match probe {
+            Some((_, vram)) => Self::seeded(hostgpu::memory_bytes(vram)),
+            None => Self::new(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn get(&self) -> Option<u64> {
         self.state
@@ -945,10 +955,14 @@ async fn probe_model_memory(deadline: tokio::time::Instant, cache: Option<&FitMe
         }
         None => {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match hostgpu::detect_with_vram_timeout(remaining).await {
-                Some((_, vram)) => hostgpu::memory_bytes(vram),
-                None => {
-                    crate::debug_log!("fit memory probe timed out; falling back to system RAM");
+            match tokio::time::timeout_at(deadline, hostgpu::detect_with_vram_timeout(remaining))
+                .await
+            {
+                Ok(Some((_, vram))) => hostgpu::memory_bytes(vram),
+                Ok(None) | Err(_) => {
+                    crate::debug_log!(
+                        "fit memory probe failed or timed out; falling back to system RAM"
+                    );
                     hostgpu::memory_bytes(0)
                 }
             }
@@ -1958,5 +1972,144 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         assert_eq!(cache.get(), Some(8 * GIB));
         assert!(!cache.has_in_flight());
+    }
+
+    #[tokio::test]
+    async fn failed_probe_does_not_cache_ram_while_confirmed_cpu_only_caches_ram() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let system_ram = 64 * GIB;
+        let cache = FitMemoryCache::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+
+        // Nonzero exit (probe failure) falls back to system RAM without caching it.
+        let s1 = starts.clone();
+        let failed = cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    s1.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(unix)]
+                    let cmd = tokio::process::Command::new("false");
+                    #[cfg(windows)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("cmd");
+                        c.args(["/C", "exit", "1"]);
+                        c
+                    };
+                    match hostgpu::run_probe_command_with_timeout(cmd, Duration::from_secs(5)).await
+                    {
+                        Ok(Some(out)) => {
+                            hostgpu::parse_probe_output_with_vram(&String::from_utf8_lossy(&out))
+                                .map(|(_, vram)| hostgpu::memory_bytes(vram))
+                        }
+                        Ok(None) | Err(_) => None,
+                    }
+                },
+                || system_ram,
+            )
+            .await;
+        assert_eq!(failed, system_ram);
+        assert!(
+            cache.get().is_none(),
+            "probe failure must leave cache empty for retry"
+        );
+
+        // Later retry succeeds with 8 GiB GPU VRAM and caches it.
+        let s2 = starts.clone();
+        let recovered = cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    s2.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(unix)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("sh");
+                        c.args(["-c", "printf 'cuda:12\\n8589934592\\n'"]);
+                        c
+                    };
+                    #[cfg(windows)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("cmd");
+                        c.args(["/C", "echo cuda:12& echo 8589934592"]);
+                        c
+                    };
+                    match hostgpu::run_probe_command_with_timeout(cmd, Duration::from_secs(5)).await
+                    {
+                        Ok(Some(out)) => {
+                            hostgpu::parse_probe_output_with_vram(&String::from_utf8_lossy(&out))
+                                .map(|(_, vram)| hostgpu::memory_bytes(vram))
+                        }
+                        Ok(None) | Err(_) => None,
+                    }
+                },
+                || system_ram,
+            )
+            .await;
+        assert_eq!(recovered, 8 * GIB);
+        assert_eq!(cache.get(), Some(8 * GIB));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+        // Confirmed CPU-only stand-in (`none\n0\n`, exit 0) DOES cache system RAM.
+        let cpu_cache = FitMemoryCache::new();
+        let cpu_starts = Arc::new(AtomicUsize::new(0));
+        let c1 = cpu_starts.clone();
+        let cpu_first = cpu_cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(unix)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("sh");
+                        c.args(["-c", "printf 'none\\n0\\n'"]);
+                        c
+                    };
+                    #[cfg(windows)]
+                    let cmd = {
+                        let mut c = tokio::process::Command::new("cmd");
+                        c.args(["/C", "echo none& echo 0"]);
+                        c
+                    };
+                    match hostgpu::run_probe_command_with_timeout(cmd, Duration::from_secs(5)).await
+                    {
+                        Ok(Some(out)) => {
+                            hostgpu::parse_probe_output_with_vram(&String::from_utf8_lossy(&out))
+                                .map(|(_, vram)| if vram > 0 { vram } else { system_ram })
+                        }
+                        Ok(None) | Err(_) => None,
+                    }
+                },
+                || system_ram,
+            )
+            .await;
+        assert_eq!(cpu_first, system_ram);
+        assert_eq!(cpu_cache.get(), Some(system_ram));
+        let c2 = cpu_starts.clone();
+        let cpu_second = cpu_cache
+            .resolve_with(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                move || async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    Some(8 * GIB)
+                },
+                || system_ram,
+            )
+            .await;
+        assert_eq!(cpu_second, system_ram);
+        assert_eq!(cpu_starts.load(Ordering::SeqCst), 1);
+
+        // Startup probe seeding: seeds on valid GPU or valid CPU-only, stays empty on failure.
+        let seeded_gpu = FitMemoryCache::from_startup_probe(Some((
+            hostgpu::HostGpu::Cuda { major: 12 },
+            8 * GIB,
+        )));
+        assert_eq!(seeded_gpu.get(), Some(8 * GIB));
+        let seeded_cpu = FitMemoryCache::from_startup_probe(Some((hostgpu::HostGpu::None, 0)));
+        assert_eq!(seeded_cpu.get(), Some(hostgpu::memory_bytes(0)));
+        let failed_seed = FitMemoryCache::from_startup_probe(None);
+        assert!(failed_seed.get().is_none());
     }
 }

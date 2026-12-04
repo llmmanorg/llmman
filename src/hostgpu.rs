@@ -270,20 +270,52 @@ fn spawn_probe_subprocess_with_vram() -> Option<(HostGpu, u64)> {
     parse_probe_output_with_vram(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Returned when a probe subprocess exceeds its timeout (after it has been
-/// killed and reaped).
+/// Returned when a probe subprocess exceeds its timeout (or when the bounded
+/// background-reap limit is already occupied by a previous stalled child).
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProbeTimedOut;
 
+/// Maximum number of timed-out probe children allowed to remain un-reaped in
+/// background reaper tasks at once. Keeping this at 1 prevents piling up
+/// additional probe subprocesses while a previous child is still stuck in an
+/// uninterruptible driver call after SIGKILL.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const MAX_BACKGROUND_REAPS: usize = 1;
+
+/// Maximum inline wait after sending kill before handing reaping off to a
+/// bounded background task so the caller still returns within its timeout.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const MAX_INLINE_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+static PROBE_REAP_LIMIT: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BACKGROUND_REAPS))
+    });
+
 /// Runs `cmd` with stdin/stderr discarded and stdout piped, capping its
-/// lifetime at `timeout` and killing + reaping the child if it does not exit
-/// in time.
+/// lifetime at `timeout`, killing the child on timeout, and either reaping it
+/// within a bounded grace window or handing it to a permit-bounded detached
+/// reaper task so the caller always returns within `timeout`.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) async fn run_probe_command_with_timeout(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout: std::time::Duration,
 ) -> Result<Option<Vec<u8>>, ProbeTimedOut> {
+    let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BACKGROUND_REAPS));
+    run_probe_command_with_limiter(cmd, timeout, limiter).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) async fn run_probe_command_with_limiter(
+    mut cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+    reap_limiter: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<Option<Vec<u8>>, ProbeTimedOut> {
+    let Ok(permit) = reap_limiter.try_acquire_owned() else {
+        return Err(ProbeTimedOut);
+    };
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -292,18 +324,46 @@ pub(crate) async fn run_probe_command_with_timeout(
         Ok(child) => child,
         Err(_) => return Ok(None),
     };
-    run_child_with_timeout(child, timeout).await
+    let reap_grace = (timeout / 4).min(MAX_INLINE_REAP_GRACE);
+    let wait_budget = timeout.saturating_sub(reap_grace);
+    run_child_with_budget(child, wait_budget, reap_grace, permit, |c| {
+        let _ = c.start_kill();
+    })
+    .await
 }
 
-/// Waits for an already-spawned probe child up to `timeout`, draining stdout
-/// concurrently (keeping at most 4 KiB) so a chatty driver cannot deadlock on
-/// a full pipe. On timeout, closes stdout, kills the child, and awaits
-/// `wait()` so the child is always reaped before returning.
+/// Waits for an already-spawned probe child up to `timeout` (splitting off a
+/// bounded inline reap grace so total wait stays within `timeout`), draining
+/// stdout concurrently (keeping at most 4 KiB) so a chatty driver cannot
+/// deadlock on a full pipe.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) async fn run_child_with_timeout(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     timeout: std::time::Duration,
 ) -> Result<Option<Vec<u8>>, ProbeTimedOut> {
+    let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BACKGROUND_REAPS));
+    let Ok(permit) = limiter.try_acquire_owned() else {
+        return Err(ProbeTimedOut);
+    };
+    let reap_grace = (timeout / 4).min(MAX_INLINE_REAP_GRACE);
+    let wait_budget = timeout.saturating_sub(reap_grace);
+    run_child_with_budget(child, wait_budget, reap_grace, permit, |c| {
+        let _ = c.start_kill();
+    })
+    .await
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+async fn run_child_with_budget<K>(
+    mut child: tokio::process::Child,
+    wait_budget: std::time::Duration,
+    reap_grace: std::time::Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    send_kill: K,
+) -> Result<Option<Vec<u8>>, ProbeTimedOut>
+where
+    K: FnOnce(&mut tokio::process::Child),
+{
     let stdout = child.stdout.take();
     let wait_and_read = async {
         let read_stdout = async move {
@@ -326,19 +386,31 @@ pub(crate) async fn run_child_with_timeout(
         tokio::join!(child.wait(), read_stdout)
     };
 
-    match tokio::time::timeout(timeout, wait_and_read).await {
+    match tokio::time::timeout(wait_budget, wait_and_read).await {
         Ok((Ok(status), bytes)) if status.success() => Ok(Some(bytes)),
         Ok(_) => Ok(None),
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            send_kill(&mut child);
+            if tokio::time::timeout(reap_grace, child.wait())
+                .await
+                .is_err()
+            {
+                // Child did not exit within `reap_grace` (e.g. stuck in an
+                // uninterruptible driver call): finish reaping in a detached
+                // task while holding `permit` so concurrent reapers stay capped.
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = child.wait().await;
+                });
+            }
             Err(ProbeTimedOut)
         }
     }
 }
 
 /// Async, bounded counterpart to [`spawn_probe_subprocess_with_vram`]: kills
-/// and reaps the probe child if it does not finish within `timeout`.
+/// and reaps the probe child within `timeout` (falling back to a permit-capped
+/// background reaper if exit is delayed).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn spawn_probe_subprocess_with_vram_timeout(
     timeout: std::time::Duration,
@@ -348,7 +420,10 @@ async fn spawn_probe_subprocess_with_vram_timeout(
     };
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg(PROBE_SUBPROCESS_ARG);
-    let Some(stdout) = run_probe_command_with_timeout(cmd, timeout).await? else {
+    let Some(stdout) =
+        run_probe_command_with_limiter(cmd, timeout, std::sync::Arc::clone(&PROBE_REAP_LIMIT))
+            .await?
+    else {
         return Ok(None);
     };
     Ok(parse_probe_output_with_vram(&String::from_utf8_lossy(
@@ -448,40 +523,49 @@ fn detect_macos() -> HostGpu {
 /// needs kind) rather than a shared cache, since this only runs once at
 /// `llmman serve` startup.
 pub fn detect_with_vram() -> (HostGpu, u64) {
+    try_detect_with_vram().unwrap_or((HostGpu::None, 0))
+}
+
+/// Like [`detect_with_vram`], but returns `None` when the probe failed
+/// (spawn error, non-zero exit / crash, or unparseable output) instead of
+/// conflating a probe failure with a confirmed CPU-only (`HostGpu::None`) host.
+pub(crate) fn try_detect_with_vram() -> Option<(HostGpu, u64)> {
     #[cfg(target_os = "macos")]
     {
-        (detect_macos(), apple_unified_memory_bytes().unwrap_or(0))
+        Some((detect_macos(), apple_unified_memory_bytes()?))
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        spawn_probe_subprocess_with_vram().unwrap_or((HostGpu::None, 0))
+        spawn_probe_subprocess_with_vram()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        (HostGpu::None, 0)
+        Some((HostGpu::None, 0))
     }
 }
 
-/// Like [`detect_with_vram`], but caps the Linux/Windows probe subprocess to
-/// `timeout` without pinning a blocking thread, killing and reaping the child
-/// if the deadline elapses.
+/// Like [`try_detect_with_vram`], but caps the Linux/Windows probe subprocess
+/// to `timeout` without pinning a blocking thread, killing the child on timeout
+/// and handing delayed reaping off to a permit-capped background task so the
+/// caller always returns within `timeout`.
 ///
-/// Returns `Some((gpu, vram))` when detection completes (including a GPU-less
-/// host or a crashed probe child, which maps to `(HostGpu::None, 0)`), or
-/// `None` if the probe timed out.
+/// Returns `Some((gpu, vram))` only on a confirmed probe result (including a
+/// clean exit reporting `HostGpu::None` on a CPU-only host), or `None` when the
+/// probe failed, timed out, or was skipped while a previous child is still
+/// waiting to be reaped.
 pub(crate) async fn detect_with_vram_timeout(
     timeout: std::time::Duration,
 ) -> Option<(HostGpu, u64)> {
     #[cfg(target_os = "macos")]
     {
         let _ = timeout;
-        Some((detect_macos(), apple_unified_memory_bytes().unwrap_or(0)))
+        Some((detect_macos(), apple_unified_memory_bytes()?))
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         match spawn_probe_subprocess_with_vram_timeout(timeout).await {
-            Ok(result) => Some(result.unwrap_or((HostGpu::None, 0))),
-            Err(ProbeTimedOut) => None,
+            Ok(Some(res)) => Some(res),
+            Ok(None) | Err(ProbeTimedOut) => None,
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -802,5 +886,102 @@ mod tests {
         )
         .await;
         assert_eq!(failed, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn delayed_reap_returns_within_budget_limits_reapers_and_releases_on_exit() {
+        let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = limiter.clone().try_acquire_owned().unwrap();
+
+        // Simulate a child whose exit/reaping is delayed past `reap_grace`
+        // (e.g. a driver call that does not exit immediately on kill).
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", "trap '' TERM; sleep 0.25"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "2", "127.0.0.1"]);
+            c
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn delayed-exit stand-in");
+        #[cfg(unix)]
+        let pid = child.id().expect("child pid");
+
+        let started = std::time::Instant::now();
+        let outcome = run_child_with_budget(
+            child,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(20),
+            permit,
+            |_c| {
+                #[cfg(unix)]
+                if let Some(p) = _c.id() {
+                    // Send SIGTERM which the stand-in traps, keeping it alive ~250ms.
+                    let _ = unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM) };
+                }
+            },
+        )
+        .await;
+        assert_eq!(outcome, Err(ProbeTimedOut));
+        // Caller must return within budget without waiting for the 250ms+ child exit.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(180),
+            "delayed reap blocked caller for {:?}",
+            started.elapsed()
+        );
+
+        // While the detached reaper still holds the single permit, a new probe
+        // is refused immediately without spawning another child.
+        assert_eq!(limiter.available_permits(), 0);
+        let gated = run_probe_command_with_limiter(
+            succeeding_standin_command(),
+            std::time::Duration::from_secs(5),
+            limiter.clone(),
+        )
+        .await;
+        assert_eq!(gated, Err(ProbeTimedOut));
+
+        // Once the stand-in exits naturally, the background reaper reaps it
+        // and releases the permit so a retry succeeds.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while limiter.available_permits() == 0 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "background reaper did not release permit after child exited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            assert_eq!(rc, -1, "delayed stand-in pid {pid} was not reaped");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+
+        let retried = run_probe_command_with_limiter(
+            succeeding_standin_command(),
+            std::time::Duration::from_secs(5),
+            limiter.clone(),
+        )
+        .await
+        .expect("retry after permit release should succeed")
+        .expect("stand-in should exit 0");
+        assert_eq!(
+            parse_probe_output_with_vram(&String::from_utf8_lossy(&retried)),
+            Some((HostGpu::Cuda { major: 12 }, 8 * GIB))
+        );
+        assert_eq!(limiter.available_permits(), 1);
     }
 }
