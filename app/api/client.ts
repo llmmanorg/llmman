@@ -506,6 +506,18 @@ export class ApiClient {
     }
   }
 
+  /**
+   * Trades a one-time pairing code for this device's own token
+   * (`POST /llmman/pair`, which needs no key). The token then works like an
+   * API key.
+   */
+  async redeemPairing(code: string, deviceName: string, opts?: RequestOptions): Promise<{ token: string }> {
+    const r = await this.postJson("llmman/pair", { code, device_name: deviceName }, opts);
+    const body = parseJson<{ token?: string }>(await r.text());
+    if (!body.token) throw new ApiError("llmman answered the pairing without a token", r.status, "protocol");
+    return { token: body.token };
+  }
+
   /** A one-time code for a phone to trade for a token of its own. */
   async mintPairingCode(opts?: RequestOptions): Promise<PairingCode> {
     const r = await this.postJson("llmman/pair/codes", {}, opts);

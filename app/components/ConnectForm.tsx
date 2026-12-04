@@ -1,23 +1,44 @@
-// Add a server: type its address and an API key. The connection is tested
-// before anything is saved.
+// Add a server: scan its pairing QR code, or type the address and an API
+// key or a one-time pairing code, which is traded for this device's own
+// token. Pairing is not asked about first: a daemon with keys answers
+// /llmman/connect only with one, so an older daemon's refusal is what says
+// it has no pairing. The connection is tested before anything is saved.
 
+import Constants from "expo-constants";
 import { useEffect, useRef, useState } from "react";
-import { StyleSheet, View, type TextInputInstance } from "react-native";
+import { Platform, StyleSheet, Text, View, type TextInputInstance } from "react-native";
 
 import { isAbort } from "@/api/client";
+import type { PairingInfo } from "@/api/pairing";
 import { normalizeServerUrl } from "@/api/serverUrl";
+import { Icon } from "@/components/Icon";
+import { Segments } from "@/components/models/bits";
+import { QrScanner } from "@/components/QrScanner";
 import { Button, Field, Notice } from "@/components/ui";
-import { checkServer, type ConnectOutcome } from "@/lib/connect";
+import { checkServer, pairServer, type ConnectOutcome } from "@/lib/connect";
 import { useServers } from "@/lib/ServersContext";
-import { spacing } from "@/lib/theme";
+import { font, spacing, useTheme } from "@/lib/theme";
 
 /** A failed attempt, and whether it sent a key ("Wrong API key" vs "API key needed"). */
 type Failure = Extract<ConnectOutcome, { ok: false }> & { triedKey: boolean };
 
-export function ConnectForm({ onConnected }: { onConnected: () => void }) {
+export function ConnectForm({
+  initial,
+  onConnected,
+}: {
+  /** Prefill from an opened llmman://pair link, which waits for the user's tap. */
+  initial?: PairingInfo;
+  onConnected: () => void;
+}) {
+  const c = useTheme();
   const { save, servers } = useServers();
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState(initial?.url ?? "");
   const [key, setKey] = useState("");
+  const [mode, setMode] = useState<"key" | "code">(initial ? "code" : "key");
+  const [code, setCode] = useState(initial?.code ?? "");
+  const [deviceName, setDeviceName] = useState(defaultDeviceName);
+  const [name, setName] = useState(initial?.name ?? "");
+  const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const abort = useRef<AbortController | null>(null);
@@ -25,20 +46,26 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
 
   useEffect(() => () => abort.current?.abort(), []);
 
-  const submit = async () => {
+  const connect = async (entry: { address: string; key: string; name: string; code?: string }) => {
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
     setBusy(true);
     setFailure(null);
     try {
-      const outcome = await checkServer({ address, key }, { signal: controller.signal });
+      const pairing = entry.code !== undefined;
+      const outcome = pairing
+        ? await pairServer(
+            { address: entry.address, code: entry.code!, deviceName },
+            { signal: controller.signal },
+          )
+        : await checkServer(entry, { signal: controller.signal });
       if (!outcome.ok) {
-        setFailure({ ...outcome, triedKey: Boolean(key.trim()) });
+        setFailure({ ...outcome, triedKey: pairing || Boolean(entry.key.trim()) });
         if (outcome.field === "key") keyInput.current?.focus();
         return;
       }
-      await save({ url: outcome.url, key: outcome.key });
+      await save({ url: outcome.url, key: outcome.key, ...(entry.name ? { name: entry.name } : {}) });
       onConnected();
     } catch (e) {
       if (!isAbort(e)) {
@@ -52,17 +79,48 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
     }
   };
 
+  const onScanned = (info: PairingInfo) => {
+    setScanning(false);
+    setAddress(info.url);
+    setCode(info.code);
+    setName(info.name ?? "");
+    setMode("code");
+    void connect({ address: info.url, key: "", name: info.name ?? "", code: info.code });
+  };
+
   const cancel = () => {
     abort.current?.abort();
     abort.current = null;
     setBusy(false);
   };
 
+  const submit = () => void connect({ address, key, name, ...(mode === "code" ? { code } : {}) });
+
   const typed = normalizeServerUrl(address);
   const known = typed.ok && servers.some((s) => s.url === typed.value);
 
   return (
     <View style={styles.root}>
+      {initial ? (
+        <Notice tone="info" title="Opened from a link">
+          Check that this is your computer&apos;s address before pairing. Nothing is saved until you tap Pair.
+        </Notice>
+      ) : null}
+
+      {Platform.OS !== "web" ? (
+        <>
+          <Button
+            title="Scan QR code"
+            kind="secondary"
+            onPress={() => setScanning(true)}
+            disabled={busy}
+            accessibilityHint="Opens the camera to scan a pairing code from llmman"
+            icon={<Icon name={{ ios: "qrcode.viewfinder", android: "qr_code_scanner" }} color={c.text} />}
+          />
+          <Text style={[styles.or, { color: c.textMuted }]}>or enter it by hand</Text>
+        </>
+      ) : null}
+
       <Field
         label="Address"
         value={address}
@@ -79,22 +137,64 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
         error={failure?.field === "address" && failure.problem === "invalid" ? failure.message : null}
         hint="The computer running llmman serve, as host:port"
       />
-      <Field
-        ref={keyInput}
-        label="API key"
-        value={key}
-        onChangeText={(t) => {
-          setKey(t);
-          if (failure?.field === "key") setFailure(null);
+      <Segments
+        options={[
+          { value: "key", label: "API key" },
+          { value: "code", label: "Pairing code" },
+        ]}
+        value={mode}
+        onChange={(m) => {
+          setMode(m);
+          setFailure(null);
         }}
-        placeholder="From LLMMAN_API_KEYS"
-        secure
-        textContentType="password"
-        returnKeyType="go"
-        onSubmitEditing={() => void submit()}
-        editable={!busy}
-        hint="Leave empty if the server has no keys"
+        label="Sign in with"
+        inset={0}
       />
+      {mode === "key" ? (
+        <Field
+          ref={keyInput}
+          label="API key"
+          value={key}
+          onChangeText={(t) => {
+            setKey(t);
+            if (failure?.field === "key") setFailure(null);
+          }}
+          placeholder="From LLMMAN_API_KEYS"
+          secure
+          textContentType="password"
+          returnKeyType="go"
+          onSubmitEditing={submit}
+          editable={!busy}
+          hint="Leave empty if the server has no keys"
+        />
+      ) : (
+        <>
+          <Field
+            ref={keyInput}
+            label="Pairing code"
+            value={code}
+            onChangeText={(t) => {
+              setCode(t);
+              if (failure?.field === "key") setFailure(null);
+            }}
+            placeholder="e.g. GM53-07Z3"
+            autoCapitalize="characters"
+            autoCorrect={false}
+            returnKeyType="go"
+            onSubmitEditing={submit}
+            editable={!busy}
+            hint="On the computer: llmman pair, or the web UI's Settings → Connect a phone. Codes last 5 minutes."
+          />
+          <Field
+            label="This device's name"
+            value={deviceName}
+            onChangeText={setDeviceName}
+            autoCorrect={false}
+            editable={!busy}
+            hint="How the computer lists this device, so you can revoke it later."
+          />
+        </>
+      )}
 
       {failure && failure.problem !== "invalid" ? (
         <Notice tone="error" title={titleFor(failure, failure.triedKey)}>
@@ -109,11 +209,13 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
         </View>
       ) : (
         <Button
-          title={known ? "Update server" : "Connect"}
-          onPress={() => void submit()}
-          disabled={!address.trim()}
+          title={mode === "code" ? "Pair" : known ? "Update server" : "Connect"}
+          onPress={submit}
+          disabled={!address.trim() || (mode === "code" && !code.trim())}
         />
       )}
+
+      <QrScanner visible={scanning} onClose={() => setScanning(false)} onPairing={onScanned} />
     </View>
   );
 }
@@ -121,13 +223,13 @@ export function ConnectForm({ onConnected }: { onConnected: () => void }) {
 function titleFor(f: Failure, triedKey: boolean): string {
   switch (f.problem) {
     case "unauthorized":
-      return triedKey ? "Wrong API key" : "API key needed";
+      return f.message.includes("code") ? "Pairing failed" : triedKey ? "Wrong API key" : "API key needed";
     case "unreachable":
       return "Can't reach the server";
     case "timeout":
       return "No answer";
     case "not-llmman":
-      return "Not llmman";
+      return f.message.includes("pair") ? "Can't pair" : "Not llmman";
     default:
       return "Couldn't connect";
   }
@@ -135,6 +237,12 @@ function titleFor(f: Failure, triedKey: boolean): string {
 
 const styles = StyleSheet.create({
   root: { gap: spacing.lg },
+  or: { textAlign: "center", fontSize: font.small },
   row: { flexDirection: "row", gap: spacing.sm },
   flex: { flex: 1 },
 });
+
+/** What the computer lists this device as, unless the user names it. */
+function defaultDeviceName(): string {
+  return Constants.deviceName?.trim() || (Platform.OS === "ios" ? "iPhone" : "Phone");
+}

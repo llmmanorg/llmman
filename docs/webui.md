@@ -67,13 +67,17 @@ The sidebar lists past chats and opens the other pages:
   the conversations: export as JSON (without generated media) or delete.
   *Connect a phone* pairs the llmman app on a phone as `llmman pair` does
   ([api.md](api.md#pairing-devices)): *Pair a phone* shows a one-time code
-  and its QR code for the address picked, the page's own or one
+  and its QR code for the address picked, the server's own or one
   `/llmman/connect` reports, and the paired devices are listed with
   *Revoke*. A daemon that only listens on this computer says how to
   restart it on the network instead.
   *About* names the daemon's version and executable.
 - **Servers** — the daemon that served the page, and any other `llmman
-  serve` added by address and key; the page talks to the one selected.
+  serve` added by address and key, or by a pairing code on a daemon that
+  pairs; the page talks to the one selected. The iOS and Android apps add
+  a server the same way, and can also scan the pairing QR code or open an
+  `llmman://pair` link, which fills in the address and code and pairs on
+  *Pair*.
   That daemon's CORS has to allow the page's origin: localhost is allowed
   by default, anything else through `LLMMAN_ORIGINS`
   ([configuration.md](configuration.md)).
