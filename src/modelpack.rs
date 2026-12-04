@@ -259,45 +259,24 @@ fn has_openvino_ir_pair<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 /// matched ASCII case-insensitively; OpenVINO directory and stem matching is
 /// case-sensitive.
 pub(crate) fn weight_format<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let paths: Vec<&str> = paths.into_iter().collect();
     let mut has_safetensors = false;
-    let mut ov_xmls: std::collections::HashSet<(&'a str, &'a str)> =
-        std::collections::HashSet::new();
-    let mut ov_bins: std::collections::HashSet<(&'a str, &'a str)> =
-        std::collections::HashSet::new();
-    let mut has_openvino = false;
-
-    for p in paths {
+    for p in &paths {
         if !crate::sources::is_safe_relative_path(p) {
             continue;
         }
-        let Some((dir, stem, ext)) = split_dir_stem_ext(p) else {
+        let Some((_, _, ext)) = split_dir_stem_ext(p) else {
             continue;
         };
         if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("ggml") {
             return Some("gguf");
         }
-        if ext.eq_ignore_ascii_case("safetensors") {
-            has_safetensors = true;
-        } else if !has_safetensors && !has_openvino {
-            if ext.eq_ignore_ascii_case("xml") {
-                if ov_bins.contains(&(dir, stem)) {
-                    has_openvino = true;
-                } else {
-                    ov_xmls.insert((dir, stem));
-                }
-            } else if ext.eq_ignore_ascii_case("bin") {
-                if ov_xmls.contains(&(dir, stem)) {
-                    has_openvino = true;
-                } else {
-                    ov_bins.insert((dir, stem));
-                }
-            }
-        }
+        has_safetensors |= ext.eq_ignore_ascii_case("safetensors");
     }
 
     if has_safetensors {
         Some("safetensors")
-    } else if has_openvino {
+    } else if has_openvino_ir_pair(paths) {
         Some("openvino")
     } else {
         None
