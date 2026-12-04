@@ -414,6 +414,7 @@ fn fake_server(version: String) -> (String, Seen) {
 }
 
 /// [`fake_ollama`] whose `/api/show` is a 404 until the first `/api/pull`.
+#[cfg(unix)]
 fn fake_ollama_without_the_model() -> (String, Seen) {
     fake_server_with(r#"{"version":"0.40.17"}"#.to_string(), true)
 }
@@ -725,6 +726,7 @@ fn pull_and_launch_fetch_a_missing_model_through_the_same_resolution() {
 }
 
 /// The model of each `/api/pull` a fake server saw.
+#[cfg(unix)]
 fn pulls(seen: &Seen) -> Vec<String> {
     seen.lock()
         .unwrap()

@@ -2677,6 +2677,9 @@ jobs:
       # UV_HTTP_RETRIES: uv's default of 3 exponential-backoff retries spans
       # ~10s, shorter than a PyPI 503 blip; a real run failed on exactly
       # that ("Request failed after 3 retries in 10.1s"). 8 spans minutes.
+      # fastapi 0.142+ with opentelemetry-api 1.46 makes /model_info 500 ("get_logger()
+      # takes 1 positional argument") and sglang dies in warmup, so cap it for every
+      # uv install below (UV_CONSTRAINT). Lift once upstream fixes the pair.
       - name: Install SGLang (e2e)
         if: runner.os == 'Linux' || runner.os == 'macOS'
         timeout-minutes: 40
@@ -2687,6 +2690,8 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/sglang-src"
           venv="$RUNNER_TEMP/sglang-venv"
+          echo "fastapi<0.142" > "$RUNNER_TEMP/sglang-constraints.txt"
+          export UV_CONSTRAINT="$RUNNER_TEMP/sglang-constraints.txt"
           git clone --depth 1 --branch "v${SGLANG_VERSION}" https://github.com/sgl-project/sglang.git "$src"
           python3 -m venv "$venv"
           "$venv/bin/pip" install --quiet uv
