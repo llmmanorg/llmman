@@ -185,7 +185,11 @@ pub fn should_retry(err: &anyhow::Error, attempt: u32) -> Option<std::time::Dura
     if client::is_permanent(err) {
         return None;
     }
-    Some(client::retry_after_of(err).unwrap_or_else(|| client::retry_delay(attempt)))
+    let delay = client::retry_after_of(err).unwrap_or_else(|| client::retry_delay(attempt));
+    if client::is_rate_limited(err) {
+        super::progress::rate_limited(delay);
+    }
+    Some(delay)
 }
 
 /// Wraps a `Write` to also count bytes written through it.

@@ -81,6 +81,15 @@ pub fn is_permanent(err: &anyhow::Error) -> bool {
         .is_some_and(|e| is_permanent_status(e.status))
 }
 
+/// Whether `err` is an HTTP 429 or hf-xet's statusless "Rate limited".
+pub(super) fn is_rate_limited(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<HttpStatusError>()
+            .is_some_and(|e| e.status == 429)
+            || e.to_string().starts_with("Rate limited")
+    })
+}
+
 pub(super) fn retry_after_of(err: &anyhow::Error) -> Option<Duration> {
     err.chain()
         .find_map(|e| e.downcast_ref::<HttpStatusError>())
@@ -133,6 +142,7 @@ where
                 }
                 let delay = retry_after_of(&e).unwrap_or_else(|| retry_delay(i));
                 eprintln!("[llmman] {label}: rate limited, retrying in {delay:?}");
+                super::progress::rate_limited(delay);
                 tokio::time::sleep(delay).await;
             }
         }

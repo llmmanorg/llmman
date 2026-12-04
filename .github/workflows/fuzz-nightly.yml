@@ -36,7 +36,7 @@ jobs:
       # each target's findings are independent.
       fail-fast: false
       matrix:
-        target: [parse_registry_ref, validate_reference, resolve_ollama_api]
+        target: [parse_registry_ref, validate_reference, resolve]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 

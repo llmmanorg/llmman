@@ -15,10 +15,7 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
 
     // Resolve (and validate) every reference before opening the store, so an
     // invalid ref never creates the store tree.
-    // resolve_ollama_api, not resolve: a bare name pulled via the Ollama API
-    // (POST /api/pull, /api/chat, ...) is stored under docker.io/ai/<name>,
-    // not hf.co/<name>, so it must resolve the same way here or `llmman rm
-    // <bare-name>` looks for the wrong entry.
+    // As pull stores it, or `llmman rm <name>` looks for the wrong entry.
     let mut refs = Vec::new();
     let mounted = serve::mounted::MountedModels::lenient_from_env();
     for raw in &args.references {
@@ -27,7 +24,7 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
             any_err = true;
             continue;
         }
-        match crate::shortnames::resolve_ollama_api(raw) {
+        match crate::shortnames::resolve(raw) {
             Ok(r) => refs.push(r),
             Err(e) => {
                 eprintln!("Error removing {raw}: {e}");

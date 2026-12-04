@@ -45,7 +45,7 @@ impl ModelEntry {
     pub(super) fn local(model: &LocalModel) -> Self {
         Self {
             reference: model.name.clone(),
-            id: local_id(&model.name).to_string(),
+            id: crate::shortnames::display_name(&model.name).to_string(),
             provider: None,
             context_window: model.context,
             max_output: None,
@@ -80,7 +80,10 @@ impl ModelEntry {
         Self {
             reference: reference.to_string(),
             id: provider
-                .map_or_else(|| local_id(reference), |(_, model)| model)
+                .map_or_else(
+                    || crate::shortnames::display_name(reference),
+                    |(_, model)| model,
+                )
                 .to_string(),
             provider: provider.map(|(id, _)| (id.to_string(), id.to_string())),
             context_window: None,
@@ -126,12 +129,6 @@ impl ModelEntry {
     pub(super) fn provider_id(&self) -> Option<&str> {
         self.provider.as_ref().map(|(id, _)| id.as_str())
     }
-}
-
-/// A stored model's name as shown: without the `docker.io/ai/` that a bare
-/// name defaults to (see [`crate::shortnames::resolve_ollama_api`]).
-fn local_id(reference: &str) -> &str {
-    reference.strip_prefix("docker.io/ai/").unwrap_or(reference)
 }
 
 /// Whether two names are one stored model, as the daemon resolves them.

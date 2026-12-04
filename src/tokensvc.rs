@@ -432,10 +432,10 @@ impl TokenService {
             return Err("token_url is required".into());
         }
         if let Some(url) = nonblank(&self.token_url) {
-            if !url.starts_with("https://")
-                && !url.starts_with("${")
-                && !(allow_http && url.starts_with("http://"))
-            {
+            let allowed = url.starts_with("https://")
+                || url.starts_with("${")
+                || (allow_http && url.starts_with("http://"));
+            if !allowed {
                 return Err("token_url must be an https:// URL".into());
             }
         }

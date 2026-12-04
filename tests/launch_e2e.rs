@@ -3,7 +3,7 @@
 //! These exercise the real launch path: a real, auto-started `llmman
 //! serve`, a real pulled model (`docker.io/ai/qwen3.5:0.8b`, resolved
 //! from the bare short name the same way `llmman launch`/`pull` always
-//! resolve one — see `shortnames::resolve_ollama_api`), a real
+//! resolve one, see `shortnames::resolve`), a real
 //! `llama-server` backing it, and the real third-party CLI under test
 //! (`claude`, `agy`, `opencode`, `pi`, `omp`, `codex`, `copilot`, `droid`, `cline`,
 //! `grok`, `qwen`, `hermes`,
@@ -99,7 +99,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The exact short name every `llmman launch ... --model` invocation in
-/// this suite uses — resolves (via `resolve_ollama_api`, the same path
+/// this suite uses, resolves (via `resolve`, the same path
 /// real CLI usage takes) to `docker.io/ai/qwen3.5:0.8b`, a ~740MB Q4_K_M
 /// quantization small enough to pull and run within a normal test
 /// timeout.
@@ -602,7 +602,7 @@ fn warm_model() {
 
 /// `MODEL` as the daemon names it, which is how `/api/ps` lists it.
 fn model_reference() -> String {
-    llmman::shortnames::resolve_ollama_api(MODEL).expect("MODEL resolves")
+    llmman::shortnames::resolve(MODEL).expect("MODEL resolves")
 }
 
 /// Unloads `MODEL` and loads it again with `llmman run`, at the daemon's
@@ -2418,7 +2418,15 @@ fn launch_qwen_with_model() {
 
     // No on_path skips: ci.yml's install_cli already fails the job when
     // qwen did not become a working binary, and a skip here would hide
-    // exactly that (the ask on #332).
+    // exactly that (the ask on #332). Only a qwen that runs but lacks
+    // `--safe-mode` (an older install) is skipped.
+    if let Ok(help) = std::process::Command::new("qwen").arg("--help").output() {
+        let shown = [help.stdout, help.stderr].concat();
+        if help.status.success() && !String::from_utf8_lossy(&shown).contains("--safe-mode") {
+            eprintln!("skipping: the installed qwen has no --safe-mode");
+            return;
+        }
+    }
     //
     // Positional prompt, and first: `-p` is deprecated in 0.22.3, and
     // `--exclude-tools` is an array option that would swallow a prompt
@@ -2743,7 +2751,7 @@ fn launch_goose_desktop_env() {
         "an unexpected OPENAI_* variable is set in:\n{shown}"
     );
     // llmman resolves the short name before launching (see
-    // `shortnames::resolve_ollama_api`), so this is the resolved
+    // `shortnames::resolve`), so this is the resolved
     // reference, not necessarily MODEL verbatim.
     let model = get("GOOSE_MODEL").unwrap_or_default();
     assert!(

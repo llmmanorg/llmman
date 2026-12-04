@@ -50,7 +50,7 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         // Resolve once up front so an invalid filter surfaces its
         // validation error instead of silently matching nothing and
         // printing an empty table.
-        let filter = crate::shortnames::resolve_ollama_api(filter)?;
+        let filter = crate::shortnames::resolve(filter)?;
         images.retain(|i| matches_filter(&i.reference, &filter));
     }
 
@@ -181,7 +181,7 @@ fn split_repo_tag(reference: &str) -> (&str, Option<&str>) {
 }
 
 /// Returns true if a stored image `reference` should be included given a
-/// `resolved_filter` already run through `shortnames::resolve_ollama_api`
+/// `resolved_filter` already run through `shortnames::resolve`
 /// by `run`: the same resolution `rm`/`tag` apply to references they look
 /// up in the local store, so a bare owner/repo filter like
 /// `unsloth/Qwen3.5-0.8B` matches a stored `hf.co/unsloth/Qwen3.5-0.8B:latest`
@@ -251,7 +251,7 @@ mod tests {
     /// match. Tests below feed raw filters, so they exercise the same
     /// resolution `run` applies before calling `matches_filter`.
     fn matches(reference: &str, filter: &str) -> bool {
-        let resolved = crate::shortnames::resolve_ollama_api(filter).unwrap();
+        let resolved = crate::shortnames::resolve(filter).unwrap();
         matches_filter(reference, &resolved)
     }
 
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn matches_filter_resolves_bare_names_to_docker_ai_default() {
-        // Bare (slash-less) names go through resolve_ollama_api's
+        // Bare (slash-less) names go through resolve's
         // docker.io/ai/ default, same as `rm`/`tag`.
         assert!(matches("docker.io/ai/gemma4:latest", "gemma4"));
     }

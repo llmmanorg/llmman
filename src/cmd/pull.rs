@@ -11,7 +11,7 @@ pub struct PullArgs {
 /// /api/pull (starting one, left running afterwards, if none is running
 /// yet — see daemon::ensure_server) — the same wire protocol `sbx` and any
 /// other Ollama-API client use, so bare-name resolution (shortnames::
-/// resolve_ollama_api) and the model store are always the daemon's.
+/// resolve) and the model store are always the daemon's.
 ///
 /// No store override of its own: set `LLMMAN_MODELS` before starting
 /// `llmman serve` to change the daemon's store for every client.

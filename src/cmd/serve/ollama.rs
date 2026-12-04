@@ -691,8 +691,7 @@ pub(super) async fn handle_show(
     // Resolve the same way handle_pull stored it — otherwise a bare name
     // (e.g. "gemma4", pulled and stored as "docker.io/ai/gemma4") would
     // never be found by show/delete even though it's in the local store.
-    let model_ref =
-        crate::shortnames::resolve_ollama_api(model_ref).map_err(AppError::bad_request)?;
+    let model_ref = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
     let model_ref = model_ref.as_str();
     eprintln!("[llmman] /api/show model={model_ref:?}");
     let store = OciStore::open(&state.0.store_path)?;
@@ -880,7 +879,7 @@ pub(super) async fn handle_pull(
         ));
     }
     refuse_mounted(&state, model_ref, "pulled")?;
-    let model = crate::shortnames::resolve_ollama_api(model_ref).map_err(AppError::bad_request)?;
+    let model = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
     eprintln!("[llmman] /api/pull model={model:?}");
     let store_path = state.0.store_path.clone();
 
@@ -955,7 +954,7 @@ async fn push_impl(
         ));
     }
     refuse_mounted(&state, model_ref, "pushed")?;
-    let model = crate::shortnames::resolve_ollama_api(model_ref).map_err(AppError::bad_request)?;
+    let model = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
     eprintln!("[llmman] {route} model={model:?}");
     let store_path = state.0.store_path.clone();
 
@@ -1020,9 +1019,7 @@ trait StreamedOutcome {
 
 impl StreamedOutcome for Vec<String> {
     fn into_lines(self) -> Vec<serde_json::Value> {
-        self.into_iter()
-            .map(|notice| serde_json::json!({"notice": notice}))
-            .collect()
+        self.into_iter().map(notice_line).collect()
     }
 }
 
@@ -1060,6 +1057,20 @@ fn progress_line(
     Some(serde_json::json!({"status": format!("{verb}ing {model}")}))
 }
 
+fn notice_line(notice: String) -> serde_json::Value {
+    serde_json::json!({"notice": notice})
+}
+
+/// NDJSON for `notices`, then `line` if any.
+fn poll_output(notices: Vec<String>, line: Option<serde_json::Value>) -> String {
+    notices
+        .into_iter()
+        .map(notice_line)
+        .chain(line)
+        .map(|l| l.to_string() + "\n")
+        .collect()
+}
+
 /// Runs `task` (a blocking FFI call already dispatched via spawn_blocking)
 /// to completion, streaming an immediate `first_status` line, then polling
 /// `ffi::progress(&model)` every 200ms (matching the Go shim's own mpb
@@ -1095,13 +1106,7 @@ fn stream_ffi_progress<T: StreamedOutcome + Send + 'static>(
                 let mut task = task?;
                 tokio::select! {
                     result = &mut task => {
-                        // Any notices the task produced (see
-                        // verify::Verdict) go out ahead of the terminal
-                        // line, each on its own NDJSON object, so the
-                        // client can print them somewhere a person is
-                        // actually looking — this daemon's own stderr is
-                        // a log file.
-                        let mut out = String::new();
+                        let mut out = poll_output(crate::hf::progress::take_notices(&model), None);
                         let line = match result {
                             Ok(Ok(outcome)) => {
                                 for field in outcome.into_lines() {
@@ -1135,7 +1140,7 @@ fn stream_ffi_progress<T: StreamedOutcome + Send + 'static>(
                             (String::new(), 0, 0)
                         };
                         let line = progress_line(verb, &model, (status, total, completed), &mut saw_bytes);
-                        let out = line.map(|l| l.to_string() + "\n").unwrap_or_default();
+                        let out = poll_output(crate::hf::progress::take_notices(&model), line);
                         Some((Bytes::from(out), (Some(task), saw_bytes)))
                     }
                 }
@@ -1161,8 +1166,7 @@ pub(super) async fn handle_delete(
         .unwrap_or(&req.model);
     refuse_mounted(&state, model_ref, "removed")?;
     // See handle_show: resolve the same way handle_pull stored it.
-    let model_ref =
-        crate::shortnames::resolve_ollama_api(model_ref).map_err(AppError::bad_request)?;
+    let model_ref = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
     let store = OciStore::open(&state.0.store_path)?;
     store.remove(&model_ref)?;
     Ok(StatusCode::OK)
@@ -1186,10 +1190,9 @@ pub(super) async fn handle_copy(
     refuse_mounted(&state, &req.destination, "replaced by a copy")?;
     // Both resolved the way handle_pull stores a model, so a bare
     // `mine:tag` destination is found by the /api/chat that follows.
-    let source =
-        crate::shortnames::resolve_ollama_api(&req.source).map_err(AppError::bad_request)?;
+    let source = crate::shortnames::resolve(&req.source).map_err(AppError::bad_request)?;
     let destination =
-        crate::shortnames::resolve_ollama_api(&req.destination).map_err(AppError::bad_request)?;
+        crate::shortnames::resolve(&req.destination).map_err(AppError::bad_request)?;
     eprintln!("[llmman] /api/copy {source:?} -> {destination:?}");
     let store = OciStore::open(&state.0.store_path)?;
     if store.find(&source).is_err() {
@@ -1379,7 +1382,7 @@ pub(super) async fn handle_create(
     refuse_mounted(&state, model, "replaced by a created model")?;
     // Resolved like handle_copy's destination. A `@digest` spelling names
     // content, which a created model doesn't have yet (see cp.rs).
-    let model = &crate::shortnames::resolve_ollama_api(model).map_err(AppError::bad_request)?;
+    let model = &crate::shortnames::resolve(model).map_err(AppError::bad_request)?;
     if crate::storage::split_ref_digest(model).1.is_some() {
         return Err(AppError::status(
             StatusCode::BAD_REQUEST,
@@ -1403,8 +1406,7 @@ pub(super) async fn handle_create(
         }
         (Some(from), true) => {
             refuse_mounted(&state, &from, "copied")?;
-            let source =
-                crate::shortnames::resolve_ollama_api(&from).map_err(AppError::bad_request)?;
+            let source = crate::shortnames::resolve(&from).map_err(AppError::bad_request)?;
             eprintln!("[llmman] /api/create {model:?} from {source:?}");
             let store = OciStore::open(&state.0.store_path)?;
             if store.find(&source).is_err() {
@@ -2408,6 +2410,57 @@ mod tests {
             lines,
             vec![serde_json::json!({"notice": "warning: unsigned"})]
         );
+    }
+
+    #[test]
+    fn queued_notices_precede_the_progress_line_of_a_poll() {
+        let progress = serde_json::json!({"status": "pulling", "total": 10, "completed": 0});
+        assert_eq!(
+            poll_output(vec!["rate limited".into()], Some(progress.clone())),
+            format!("{{\"notice\":\"rate limited\"}}\n{progress}\n")
+        );
+        assert_eq!(
+            poll_output(Vec::new(), Some(progress.clone())),
+            format!("{progress}\n")
+        );
+        assert_eq!(poll_output(Vec::new(), None), "");
+        assert_eq!(
+            poll_output(vec!["rate limited".into()], None),
+            "{\"notice\":\"rate limited\"}\n"
+        );
+    }
+
+    /// The pull's guard has dropped its progress entry before the stream sees the result.
+    #[tokio::test]
+    async fn notices_of_a_finished_pull_precede_its_terminal_line() {
+        for (fails, terminal) in [(false, "status"), (true, "error")] {
+            let key = format!("test::stream_notices_fails_{fails}");
+            crate::hf::progress::reset(&key, "pulling");
+            let task = tokio::spawn({
+                let key = key.clone();
+                async move {
+                    crate::hf::progress::notify(&key, "rate limited".into());
+                    crate::hf::progress::done(&key);
+                    match fails {
+                        true => Err(anyhow::anyhow!("boom")),
+                        false => Ok(Vec::<String>::new()),
+                    }
+                }
+            });
+            let resp = stream_ffi_progress(key.clone(), "pull", "pulling", task);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let lines: Vec<serde_json::Value> = String::from_utf8(body.to_vec())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert_eq!(lines[1]["notice"], "rate limited");
+            assert!(lines[2].get(terminal).is_some(), "{lines:?}");
+            assert!(crate::hf::progress::take_notices(&key).is_empty());
+        }
     }
 
     /// A push reports the digest it landed on, which is what

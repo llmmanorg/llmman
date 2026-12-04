@@ -112,6 +112,31 @@ enum Commands {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// [`Cli::parse_from`], with [`LAUNCH_HINT`] on a stray `launch` argument.
+fn parse_cli(args: Vec<std::ffi::OsString>) -> Cli {
+    Cli::try_parse_from(&args).unwrap_or_else(|mut err| {
+        add_launch_hint(&mut err, &args);
+        err.exit()
+    })
+}
+
+const LAUNCH_HINT: &str = "the model is given once, with --model; arguments for the agent go \
+                           after `--`, as in `llmman launch opencode --model <model> -- run hi`";
+
+/// Adds [`LAUNCH_HINT`] to clap's "unexpected argument" error for `launch`.
+fn add_launch_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if err.kind() != ErrorKind::UnknownArgument || args.get(1).is_none_or(|a| a != "launch") {
+        return;
+    }
+    let mut tips = match err.get(ContextKind::Suggested) {
+        Some(ContextValue::StyledStrs(tips)) => tips.clone(),
+        _ => Vec::new(),
+    };
+    tips.push(LAUNCH_HINT.into());
+    err.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
+}
+
 fn main() {
     // Deliberately checked before anything else in this function — not a
     // documented subcommand (absent from `Commands`/`--help` on purpose)
@@ -143,7 +168,7 @@ fn main() {
     // real E2E hang this fixes.
     daemon::disable_std_handle_inheritance();
 
-    let cli = Cli::parse_from(cmd::log::expand_count_shorthand(std::env::args_os()));
+    let cli = parse_cli(cmd::log::expand_count_shorthand(std::env::args_os()));
     // A bare `llmman` is a request for help, not a usage error: print it
     // and exit 0 rather than clap's 2 (package validators flag a non-zero
     // exit from a bare invocation as a broken install).
@@ -191,6 +216,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stray_launch_argument_is_told_where_the_model_and_agent_arguments_go() {
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        let launch = args(&[
+            "llmman",
+            "launch",
+            "opencode",
+            "--model",
+            "qwen4",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+        ]);
+        let mut err = Cli::try_parse_from(&launch).unwrap_err();
+        add_launch_hint(&mut err, &launch);
+        let shown = err.to_string();
+        assert!(shown.contains("unexpected argument"), "{shown}");
+        assert!(
+            shown.contains("with --model") && shown.contains("after `--`"),
+            "{shown}"
+        );
+        // Other commands are left as clap says; a stray flag to launch gets the hint too.
+        let pull = args(&["llmman", "pull", "a", "b"]);
+        let mut err = Cli::try_parse_from(&pull).unwrap_err();
+        add_launch_hint(&mut err, &pull);
+        assert!(!err.to_string().contains("after `--`"));
+        let flag = args(&["llmman", "launch", "opencode", "--bogus"]);
+        let mut err = Cli::try_parse_from(&flag).unwrap_err();
+        add_launch_hint(&mut err, &flag);
+        assert!(err.to_string().contains("after `--`"));
+    }
 
     /// `tk` is an internal command: absent from the list, but it has its
     /// own `--help` and runs anything after its name.

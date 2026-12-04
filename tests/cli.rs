@@ -410,7 +410,17 @@ fn fake_ollama() -> (String, Seen) {
 
 /// [`fake_ollama`] with `version` as the body of `/api/version`.
 fn fake_server(version: String) -> (String, Seen) {
+    fake_server_with(version, false)
+}
+
+/// [`fake_ollama`] whose `/api/show` is a 404 until the first `/api/pull`.
+fn fake_ollama_without_the_model() -> (String, Seen) {
+    fake_server_with(r#"{"version":"0.40.17"}"#.to_string(), true)
+}
+
+fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, Seen) {
     use std::io::{BufRead, Read, Write};
+    let pulled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -421,6 +431,7 @@ fn fake_server(version: String) -> (String, Seen) {
             let Ok(mut stream) = stream else { continue };
             let log = log.clone();
             let version = version.clone();
+            let pulled = pulled.clone();
             std::thread::spawn(move || {
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
@@ -448,7 +459,16 @@ fn fake_server(version: String) -> (String, Seen) {
                 let mut parts = request_line.split_whitespace();
                 let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                 log.lock().unwrap().push(format!("{method} {path} {body}"));
+                if (method, path) == ("POST", "/api/pull") {
+                    pulled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let (status, body) = match (method, path) {
+                    ("POST", "/api/show")
+                        if missing_until_pulled
+                            && !pulled.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        ("404 Not Found", "{\"error\":\"model not found\"}\n".to_string())
+                    }
                     ("POST", "/api/show") => ("200 OK", "{\"capabilities\":[\"completion\"]}\n".to_string()),
                     ("POST", "/api/chat") => (
                         "200 OK",
@@ -611,6 +631,133 @@ fn run_uses_the_model_name_as_typed_with_an_ollama_at_llmman_host() {
         seen.iter()
             .any(|r| r.starts_with("POST /api/chat ") && r.contains("\"smollm2:135m\"")),
         "{seen:?}"
+    );
+}
+
+/// Commands that resolve a reference themselves name what it resolved to.
+#[test]
+fn local_commands_resolve_a_model_reference_by_one_rule() {
+    for (typed, resolved) in [
+        ("qwen3.5:0.8b", "docker.io/ai/qwen3.5:0.8b"),
+        ("gemma4", "docker.io/ai/gemma4"),
+        (
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+        ),
+        ("ai/qwen3.5:0.8b", "hf.co/ai/qwen3.5:0.8b"),
+        ("docker.io/ai/qwen3.5:0.8b", "docker.io/ai/qwen3.5:0.8b"),
+        (
+            "hf://unsloth/Qwen4-35B-A3B-GGUF",
+            "hf.co/unsloth/Qwen4-35B-A3B-GGUF",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["rm", typed],
+            vec!["cp", typed, "copy:1"],
+            vec!["show", typed],
+            vec!["verify", typed],
+            vec!["scan", "--no-pull", typed],
+            vec!["resolve", "--no-pull", typed],
+        ] {
+            let out = llmman_at(&closed_addr(), home.path())
+                .args(&args)
+                .env("LLMMAN_NO_AUTOSTART", "1")
+                .output()
+                .expect("spawn llmman");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains(resolved),
+                "{args:?}: want {resolved}: {stderr}"
+            );
+        }
+    }
+}
+
+/// `pull M` and `launch opencode --model M` send `/api/pull` for the same reference.
+#[cfg(unix)]
+#[test]
+fn pull_and_launch_fetch_a_missing_model_through_the_same_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+    for model in ["unsloth/Org-Model-GGUF", "qwen3.5:0.8b"] {
+        let expected = llmman::shortnames::resolve(model).unwrap();
+
+        let (addr, seen) = fake_ollama_without_the_model();
+        let home = tempfile::tempdir().unwrap();
+        let out = llmman_at(&addr, home.path())
+            .args(["pull", model])
+            .output()
+            .expect("spawn llmman");
+        assert!(out.status.success(), "{out:?}");
+        let pulled_by_pull = pulls(&seen);
+        assert_eq!(pulled_by_pull.len(), 1, "{pulled_by_pull:?}");
+
+        let (addr, seen) = fake_ollama_without_the_model();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let agent = bin.join("opencode");
+        std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = llmman_at(&addr, home.path())
+            .args(["launch", "opencode", "--model", model])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("LLMMAN_API_KEY")
+            .output()
+            .expect("spawn llmman");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let pulled_by_launch = pulls(&seen);
+        assert_eq!(
+            pulled_by_launch.len(),
+            1,
+            "{model}: {stderr}\n{:?}",
+            seen.lock().unwrap()
+        );
+
+        for sent in pulled_by_pull.iter().chain(&pulled_by_launch) {
+            assert_eq!(
+                llmman::shortnames::resolve(sent).unwrap(),
+                expected,
+                "{sent}"
+            );
+        }
+    }
+}
+
+/// The model of each `/api/pull` a fake server saw.
+fn pulls(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.strip_prefix("POST /api/pull "))
+        .map(|body| {
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["model"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// A stray argument to `launch` is a usage error saying where arguments go.
+#[test]
+fn launch_with_a_stray_model_argument_says_where_arguments_go() {
+    let out = llmman()
+        .args([
+            "launch",
+            "opencode",
+            "--model",
+            "qwen4",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+        ])
+        .output()
+        .expect("spawn llmman");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+    assert!(
+        stderr.contains("with --model") && stderr.contains("after `--`"),
+        "{stderr}"
     );
 }
 

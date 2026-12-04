@@ -66,7 +66,7 @@ pub(crate) struct MountedModels(Arc<[MountedModel]>);
 /// `qwen3`, `qwen3:latest` and `docker.io/ai/qwen3:latest` are one model, as
 /// in the store.
 fn reference_key(reference: &str) -> Result<String, crate::shortnames::InvalidReference> {
-    let resolved = crate::shortnames::resolve_ollama_api(reference)?;
+    let resolved = crate::shortnames::resolve(reference)?;
     Ok(crate::storage::default_tag(&resolved))
 }
 

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -16,6 +17,18 @@ struct Entry {
     status: String,
     total: i64,
     completed: i64,
+    /// For the client; drained by [`take_notices`].
+    notices: Vec<String>,
+    last_notice: Option<Instant>,
+    /// Pull over; kept only until its notices are taken.
+    finished: bool,
+}
+
+/// Minimum gap between notices of one pull.
+const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
+
+tokio::task_local! {
+    static CURRENT_KEY: String;
 }
 
 static STATE: LazyLock<Mutex<HashMap<String, Entry>>> =
@@ -86,12 +99,77 @@ pub fn add_completed(key: &str, delta: i64) {
         .completed += delta;
 }
 
-/// Removes key's entry once its pull has finished (successfully or not).
+/// Runs `fut` with `key` as the pull [`rate_limited`] reports to.
+pub async fn scoped<F: std::future::Future>(key: &str, fut: F) -> F::Output {
+    CURRENT_KEY.scope(key.to_string(), fut).await
+}
+
+/// Queues `notice` for `key`, unless one was queued within [`NOTICE_INTERVAL`]
+/// or `key` is untracked.
+pub fn notify(key: &str, notice: String) {
+    let mut state = STATE.lock().unwrap();
+    let Some(entry) = state.get_mut(key) else {
+        return;
+    };
+    if entry
+        .last_notice
+        .is_some_and(|at| at.elapsed() < NOTICE_INTERVAL)
+    {
+        return;
+    }
+    entry.last_notice = Some(Instant::now());
+    entry.notices.push(notice);
+}
+
+/// Drains the notices queued for `key`, ending a finished pull's entry.
+pub fn take_notices(key: &str) -> Vec<String> {
+    let mut state = STATE.lock().unwrap();
+    let Some(entry) = state.get_mut(key) else {
+        return Vec::new();
+    };
+    let notices = std::mem::take(&mut entry.notices);
+    if entry.finished {
+        state.remove(key);
+    }
+    notices
+}
+
+/// Notices the pull of this task (see [`scoped`]) of a rate limit and retry
+/// after `delay`.
+pub fn rate_limited(delay: Duration) {
+    let _ = CURRENT_KEY.try_with(|key| {
+        notify(key, rate_limit_notice(delay, super::token().is_some()));
+    });
+}
+
+/// The wait and, for an anonymous client, how to authenticate.
+fn rate_limit_notice(delay: Duration, authenticated: bool) -> String {
+    let secs = delay.as_secs_f64().ceil() as u64;
+    if authenticated {
+        format!("huggingface.co rate limited this account, retrying in {secs}s")
+    } else {
+        format!(
+            "huggingface.co rate limited this IP, retrying in {secs}s; run `llmman login hf.co` \
+             or set HF_TOKEN where `llmman serve` runs for higher limits"
+        )
+    }
+}
+
+/// Ends key's pull (successful or not), keeping only undelivered notices
+/// for [`take_notices`].
 pub fn done(key: &str) {
     if key.is_empty() {
         return;
     }
-    STATE.lock().unwrap().remove(key);
+    let mut state = STATE.lock().unwrap();
+    if let Some(Entry { notices, .. }) = state.remove(key).filter(|e| !e.notices.is_empty()) {
+        let entry = Entry {
+            notices,
+            finished: true,
+            ..Default::default()
+        };
+        state.insert(key.to_string(), entry);
+    }
 }
 
 /// Returns key's current snapshot, or a zero-value one if untracked (not
@@ -134,6 +212,64 @@ mod tests {
         assert_eq!(snap.total, 100);
         assert_eq!(snap.completed, 40);
         done(key);
+    }
+
+    #[test]
+    fn a_rate_limit_notice_names_the_wait_and_the_way_to_authenticate() {
+        let anonymous = rate_limit_notice(Duration::from_millis(60_400), false);
+        assert_eq!(
+            anonymous,
+            "huggingface.co rate limited this IP, retrying in 61s; run `llmman login hf.co` \
+             or set HF_TOKEN where `llmman serve` runs for higher limits"
+        );
+        assert_eq!(
+            rate_limit_notice(Duration::from_secs(5), true),
+            "huggingface.co rate limited this account, retrying in 5s"
+        );
+    }
+
+    #[test]
+    fn notices_reach_only_the_tracked_pull_they_belong_to_and_are_not_repeated() {
+        let key = "test::notices_reach_only_the_tracked_pull";
+        notify(key, "untracked".into());
+        assert!(take_notices(key).is_empty());
+
+        reset(key, "pulling");
+        notify(key, "first".into());
+        notify(key, "too soon".into());
+        assert_eq!(take_notices(key), ["first"]);
+        assert!(take_notices(key).is_empty());
+        done(key);
+    }
+
+    #[test]
+    fn a_finished_pull_keeps_its_notices_until_taken() {
+        let key = "test::finished_pull_keeps_notices";
+        reset(key, "pulling");
+        notify(key, "late".into());
+        done(key);
+        assert_eq!(poll(key).status, "");
+        assert_eq!(take_notices(key), ["late"]);
+        assert!(take_notices(key).is_empty());
+
+        reset(key, "pulling");
+        done(key);
+        assert!(take_notices(key).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_reports_to_the_pull_the_task_is_scoped_to() {
+        let (mine, other) = ("test::rate_limited_mine", "test::rate_limited_other");
+        reset(mine, "pulling");
+        reset(other, "pulling");
+        rate_limited(Duration::from_secs(61)); // outside any pull: nobody hears it
+        scoped(mine, async { rate_limited(Duration::from_secs(61)) }).await;
+        let heard = take_notices(mine);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("retrying in 61s"), "{heard:?}");
+        assert!(take_notices(other).is_empty());
+        done(mine);
+        done(other);
     }
 
     #[test]

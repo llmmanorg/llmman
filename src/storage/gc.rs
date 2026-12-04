@@ -39,7 +39,11 @@ pub struct GcStats {
 /// (the digest hex) and path.
 type Doomed<'a> = &'a dyn Fn(&str, &Path) -> bool;
 
+/// Whether `hex` names a digest in `digests`, also as a split GGUF layout dir.
 fn names(digests: &HashSet<String>, hex: &str) -> bool {
+    let hex = hex
+        .strip_suffix(crate::modelpack::SPLIT_DIR_SUFFIX)
+        .unwrap_or(hex);
     digests.contains(&format!("sha256:{hex}"))
 }
 
@@ -695,6 +699,19 @@ mod tests {
         assert!(cache.join("aaaa").exists(), "referenced cache dir survives");
         assert!(!cache.join("bbbb").exists(), "orphan cache dir removed");
 
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn prune_cache_keeps_the_split_layout_of_a_live_manifest() {
+        let cache = temp_dir("prune-cache-split");
+        for dir in ["aaaa.split", "bbbb.split"] {
+            std::fs::create_dir_all(cache.join(dir)).unwrap();
+        }
+        let live = HashSet::from(["sha256:aaaa".to_string()]);
+        prune_cache(&cache, &live, Duration::ZERO).unwrap();
+        assert!(cache.join("aaaa.split").exists());
+        assert!(!cache.join("bbbb.split").exists());
         std::fs::remove_dir_all(&cache).unwrap();
     }
 

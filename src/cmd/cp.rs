@@ -28,11 +28,11 @@ pub fn run(args: &CpArgs) -> anyhow::Result<()> {
     if let Some(msg) = mounted.refusal(&args.destination, "replaced by a copy") {
         anyhow::bail!("{msg}");
     }
-    // Both via resolve_ollama_api, before touching the store: SOURCE to
-    // match how it's stored, DESTINATION to be stored the way run/rm/show
-    // look it up (a bare `mine:v1` becomes `docker.io/ai/mine:v1`).
-    let source = crate::shortnames::resolve_ollama_api(&args.source)?;
-    let destination = crate::shortnames::resolve_ollama_api(&args.destination)?;
+    // Both resolved before touching the store: SOURCE to match how it's
+    // stored, DESTINATION to be stored the way run/rm/show look it up (a bare
+    // `mine:v1` becomes `docker.io/ai/mine:v1`).
+    let source = crate::shortnames::resolve(&args.source)?;
+    let destination = crate::shortnames::resolve(&args.destination)?;
 
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;

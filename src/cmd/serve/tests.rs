@@ -2921,7 +2921,7 @@ async fn backend_wire_model_strips_the_routing_prefix_for_a_remote_target() {
 async fn would_use_mlx_finds_an_already_running_mlx_model_without_touching_disk_or_a_process() {
     let state = test_state();
     // A reference already in canonical form (host + owner/repo +
-    // explicit tag) so shortnames::resolve_ollama_api/default_tag
+    // explicit tag) so shortnames::resolve/default_tag
     // and canonical_ref (which no-ops against this test's empty
     // store — see its own doc comment) all leave it unchanged,
     // matching the same key this inserts into `mgr.running` under.
@@ -8745,6 +8745,23 @@ fn a_pull_the_source_says_found_nothing_is_a_404_and_any_other_failure_a_500() {
     assert_eq!(
         format!("{:#}", err.0),
         "pull failed: dial tcp: no such host"
+    );
+}
+
+#[test]
+fn a_missing_ai_namespace_model_is_a_404_that_says_where_it_looked() {
+    let denied = "resolve: pull access denied, repository does not exist or may require \
+                  authorization: server message: insufficient_scope: authorization failed";
+    let explained = crate::shortnames::explain_missing(
+        "docker.io/ai/qwen4",
+        crate::storage::oci::source_not_found(anyhow!(denied)),
+    );
+    let err = pull_failure("qwen4", explained);
+    assert_eq!(err.1, StatusCode::NOT_FOUND);
+    assert_eq!(
+        format!("{:#}", err.0),
+        "model not found: docker.io/ai/qwen4 (a bare name is looked up in docker.io/ai; \
+         use owner/repo for Hugging Face)"
     );
 }
 

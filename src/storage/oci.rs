@@ -820,7 +820,7 @@ fn ref_matches_precise(desc: &Descriptor, reference: &str) -> bool {
     // Unlike the tag branches below, this one has no tag-only fallback: a
     // bare `m@sha256:…` against a stored `docker.io/ai/m:v9` misses on the
     // repository. Latent today, since each caller resolves a reference
-    // through `shortnames::resolve_ollama_api` before it gets here.
+    // through `shortnames::resolve` before it gets here.
     if let (base, Some(digest)) = split_ref_digest(reference) {
         return desc.digest.eq_ignore_ascii_case(digest) && repo_name(stored) == repo_name(base);
     }

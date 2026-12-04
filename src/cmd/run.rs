@@ -261,14 +261,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     let prompt = args.prompt.join(" ");
     check_keepalive(args.keepalive.as_deref())?;
 
-    // resolve_ollama_api, not resolve: `llmman run` is an /api/chat client
-    // (see chat_submit/run_interactive_tty below), so a bare name must
-    // resolve the same way it would if requested directly over the Ollama
-    // API — otherwise a name resolved here, then handed to every /api/chat
-    // request this sends, is no longer "bare" by the time ensure_model
-    // resolves it server-side (it already has a "/" and a "."), so the
-    // docker.io/ai/ default never fires and this silently falls back to
-    // hf.co/<name> instead.
+    // The daemon resolves this again for each /api/chat request, a no-op.
     //
     // Not applied under `--provider`: that MODEL names a model on someone
     // else's servers, so no shortname aliasing, tag defaulting, store
@@ -277,7 +270,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     // local reference still fails without one.
     let route = match provider {
         Some(provider) => Route::Provider(provider),
-        None => Route::Local(crate::shortnames::resolve_ollama_api(&args.model)?),
+        None => Route::Local(crate::shortnames::resolve(&args.model)?),
     };
 
     // Starts `llmman serve` detached, left running indefinitely, if one
