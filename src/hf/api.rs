@@ -840,7 +840,7 @@ pub fn diffusion_plan(files: &[HfFile], model_path: &str) -> DiffusionPlan {
 
 /// Media type and annotations of a sidecar layer.
 pub fn sidecar_layer(mut d: oci::Descriptor, file: &HfFile, role: &str) -> oci::Descriptor {
-    d.media_type = safetensors_media_type(&file.path).to_string();
+    d.media_type = crate::sources::classify_file(&file.path).to_string();
     let name = file
         .path
         .rsplit('/')
@@ -963,19 +963,6 @@ pub fn select_license_file(files: &[HfFile]) -> Option<HfFile> {
     None
 }
 
-/// Maps a file extension to the appropriate CNCF model layer media type
-/// — mirrors `safetensorsMediaType`. ".jinja" is config, not doc: many
-/// repos ship a standalone chat_template.jinja, and doc-type layers are
-/// dropped before serving, which would silently hide the chat template.
-pub fn safetensors_media_type(path: &str) -> &'static str {
-    match extension(path).as_str() {
-        // "xml": OpenVINO IR network topology paired with its ".bin" weights.
-        "safetensors" | "bin" | "pt" | "pth" | "xml" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
-        "json" | "model" | "txt" | "tiktoken" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
-        _ => oci::MEDIA_TYPE_MODEL_DOC_RAW,
-    }
-}
-
 /// True for files that belong in a local non-GGUF model directory
 /// (safetensors, PyTorch, or OpenVINO IR `.xml`/`.bin` files plus configs and
 /// docs). A GGUF repo is selected by `select_gguf` in a separate pass, so GGUF
@@ -1080,7 +1067,7 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
         .cloned()
         .collect();
     let has_weights = picked.iter().any(|f| {
-        safetensors_media_type(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+        crate::sources::classify_file(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
             && extension(&f.path) != "xml"
     });
     if has_weights {
@@ -1595,21 +1582,13 @@ mod tests {
     }
 
     #[test]
-    fn safetensors_media_type_classifies_chat_template_jinja_as_config() {
-        assert_eq!(
-            safetensors_media_type("chat_template.jinja"),
-            oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
-        );
-    }
-
-    #[test]
     fn openvino_ir_xml_is_selected_classified_as_weight_and_typed_openvino() {
         assert_eq!(
-            safetensors_media_type("openvino_model.xml"),
+            crate::sources::classify_file("openvino_model.xml"),
             oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
         );
         assert_eq!(
-            safetensors_media_type("fp16/OPENVINO_MODEL.XML"),
+            crate::sources::classify_file("fp16/OPENVINO_MODEL.XML"),
             oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
         );
 

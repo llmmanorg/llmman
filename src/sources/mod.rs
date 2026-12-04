@@ -222,9 +222,9 @@ pub(crate) fn relative_to_prefix<'a>(key: &'a str, prefix: &str) -> Option<&'a s
 /// under. The raw (non-tar) variants, since each file becomes its own
 /// uncompressed blob.
 ///
-/// Broader than [`crate::hf::api::safetensors_media_type`]: these are
-/// arbitrary file stores, so they can carry TensorRT/ONNX engines and
-/// inference code a HuggingFace repo's file list never would.
+/// Used across HuggingFace non-GGUF pulls and generic file stores, so it
+/// covers both HuggingFace weights/configs and arbitrary store artifacts like
+/// TensorRT/ONNX engines and inference code.
 pub fn classify_file(name: &str) -> &'static str {
     let lower = name.rsplit('/').next().unwrap_or(name).to_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -236,8 +236,10 @@ pub fn classify_file(name: &str) -> &'static str {
         // "jinja": a standalone chat_template.jinja file.
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
-        // A tokenizer vocab/merges file is config; a README is a doc.
-        "txt" if lower.contains("vocab") || lower.contains("merges") => {
+        // Keep `.txt` configs (vocab, merges, prompts, labels, etc.) as
+        // weight-config so serving extracts them; only README/LICENSE `.txt`
+        // files are docs.
+        "txt" if !lower.starts_with("readme") && !lower.starts_with("licen") => {
             oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
         }
         "py" | "sh" | "js" | "ts" => oci::MEDIA_TYPE_MODEL_CODE_RAW,
@@ -506,20 +508,36 @@ mod tests {
         assert_eq!(classify_file("README.md"), oci::MEDIA_TYPE_MODEL_DOC_RAW);
     }
 
-    /// A tokenizer's `vocab.txt`/`merges.txt` is configuration the
-    /// runtime must load, not documentation — doc-type layers are
-    /// dropped before serving, so misclassifying these breaks the model.
+    /// `.txt` configs (vocab, merges, prompts, labels, etc.) must stay
+    /// weight-config because doc-type layers are dropped before serving; only
+    /// explicit README/LICENSE `.txt` files are docs.
     #[test]
-    fn classify_file_treats_vocab_and_merges_text_files_as_config() {
-        assert_eq!(
-            classify_file("vocab.txt"),
-            oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
-        );
-        assert_eq!(
-            classify_file("tokenizer/merges.txt"),
-            oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
-        );
-        assert_eq!(classify_file("notes.txt"), oci::MEDIA_TYPE_MODEL_DOC_RAW);
+    fn classify_file_keeps_non_doc_text_files_as_config() {
+        for config_txt in [
+            "vocab.txt",
+            "tokenizer/merges.txt",
+            "prompt_template.txt",
+            "added_tokens.txt",
+            "labels.txt",
+        ] {
+            assert_eq!(
+                classify_file(config_txt),
+                oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
+                "{config_txt} should stay weight-config"
+            );
+        }
+        for doc_txt in [
+            "README.txt",
+            "LICENSE.txt",
+            "LICENCE.txt",
+            "docs/license-apache.txt",
+        ] {
+            assert_eq!(
+                classify_file(doc_txt),
+                oci::MEDIA_TYPE_MODEL_DOC_RAW,
+                "{doc_txt} should be doc"
+            );
+        }
     }
 
     /// The formats `classify_file` claims to support must actually be

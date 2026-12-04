@@ -791,10 +791,10 @@ fn classify_model_layer(rel_path: &str) -> &'static str {
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => WEIGHT_CONFIG_TAR_MEDIA_TYPE,
         "txt" => {
-            if base.contains("vocab") || base.contains("merges") {
-                WEIGHT_CONFIG_TAR_MEDIA_TYPE
-            } else {
+            if base.starts_with("readme") || base.starts_with("licen") {
                 DOC_TAR_MEDIA_TYPE
+            } else {
+                WEIGHT_CONFIG_TAR_MEDIA_TYPE
             }
         }
         "py" | "sh" | "js" | "ts" => CODE_TAR_MEDIA_TYPE,
@@ -1857,6 +1857,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("no files found"), "{err}");
+    }
+
+    #[test]
+    fn classify_model_layer_keeps_non_doc_text_files_as_config() {
+        for config_txt in ["vocab.txt", "prompt.txt", "tokenizer/labels.txt"] {
+            assert_eq!(
+                classify_model_layer(config_txt),
+                WEIGHT_CONFIG_TAR_MEDIA_TYPE,
+                "{config_txt} should stay weight-config"
+            );
+        }
+        for doc_txt in ["README.txt", "LICENSE.txt", "LICENCE.txt"] {
+            assert_eq!(
+                classify_model_layer(doc_txt),
+                DOC_TAR_MEDIA_TYPE,
+                "{doc_txt} should be doc"
+            );
+        }
     }
 
     #[test]
