@@ -294,11 +294,10 @@ static PROBE_REAP_LIMIT: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semapho
         std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BACKGROUND_REAPS))
     });
 
-/// Runs `cmd` with stdin/stderr discarded and stdout piped, capping its
-/// lifetime at `timeout`, killing the child on timeout, and either reaping it
-/// within a bounded grace window or handing it to a permit-bounded detached
-/// reaper task so the caller always returns within `timeout`.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+/// Test-only wrapper around [`run_probe_command_with_limiter`] using a fresh
+/// per-call semaphore so tests can exercise bounded probing without sharing
+/// global state.
+#[cfg(test)]
 pub(crate) async fn run_probe_command_with_timeout(
     cmd: tokio::process::Command,
     timeout: std::time::Duration,
@@ -307,8 +306,12 @@ pub(crate) async fn run_probe_command_with_timeout(
     run_probe_command_with_limiter(cmd, timeout, limiter).await
 }
 
+/// Runs `cmd` with stdin/stderr discarded and stdout piped, capping its
+/// lifetime at `timeout`, killing the child on timeout, and either reaping it
+/// within a bounded grace window or handing it to a permit-bounded detached
+/// reaper task so the caller always returns within `timeout`.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-pub(crate) async fn run_probe_command_with_limiter(
+async fn run_probe_command_with_limiter(
     mut cmd: tokio::process::Command,
     timeout: std::time::Duration,
     reap_limiter: std::sync::Arc<tokio::sync::Semaphore>,
@@ -332,11 +335,9 @@ pub(crate) async fn run_probe_command_with_limiter(
     .await
 }
 
-/// Waits for an already-spawned probe child up to `timeout` (splitting off a
-/// bounded inline reap grace so total wait stays within `timeout`), draining
-/// stdout concurrently (keeping at most 4 KiB) so a chatty driver cannot
-/// deadlock on a full pipe.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+/// Test-only wrapper around [`run_child_with_budget`] for an already-spawned
+/// stand-in child process.
+#[cfg(test)]
 pub(crate) async fn run_child_with_timeout(
     child: tokio::process::Child,
     timeout: std::time::Duration,
