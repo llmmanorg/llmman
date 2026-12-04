@@ -3,18 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item};
 
-use super::common::write_if_changed;
 use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::Optimizer;
 use super::{exec_with_env, find_on_path, server};
 
-/// codex: write the `llmman` profile overlay (`~/.codex/llmman.config.toml`,
-/// a provider named `llmman` at our /v1 endpoint), then run codex with
-/// `--profile llmman`, `api_key` as OPENAI_API_KEY and, for a launch with a
-/// model, a catalog of the list (`-c model_catalog_json=`), which codex
-/// shows in `/model` with each model's reasoning levels.
+/// codex: a provider named `llmman` at our /v1 endpoint, set by `-c`
+/// overrides, `api_key` as OPENAI_API_KEY and, for a launch with a model, a
+/// catalog of the list (`-c model_catalog_json=`) that `/model` shows with
+/// each model's reasoning levels. No `--profile`, which would run codex
+/// without its shared background server.
 pub(super) fn launch_codex(
     model: &str,
     api_key: &str,
@@ -23,8 +22,7 @@ pub(super) fn launch_codex(
     optimizer: Optimizer,
 ) -> anyhow::Result<()> {
     let added = optimizer.addition("codex")?;
-    // Write codex config
-    write_codex_config(extra_args)?;
+    let trusted = prepare_codex_config(extra_args)?;
     let catalog = if models.is_empty() {
         None
     } else {
@@ -49,17 +47,14 @@ pub(super) fn launch_codex(
     // not found" — a real E2E-verified failure, not a theoretical one.
     let bin = find_on_path("codex").ok_or_else(|| anyhow::anyhow!("codex is not installed"))?;
 
-    let mut args: Vec<String> = Vec::new();
-    if !model.is_empty() {
-        args.extend(["--model".to_string(), model.to_string()]);
-    }
-    // codex profile flag
-    args.extend(["--profile".to_string(), "llmman".to_string()]);
-    if let Some(catalog) = &catalog {
-        args.extend(["-c".to_string(), catalog_override(catalog)]);
-    }
-    args.extend_from_slice(extra_args);
-    args.splice(0..0, added.args.iter().cloned());
+    let args = codex_args(
+        model,
+        &server(),
+        trusted.as_deref(),
+        catalog.as_deref(),
+        &added.args,
+        extra_args,
+    );
 
     if let Some(notice) = optimizer.notice("codex") {
         eprintln!("{notice}");
@@ -67,9 +62,34 @@ pub(super) fn launch_codex(
     exec_with_env(&bin, &args, &[("OPENAI_API_KEY", api_key)])
 }
 
+/// What codex is run with: the model, llmman's `-c` overrides, an
+/// optimizer's after them (so hdrm's proxy URL wins), then the caller's.
+fn codex_args(
+    model: &str,
+    server: &str,
+    trusted: Option<&Path>,
+    catalog: Option<&Path>,
+    added: &[String],
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if !model.is_empty() {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    let mut overrides = provider_overrides(server);
+    overrides.extend(trusted.map(trust_override));
+    overrides.extend(catalog.map(catalog_override));
+    for setting in overrides {
+        args.extend(["-c".to_string(), setting]);
+    }
+    args.extend_from_slice(added);
+    args.extend_from_slice(extra_args);
+    args
+}
+
 /// The model codex last ran: `model` in its config.
 pub(super) fn remembered_model() -> Option<String> {
-    let text = std::fs::read_to_string(codex_dir().ok()?.join("config.toml")).ok()?;
+    let text = std::fs::read_to_string(codex_home().ok()?.join("config.toml")).ok()?;
     let doc: DocumentMut = text.parse().ok()?;
     doc.get("model")?.as_str().map(str::to_string)
 }
@@ -111,119 +131,110 @@ fn sets_developer_instructions(extra_args: &[String]) -> bool {
 /// What keeps `--optimizer cvmn` from working with codex: instructions of
 /// the caller's, which the override would replace.
 pub(super) fn cvmn_conflict(extra_args: &[String]) -> Option<&'static str> {
-    let configured = codex_dir().ok().is_some_and(|dir| {
-        ["config.toml", "llmman.config.toml"].iter().any(|name| {
-            std::fs::read_to_string(dir.join(name))
-                .ok()
-                .and_then(|text| text.parse::<DocumentMut>().ok())
-                .is_some_and(|doc| doc.contains_key(KEY))
-        })
+    let configured = codex_home().ok().is_some_and(|dir| {
+        let profile = super::common::forwarded_value(extra_args, "--profile", "-p")
+            .map(|name| format!("{name}.config.toml"));
+        ["config.toml".to_string()]
+            .into_iter()
+            .chain(profile)
+            .any(|name| {
+                std::fs::read_to_string(dir.join(name))
+                    .ok()
+                    .and_then(|text| text.parse::<DocumentMut>().ok())
+                    .is_some_and(|doc| doc.contains_key(KEY))
+            })
     });
     (configured || sets_developer_instructions(extra_args)).then_some(
         "developer_instructions of your own: llmman's would replace them.\nRemove them, or launch without --optimizer.",
     )
 }
 
-/// Writes codex's `llmman` profile.
-///
-/// Codex 0.134+ dropped support for `--profile <name>` reading a
-/// `[profiles.<name>]` table out of `config.toml`: it now only overlays a
-/// sibling `~/.codex/<name>.config.toml`, using top-level keys instead of a
-/// `[profiles.<name>]` wrapper (see
-/// <https://developers.openai.com/codex/config-advanced#profiles>). An
-/// older llmman wrote the now-unsupported `[profiles.llmman]` form directly
-/// into `config.toml`, which current codex refuses to start with at all
-/// ("cannot be used while config.toml contains legacy ... table") — so any
-/// leftover copy of that table is stripped from `config.toml` first, then
-/// the real settings are (re)written to the profile overlay file codex
-/// actually reads.
-fn write_codex_config(extra_args: &[String]) -> anyhow::Result<()> {
-    let config_dir = codex_dir()?;
-    std::fs::create_dir_all(&config_dir)?;
-
-    let config_path = config_dir.join("config.toml");
-    let user_config = std::fs::read_to_string(&config_path);
-    // An unreadable file may hold a decision about the project.
-    let user_config_unreadable = user_config
-        .as_ref()
-        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
-    let user_config = user_config.ok();
-    if let Some(existing) = user_config.as_deref() {
+/// Strips the `[profiles.llmman]` table an older llmman left in `config.toml`
+/// (codex 0.134+ refuses to start with one), and returns the project to mark
+/// trusted for this launch ([`codex_trust_root`], for [`trust_override`]),
+/// unless `config.toml`, the old `llmman.config.toml` or the selected
+/// `--profile`'s file already decides it or cannot be read: it may hold an
+/// `untrusted` that is the user's to keep.
+fn prepare_codex_config(extra_args: &[String]) -> anyhow::Result<Option<PathBuf>> {
+    let dir = codex_home()?;
+    let config_path = dir.join("config.toml");
+    let files = TrustFiles::read(&dir, extra_args);
+    if let Some(existing) = files.config.as_deref() {
         if existing.contains("[profiles.llmman]") {
             std::fs::write(&config_path, strip_legacy_llmman_profile(existing))?;
         }
     }
-
-    let profile_path = config_dir.join("llmman.config.toml");
-    let profile = codex_profile(&server(), None);
-    let existing = std::fs::read_to_string(&profile_path).ok();
-    let overlay = codex_overlay(
-        existing.as_deref(),
-        user_config.as_deref(),
-        &profile,
-        codex_trust_root(extra_args)
-            .filter(|_| !user_config_unreadable)
-            .as_deref(),
-    );
-    write_if_changed(&profile_path, &overlay)
+    Ok(codex_trust_root(extra_args)
+        .filter(|_| !files.unreadable)
+        .filter(|root| !decided_in_any(&files.texts(), root)))
 }
 
-/// The overlay's keys that are llmman's; the rest of the file is codex's.
-const CODEX_OVERLAY_OWNED: &[&str] = &["model_provider", "model_catalog_json", "model_providers"];
+/// The files in `~/.codex` that may already decide whether a project is
+/// trusted.
+struct TrustFiles {
+    /// `config.toml`, which is also where a legacy profile is stripped.
+    config: Option<String>,
+    /// An older llmman's profile overlay: codex ignores it now, but a project
+    /// decision in it is still the user's.
+    overlay: Option<String>,
+    /// The `--profile` the caller forwarded: codex merges its decisions over
+    /// `config.toml`'s, and the trust override would replace them.
+    profile: Option<String>,
+    /// A file that is there and could not be read: it may hold a decision.
+    unreadable: bool,
+}
 
-/// The overlay to write: `profile`, what codex saved in the overlay it ran
-/// with (a trust decision, `[tui]` notices), and `trusted` as a trusted
-/// project. A plain rewrite erased those, so codex asked to trust the folder
-/// on every launch. A project with a `trust_level` already, in the overlay or
-/// in `user_config` (which the overlay would override), keeps it; so does
-/// one in a `user_config` that does not parse.
-fn codex_overlay(
-    existing: Option<&str>,
-    user_config: Option<&str>,
-    profile: &str,
-    trusted: Option<&Path>,
-) -> String {
-    let mut doc: DocumentMut = profile.parse().expect("the profile is valid TOML");
-    // An overlay that does not parse is replaced, as it always was.
-    if let Some(old) = existing.and_then(|text| text.parse::<DocumentMut>().ok()) {
-        for (key, item) in old.iter() {
-            if !CODEX_OVERLAY_OWNED.contains(&key) {
-                doc.insert(key, item.clone());
+impl TrustFiles {
+    fn read(dir: &Path, extra_args: &[String]) -> Self {
+        let profile = super::common::forwarded_value(extra_args, "--profile", "-p")
+            .map(|name| format!("{name}.config.toml"));
+        let mut unreadable = false;
+        let mut read = |name: &str| match std::fs::read_to_string(dir.join(name)) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                unreadable |= e.kind() != std::io::ErrorKind::NotFound;
+                None
             }
+        };
+        let config = read("config.toml");
+        let overlay = read("llmman.config.toml");
+        let profile = profile.and_then(|name| read(&name));
+        Self {
+            config,
+            overlay,
+            profile,
+            unreadable,
         }
     }
-    let user_config = user_config.map(|text| text.parse::<DocumentMut>());
-    if let Some(root) = trusted {
-        let key = root.display().to_string();
-        let decided = |doc: &DocumentMut| {
-            doc.get("projects")
-                .and_then(Item::as_table_like)
-                .and_then(|projects| projects.get(&key))
-                .and_then(Item::as_table_like)
-                .is_some_and(|project| project.contains_key("trust_level"))
-        };
-        let user_decided = match &user_config {
-            Some(Ok(user)) => decided(user),
-            Some(Err(_)) => true,
-            None => false,
-        };
-        if !decided(&doc) && !user_decided {
-            // Not tables: codex's to fix, not llmman's to overwrite.
-            let projects = doc.entry("projects").or_insert_with(|| {
-                let mut table = Table::new();
-                table.set_implicit(true);
-                Item::Table(table)
-            });
-            let project = projects
-                .as_table_like_mut()
-                .map(|projects| projects.entry(&key).or_insert(Item::Table(Table::new())))
-                .and_then(Item::as_table_like_mut);
-            if let Some(project) = project {
-                project.insert("trust_level", value("trusted"));
-            }
-        }
+
+    fn texts(&self) -> [Option<&str>; 3] {
+        [
+            self.config.as_deref(),
+            self.overlay.as_deref(),
+            self.profile.as_deref(),
+        ]
     }
-    doc.to_string()
+}
+
+/// Whether any of the config files' texts decides trust for `root`.
+fn decided_in_any(configs: &[Option<&str>], root: &Path) -> bool {
+    configs.iter().any(|text| decides_trust(*text, root))
+}
+
+/// Whether `config` (a codex config file's text) has a `trust_level` for
+/// `root`, or does not parse and so may have one.
+fn decides_trust(user_config: Option<&str>, root: &Path) -> bool {
+    let Some(text) = user_config else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return true;
+    };
+    doc.get("projects")
+        .and_then(Item::as_table_like)
+        .and_then(|projects| projects.get(&root.display().to_string()))
+        .and_then(Item::as_table_like)
+        .is_some_and(|project| project.contains_key("trust_level"))
 }
 
 /// The project codex would ask to trust: the repository `dir` is in, else
@@ -266,6 +277,19 @@ pub(super) fn codex_dir() -> anyhow::Result<PathBuf> {
         .join(".codex"))
 }
 
+/// The directory the launched codex reads its config from: `$CODEX_HOME` when the caller set it
+/// (codex inherits it), else [`codex_dir`]. The trust decision is read there, not in `~/.codex`.
+fn codex_home() -> anyhow::Result<PathBuf> {
+    codex_home_of(std::env::var_os("CODEX_HOME"))
+}
+
+fn codex_home_of(var: Option<std::ffi::OsString>) -> anyhow::Result<PathBuf> {
+    match var.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => codex_dir(),
+    }
+}
+
 /// The catalog's `context_window` for a model whose window is unknown;
 /// ollama's fallback too. codex's catalog cannot omit the field, so it
 /// guesses where every other integration stays quiet.
@@ -299,8 +323,15 @@ fn codex_reasoning_levels(entry: &ModelEntry) -> Vec<&'static str> {
     levels
 }
 
+/// Whether codex may send `text.verbosity` to the model; see
+/// [`crate::reasoning::accepts_verbosity`].
+fn supports_verbosity(entry: &ModelEntry) -> bool {
+    crate::reasoning::accepts_verbosity(entry.provider_id(), &entry.id)
+}
+
 /// One model's catalog entry: its plain id as `display_name`, its window,
-/// its image input and its reasoning levels as presets.
+/// its image input, its reasoning levels as presets and whether it takes a
+/// verbosity.
 fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
     let input: &[&str] = if entry.vision {
         &["text", "image"]
@@ -308,6 +339,7 @@ fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
         &["text"]
     };
     let levels = codex_reasoning_levels(entry);
+    let verbosity = supports_verbosity(entry);
     let presets: Vec<serde_json::Value> = levels
         .iter()
         .map(|level| serde_json::json!({ "effort": level, "description": level }))
@@ -323,8 +355,8 @@ fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
         "truncation_policy": { "mode": "bytes", "limit": 10000 },
         "input_modalities": input,
         "base_instructions": "",
-        "support_verbosity": true,
-        "default_verbosity": "low",
+        "support_verbosity": verbosity,
+        "default_verbosity": verbosity.then_some("low"),
         "supports_parallel_tool_calls": false,
         "supports_reasoning_summaries": false,
         "supported_reasoning_levels": presets,
@@ -339,30 +371,32 @@ fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
     model
 }
 
-/// The contents of `~/.codex/llmman.config.toml`: a provider of llmman's
-/// own rather than `openai_base_url` on codex's built-in one, which codex
-/// treats as WebSocket-capable and so opened every session with five
+/// The `-c` values that make codex use a provider of llmman's own at
+/// `server`, rather than `openai_base_url` on codex's built-in one, which
+/// codex treats as WebSocket-capable and so opened every session with five
 /// failed `ws://` attempts (~6s of "Reconnecting...") before HTTP.
-fn codex_profile(server: &str, catalog: Option<&Path>) -> String {
-    // A JSON string is also a valid TOML string.
-    let catalog = catalog
-        .map(|p| {
-            let quoted = serde_json::Value::from(p.display().to_string());
-            format!("model_catalog_json = {quoted}\n")
-        })
-        .unwrap_or_default();
-    format!(
-        "# Written by `llmman launch codex`; edits are overwritten.\n\
-         model_provider = \"llmman\"\n\
-         {catalog}\
-         \n\
-         [model_providers.llmman]\n\
-         name = \"llmman\"\n\
-         base_url = \"{server}/v1\"\n\
-         env_key = \"OPENAI_API_KEY\"\n\
-         wire_api = \"responses\"\n\
-         supports_websockets = false\n"
-    )
+fn provider_overrides(server: &str) -> Vec<String> {
+    let provider =
+        |key: &str, value: toml_edit::Value| format!("model_providers.llmman.{key}={value}");
+    vec![
+        config_override("model_provider", "llmman"),
+        provider("name", "llmman".into()),
+        provider("base_url", format!("{server}/v1").into()),
+        provider("env_key", "OPENAI_API_KEY".into()),
+        provider("wire_api", "responses".into()),
+        provider("supports_websockets", false.into()),
+    ]
+}
+
+/// The `-c` value that marks `root` a trusted project, so codex does not ask
+/// to trust it. It layers over `config.toml`'s other projects.
+fn trust_override(root: &Path) -> String {
+    use toml_edit::{InlineTable, Value};
+    let mut project = InlineTable::new();
+    project.insert("trust_level", "trusted".into());
+    let mut projects = InlineTable::new();
+    projects.insert(root.display().to_string(), Value::InlineTable(project));
+    format!("projects={}", Value::InlineTable(projects))
 }
 
 /// Removes a `[profiles.llmman]` table (and everything up to the next
@@ -434,10 +468,28 @@ model = \"gpt-5\"
     }
 
     #[test]
-    fn codex_profile_is_a_websocket_free_provider_at_the_daemon() {
-        let profile: toml::Value = codex_profile("http://127.0.0.1:17434", None)
-            .parse()
-            .expect("valid TOML");
+    fn the_provider_is_a_websocket_free_one_at_the_daemon_set_by_overrides() {
+        let overrides = provider_overrides("http://127.0.0.1:17434");
+        let mut doc = DocumentMut::new();
+        for setting in &overrides {
+            let (key, value) = setting.split_once('=').expect("key=value");
+            let value: toml_edit::Value = value.parse().expect("a TOML value");
+            // codex splits the key on dots, as this does.
+            let mut table = doc.as_table_mut();
+            let mut path = key.split('.').peekable();
+            while let Some(part) = path.next() {
+                if path.peek().is_none() {
+                    table.insert(part, toml_edit::Item::Value(value.clone()));
+                    break;
+                }
+                table = table
+                    .entry(part)
+                    .or_insert(toml_edit::table())
+                    .as_table_mut()
+                    .expect("a table");
+            }
+        }
+        let profile: toml::Value = doc.to_string().parse().expect("valid TOML");
         assert_eq!(profile["model_provider"].as_str(), Some("llmman"));
         let provider = &profile["model_providers"]["llmman"];
         assert_eq!(
@@ -451,162 +503,152 @@ model = \"gpt-5\"
             profile.get("openai_base_url").is_none(),
             "the built-in openai provider is not the one in use"
         );
-        assert!(
-            profile.get("model_catalog_json").is_none(),
-            "no model, no catalog to point at"
-        );
     }
 
-    const PROFILE: &str = "# Written by `llmman launch codex`; edits are overwritten.\n\
-        model_provider = \"llmman\"\n\
-        \n\
-        [model_providers.llmman]\n\
-        base_url = \"http://h/v1\"\n";
-
-    fn overlay(existing: Option<&str>, trusted: Option<&str>) -> toml::Value {
-        overlay_over(existing, None, trusted)
-    }
-
-    fn overlay_over(
-        existing: Option<&str>,
-        user_config: Option<&str>,
-        trusted: Option<&str>,
-    ) -> toml::Value {
-        codex_overlay(existing, user_config, PROFILE, trusted.map(Path::new))
-            .parse()
-            .expect("the overlay is valid TOML")
-    }
-
-    /// codex asked to trust the folder on every launch because llmman
-    /// rewrote the overlay codex had saved its answer in.
+    /// `--profile` made codex 0.172 print "Running without the shared
+    /// background server: --profile requires embedded mode".
     #[test]
-    fn overlay_trusts_the_project_and_keeps_what_codex_saved() {
-        let first = overlay(None, Some("/work/repo"));
-        assert_eq!(
-            first["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("trusted")
+    fn codex_is_run_without_a_profile_and_the_optimizers_override_wins() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let added = args(&["-c", &server_override("http://127.0.0.1:9")]);
+        let run = codex_args(
+            "m",
+            "http://127.0.0.1:17434",
+            Some(Path::new("/work/repo")),
+            Some(Path::new("/c/models.json")),
+            &added,
+            &args(&["exec", "hi"]),
         );
-        assert_eq!(first["model_provider"].as_str(), Some("llmman"));
-
-        // codex then saves a notice it has shown, and another project it
-        // was asked about; the next launch must not lose either.
-        let saved = format!(
-            "{}\n[tui]\nscreen_reader_detection_done = true\n\n[projects.\"/work/other\"]\ntrust_level = \"trusted\"\n",
-            codex_overlay(None, None, PROFILE, Some(Path::new("/work/repo")))
-        );
-        let next = overlay(Some(&saved), Some("/work/repo"));
-        assert_eq!(
-            next["tui"]["screen_reader_detection_done"].as_bool(),
-            Some(true)
-        );
-        assert_eq!(
-            next["projects"]["/work/other"]["trust_level"].as_str(),
-            Some("trusted")
-        );
-        assert_eq!(
-            next["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("trusted")
-        );
+        assert_eq!(&run[..2], ["--model", "m"]);
+        assert!(!run.iter().any(|a| a.contains("profile")), "{run:?}");
+        let settings: Vec<&str> = run
+            .windows(2)
+            .filter(|w| w[0] == "-c")
+            .map(|w| w[1].as_str())
+            .collect();
+        let at = |prefix: &str| settings.iter().position(|s| s.starts_with(prefix));
+        assert!(at("model_provider=").is_some());
+        assert!(at("projects=").is_some());
+        assert!(at("model_catalog_json=").is_some());
+        // Later wins in codex: the proxy's URL follows llmman's.
+        let urls: Vec<&&str> = settings
+            .iter()
+            .filter(|s| s.starts_with("model_providers.llmman.base_url="))
+            .collect();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(urls[0].contains("127.0.0.1:17434") && urls[1].contains("127.0.0.1:9"));
+        assert_eq!(&run[run.len() - 2..], ["exec", "hi"]);
+        // No model: none named; no trust or catalog: none set.
+        let bare = codex_args("", "http://h", None, None, &[], &[]);
+        assert!(!bare.iter().any(|a| a == "--model"));
+        assert!(!bare.iter().any(|a| a.starts_with("projects=")));
+        assert!(!bare.iter().any(|a| a.starts_with("model_catalog_json=")));
     }
 
     #[test]
-    fn overlay_replaces_llmmans_own_keys_and_nothing_else() {
-        let stale = "model_provider = \"old\"\n\
-            model_catalog_json = \"/gone.json\"\n\
-            [model_providers.llmman]\n\
-            base_url = \"http://stale/v1\"\n\
-            [model_providers.mine]\n\
-            base_url = \"http://mine\"\n";
-        let next = overlay(Some(stale), None);
-        assert_eq!(next["model_provider"].as_str(), Some("llmman"));
-        assert!(
-            next.get("model_catalog_json").is_none(),
-            "no model, no catalog"
-        );
-        assert_eq!(
-            next["model_providers"]["llmman"]["base_url"].as_str(),
-            Some("http://h/v1")
-        );
-        assert!(next["model_providers"].get("mine").is_none());
-        assert!(next.get("projects").is_none(), "no project to trust");
+    fn the_trust_override_marks_the_project_and_survives_any_path() {
+        for path in ["/work/repo", "/home/we\"ird/my.project", "C:\\work\\repo"] {
+            let setting = trust_override(Path::new(path));
+            let doc: DocumentMut = setting.parse().expect("valid TOML");
+            assert_eq!(
+                doc["projects"][path]["trust_level"].as_str(),
+                Some("trusted"),
+                "{setting}"
+            );
+        }
     }
 
-    /// A folder codex was told not to trust stays untrusted: that was the
-    /// user's answer.
+    /// A decision in `config.toml` is the user's: the override would beat it.
     #[test]
-    fn overlay_keeps_an_existing_decision_about_the_project() {
-        let saved = "[projects.\"/work/repo\"]\ntrust_level = \"untrusted\"\n";
-        let next = overlay(Some(saved), Some("/work/repo"));
-        assert_eq!(
-            next["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("untrusted")
-        );
-    }
-
-    /// The overlay is layered over `~/.codex/config.toml`, so a trust level
-    /// added to it would override the one the user set there.
-    #[test]
-    fn overlay_defers_to_a_decision_in_the_user_config() {
+    fn a_decision_in_the_user_config_is_left_alone() {
+        let root = Path::new("/work/repo");
+        assert!(!decides_trust(None, root));
+        assert!(!decides_trust(Some("model = \"m\"\n"), root));
         for level in ["untrusted", "trusted"] {
             let user = format!("[projects.\"/work/repo\"]\ntrust_level = \"{level}\"\n");
-            let next = overlay_over(None, Some(&user), Some("/work/repo"));
-            assert!(next.get("projects").is_none(), "{level}: nothing added");
+            assert!(decides_trust(Some(&user), root), "{level}");
         }
-        // another project's entry decides nothing about this one
-        let user = "[projects.\"/work/other\"]\ntrust_level = \"untrusted\"\n";
-        let next = overlay_over(None, Some(user), Some("/work/repo"));
-        assert_eq!(
-            next["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("trusted")
-        );
-    }
-
-    /// A user config that does not parse may hold an `untrusted` that codex
-    /// reads, so nothing is trusted over it.
-    #[test]
-    fn overlay_trusts_nothing_over_a_user_config_that_does_not_parse() {
-        let next = overlay_over(
-            None,
+        // another project's entry, or a table without a level, decides nothing
+        assert!(!decides_trust(
+            Some("[projects.\"/work/other\"]\ntrust_level = \"untrusted\"\n"),
+            root
+        ));
+        assert!(!decides_trust(
+            Some("[projects.\"/work/repo\"]\nnote = \"mine\"\n"),
+            root
+        ));
+        // may hold an `untrusted` that codex reads
+        assert!(decides_trust(
             Some("[projects.\"/work/repo\"\ntrust_level = "),
-            Some("/work/repo"),
-        );
-        assert!(next.get("projects").is_none());
-        assert_eq!(next["model_provider"].as_str(), Some("llmman"));
+            root
+        ));
     }
 
-    /// A project table with no `trust_level` is no decision: codex asks.
+    /// An `untrusted` an older llmman's overlay holds is kept, not overridden.
     #[test]
-    fn overlay_adds_the_trust_level_a_project_table_lacks() {
-        let saved = "[projects.\"/work/repo\"]\nnote = \"mine\"\n";
-        let next = overlay(Some(saved), Some("/work/repo"));
-        let project = &next["projects"]["/work/repo"];
-        assert_eq!(project["trust_level"].as_str(), Some("trusted"));
-        assert_eq!(project["note"].as_str(), Some("mine"));
-        // and a user-config table that lacks one is no decision either
-        let next = overlay_over(None, Some(saved), Some("/work/repo"));
-        assert_eq!(
-            next["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("trusted")
-        );
+    fn a_decision_in_the_old_overlay_is_left_alone() {
+        let root = Path::new("/work/repo");
+        let overlay = "[projects.\"/work/repo\"]\ntrust_level = \"untrusted\"\n";
+        assert!(decided_in_any(
+            &[Some("model = \"m\"\n"), Some(overlay)],
+            root
+        ));
+        assert!(decided_in_any(&[None, Some(overlay)], root));
+        assert!(!decided_in_any(&[Some("model = \"m\"\n"), None], root));
     }
 
+    /// The selected profile's file is read too: an `untrusted` only it holds
+    /// is kept, and a file that cannot be read stops the automatic trust.
     #[test]
-    fn overlay_starts_over_from_one_that_does_not_parse() {
-        let next = overlay(Some("this is [not toml"), Some("/work/repo"));
-        assert_eq!(next["model_provider"].as_str(), Some("llmman"));
-        assert_eq!(
-            next["projects"]["/work/repo"]["trust_level"].as_str(),
-            Some("trusted")
-        );
+    fn a_decision_in_the_selected_profile_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = Path::new("/work/repo");
+        std::fs::write(dir.join("config.toml"), "model = \"m\"\n").unwrap();
+        std::fs::write(
+            dir.join("work.config.toml"),
+            "[projects.\"/work/repo\"]\ntrust_level = \"untrusted\"\n",
+        )
+        .unwrap();
+        let args = |profile: &str| vec!["--profile".to_string(), profile.to_string()];
+
+        let files = TrustFiles::read(dir, &args("work"));
+        assert!(!files.unreadable);
+        assert!(decided_in_any(&files.texts(), root));
+        // Another profile, or none, decides nothing.
+        let files = TrustFiles::read(dir, &args("play"));
+        assert!(!files.unreadable);
+        assert!(!decided_in_any(&files.texts(), root));
+        assert!(!decided_in_any(&TrustFiles::read(dir, &[]).texts(), root));
+        // The short flag names it too.
+        let short = vec!["-p".to_string(), "work".to_string()];
+        assert!(decided_in_any(&TrustFiles::read(dir, &short).texts(), root));
+
+        // A profile file that is there and cannot be read may decide.
+        std::fs::create_dir(dir.join("broken.config.toml")).unwrap();
+        assert!(TrustFiles::read(dir, &args("broken")).unreadable);
     }
 
-    /// An unchanged overlay is not rewritten (`write_if_changed`), so
-    /// writing it twice must give the same text.
+    /// The config the trust decision is read from is the one codex will load: an explicit
+    /// `CODEX_HOME`, not `~/.codex`.
     #[test]
-    fn overlay_is_stable() {
-        let once = codex_overlay(None, None, PROFILE, Some(Path::new("/work/repo")));
-        let twice = codex_overlay(Some(&once), None, PROFILE, Some(Path::new("/work/repo")));
-        assert_eq!(once, twice);
+    fn trust_is_read_from_the_codex_home_the_caller_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("elsewhere");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[projects.\"/work/repo\"]\ntrust_level = \"untrusted\"\n",
+        )
+        .unwrap();
+        let dir = codex_home_of(Some(home.clone().into_os_string())).unwrap();
+        assert_eq!(dir, home);
+        let files = TrustFiles::read(&dir, &[]);
+        assert!(decided_in_any(&files.texts(), Path::new("/work/repo")));
+        // Unset or empty is the usual `~/.codex`.
+        for unset in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(codex_home_of(unset).unwrap(), codex_dir().unwrap());
+        }
     }
 
     #[test]
@@ -652,18 +694,6 @@ model = \"gpt-5\"
             codex_trust_root(&args(&["--", "-C", &gone]))
         );
         assert!(codex_trust_root(&[]).is_some());
-    }
-
-    #[test]
-    fn codex_profile_names_the_catalog_it_was_given() {
-        let path = PathBuf::from("/home/we\"ird/.codex/llmman-model.json");
-        let profile: toml::Value = codex_profile("http://h", Some(&path))
-            .parse()
-            .expect("valid TOML");
-        assert_eq!(
-            profile["model_catalog_json"].as_str(),
-            Some(path.to_str().unwrap())
-        );
     }
 
     fn row(reference: &str, window: Option<u64>, vision: bool, thinking: &[&str]) -> ModelEntry {
@@ -733,6 +763,46 @@ model = \"gpt-5\"
                 assert!(row.get(key).is_some(), "missing {key}");
             }
         }
+    }
+
+    /// Hosted models other than OpenAI's answer HTTP 400 to `text.verbosity`,
+    /// which codex sends whenever the catalog says the model takes it.
+    #[test]
+    fn only_openai_models_are_offered_a_verbosity() {
+        let hosted = |provider: &str, id: &str| {
+            ModelEntry::unlisted(&crate::providers::format_remote_ref(provider, id))
+        };
+        let catalog = |entries: Vec<ModelEntry>| -> Vec<serde_json::Value> {
+            let json = codex_model_catalog(&ModelList::of(entries));
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["models"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let rows = catalog(vec![
+            hosted("acme", "gpt-5.1"),
+            hosted("hosted", "o3-mini"),
+            hosted("hosted", "o4-mini"),
+            hosted("openai", "chatgpt-4o-latest"),
+            hosted("acme", "llama-4"),
+            hosted("acme", "claude-sonnet"),
+            hosted("acme", "my-gpt-5"),
+            ModelEntry::unlisted("qwen3.5:0.8b"),
+        ]);
+        let verbosity: Vec<(bool, Option<&str>)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["support_verbosity"].as_bool().unwrap(),
+                    r["default_verbosity"].as_str(),
+                )
+            })
+            .collect();
+        let on = (true, Some("low"));
+        let off = (false, None);
+        assert_eq!(verbosity, [on, on, on, on, off, off, off, off]);
+        // null, not absent: codex omits the field for it.
+        assert!(rows[4]["default_verbosity"].is_null());
     }
 
     #[test]

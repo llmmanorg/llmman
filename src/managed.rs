@@ -125,7 +125,7 @@ fn prune_others(root: &Path, keep: &Path) {
 
 /// Never truncates: on Windows the lock is mandatory, so truncating a file
 /// another process holds fails (os error 33) instead of waiting at `lock`.
-fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .create(true)
         .write(true)

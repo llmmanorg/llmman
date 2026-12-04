@@ -952,6 +952,86 @@ jobs:
       - name: cargo check fuzz/
         run: cargo check --manifest-path fuzz/Cargo.toml
 
+  # --------------------------------------------------------------------------
+  # The library layer (`gateway` feature, docs/library.md) alone: it builds and
+  # tests with no Go (a failing `go` is put first on PATH) and its dependency
+  # tree must not regrow the daemon's heavy crates.
+  # --------------------------------------------------------------------------
+  library-layer:
+    name: Library layer (gateway, no Go)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Rust build artefacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: library-layer
+
+      - name: Make any use of Go fail
+        shell: bash
+        run: |
+          set -euo pipefail
+          shim="$RUNNER_TEMP/no-go"
+          mkdir -p "$shim"
+          for tool in go gofmt; do
+            printf '#!/bin/sh\necho "go must not be used by the gateway feature" >&2\nexit 1\n' > "$shim/$tool"
+            chmod +x "$shim/$tool"
+          done
+          echo "$shim" >> "$GITHUB_PATH"
+          echo "GOROOT=" >> "$GITHUB_ENV"
+          echo "GOPATH=" >> "$GITHUB_ENV"
+
+      - name: Check that Go fails
+        shell: bash
+        run: |
+          set -u
+          if [ "$(command -v go)" != "$RUNNER_TEMP/no-go/go" ]; then
+            echo "::error::go does not resolve to the failing shim"
+            exit 1
+          fi
+          if go version; then
+            echo "::error::go ran"
+            exit 1
+          fi
+          command -v cc
+
+      - name: cargo check (gateway)
+        run: cargo check --no-default-features --features gateway --lib
+
+      - name: cargo test (gateway)
+        run: cargo test --no-default-features --features gateway
+
+      # The examples and their integration test need the `client` feature.
+      - name: cargo test (gateway, client)
+        run: cargo test --no-default-features --features gateway,client
+
+      # Names only, exact match, so `axum` does not also deny `axum-core`.
+      - name: Check the dependency tree (gateway)
+        shell: bash
+        run: |
+          set -euo pipefail
+          denied="aws-config aws-sdk-s3 hf-xet tokenizers image portable-pty libloading axum-server multer axum"
+          cargo tree -e normal --no-default-features --features gateway --prefix none --format '{p}' |
+            awk '{ print $1 }' | sort -u > gateway-crates.txt
+          wc -l < gateway-crates.txt
+          found=0
+          for crate in $denied; do
+            if grep -Fxq "$crate" gateway-crates.txt; then
+              echo "::error::$crate is in the gateway feature's dependency tree"
+              found=1
+            fi
+          done
+          exit "$found"
+
 
   # --------------------------------------------------------------------------
   # Android app (android/, docs/android.md): the web UI in a WebView over

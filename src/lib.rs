@@ -1,55 +1,192 @@
+//! llmman runs and serves models, and its translation layer is a library: the
+//! provider catalog, translators between client dialects and upstream wires,
+//! the mapping of a thinking request to upstream parameters, and token and
+//! cost accounting. A gateway for the OpenAI, Anthropic, Gemini, Responses
+//! and Ollama dialects is built from those parts alone, with no Go toolchain,
+//! container backend, web UI or cloud SDK.
+//!
+//! # Features
+//!
+//! | Feature | What it builds |
+//! |---|---|
+//! | `daemon` (default, with `docker`) | Everything: the binaries, container backends, llama.cpp and MLX runtimes, web UI, Go shim (`build.rs` needs Go), S3 source, AWS SDK chain, Xet downloads. Includes the rest. |
+//! | `gateway` | The library layer below: bytes and `serde_json`, no HTTP client, server or runtime. |
+//! | `client` | `reqwest`, for the request types of [`authscheme`] and [`credentials`]. |
+//! | `sigv4` | The `sigv4` module: AWS SigV4 signing for a program that calls an AWS service itself. |
+//! | `podman`, `fuzzing` | Variants of `daemon`. |
+//!
+//! ```toml
+//! llmman = { version = "0.1", default-features = false, features = ["gateway"] }
+//! ```
+//!
+//! # Modules of the library layer
+//!
+//! - [`wire`]: a request from any client dialect to the wire an upstream
+//!   speaks, and the reply back as the client's dialect ([`wire::translate_request`],
+//!   [`wire::Transcoder`]).
+//! - [`reasoning`]: a thinking request to the parameters a provider and model
+//!   take, from [`reasoning::Facts`] (a caller adds its own with [`reasoning::Overrides`]).
+//! - [`providers`]: the catalog of providers (base URL, wire, auth scheme) and
+//!   models (window, ceiling, levels, prices), built in layers from a
+//!   models.dev document the caller supplies and providers of its own.
+//! - [`usage`]: token counts off a reply of any dialect ([`usage::Decoder`]),
+//!   which counters it reported and whether they are final ([`usage::Evidence`]),
+//!   and their price ([`usage::Rate`]).
+//! - [`credentials`] and [`authscheme`]: the types a request is authenticated
+//!   with, and where a credential goes on it. Stored credentials, logins and
+//!   cloud chains are the daemon's.
+//! - [`endpoints`]: Bedrock and Vertex base URLs from a region or project.
+//!
+//! [`thinking`], [`harmony`], [`chat_template`] and [`ordered`] are helpers
+//! the translators and the daemon share.
+//!
+//! # Example
+//!
+//! A provider and a model priced by hand, a client's Anthropic Messages
+//! request translated for it, and a reply read for tokens and cost:
+//!
+//! ```
+//! use llmman::authscheme::Auth;
+//! use llmman::providers::{Catalog, ConfiguredProvider, Cost, ModelFacts, Wire};
+//! use llmman::reasoning::Facts;
+//! use llmman::usage::{Decoder, Rate};
+//! use llmman::wire::{translate_request, Dialect, Target};
+//!
+//! let acme = ConfiguredProvider {
+//!     id: "acme".into(),
+//!     name: "acme".into(),
+//!     base_url: "https://llm.acme.test/v1".into(),
+//!     wire: Wire::OpenAi,
+//!     key_env: Some("ACME_API_KEY".into()),
+//! };
+//! let catalog = Catalog::from_configured_using(&[acme], &|_| Auth::default())
+//!     .with_model_facts(
+//!         "acme",
+//!         "large",
+//!         ModelFacts { cost: Some(Cost::flat(1.0, 4.0)), ..ModelFacts::default() },
+//!     )
+//!     .unwrap();
+//! let provider = catalog.get("acme").unwrap();
+//! let model = catalog.model("acme", "large").unwrap();
+//!
+//! let request = serde_json::json!({
+//!     "model": "large", "max_tokens": 64,
+//!     "messages": [{ "role": "user", "content": "Say hi." }],
+//! });
+//! let target = Target::new("large")
+//!     .provider("acme")
+//!     .facts(Facts::from_model("acme", model));
+//! let t = translate_request(Dialect::Anthropic, provider.wire, &request, &target).unwrap();
+//! assert_eq!(provider.url(t.route), "https://llm.acme.test/v1/chat/completions");
+//!
+//! let reply = llmman::wire::SAMPLE_CHAT_STREAM.as_bytes();
+//! let tokens = Decoder::stream(Dialect::OpenAi).read_all(reply).unwrap();
+//! let cost = Rate::of(model.cost.as_ref().unwrap(), tokens.input).cost(&tokens);
+//! assert!(cost > 0.0);
+//! ```
+//!
+//! # Further reading
+//!
+//! [docs/library.md](https://github.com/llmmanorg/llmman/blob/main/docs/library.md)
+//! covers the architecture, the extension points and how to add a dialect or a
+//! wire. Two runnable servers, `provider_gateway` and `ollama_api_server`
+//! (`gateway` and `client` features), are in `examples/`.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "daemon")]
 pub mod auth;
 pub mod authscheme;
+#[cfg(feature = "daemon")]
 pub mod aws;
+#[cfg(feature = "daemon")]
 pub mod azure;
+#[cfg(feature = "daemon")]
 pub mod chains;
 pub mod chat_template;
+#[cfg(feature = "daemon")]
 pub mod cmd;
+#[cfg(feature = "daemon")]
 pub mod config;
+#[cfg(feature = "daemon")]
 pub mod container;
 pub mod credentials;
+#[cfg(feature = "daemon")]
 pub mod daemon;
+pub mod endpoints;
+#[cfg(feature = "daemon")]
 pub(crate) mod exit_status;
+#[cfg(feature = "daemon")]
 pub mod ffi;
+#[cfg(feature = "daemon")]
 pub mod fmt;
+#[cfg(feature = "daemon")]
 pub mod fsutil;
+#[cfg(feature = "daemon")]
 pub mod gcp;
+#[cfg(feature = "daemon")]
 pub mod gguf;
 pub mod harmony;
+#[cfg(feature = "daemon")]
 pub mod hf;
+#[cfg(feature = "daemon")]
 pub mod hostgpu;
+#[cfg(feature = "daemon")]
 pub mod hybrid;
+#[cfg(feature = "daemon")]
 pub mod imagegen;
+#[cfg(feature = "daemon")]
 pub mod jwt;
+#[cfg(feature = "daemon")]
 pub mod llama_release;
+#[cfg(feature = "daemon")]
 pub mod logins;
+#[cfg(feature = "daemon")]
 pub(crate) mod managed;
+#[cfg(feature = "daemon")]
 pub mod mediagen;
+#[cfg(feature = "daemon")]
 pub mod metrics;
+#[cfg(feature = "daemon")]
 pub mod mlx_release;
+#[cfg(feature = "daemon")]
 pub mod modelpack;
+#[cfg(feature = "daemon")]
 pub mod oauth;
 pub mod ordered;
+#[cfg(feature = "daemon")]
 pub(crate) mod pager;
+#[cfg(feature = "daemon")]
 pub mod promptlog;
 pub mod providers;
+pub mod reasoning;
+#[cfg(feature = "daemon")]
 pub mod scan;
+#[cfg(feature = "daemon")]
 pub mod shortnames;
+#[cfg(feature = "sigv4")]
+pub mod sigv4;
+#[cfg(feature = "daemon")]
 pub mod sources;
+#[cfg(feature = "daemon")]
 pub mod speech;
+#[cfg(feature = "daemon")]
 pub mod storage;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "daemon"))]
 pub(crate) mod testscript;
-#[cfg(test)]
+#[cfg(all(test, feature = "daemon"))]
 pub(crate) mod testserver;
 pub mod thinking;
+#[cfg(feature = "daemon")]
 pub mod tk;
+#[cfg(feature = "daemon")]
 pub mod tokensvc;
 pub mod usage;
+#[cfg(feature = "daemon")]
 pub mod verify;
+#[cfg(feature = "daemon")]
 pub mod webui;
+pub mod wire;
+#[cfg(feature = "daemon")]
 pub mod xet_fetch;
 
 use std::path::PathBuf;
@@ -57,6 +194,7 @@ use std::path::PathBuf;
 /// Path to the local OCI store, from `LLMMAN_MODELS` (mirrors Ollama's
 /// `OLLAMA_MODELS`) or else `~/.local/share/llmman/store`
 /// (`%LOCALAPPDATA%\llmman\store` on Windows).
+#[cfg(feature = "daemon")]
 pub fn default_store() -> anyhow::Result<PathBuf> {
     if let Some(dir) = models_dir_from_env() {
         return Ok(dir);
@@ -70,6 +208,7 @@ pub fn default_store() -> anyhow::Result<PathBuf> {
 /// `uv` binary and `mlx-lm` environment (`mlx_release`), each in the
 /// shape `managed` describes. Not affected by `LLMMAN_MODELS`, which
 /// relocates only the store.
+#[cfg(feature = "daemon")]
 pub fn data_root() -> anyhow::Result<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     let base = dirs::home_dir()
@@ -82,6 +221,7 @@ pub fn data_root() -> anyhow::Result<PathBuf> {
     Ok(base.join("llmman"))
 }
 
+#[cfg(feature = "daemon")]
 fn models_dir_from_env() -> Option<PathBuf> {
     parse_env_path(std::env::var("LLMMAN_MODELS").ok().as_deref())
 }
@@ -92,6 +232,7 @@ fn models_dir_from_env() -> Option<PathBuf> {
 /// "where is the cache", so extraction and the GC sweep agree on it rather
 /// than one command writing to `<store>/cache` and another cleaning
 /// `<store>/../cache`.
+#[cfg(feature = "daemon")]
 pub fn default_cache() -> anyhow::Result<PathBuf> {
     let store = default_store()?;
     Ok(store.parent().unwrap_or(&store).join("cache"))
@@ -132,6 +273,7 @@ macro_rules! debug_log {
 
 /// Split out from [`models_dir_from_env`] for testing without touching
 /// the real environment. Blank values count as unset.
+#[cfg(feature = "daemon")]
 fn parse_env_path(value: Option<&str>) -> Option<PathBuf> {
     let trimmed = value?.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
@@ -159,6 +301,7 @@ pub(crate) fn parse_env_flag(value: Option<&str>) -> bool {
 /// `env` is injected so a caller's fallback order can be tested without
 /// touching the process environment; `cmd::launch::env_dir` and
 /// `hf::token_path` pass `std::env::var_os`.
+#[cfg(feature = "daemon")]
 pub(crate) fn env_dir_from(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     key: &str,
@@ -186,6 +329,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn env_dir_from_treats_unset_and_empty_alike() {
         let env = |key: &str| match key {
@@ -198,6 +342,7 @@ mod tests {
         assert_eq!(env_dir_from(env, "UNSET"), None);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn parse_env_path_returns_none_when_unset_or_blank() {
         assert_eq!(parse_env_path(None), None);
@@ -205,6 +350,7 @@ mod tests {
         assert_eq!(parse_env_path(Some("   ")), None);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn parse_env_path_trims_and_returns_the_given_path() {
         assert_eq!(

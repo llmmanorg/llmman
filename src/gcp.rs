@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::credentials::{Resolved, Status, EXPIRY_SKEW_MS};
+pub use crate::endpoints::gcp::{host, openapi_base, wire_model};
+pub(crate) use crate::endpoints::gcp::{location_ok, project_ok};
 use crate::logins::{token_reply, Http};
 use crate::tokensvc::{bearer, cache, cache_key, Minted};
 
@@ -73,80 +75,6 @@ impl GcpChain {
     }
 }
 
-/// A project id or number: letters, digits, `-`, `_`, `.`, `:` (domain-scoped
-/// ids). It lands in a URL path, so nothing else.
-pub(crate) fn project_ok(project: &str) -> Result<(), String> {
-    if !project.is_empty()
-        && project.len() <= 128
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "project: {project:?} is not a Google Cloud project id"
-        ))
-    }
-}
-
-/// `global`, `us`, `eu` or a region: a host label and a path segment.
-pub(crate) fn location_ok(location: &str) -> Result<(), String> {
-    if !location.is_empty()
-        && location.len() <= 40
-        && location
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !location.starts_with('-')
-    {
-        Ok(())
-    } else {
-        Err(format!(
-            "location: {location:?} is not a Vertex AI location"
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Endpoints
-// ---------------------------------------------------------------------------
-
-/// The host of `location`'s Vertex endpoint: `aiplatform.googleapis.com`
-/// for `global`, `aiplatform.<us|eu>.rep.googleapis.com` for the
-/// multi-regions, `<region>-aiplatform.googleapis.com` otherwise. opencode
-/// `google-vertex-shared.ts` `host`; litellm `vertex_ai/common_utils.py`
-/// `get_vertex_base_url`.
-pub fn host(location: &str) -> String {
-    match location {
-        "global" => "aiplatform.googleapis.com".to_string(),
-        "eu" | "us" => format!("aiplatform.{location}.rep.googleapis.com"),
-        other => format!("{other}-aiplatform.googleapis.com"),
-    }
-}
-
-/// Vertex AI's OpenAI-compatible Chat Completions base:
-/// `https://<host>/v1/projects/<p>/locations/<l>/endpoints/openapi`
-/// (Google's "Using OpenAI libraries" guide; opencode
-/// `google-vertex-chat.ts`; litellm `vertex_model_garden/main.py`).
-pub fn openapi_base(project: &str, location: &str) -> String {
-    format!(
-        "https://{}/v1/projects/{project}/locations/{location}/endpoints/openapi",
-        host(location)
-    )
-}
-
-/// The model id Vertex's OpenAI-compatible endpoint wants: Google's own
-/// models are `google/<id>` there (the guide's `google/gemini-3.5-flash`),
-/// where models.dev lists the bare name; a publisher-qualified id
-/// (`meta/llama-...-maas`) is already right.
-pub fn wire_model(model: &str) -> String {
-    if model.starts_with("gemini") && !model.contains('/') {
-        format!("google/{model}")
-    } else {
-        model.to_string()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The environment
 // ---------------------------------------------------------------------------
@@ -198,13 +126,7 @@ impl Runtime {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        match &self.env {
-            Some(fixed) => fixed
-                .get(name)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
-            None => crate::providers::key_from_env(name),
-        }
+        crate::providers::env_var(self.env.as_ref(), name)
     }
 
     /// `gcloud`'s configuration directory, as opencode's `loadADCClient`

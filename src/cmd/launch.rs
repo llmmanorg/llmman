@@ -77,7 +77,7 @@ pub struct LaunchArgs {
     /// for claude, codex, opencode, hermes and openclaw only), the pulled
     /// model loaded now or pulled last, or a provider you have a key for.
     /// Every model and variant stays available inside the agent, except in
-    /// copilot and Gemini CLI, which take one model.
+    /// Gemini CLI, which takes one model.
     #[arg(long, short, value_name = "MODEL")]
     pub model: Option<String>,
 
@@ -438,7 +438,17 @@ fn stored_only_reason(integration: &str) -> Option<&'static str> {
 fn declares_context_window(integration: &str) -> bool {
     matches!(
         integration.to_lowercase().as_str(),
-        "claude" | "opencode" | "codex" | "pi" | "omp" | "kimi" | "openclaw" | "vibe" | "muse"
+        "claude"
+            | "opencode"
+            | "codex"
+            | "pi"
+            | "omp"
+            | "kimi"
+            | "openclaw"
+            | "vibe"
+            | "muse"
+            | "copilot"
+            | "copilot-cli"
     )
 }
 
@@ -822,8 +832,8 @@ const VARIANT_UNSUPPORTED: &[(&str, &str)] = &[
         "droid",
         "Droid does not support reasoning effort for custom models",
     ),
-    ("gemini", "llmman's Gemini API ignores thinkingConfig"),
-    ("agy", "llmman's Gemini API ignores thinkingConfig"),
+    ("gemini", "llmman does not set its thinking yet"),
+    ("agy", "its own effort control sets it"),
     ("goose", "it sends effort only for OpenAI's models"),
     ("goose-desktop", "it sends effort only for OpenAI's models"),
     ("docker-agent", "it ignores thinking_budget here"),
@@ -935,7 +945,7 @@ fn effort_args(integration: &str, effort: &str) -> Vec<String> {
 /// context figure an integration is told: a local model's loaded one (see
 /// [`local_context_window`]), a provider model's catalog one, or a pair's
 /// larger half (see [`pair_context_window`]); `None` when none of them is
-/// known. codex and kimi substitute a fallback for a `None`.
+/// known. claude, codex and kimi substitute a fallback for a `None`.
 fn launch(
     name: &str,
     plan: &plan::Plan,
@@ -1201,8 +1211,8 @@ impl Thinking {
 
 /// The choices offered when neither a template nor the catalog says:
 /// thinking off, then the levels every wire accepts
-/// (`anthropic::portable_efforts`).
-const PORTABLE_THINKING_LEVELS: &[&str] = &["none", "low", "medium", "high"];
+/// ([`crate::reasoning::PORTABLE_VARIANTS`]).
+const PORTABLE_THINKING_LEVELS: &[&str] = crate::reasoning::PORTABLE_VARIANTS;
 
 /// The model's variants in cycle order, [`PORTABLE_THINKING_LEVELS`] if
 /// unknown.
@@ -1801,6 +1811,9 @@ mod tests {
         assert!(declares_context_window("openclaw"));
         // claude is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS
         assert!(declares_context_window("claude"));
+        // copilot sizes its prompt budget and model list from it
+        assert!(declares_context_window("copilot"));
+        assert!(declares_context_window("copilot-cli"));
         assert!(!declares_context_window("aider"));
     }
 

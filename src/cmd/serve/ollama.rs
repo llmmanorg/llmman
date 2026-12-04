@@ -20,7 +20,7 @@ use tokio::time::{sleep, Duration, Instant};
 use super::backend::*;
 use super::hybrid::send_with_hybrid_fallback;
 use super::mounted::{MountedModel, MountedModels};
-use super::openai::{effort_budget_for, effort_budget_tokens, thinking_for, EFFORT_BUDGET_MESSAGE};
+use super::openai::{effort_budget_for, thinking_for};
 use super::refusal::wire_refusal;
 use super::sched::*;
 use super::stream::*;
@@ -32,7 +32,9 @@ use super::{
 };
 use crate::fsutil::HashingWriter;
 use crate::metrics::{self, UnloadReason};
+use crate::reasoning::{resolve_think, upstream_params, Facts, Request, Target as ReasoningTarget};
 use crate::storage::OciStore;
+use crate::wire::ollama as wire_ollama;
 
 /// Ollama's GET /api/version, extended with this daemon's own identity —
 /// executable path (canonicalized at startup) and pid — so a client can
@@ -1550,16 +1552,8 @@ fn empty_chat_chunk(model: String, done_reason: &str) -> OllamaChatChunk {
 
 /// Ollama's 400 for a `think` that is neither a boolean nor a string.
 fn check_think(think: &Option<serde_json::Value>) -> Result<(), AppError> {
-    match think {
-        None
-        | Some(
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_),
-        ) => Ok(()),
-        Some(_) => Err(AppError::status(
-            StatusCode::BAD_REQUEST,
-            "think must be a boolean or string",
-        )),
-    }
+    wire_ollama::check_think(think)
+        .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
 }
 
 pub(super) async fn handle_ollama_chat(
@@ -1642,15 +1636,7 @@ async fn ollama_chat_to(
     // back `model` as-is).
     let wire_model = backend_wire_model(state, &target, &model).await;
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
-    let mut oai = OAIChatRequest {
-        model: wire_model,
-        messages: req.messages.iter().map(ollama_message_to_oai).collect(),
-        stream: true,
-        chat_template_kwargs: think_to_chat_template_kwargs(&think),
-        tools: req.tools.clone(),
-        response_format: format_to_response_format(&req.format),
-        ..options_to_oai(&req.options)
-    };
+    let mut oai = wire_ollama::chat_request(req, wire_model, &think);
     apply_think_budget(state, &target, &think, &mut oai).await;
     stream_ollama(
         req.stream,
@@ -1688,51 +1674,20 @@ async fn apply_think_budget(
     think: &Option<serde_json::Value>,
     oai: &mut OAIChatRequest,
 ) {
-    let Some(effort) = think.as_ref().and_then(|t| t.as_str()) else {
+    let Some(think) = think.as_ref().filter(|t| t.is_string()) else {
         return;
     };
     let Some(message) = effort_budget_for(state, target).await else {
         return;
     };
-    oai.reasoning_budget_tokens = effort_budget_tokens(effort, oai.max_tokens.map(u64::from));
-    oai.reasoning_budget_message =
-        (message && oai.reasoning_budget_tokens.is_some()).then_some(EFFORT_BUDGET_MESSAGE);
-}
-
-/// Ollama's `options` under their OpenAI (or llama-server) names. The
-/// sampling knobs Ollama documents that have no equivalent on a chat
-/// completion (`num_ctx`, `num_keep`, `repeat_last_n`, `typical_p`,
-/// `mirostat*`) are left out; `num_ctx` sizes the load instead (see
-/// [`opt_num_ctx`]).
-fn options_to_oai(options: &Option<serde_json::Value>) -> OAIChatRequest {
-    OAIChatRequest {
-        temperature: opt_f64(options, "temperature"),
-        top_p: opt_f64(options, "top_p"),
-        // `-1` (no limit) and `-2` (fill the context) both mean "no cap".
-        max_tokens: opt_u32(options, "num_predict"),
-        // Defaulted by post_chat; see apply_default_repeat_penalty_typed.
-        repeat_penalty: opt_f64(options, "repeat_penalty"),
-        seed: options.as_ref().and_then(|o| o.get("seed")?.as_u64()),
-        stop: opt_stop(options),
-        presence_penalty: opt_f64(options, "presence_penalty"),
-        frequency_penalty: opt_f64(options, "frequency_penalty"),
-        top_k: opt_u32(options, "top_k"),
-        min_p: opt_f64(options, "min_p"),
-        ..Default::default()
-    }
-}
-
-/// Ollama's `stop`: a string or an array of strings.
-fn opt_stop(options: &Option<serde_json::Value>) -> Option<Vec<String>> {
-    match options.as_ref()?.get("stop")? {
-        serde_json::Value::String(s) => Some(vec![s.clone()]),
-        serde_json::Value::Array(a) => Some(
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-        ),
-        _ => None,
-    }
+    let facts = Facts {
+        budget: Some(message),
+        ..Facts::default()
+    };
+    let target = ReasoningTarget::local(&oai.model).with_max_tokens(oai.max_tokens.map(u64::from));
+    let params = upstream_params(&Request::from_think(think), &target, &facts);
+    oai.reasoning_budget_tokens = params.budget_tokens;
+    oai.reasoning_budget_message = params.budget_message;
 }
 
 // -- Ollama /api/generate -----------------------------------------------------
@@ -1771,16 +1726,7 @@ pub(super) async fn handle_ollama_generate(
 
     // Ollama renders these itself; llmman leaves templating to the
     // backend and has nothing to render them with (see the fields' doc).
-    let unsupported = if req.raw {
-        Some("raw")
-    } else if req.suffix.as_deref().is_some_and(|s| !s.is_empty()) {
-        Some("suffix")
-    } else if req.template.as_deref().is_some_and(|t| !t.is_empty()) {
-        Some("template")
-    } else {
-        None
-    };
-    if let Some(field) = unsupported {
+    if let Some(field) = wire_ollama::unsupported_generate_field(&req) {
         return Err(AppError::status(
             StatusCode::BAD_REQUEST,
             format!("llmman does not support the {field:?} field of /api/generate"),
@@ -1843,32 +1789,8 @@ async fn ollama_generate_to(
     let activity = begin_activity(guard, Some(keep_alive)).await;
     // See backend_wire_model's own doc comment.
     let wire_model = backend_wire_model(state, &target, &model).await;
-    // The prompt is one user turn, with the request's images on it, under
-    // its system prompt when given.
-    let user = OllamaMessage {
-        role: "user".into(),
-        content: req.prompt.clone(),
-        images: req.images.clone(),
-        ..Default::default()
-    };
-    let messages = req
-        .system
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| OAIMessage::text("system", s))
-        .into_iter()
-        .chain(std::iter::once(ollama_message_to_oai(&user)))
-        .collect();
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
-    let mut oai = OAIChatRequest {
-        model: wire_model,
-        messages,
-        stream: true,
-        chat_template_kwargs: think_to_chat_template_kwargs(&think),
-        tools: None,
-        response_format: format_to_response_format(&req.format),
-        ..options_to_oai(&req.options)
-    };
+    let mut oai = wire_ollama::generate_request(req, wire_model, &think);
     apply_think_budget(state, &target, &think, &mut oai).await;
     stream_ollama(
         req.stream,
@@ -2262,14 +2184,6 @@ pub(super) async fn handle_embeddings(
 
 // -- Ollama options blob -----------------------------------------------------
 
-fn opt_f64(opts: &Option<serde_json::Value>, key: &str) -> Option<f32> {
-    opts.as_ref()?.get(key)?.as_f64().map(|f| f as f32)
-}
-
-fn opt_u32(opts: &Option<serde_json::Value>, key: &str) -> Option<u32> {
-    opts.as_ref()?.get(key)?.as_u64().map(|n| n as u32)
-}
-
 /// `num_thread` from the Ollama options blob: the per-request
 /// `--threads <n>` for a fresh local llama-server load (see
 /// `ensure_model`'s `request_threads` parameter for the full precedence
@@ -2551,35 +2465,6 @@ mod tests {
         assert_eq!(req.name, "docker.io/ai/gemma4:E2B");
     }
 
-    /// Every Ollama option with a chat-completion spelling is mapped;
-    /// `num_predict: -1` (no limit) is no cap, and `stop` takes both forms.
-    #[test]
-    fn options_to_oai_maps_the_documented_sampling_options() {
-        let oai = options_to_oai(&Some(serde_json::json!({
-            "temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.05,
-            "seed": 42, "num_predict": -1, "repeat_penalty": 1.1,
-            "presence_penalty": 0.1, "frequency_penalty": 0.2,
-            "stop": ["a", "b"], "num_ctx": 8192
-        })));
-        assert_eq!(oai.temperature, Some(0.5));
-        assert_eq!(oai.top_k, Some(40));
-        assert_eq!(oai.min_p, Some(0.05));
-        assert_eq!(oai.seed, Some(42));
-        assert_eq!(oai.max_tokens, None);
-        assert_eq!(oai.presence_penalty, Some(0.1));
-        assert_eq!(oai.frequency_penalty, Some(0.2));
-        assert_eq!(
-            oai.stop.as_deref(),
-            Some(&["a".to_string(), "b".to_string()][..])
-        );
-        let one = options_to_oai(&Some(
-            serde_json::json!({ "stop": "END", "num_predict": 8 }),
-        ));
-        assert_eq!(one.stop.as_deref(), Some(&["END".to_string()][..]));
-        assert_eq!(one.max_tokens, Some(8));
-        assert_eq!(options_to_oai(&None).seed, None);
-    }
-
     /// Pins the wire shape against ollama 0.32.6, which answers both
     /// message-less forms with exactly this body. The `message` object must
     /// carry `role` and `content` and nothing else — `thinking`, `images`,
@@ -2639,31 +2524,6 @@ mod tests {
         let mut tiny = vec![1e-20f32, 0.0];
         normalize_in_place(&mut tiny).unwrap();
         assert_eq!(tiny, vec![1.0, 0.0]);
-    }
-
-    /// Ported from ollama's server/routes_options_test.go concept
-    /// (api.Options blob -> typed option values): numeric options are
-    /// pulled out of the Ollama `options` blob by key, and missing keys,
-    /// wrong-typed values, or an absent blob all yield None instead of
-    /// erroring.
-    #[test]
-    fn option_extractors_ported_ollama_options_blob_cases() {
-        let opts = Some(serde_json::json!({
-            "temperature": 0.5,
-            "top_p": 0.9,
-            "num_predict": 128,
-            "stop": ["### User:"]
-        }));
-        assert_eq!(opt_f64(&opts, "temperature"), Some(0.5));
-        assert_eq!(opt_f64(&opts, "top_p"), Some(0.9));
-        assert_eq!(opt_u32(&opts, "num_predict"), Some(128));
-        // Missing key.
-        assert_eq!(opt_f64(&opts, "repeat_penalty"), None);
-        // Wrong type for the extractor.
-        assert_eq!(opt_u32(&opts, "stop"), None);
-        // No options blob at all.
-        assert_eq!(opt_f64(&None, "temperature"), None);
-        assert_eq!(opt_u32(&None, "num_predict"), None);
     }
 
     #[test]

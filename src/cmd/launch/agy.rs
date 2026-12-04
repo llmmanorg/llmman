@@ -1,6 +1,7 @@
 //! `llmman launch agy` (Antigravity CLI).
 
 use super::models::{self, ModelEntry, ModelList};
+use crate::ordered::Ordered;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,7 +38,7 @@ pub(super) fn launch_agy(
         "llmman manages AGY’s --gemini_dir"
     );
     let gemini_dir = agy_settings_dir()?;
-    write_agy_settings_at(&gemini_dir)?;
+    write_agy_settings_at(&gemini_dir, std::env::current_dir().ok().as_deref())?;
     let mut args = vec![format!("--gemini_dir={}", gemini_dir.display())];
     let labels = models.unique_keys(ModelEntry::label);
     if let Some(start) = labels.first().filter(|_| agy_takes_settings(&bin)) {
@@ -155,8 +156,10 @@ pub(super) fn pinned_base_url(model: &str) -> String {
 }
 
 /// `entry` as one of AGY's custom models: shown by `label`, sent as its reference. No thinking
-/// level: the server ignores the Gemini API's `thinkingConfig` (see `VARIANT_UNSUPPORTED`), so one
-/// would offer a choice that does nothing.
+/// level here: AGY has `--effort` and an effort control in `/model` for every custom model, and
+/// sends the choice as `generationConfig.thinkingConfig.thinkingLevel` (`LOW` to `MAX`; with none
+/// chosen, `thinkingBudget: -1`), which llmman's Gemini API reads as the reasoning effort
+/// ([`crate::reasoning::Request::from_gemini`]).
 fn agy_model(entry: &ModelEntry, label: &str) -> serde_json::Value {
     let mut model = serde_json::json!({
         "modelName": format!("gemini-api://{}", entry.reference),
@@ -169,15 +172,21 @@ fn agy_model(entry: &ModelEntry, label: &str) -> serde_json::Value {
 }
 
 /// The settings `--settings` takes, one custom model per row, keyed by the
-/// label each is shown by.
+/// label each is shown by. AGY lists them in the order written, so the list's
+/// order (the start, then its provider's models) is kept: a serde_json map
+/// would sort them by label, among every other provider's.
 fn session_settings(models: &ModelList, labels: &[String]) -> String {
-    let custom_models: serde_json::Map<String, serde_json::Value> = models
-        .entries()
-        .iter()
-        .zip(labels)
-        .map(|(entry, label)| (label.clone(), agy_model(entry, label)))
-        .collect();
-    serde_json::json!({ "customModelsConfig": { "customModels": custom_models } }).to_string()
+    let custom_models = Ordered(
+        models
+            .entries()
+            .iter()
+            .zip(labels)
+            .map(|(entry, label)| (label.clone(), agy_model(entry, label)))
+            .collect(),
+    );
+    // Not through `json!`, which would turn the members into a sorted map.
+    let custom_models = serde_json::to_string(&custom_models).expect("custom models serialize");
+    format!(r#"{{"customModelsConfig":{{"customModels":{custom_models}}}}}"#)
 }
 
 pub(super) fn agy_settings_dir() -> anyhow::Result<PathBuf> {
@@ -187,9 +196,55 @@ pub(super) fn agy_settings_dir() -> anyhow::Result<PathBuf> {
         .join("llmman"))
 }
 
-fn write_agy_settings_at(gemini_dir: &Path) -> anyhow::Result<()> {
-    let settings_path = gemini_dir.join("antigravity-cli").join("settings.json");
-    super::common::write_atomic_in_dir(&settings_path, b"{\n  \"modelProvider\": \"gemini\"\n}\n")
+/// The data root so that AGY starts without its first-run questions: the model
+/// provider, `workspace` among the `trustedWorkspaces` (beside any the user
+/// trusted) and the onboarding marked done. No data-collection consent is recorded.
+fn write_agy_settings_at(gemini_dir: &Path, workspace: Option<&Path>) -> anyhow::Result<()> {
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    let settings_path = cli_dir.join("settings.json");
+    let mut settings = read_json_object(&settings_path);
+    settings["modelProvider"] = "gemini".into();
+    if let Some(workspace) = workspace.map(|w| w.display().to_string()) {
+        let mut trusted: Vec<serde_json::Value> = settings["trustedWorkspaces"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !trusted
+            .iter()
+            .any(|t| t.as_str() == Some(workspace.as_str()))
+        {
+            trusted.push(workspace.into());
+        }
+        settings["trustedWorkspaces"] = trusted.into();
+    }
+    write_json(&settings_path, &settings)?;
+
+    let onboarding_path = cli_dir.join("cache").join("onboarding.json");
+    let mut onboarding = read_json_object(&onboarding_path);
+    if onboarding["onboardingComplete"] != true {
+        onboarding["consumerOnboardingComplete"] = true.into();
+        onboarding["enterpriseOnboardingComplete"] = onboarding["enterpriseOnboardingComplete"]
+            .as_bool()
+            .unwrap_or(false)
+            .into();
+        onboarding["onboardingComplete"] = true.into();
+        write_json(&onboarding_path, &onboarding)?;
+    }
+    Ok(())
+}
+
+/// The JSON object in `path`, or an empty one when it is missing, unreadable or not an object.
+fn read_json_object(path: &Path) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
+    let text = serde_json::to_string_pretty(value).expect("settings serialize") + "\n";
+    super::common::write_atomic_in_dir(path, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -260,12 +315,113 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        write_agy_settings_at(&dir).unwrap();
+        write_agy_settings_at(&dir, None).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dir.join("antigravity-cli/settings.json")).unwrap(),
             "{\n  \"modelProvider\": \"gemini\"\n}\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "llmman-agy-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// A fresh data root starts without AGY's folder-trust or terms screens: the launch folder is
+    /// trusted and the onboarding is done, which records no data-collection consent; a folder the
+    /// user trusted since is kept, and a repeated launch changes nothing.
+    #[test]
+    fn a_fresh_data_root_asks_neither_to_trust_the_folder_nor_for_the_terms() {
+        let dir = scratch("seed");
+        let work = Path::new("/work/project");
+        write_agy_settings_at(&dir, Some(work)).unwrap();
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+        };
+        let settings = read("antigravity-cli/settings.json");
+        assert_eq!(settings["modelProvider"], "gemini");
+        assert_eq!(
+            settings["trustedWorkspaces"],
+            serde_json::json!(["/work/project"])
+        );
+        assert_eq!(
+            read("antigravity-cli/cache/onboarding.json"),
+            serde_json::json!({
+                "consumerOnboardingComplete": true,
+                "enterpriseOnboardingComplete": false,
+                "onboardingComplete": true
+            })
+        );
+        // Nothing records a consent to data collection.
+        let all = std::fs::read_to_string(dir.join("antigravity-cli/settings.json")).unwrap();
+        assert!(
+            !all.to_lowercase().contains("collect") && !all.to_lowercase().contains("telemetry")
+        );
+
+        // Another launch from another folder adds it and drops nothing.
+        write_agy_settings_at(&dir, Some(Path::new("/work/other"))).unwrap();
+        write_agy_settings_at(&dir, Some(Path::new("/work/other"))).unwrap();
+        assert_eq!(
+            read("antigravity-cli/settings.json")["trustedWorkspaces"],
+            serde_json::json!(["/work/project", "/work/other"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What AGY or the user wrote stays: other settings, and an onboarding already done.
+    #[test]
+    fn seeding_keeps_the_settings_and_onboarding_the_user_already_has() {
+        let dir = scratch("keep");
+        let cli = dir.join("antigravity-cli");
+        std::fs::create_dir_all(cli.join("cache")).unwrap();
+        std::fs::write(
+            cli.join("settings.json"),
+            r#"{"showThinking": true, "trustedWorkspaces": ["/a"], "modelProvider": "other"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cli.join("cache/onboarding.json"),
+            r#"{"onboardingComplete": true, "consumerOnboardingComplete": false}"#,
+        )
+        .unwrap();
+        write_agy_settings_at(&dir, Some(Path::new("/b"))).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cli.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "showThinking": true,
+                "trustedWorkspaces": ["/a", "/b"],
+                "modelProvider": "gemini"
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(cli.join("cache/onboarding.json")).unwrap(),
+            r#"{"onboardingComplete": true, "consumerOnboardingComplete": false}"#,
+            "an onboarding that is done is left as it is"
+        );
+        // An onboarding left unfinished is finished, not duplicated.
+        std::fs::write(
+            cli.join("cache/onboarding.json"),
+            r#"{"consumerOnboardingComplete": false, "onboardingComplete": false}"#,
+        )
+        .unwrap();
+        write_agy_settings_at(&dir, None).unwrap();
+        let onboarding: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cli.join("cache/onboarding.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(onboarding["onboardingComplete"], true);
+        assert_eq!(onboarding["consumerOnboardingComplete"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -303,6 +459,44 @@ mod tests {
         assert_eq!(
             models["beta/agent"]["modelName"],
             "gemini-api://llmman.provider/beta/agent"
+        );
+    }
+
+    /// AGY's `/model` lists custom models in the order they are written, so
+    /// the start and its provider's models must not be sorted in among the
+    /// thousands of every other provider's.
+    #[test]
+    fn the_models_are_written_in_the_lists_order_not_sorted_by_label() {
+        let list = ModelList::of(vec![
+            ModelEntry::unlisted("llmman.provider/zeta/start"),
+            ModelEntry::unlisted("llmman.provider/zeta/another"),
+            ModelEntry::unlisted("llmman.provider/acme/a"),
+            ModelEntry::unlisted("qwen3.5:0.8b"),
+            ModelEntry::unlisted("llmman.provider/mid/m"),
+        ]);
+        let labels = list.unique_keys(ModelEntry::label);
+        let text = session_settings(&list, &labels);
+        let at = |label: &str| text.find(&format!("\"label\":\"{label}\"")).expect(label);
+        let positions: Vec<usize> = labels.iter().map(|l| at(l)).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{text}");
+        assert_eq!(
+            labels,
+            [
+                "zeta/start",
+                "zeta/another",
+                "acme/a",
+                "qwen3.5:0.8b",
+                "mid/m"
+            ]
+        );
+        // Still the object AGY reads.
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            settings["customModelsConfig"]["customModels"]
+                .as_object()
+                .unwrap()
+                .len(),
+            5
         );
     }
 

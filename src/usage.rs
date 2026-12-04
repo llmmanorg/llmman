@@ -1,13 +1,35 @@
-//! The usage ledger: `llmman serve` appends a line per reply that reports
-//! token usage to `usage.jsonl` beside the store; `llmman usage` reads it.
+//! Token accounting: what a reply reported, and what it cost.
 //!
-//! Separate from the prompt log so `LLMMAN_NOHISTORY` doesn't also drop
-//! the bill; `LLMMAN_NOUSAGE` turns this one off.
+//! [`Decoder`] reads any dialect's reply, streamed or whole, into [`Tokens`]
+//! (cached tokens counted inside `input` whatever the wire), and [`Rate`] and
+//! [`Cost::nano_usd`] price them. A caller that bills what it reads builds the
+//! decoder [`Decoder::metered`] and takes [`Evidence`]: the tokens, a
+//! [`Presence`] saying which counters the reply named (zero and unreported
+//! differ), and whether the counts are final or a running tally.
 //!
-//! The Messages API counts cached tokens beside `input_tokens`, the other
-//! wires inside their prompt count. [`Decoder`] folds both into
-//! [`Tokens`], so the ledger sums without knowing the wire.
+//! ```
+//! use llmman::providers::Cost;
+//! use llmman::usage::{Decoder, Dialect, Rate};
+//!
+//! let body = br#"{"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":50}}"#;
+//! let tokens = Decoder::document(Dialect::Anthropic).read_all(body).unwrap();
+//! assert_eq!((tokens.input, tokens.cache_read, tokens.output), (150, 50, 20));
+//!
+//! let price = Cost::flat(3.0, 15.0);
+//! assert!((Rate::of(&price, tokens.input).cost(&tokens) - 0.000_75).abs() < 1e-9);
+//! assert_eq!(price.nano_usd(&tokens), 750_000, "billionths of a dollar, rounded up");
+//!
+//! let mut decoder = Decoder::stream(Dialect::OpenAi).metered();
+//! decoder.observe(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}\n\n");
+//! let evidence = decoder.evidence().unwrap();
+//! assert!(evidence.presence.input && !evidence.presence.output && evidence.complete);
+//! ```
+//!
+//! The ledger file (`usage.jsonl`) is the daemon's: `llmman serve` appends a
+//! line per reply that reports usage, apart from the prompt log, and
+//! `LLMMAN_NOUSAGE` turns it off.
 
+#[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,10 +39,12 @@ use crate::providers::Cost;
 
 pub const FILE: &str = "usage.jsonl";
 
+#[cfg(feature = "daemon")]
 pub fn path() -> anyhow::Result<PathBuf> {
     crate::promptlog::beside_store(FILE)
 }
 
+#[cfg(feature = "daemon")]
 pub fn enabled_from_env() -> bool {
     !crate::env_flag_set("LLMMAN_NOUSAGE")
 }
@@ -36,9 +60,17 @@ pub struct Tokens {
     /// Written to a provider's prompt cache.
     #[serde(default)]
     pub cache_write: u64,
+    /// The part of `cache_write` written with the longer lifetime some
+    /// providers offer, which they price above the default one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h: u64,
     pub output: u64,
     #[serde(default)]
     pub reasoning: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Tokens {
@@ -51,8 +83,17 @@ impl Tokens {
             input,
             cache_read,
             cache_write,
+            cache_write_1h: 0,
             output,
             reasoning: 0,
+        }
+    }
+
+    /// With `cache_write_1h` of the cache writes, clamped into them.
+    pub fn with_cache_write_1h(self, cache_write_1h: u64) -> Self {
+        Self {
+            cache_write_1h: cache_write_1h.min(self.cache_write),
+            ..self
         }
     }
 
@@ -75,6 +116,7 @@ impl Tokens {
         self.input = self.input.saturating_add(other.input);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
         self.output = self.output.saturating_add(other.output);
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
     }
@@ -88,6 +130,10 @@ pub struct Rate {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    /// What the longer-lived cache writes cost, where the catalog says;
+    /// otherwise they are charged at `cache_write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<f64>,
     pub reasoning: f64,
 }
 
@@ -111,18 +157,62 @@ impl Rate {
                 .cache_write
                 .or(cost.cache_write)
                 .unwrap_or(price.input),
+            cache_write_1h: price.cache_write_1h.or(cost.cache_write_1h),
             reasoning: price.reasoning.or(cost.reasoning).unwrap_or(price.output),
         }
     }
 
     /// US dollars.
     pub fn cost(&self, tokens: &Tokens) -> f64 {
+        let long = tokens.cache_write_1h;
         (tokens.uncached() as f64 * self.input
             + tokens.cache_read as f64 * self.cache_read
-            + tokens.cache_write as f64 * self.cache_write
-            + (tokens.output - tokens.reasoning) as f64 * self.output
+            + tokens.cache_write.saturating_sub(long) as f64 * self.cache_write
+            + long as f64 * self.cache_write_1h.unwrap_or(self.cache_write)
+            + tokens.output.saturating_sub(tokens.reasoning) as f64 * self.output
             + tokens.reasoning as f64 * self.reasoning)
             / 1_000_000.0
+    }
+
+    /// Billionths of a US dollar, rounded up so a request is never
+    /// under-charged. Rates are first rounded to whole billionths per million
+    /// tokens and summed in integers, so the amount does not depend on the
+    /// order a ledger adds in. Saturates at `u64::MAX`.
+    pub fn cost_nano_usd(&self, tokens: &Tokens) -> u64 {
+        fn nanos(usd_per_million: f64) -> u128 {
+            (usd_per_million * 1e9).round() as u128
+        }
+        // A configured rate can be anything: saturate rather than overflow.
+        let part = |count: u64, rate: u128| u128::from(count).saturating_mul(rate);
+        let write = nanos(self.cache_write);
+        let scaled = [
+            part(tokens.uncached(), nanos(self.input)),
+            part(tokens.cache_read, nanos(self.cache_read)),
+            part(
+                tokens.cache_write.saturating_sub(tokens.cache_write_1h),
+                write,
+            ),
+            part(
+                tokens.cache_write_1h,
+                self.cache_write_1h.map_or(write, nanos),
+            ),
+            part(
+                tokens.output.saturating_sub(tokens.reasoning),
+                nanos(self.output),
+            ),
+            part(tokens.reasoning, nanos(self.reasoning)),
+        ]
+        .into_iter()
+        .fold(0u128, u128::saturating_add);
+        u64::try_from(scaled.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+}
+
+impl Cost {
+    /// What `tokens` cost at this price, in billionths of a US dollar, at
+    /// the tier the prompt falls in ([`Rate::cost_nano_usd`]).
+    pub fn nano_usd(&self, tokens: &Tokens) -> u64 {
+        Rate::of(self, tokens.input).cost_nano_usd(tokens)
     }
 }
 
@@ -159,10 +249,12 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "daemon")]
 pub fn append(path: &Path, entry: &Entry) -> std::io::Result<()> {
     crate::promptlog::append_line(path, entry)
 }
 
+#[cfg(feature = "daemon")]
 pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
     crate::promptlog::read_lines(path)
 }
@@ -171,15 +263,7 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
 // Reading usage off a reply
 // ---------------------------------------------------------------------------
 
-/// Which reply shape a route answers in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dialect {
-    Ollama,
-    OpenAi,
-    Anthropic,
-    Responses,
-    Gemini,
-}
+pub use crate::wire::Dialect;
 
 impl Dialect {
     /// The dialect of a route template, or `None` if it reports no usage.
@@ -201,9 +285,108 @@ impl Dialect {
             Self::Ollama => &[b"eval_count"],
             // llama-server's `timings`, sent unasked.
             Self::OpenAi => &[b"usage", b"timings"],
+            // `message_stop` closes the stream the last `message_delta` is in.
+            Self::Anthropic => &[b"usage", b"message_stop"],
             _ => &[b"usage"],
         }
     }
+}
+
+/// Which counters a reply reported: a counter left out reads as zero in
+/// [`Tokens`], and this keeps zero and unreported apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    pub input: bool,
+    pub output: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+    pub cache_write_1h: bool,
+    pub reasoning: bool,
+}
+
+impl Presence {
+    /// The two counts nearly every report carries, and no other.
+    pub const INPUT_OUTPUT: Self = Self {
+        input: true,
+        output: true,
+        cache_read: false,
+        cache_write: false,
+        cache_write_1h: false,
+        reasoning: false,
+    };
+}
+
+/// What a reply said about its own cost in tokens, and how far to trust it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub tokens: Tokens,
+    pub presence: Presence,
+    /// Whether the upstream marked these counts as its last word, as
+    /// opposed to a running tally a stream can still change or end
+    /// without. A whole reply is always complete.
+    pub complete: bool,
+}
+
+/// Which completion choices still owe a finish reason, in fixed space even for
+/// an untrusted `n` (past 128 choices nothing is tracked).
+#[derive(Clone, Copy, Debug)]
+pub struct ChoiceFinishes {
+    count: u64,
+    remaining: u128,
+}
+
+impl ChoiceFinishes {
+    pub fn new(count: u64) -> Self {
+        let remaining = match count {
+            1..=128 => u128::MAX >> (128 - count),
+            _ => 0,
+        };
+        Self { count, remaining }
+    }
+
+    /// Records the finishes in a chunk's `choices`, and says whether the chunk
+    /// holds nothing else and every choice now has one. A missing index is
+    /// unambiguous only for a single choice.
+    pub fn observe(&mut self, choices: &[Value]) -> bool {
+        if !(1..=128).contains(&self.count) || choices.is_empty() {
+            return false;
+        }
+        let mut only_finishes = true;
+        for choice in choices {
+            let index = match choice.get("index") {
+                Some(i) => i.as_u64(),
+                None => (self.count == 1).then_some(0),
+            };
+            if let Some(i) =
+                index.filter(|&i| i < self.count && choice["finish_reason"].is_string())
+            {
+                self.remaining &= !(1u128 << i);
+            } else {
+                only_finishes = false;
+            }
+        }
+        only_finishes && self.remaining == 0
+    }
+
+    /// Whether a choice that can be tracked has yet to finish.
+    pub fn pending(&self) -> bool {
+        (1..=128).contains(&self.count) && self.remaining != 0
+    }
+}
+
+/// Whether a streamed event of this `type` is the last one of its Responses
+/// or Messages reply: the one that carries, or closes, the final usage.
+pub fn is_terminal_event(kind: &str) -> bool {
+    is_responses_end(kind) || kind == "message_stop"
+}
+
+/// Whether a streamed Responses event of this `type` ends its reply, the
+/// last word on its usage whether it completed, fell short or failed.
+pub fn is_responses_end(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.completed" | "response.incomplete" | "response.failed"
+    )
 }
 
 /// Longest stream line parsed (`response.completed` repeats the output).
@@ -214,57 +397,259 @@ pub const BODY_LIMIT: usize = 64 * 1024 * 1024;
 const STRIP_LINE_LIMIT: usize = 64 * 1024;
 
 /// Counts as the dialect reported them.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Counts {
     input: Option<u64>,
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
+    /// The Messages API's cache writes by lifetime, which replace the
+    /// aggregate in `cache_write` when they say anything.
+    write_5m: Option<u64>,
+    write_1h: Option<u64>,
+}
+
+impl Counts {
+    /// The cache writes and the long-lived part of them. A positive
+    /// breakdown by lifetime wins over the aggregate, so the same tokens
+    /// are never counted twice; an all-zero one gives way to it.
+    fn writes(&self) -> (Option<u64>, Option<u64>) {
+        let breakdown = self.breakdown();
+        if breakdown.unwrap_or(0) > 0 || self.cache_write.is_none() {
+            (breakdown, self.write_1h)
+        } else {
+            (self.cache_write, None)
+        }
+    }
+
+    /// The cache writes summed over the lifetimes, if any were named.
+    fn breakdown(&self) -> Option<u64> {
+        (self.write_5m.is_some() || self.write_1h.is_some()).then(|| {
+            self.write_5m
+                .unwrap_or(0)
+                .saturating_add(self.write_1h.unwrap_or(0))
+        })
+    }
+}
+
+/// The unsigned integer at JSON pointer `ptr` in `v`.
+fn count(v: &Value, ptr: &str) -> Option<u64> {
+    v.pointer(ptr).and_then(Value::as_u64)
+}
+
+/// The counts of an OpenAI `usage` object, spelled `prompt_tokens` and
+/// `completion_tokens` (Chat) or `input_tokens` and `output_tokens` (Responses).
+/// `lenient` takes either, Responses first, and one count alone; otherwise the
+/// dialect's own spelling and an input count are required.
+fn openai_counts(u: &Value, dialect: Dialect, lenient: bool) -> Option<Counts> {
+    let n = |ptr: &str| count(u, ptr);
+    let first = |ptrs: &[&str]| ptrs.iter().find_map(|ptr| n(ptr));
+    let responses = dialect == Dialect::Responses;
+    let (input, output) = match (lenient, responses) {
+        (true, _) => (
+            first(&["/input_tokens", "/prompt_tokens"]),
+            first(&["/output_tokens", "/completion_tokens"]),
+        ),
+        (false, true) => (n("/input_tokens"), n("/output_tokens")),
+        (false, false) => (n("/prompt_tokens"), n("/completion_tokens")),
+    };
+    if input.is_none() && (!lenient || output.is_none()) {
+        return None;
+    }
+    let (read, write, reasoning): (&[&str], &[&str], &[&str]) = match (lenient, responses) {
+        (true, _) => (
+            &[
+                "/input_tokens_details/cached_tokens",
+                "/prompt_tokens_details/cached_tokens",
+                // DeepSeek's.
+                "/prompt_cache_hit_tokens",
+            ],
+            &[
+                "/input_tokens_details/cache_write_tokens",
+                "/prompt_tokens_details/cache_write_tokens",
+            ],
+            &[
+                "/output_tokens_details/reasoning_tokens",
+                "/completion_tokens_details/reasoning_tokens",
+            ],
+        ),
+        (false, true) => (
+            &["/input_tokens_details/cached_tokens"],
+            &["/input_tokens_details/cache_write_tokens"],
+            &["/output_tokens_details/reasoning_tokens"],
+        ),
+        (false, false) => (
+            &[
+                "/prompt_tokens_details/cached_tokens",
+                "/prompt_cache_hit_tokens",
+            ],
+            // OpenRouter's, and llmman's from an Anthropic provider.
+            &["/prompt_tokens_details/cache_write_tokens"],
+            &["/completion_tokens_details/reasoning_tokens"],
+        ),
+    };
+    Some(Counts {
+        input,
+        output,
+        cache_read: first(read),
+        cache_write: first(write),
+        reasoning: first(reasoning),
+        ..Counts::default()
+    })
 }
 
 /// Reads token usage off a reply as it streams past, holding only the
 /// current line (or a whole-document body). With `strip`, it also drops
 /// the choiceless usage chunk the daemon asked for on a client's behalf.
+///
+/// [`Decoder::tokens`] is what a ledger wants: whatever the reply reported,
+/// as it reads best. A caller that bills what it reads asks for
+/// [`Decoder::metered`] and takes [`Decoder::evidence`], which also says
+/// which counters were reported and whether they are final.
 pub struct Decoder {
     dialect: Dialect,
     /// SSE or NDJSON rather than one JSON document.
     lines: bool,
     buf: Vec<u8>,
-    overflowed: bool,
+    /// The current line is over the limit and is being skipped.
+    skipping: bool,
     finished: bool,
     counts: Counts,
     strip: Option<Strip>,
+    metered: bool,
+    line_limit: usize,
+    /// Some line or body went over its limit.
+    limit_hit: bool,
+    /// Metered and over a limit: nothing more is read.
+    halted: bool,
+    finishes: ChoiceFinishes,
+    several_choices: bool,
+    /// The counts in hand were the last of their kind: a closing event, the
+    /// usage of a chunk that finishes every choice, a whole document.
+    complete: bool,
+    /// An OpenAI `usage` object was accepted, which a timings report from
+    /// llama-server must not replace.
+    reported: bool,
+    /// A Messages stream's `message_stop` has come.
+    stopped: bool,
+    /// A Messages stream's `message_delta` has reported the output.
+    delta_output: bool,
 }
 
 impl Decoder {
+    /// A decoder for an SSE or NDJSON stream of `dialect`.
+    pub fn stream(dialect: Dialect) -> Self {
+        Self::of(dialect, true, false)
+    }
+
+    /// A decoder for a reply of `dialect` held as one JSON document.
+    pub fn document(dialect: Dialect) -> Self {
+        Self::of(dialect, false, false)
+    }
+
+    /// Reads `body`, a whole reply or the whole stream, and returns what it
+    /// reported.
+    pub fn read_all(mut self, body: &[u8]) -> Option<Tokens> {
+        self.feed(bytes::Bytes::copy_from_slice(body));
+        self.finish();
+        self.tokens()
+    }
+
+    /// [`Decoder::read_all`], with the evidence instead of the tokens.
+    pub fn read_evidence(mut self, body: &[u8]) -> Option<Evidence> {
+        self.observe(body);
+        self.finish();
+        self.evidence()
+    }
+
+    /// The decoder for a reply of `dialect` whose content type is
+    /// `content_type` (`text/event-stream` and NDJSON are streams, anything
+    /// else one document). With `strip`, the choiceless usage chunk the
+    /// daemon asked for on a client's behalf is dropped from what
+    /// [`Decoder::feed`] returns.
     pub fn new(dialect: Dialect, content_type: Option<&str>, strip: bool) -> Self {
         let essence = content_type
             .and_then(|ct| ct.split(';').next())
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
+        Self::of(
+            dialect,
+            essence == "text/event-stream" || essence.ends_with("ndjson"),
+            strip,
+        )
+    }
+
+    fn of(dialect: Dialect, lines: bool, strip: bool) -> Self {
         Self {
             dialect,
-            lines: essence == "text/event-stream" || essence.ends_with("ndjson"),
+            lines,
             buf: Vec::new(),
-            overflowed: false,
+            skipping: false,
             finished: false,
             counts: Counts::default(),
             // Whatever the content type says: a mislabelled stream still
             // carries the chunk, and a document has no `data:` lines.
             strip: strip.then(Strip::default),
+            metered: false,
+            line_limit: LINE_LIMIT,
+            limit_hit: false,
+            halted: false,
+            finishes: ChoiceFinishes::new(1),
+            several_choices: false,
+            complete: false,
+            reported: false,
+            stopped: false,
+            delta_output: false,
         }
+    }
+
+    /// Reads for billing rather than a ledger: only what the upstream stood
+    /// behind counts, and a line over the limit ends the reading
+    /// ([`Decoder::overflowed`]). A Responses stream counts only its closing
+    /// event, a Messages stream nothing until `message_delta` reports the
+    /// output (`message_start`'s is a placeholder), and the OpenAI dialects
+    /// take either spelling and one count alone.
+    pub fn metered(mut self) -> Self {
+        self.metered = true;
+        self
+    }
+
+    /// The number of completion choices a chat stream carries. With more
+    /// than one, a stream's usage is complete only once every choice has
+    /// finished. Defaults to one.
+    pub fn choices(mut self, count: u64) -> Self {
+        self.finishes = ChoiceFinishes::new(count);
+        self.several_choices = count > 1;
+        self
+    }
+
+    /// The longest stream line read, in bytes (default 16 MiB). A line over
+    /// it is skipped, or with [`Decoder::metered`] ends the reading.
+    pub fn line_limit(mut self, bytes: usize) -> Self {
+        self.line_limit = bytes;
+        self
+    }
+
+    /// Whether a line (or a whole body) went over its limit.
+    pub fn overflowed(&self) -> bool {
+        self.limit_hit
     }
 
     /// Reads a chunk; returns what to send on in its place.
     pub fn feed(&mut self, chunk: bytes::Bytes) -> bytes::Bytes {
-        if !self.finished {
-            self.inspect(&chunk);
-        }
+        self.observe(&chunk);
         match &mut self.strip {
             Some(strip) => strip.filter(&chunk),
             None => chunk,
+        }
+    }
+
+    /// Reads a chunk without relaying it.
+    pub fn observe(&mut self, chunk: &[u8]) {
+        if !self.finished && !self.halted {
+            self.inspect(chunk);
         }
     }
 
@@ -274,11 +659,11 @@ impl Decoder {
             return bytes::Bytes::new();
         }
         let rest = std::mem::take(&mut self.buf);
-        if !self.overflowed {
+        if !self.skipping && !self.halted {
             if self.lines {
                 self.line(&rest);
             } else {
-                self.document(&rest);
+                self.read_document(&rest);
             }
         }
         match &mut self.strip {
@@ -289,27 +674,66 @@ impl Decoder {
 
     /// What the reply reported, if anything.
     pub fn tokens(&self) -> Option<Tokens> {
+        self.evidence().map(|evidence| evidence.tokens)
+    }
+
+    /// What the reply reported, which counters it named, and whether it is
+    /// final, if it reported anything.
+    pub fn evidence(&self) -> Option<Evidence> {
         let c = &self.counts;
         if c.input.is_none() && c.output.is_none() {
             return None;
         }
+        // A Messages stream's output is a placeholder until the delta.
+        if self.metered && self.lines && self.dialect == Dialect::Anthropic && !self.delta_output {
+            return None;
+        }
+        let (written, written_1h) = c.writes();
         let read = c.cache_read.unwrap_or(0);
-        let written = c.cache_write.unwrap_or(0);
+        let write = written.unwrap_or(0);
         let mut input = c.input.unwrap_or(0);
         if self.dialect == Dialect::Anthropic {
-            input = input.saturating_add(read).saturating_add(written);
+            input = input.saturating_add(read).saturating_add(write);
         }
-        let tokens = Tokens::new(input, read, written, c.output.unwrap_or(0));
-        Some(tokens.with_reasoning(c.reasoning.unwrap_or(0)))
+        let tokens = Tokens::new(input, read, write, c.output.unwrap_or(0))
+            .with_cache_write_1h(written_1h.unwrap_or(0))
+            .with_reasoning(c.reasoning.unwrap_or(0));
+        let complete = match (self.dialect, self.lines) {
+            (Dialect::Anthropic, true) => self.stopped,
+            _ => self.complete,
+        };
+        Some(Evidence {
+            tokens,
+            presence: Presence {
+                input: c.input.is_some(),
+                output: c.output.is_some(),
+                cache_read: c.cache_read.is_some(),
+                cache_write: written.is_some(),
+                cache_write_1h: written_1h.is_some(),
+                reasoning: c.reasoning.is_some(),
+            },
+            complete,
+        })
+    }
+
+    /// A line or body past its limit: skipped, or with `metered` the end of
+    /// the reading.
+    fn over_limit(&mut self) {
+        self.limit_hit = true;
+        if self.metered {
+            self.halted = true;
+            self.buf = Vec::new();
+        }
     }
 
     fn inspect(&mut self, chunk: &[u8]) {
         if !self.lines {
-            if self.overflowed {
+            if self.skipping {
                 return;
             }
             if self.buf.len() + chunk.len() > BODY_LIMIT {
-                self.overflowed = true;
+                self.skipping = true;
+                self.over_limit();
                 self.buf = Vec::new();
             } else {
                 self.buf.extend_from_slice(chunk);
@@ -319,35 +743,55 @@ impl Decoder {
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let (head, tail) = (&rest[..pos], &rest[pos + 1..]);
-            if self.buf.is_empty() && !self.overflowed {
-                self.line(head);
-            } else if !self.overflowed && self.buf.len() + head.len() <= LINE_LIMIT {
-                let mut line = std::mem::take(&mut self.buf);
-                line.extend_from_slice(head);
-                self.line(&line);
-                line.clear();
-                self.buf = line;
+            if self.buf.is_empty() && !self.skipping {
+                if head.len() <= self.line_limit {
+                    self.line(head);
+                } else {
+                    self.over_limit();
+                }
+            } else if !self.skipping {
+                if self.buf.len() + head.len() <= self.line_limit {
+                    let mut line = std::mem::take(&mut self.buf);
+                    line.extend_from_slice(head);
+                    self.line(&line);
+                    line.clear();
+                    self.buf = line;
+                } else {
+                    self.over_limit();
+                }
+            }
+            if self.halted {
+                return;
             }
             self.buf.clear();
-            self.overflowed = false;
+            self.skipping = false;
             rest = tail;
         }
-        if self.overflowed {
+        if self.skipping {
             return;
         }
-        if self.buf.len() + rest.len() > LINE_LIMIT {
-            self.overflowed = true;
+        if self.buf.len() + rest.len() > self.line_limit {
+            self.skipping = true;
+            self.over_limit();
             self.buf.clear();
         } else {
             self.buf.extend_from_slice(rest);
         }
     }
 
+    /// Whether a line is worth parsing.
+    fn marked(&self, payload: &[u8]) -> bool {
+        self.dialect.markers().iter().any(|m| contains(payload, m))
+            || (self.several_choices
+                && self.dialect == Dialect::OpenAi
+                && contains(payload, b"finish_reason"))
+    }
+
     /// An SSE `data:` line or an NDJSON object.
     fn line(&mut self, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
-        if !self.dialect.markers().iter().any(|m| contains(payload, m)) {
+        if !self.marked(payload) {
             return;
         }
         if let Ok(value) = serde_json::from_slice::<Value>(payload) {
@@ -357,114 +801,171 @@ impl Decoder {
 
     /// One JSON document (an array for Gemini without `alt=sse`), or
     /// failing that, lines after all.
-    fn document(&mut self, body: &[u8]) {
+    fn read_document(&mut self, body: &[u8]) {
         match serde_json::from_slice::<Value>(body) {
-            Ok(Value::Array(items)) => items.iter().for_each(|item| self.read(item)),
-            Ok(value) => self.read(&value),
-            Err(_) => body.split(|&b| b == b'\n').for_each(|line| self.line(line)),
+            Ok(Value::Array(items)) => {
+                items.iter().for_each(|item| self.read(item));
+                self.complete = true;
+            }
+            Ok(value) => {
+                self.read(&value);
+                self.complete = true;
+            }
+            // A stream under the wrong content type is read by its own
+            // rules: it is as complete as it says.
+            Err(_) => {
+                body.split(|&b| b == b'\n').for_each(|line| self.line(line));
+                self.complete |= self.stopped;
+            }
         }
     }
 
     fn read(&mut self, v: &Value) {
-        let n = |v: &Value, ptr: &str| v.pointer(ptr).and_then(Value::as_u64);
-        let c = &mut self.counts;
         match self.dialect {
             Dialect::OpenAi => {
-                if let Some(u) = v.get("usage").filter(|u| n(u, "/prompt_tokens").is_some()) {
-                    *c = Counts {
-                        input: n(u, "/prompt_tokens"),
-                        // `prompt_cache_hit_tokens` is DeepSeek's.
-                        cache_read: n(u, "/prompt_tokens_details/cached_tokens")
-                            .or_else(|| n(u, "/prompt_cache_hit_tokens")),
-                        // OpenRouter's, and llmman's from an Anthropic provider.
-                        cache_write: n(u, "/prompt_tokens_details/cache_write_tokens"),
-                        output: Some(n(u, "/completion_tokens").unwrap_or(0)),
-                        reasoning: n(u, "/completion_tokens_details/reasoning_tokens"),
-                    };
-                } else if let (Some(t), None) = (v.get("timings"), c.input) {
+                // A chunk with no choices closes the stream, unless some of
+                // several choices have yet to finish.
+                let terminal = v
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| {
+                        if choices.is_empty() {
+                            !(self.several_choices && self.finishes.pending())
+                        } else {
+                            self.finishes.observe(choices)
+                        }
+                    });
+                let counts = v
+                    .get("usage")
+                    .and_then(|u| openai_counts(u, self.dialect, self.metered));
+                if let Some(counts) = counts {
+                    self.counts = counts;
+                    self.reported = true;
+                    self.complete = terminal;
+                } else if let (Some(t), None, false) =
+                    (v.get("timings"), self.counts.input, self.reported)
+                {
                     // llama-server's, sent unasked; a later `usage` wins.
-                    let cached = n(t, "/cache_n").unwrap_or(0);
-                    if let (Some(prompt), Some(output)) = (n(t, "/prompt_n"), n(t, "/predicted_n"))
+                    let cached = count(t, "/cache_n").unwrap_or(0);
+                    if let (Some(prompt), Some(output)) =
+                        (count(t, "/prompt_n"), count(t, "/predicted_n"))
                     {
-                        *c = Counts {
+                        self.counts = Counts {
                             input: Some(prompt.saturating_add(cached)),
                             cache_read: Some(cached),
                             output: Some(output),
                             ..Counts::default()
                         };
+                        self.complete = terminal;
                     }
                 }
             }
             Dialect::Responses => {
-                for u in [v.get("usage"), v.pointer("/response/usage")]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(input) = n(u, "/input_tokens") {
-                        *c = Counts {
-                            input: Some(input),
-                            cache_read: n(u, "/input_tokens_details/cached_tokens"),
-                            cache_write: n(u, "/input_tokens_details/cache_write_tokens"),
-                            output: Some(n(u, "/output_tokens").unwrap_or(0)),
-                            reasoning: n(u, "/output_tokens_details/reasoning_tokens"),
-                        };
+                let end = v
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_responses_end);
+                let sources = if self.metered && self.lines {
+                    // Only the closing event's usage is the upstream's last word.
+                    if !end {
+                        return;
+                    }
+                    [v.pointer("/response/usage"), None]
+                } else {
+                    [v.get("usage"), v.pointer("/response/usage")]
+                };
+                for u in sources.into_iter().flatten() {
+                    if let Some(counts) = openai_counts(u, self.dialect, self.metered) {
+                        self.counts = counts;
+                        self.complete = end;
                     }
                 }
             }
             Dialect::Anthropic => {
                 // Spread over `message_start` and `message_delta`, either
                 // of which may carry any field, so each is kept apart.
-                for u in [v.get("usage"), v.pointer("/message/usage")]
-                    .into_iter()
-                    .flatten()
-                {
+                let kind = v.get("type").and_then(Value::as_str);
+                if kind == Some("message_stop") {
+                    self.stopped = true;
+                }
+                let strict = self.metered && self.lines;
+                let (sources, placeholder_output) = match (strict, kind) {
+                    (true, Some("message_start")) => ([v.pointer("/message/usage"), None], true),
+                    (true, Some("message_delta")) => ([v.get("usage"), None], false),
+                    (true, _) => return,
+                    (false, _) => ([v.get("usage"), v.pointer("/message/usage")], false),
+                };
+                let c = &mut self.counts;
+                let mut delta_output = false;
+                for u in sources.into_iter().flatten() {
                     let set = |field: &mut Option<u64>, key: &str| {
                         if let Some(value) = u.get(key).and_then(Value::as_u64) {
                             *field = Some(value);
                         }
                     };
+                    let written_before = c.cache_write;
                     set(&mut c.input, "input_tokens");
                     set(&mut c.cache_read, "cache_read_input_tokens");
                     set(&mut c.cache_write, "cache_creation_input_tokens");
-                    set(&mut c.output, "output_tokens");
+                    if !placeholder_output {
+                        set(&mut c.output, "output_tokens");
+                    }
+                    if let Some(by_lifetime) = u.get("cache_creation").filter(|b| b.is_object()) {
+                        c.write_5m = count(by_lifetime, "/ephemeral_5m_input_tokens");
+                        c.write_1h = count(by_lifetime, "/ephemeral_1h_input_tokens");
+                    } else if c.cache_write != written_before {
+                        // A changed aggregate with no breakdown of its own
+                        // supersedes the breakdown an earlier event gave.
+                        (c.write_5m, c.write_1h) = (None, None);
+                    }
+                    delta_output |=
+                        kind == Some("message_delta") && count(u, "/output_tokens").is_some();
                 }
+                self.delta_output |= delta_output;
             }
             Dialect::Ollama => {
-                let prompt = n(v, "/prompt_eval_count");
-                let output = n(v, "/eval_count");
+                let prompt = count(v, "/prompt_eval_count");
+                let output = count(v, "/eval_count");
                 if prompt.is_none() && output.is_none() {
                     return;
                 }
                 // `prompt_eval_count` is the whole prompt, cached part
                 // included; `max` keeps `cached` within the input.
-                let cached = n(v, "/prompt_eval_cached_count").unwrap_or(0);
-                *c = Counts {
-                    input: Some(prompt.unwrap_or(0).max(cached)),
-                    cache_read: Some(cached),
-                    cache_write: n(v, "/prompt_eval_cache_write_count"),
-                    output: Some(output.unwrap_or(0)),
-                    reasoning: None,
+                let cached = count(v, "/prompt_eval_cached_count");
+                self.counts = Counts {
+                    input: (prompt.is_some() || cached.is_some())
+                        .then(|| prompt.unwrap_or(0).max(cached.unwrap_or(0))),
+                    cache_read: cached,
+                    cache_write: count(v, "/prompt_eval_cache_write_count"),
+                    output,
+                    ..Counts::default()
                 };
+                self.complete = v.get("done").and_then(Value::as_bool) == Some(true);
             }
             Dialect::Gemini => {
                 let Some(m) = v.get("usageMetadata") else {
                     return;
                 };
-                let Some(prompt) = n(m, "/promptTokenCount") else {
+                let Some(prompt) = count(m, "/promptTokenCount") else {
                     return;
                 };
                 // The prompt count includes cached content; candidates
                 // exclude thoughts.
-                let tool_prompt = n(m, "/toolUsePromptTokenCount").unwrap_or(0);
-                let candidates = n(m, "/candidatesTokenCount").unwrap_or(0);
-                let thoughts = n(m, "/thoughtsTokenCount").unwrap_or(0);
-                *c = Counts {
+                let tool_prompt = count(m, "/toolUsePromptTokenCount").unwrap_or(0);
+                let candidates = count(m, "/candidatesTokenCount");
+                let thoughts = count(m, "/thoughtsTokenCount");
+                self.counts = Counts {
                     input: Some(prompt.saturating_add(tool_prompt)),
-                    cache_read: n(m, "/cachedContentTokenCount"),
-                    cache_write: None,
-                    output: Some(candidates.saturating_add(thoughts)),
-                    reasoning: Some(thoughts),
+                    cache_read: count(m, "/cachedContentTokenCount"),
+                    output: (candidates.is_some() || thoughts.is_some()).then(|| {
+                        candidates
+                            .unwrap_or(0)
+                            .saturating_add(thoughts.unwrap_or(0))
+                    }),
+                    reasoning: thoughts,
+                    ..Counts::default()
                 };
+                self.complete = v.pointer("/candidates/0/finishReason").is_some();
             }
         }
     }
@@ -822,6 +1323,7 @@ mod tests {
                 output: 15.0,
                 cache_read: 0.3,
                 cache_write: 3.75,
+                cache_write_1h: None,
                 reasoning: 15.0,
             }
         );
@@ -854,6 +1356,7 @@ mod tests {
                 output: 22.5,
                 cache_read: 0.6,
                 cache_write: 3.75,
+                cache_write_1h: None,
                 reasoning: 22.5,
             }
         );
@@ -882,6 +1385,7 @@ mod tests {
         assert_eq!(free.cost(&Tokens::new(10, 5, 0, 10)), 0.0);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn append_then_read_round_trips() {
         let dir = std::env::temp_dir().join(format!("llmman-usage-{}", std::process::id()));
@@ -919,5 +1423,811 @@ mod tests {
         assert!(lines[1].get("rate").is_none() && lines[1].get("cost").is_none());
         assert_eq!(lines[0]["rate"]["cache_read"], 0.3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn metered_stream(dialect: Dialect, events: &[&str]) -> Option<Evidence> {
+        let mut decoder = Decoder::stream(dialect).metered();
+        for event in events {
+            decoder.observe(format!("data: {event}\n\n").as_bytes());
+        }
+        decoder.evidence()
+    }
+
+    fn whole(dialect: Dialect, body: &str) -> Option<Evidence> {
+        Decoder::document(dialect)
+            .metered()
+            .read_evidence(body.as_bytes())
+    }
+
+    #[test]
+    fn evidence_tells_a_zero_from_a_count_that_was_not_reported() {
+        let only_output = whole(
+            Dialect::OpenAi,
+            r#"{"id":"c","choices":[],"usage":{"output_tokens":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(only_output.tokens, Tokens::new(0, 0, 0, 5));
+        assert_eq!(
+            only_output.presence,
+            Presence {
+                output: true,
+                ..Presence::default()
+            }
+        );
+        assert!(only_output.complete, "a whole reply is complete");
+        let zeros = whole(
+            Dialect::OpenAi,
+            r#"{"usage":{"prompt_tokens":0,"completion_tokens":0,
+               "prompt_tokens_details":{"cached_tokens":0}}}"#,
+        )
+        .unwrap();
+        assert_eq!(zeros.tokens, Tokens::default());
+        assert_eq!(
+            zeros.presence,
+            Presence {
+                cache_read: true,
+                ..Presence::INPUT_OUTPUT
+            }
+        );
+    }
+
+    /// A metered reading takes the Responses names over the Chat ones, field
+    /// by field, and one count alone is a report; a usage object with
+    /// neither, or with counts that are not integers, is not.
+    #[test]
+    fn metered_openai_usage_takes_either_spelling_and_one_count() {
+        let read = |usage: &str| {
+            whole(Dialect::OpenAi, &format!(r#"{{"usage":{usage}}}"#))
+                .map(|e| (e.tokens, e.presence))
+        };
+        assert_eq!(
+            read(r#"{"output_tokens":2}"#),
+            Some((
+                Tokens::new(0, 0, 0, 2),
+                Presence {
+                    output: true,
+                    ..Presence::default()
+                }
+            ))
+        );
+        let mixed = read(
+            r#"{"input_tokens":9,"prompt_tokens":1,"output_tokens":4,
+                "input_tokens_details":{"cached_tokens":0},
+                "prompt_tokens_details":{"cached_tokens":7},
+                "output_tokens_details":{"reasoning_tokens":3},
+                "completion_tokens_details":{"reasoning_tokens":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(mixed.0, Tokens::new(9, 0, 0, 4).with_reasoning(3));
+        assert!(mixed.1.cache_read && mixed.1.reasoning);
+        let chat =
+            read(r#"{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2}}"#)
+                .unwrap();
+        assert_eq!(chat.0, Tokens::new(0, 0, 0, 5).with_reasoning(2));
+        for none in [r#"{}"#, r#"{"total_tokens":5}"#, r#"{"input_tokens":"5"}"#] {
+            assert_eq!(read(none), None, "{none}");
+        }
+    }
+
+    /// The ledger reading keeps to the dialect's own spelling and wants the
+    /// input count, as it always has.
+    #[test]
+    fn a_ledger_reading_does_not_take_the_other_spelling_or_a_lone_count() {
+        for (dialect, body) in [
+            (Dialect::OpenAi, r#"{"usage":{"completion_tokens":5}}"#),
+            (
+                Dialect::OpenAi,
+                r#"{"usage":{"input_tokens":1,"output_tokens":5}}"#,
+            ),
+            (
+                Dialect::Responses,
+                r#"{"usage":{"prompt_tokens":1,"completion_tokens":5}}"#,
+            ),
+        ] {
+            assert_eq!(
+                Decoder::document(dialect).read_all(body.as_bytes()),
+                None,
+                "{body}"
+            );
+            assert!(whole(dialect, body).is_some(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_chat_stream_is_complete_once_every_choice_has_finished() {
+        let usage = r#""usage":{"prompt_tokens":3,"completion_tokens":2}"#;
+        let one = |finish: &str| format!(r#"{{"choices":[{finish}],{usage}}}"#);
+        let stream = |count: u64, events: &[String]| {
+            let mut decoder = Decoder::stream(Dialect::OpenAi).metered().choices(count);
+            for event in events {
+                decoder.observe(format!("data: {event}\n\n").as_bytes());
+            }
+            decoder.evidence().map(|e| (e.tokens.output, e.complete))
+        };
+        // The usage chunk with no choices closes a single-choice stream.
+        assert_eq!(
+            stream(1, &[format!(r#"{{"choices":[],{usage}}}"#)]),
+            Some((2, true))
+        );
+        assert_eq!(
+            stream(1, &[one(r#"{"finish_reason":"stop"}"#)]),
+            Some((2, true))
+        );
+        assert_eq!(
+            stream(1, &[one(r#"{"finish_reason":null}"#)]),
+            Some((2, false))
+        );
+        // One finished choice repeated does not finish the other.
+        let first = one(r#"{"index":1,"finish_reason":"stop"}"#);
+        assert_eq!(stream(2, &[first.clone(), first.clone()]), Some((2, false)));
+        let last = r#"{"choices":[{"index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":7}}"#;
+        assert_eq!(stream(2, &[first, last.to_string()]), Some((7, true)));
+        // Finishes seen on chunks without usage count.
+        assert_eq!(
+            stream(
+                2,
+                &[
+                    r#"{"choices":[{"index":1,"finish_reason":"stop"}]}"#.to_string(),
+                    last.to_string(),
+                ]
+            ),
+            Some((7, true))
+        );
+    }
+
+    #[test]
+    fn the_last_usage_chunk_wins_with_its_own_presence() {
+        let evidence = metered_stream(
+            Dialect::OpenAi,
+            &[
+                r#"{"choices":[],"usage":{"prompt_tokens":1}}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            ],
+        )
+        .unwrap();
+        assert_eq!((evidence.tokens.input, evidence.tokens.output), (3, 2));
+        assert_eq!(evidence.presence, Presence::INPUT_OUTPUT);
+        let partial = metered_stream(
+            Dialect::OpenAi,
+            &[r#"{"choices":[],"usage":{"prompt_tokens":1}}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            partial.presence,
+            Presence {
+                input: true,
+                ..Presence::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_metered_responses_stream_counts_only_its_closing_event() {
+        let usage = r#""usage":{"input_tokens":10,"output_tokens":4,"input_tokens_details":{"cached_tokens":6},"output_tokens_details":{"reasoning_tokens":3}}"#;
+        let created = format!(
+            r#"{{"type":"response.created","response":{{"status":"in_progress",{usage}}}}}"#
+        );
+        let completed = format!(
+            r#"{{"type":"response.completed","response":{{"status":"completed",{usage}}}}}"#
+        );
+        assert_eq!(metered_stream(Dialect::Responses, &[&created]), None);
+        let evidence = metered_stream(
+            Dialect::Responses,
+            &[
+                &created,
+                r#"{"type":"response.output_text.delta","delta":"x"}"#,
+                &completed,
+            ],
+        )
+        .unwrap();
+        assert_eq!(evidence.tokens, Tokens::new(10, 6, 0, 4).with_reasoning(3));
+        assert!(evidence.complete);
+        for end in ["response.incomplete", "response.failed"] {
+            let ended = completed.replace("response.completed", end);
+            assert!(
+                metered_stream(Dialect::Responses, &[&ended])
+                    .unwrap()
+                    .complete
+            );
+        }
+        // A ledger takes the interim report, which is not complete.
+        let mut ledger = Decoder::stream(Dialect::Responses);
+        ledger.observe(format!("data: {created}\n\n").as_bytes());
+        let interim = ledger.evidence().unwrap();
+        assert_eq!(interim.tokens.input, 10);
+        assert!(!interim.complete);
+        let body = format!(r#"{{"id":"resp","status":"completed",{usage}}}"#);
+        assert_eq!(
+            whole(Dialect::Responses, &body).map(|e| e.tokens),
+            Some(evidence.tokens)
+        );
+    }
+
+    const SPLIT: [&str; 3] = [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":99,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":2}}}}"#,
+        r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+        r#"{"type":"message_delta","usage":{"output_tokens":250}}"#,
+    ];
+
+    #[test]
+    fn a_metered_messages_stream_joins_start_and_delta_with_the_write_lifetimes() {
+        let evidence = metered_stream(Dialect::Anthropic, &SPLIT).unwrap();
+        // 25 + 5 read + 3 + 2 written: the breakdown replaces the aggregate 99.
+        assert_eq!(
+            evidence.tokens,
+            Tokens::new(35, 5, 5, 250).with_cache_write_1h(2)
+        );
+        assert!(!evidence.complete, "no message_stop yet");
+        assert!(evidence.presence.cache_write_1h);
+        let mut all = SPLIT.to_vec();
+        all.push(r#"{"type":"message_stop"}"#);
+        assert!(metered_stream(Dialect::Anthropic, &all).unwrap().complete);
+        // The output at `message_start` is a placeholder, not a count.
+        assert_eq!(metered_stream(Dialect::Anthropic, &SPLIT[..2]), None);
+        // A ledger takes it.
+        let mut ledger = Decoder::stream(Dialect::Anthropic);
+        ledger.observe(format!("data: {}\n\n", SPLIT[0]).as_bytes());
+        assert_eq!(ledger.tokens().map(|t| t.output), Some(1));
+    }
+
+    /// A later event that changes the cache-write aggregate and gives no
+    /// breakdown makes the breakdown of `message_start` stale: it must not
+    /// price writes the newer aggregate has replaced.
+    #[test]
+    fn a_newer_cache_write_aggregate_drops_the_stale_breakdown() {
+        let delta = r#"{"type":"message_delta","usage":{"output_tokens":9,"cache_creation_input_tokens":40}}"#;
+        let stale = [SPLIT[0], delta];
+        let evidence = metered_stream(Dialect::Anthropic, &stale).unwrap();
+        assert_eq!(evidence.tokens, Tokens::new(70, 5, 40, 9));
+        assert!(!evidence.presence.cache_write_1h);
+        // The same aggregate restated keeps the breakdown.
+        let same = r#"{"type":"message_delta","usage":{"output_tokens":9,"cache_creation_input_tokens":99}}"#;
+        let evidence = metered_stream(Dialect::Anthropic, &[SPLIT[0], same]).unwrap();
+        assert_eq!(evidence.tokens.cache_write_1h, 2);
+    }
+
+    #[test]
+    fn a_messages_stream_reports_what_each_side_named() {
+        let both = metered_stream(
+            Dialect::Anthropic,
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}"#,
+                r#"{"type":"message_delta","usage":{"output_tokens":250}}"#,
+            ],
+        )
+        .unwrap();
+        assert_eq!(both.presence, Presence::INPUT_OUTPUT);
+        // A start without `input_tokens`, which some providers send.
+        let no_input = metered_stream(
+            Dialect::Anthropic,
+            &[
+                r#"{"type":"message_start","message":{"usage":{"output_tokens":1}}}"#,
+                r#"{"type":"message_delta","usage":{"output_tokens":9}}"#,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            no_input.presence,
+            Presence {
+                output: true,
+                ..Presence::default()
+            }
+        );
+    }
+
+    /// A positive breakdown by lifetime replaces the aggregate, and an
+    /// all-zero one gives way to it.
+    #[test]
+    fn cache_writes_prefer_a_positive_breakdown_and_fall_back_to_the_aggregate() {
+        let writes = |generic: Option<u64>, ttl_5m: Option<u64>, ttl_1h: Option<u64>| {
+            let mut usage = serde_json::json!({"input_tokens": 0, "output_tokens": 0});
+            if let Some(generic) = generic {
+                usage["cache_creation_input_tokens"] = generic.into();
+            }
+            let mut by_lifetime = serde_json::Map::new();
+            if let Some(tokens) = ttl_5m {
+                by_lifetime.insert("ephemeral_5m_input_tokens".into(), tokens.into());
+            }
+            if let Some(tokens) = ttl_1h {
+                by_lifetime.insert("ephemeral_1h_input_tokens".into(), tokens.into());
+            }
+            usage["cache_creation"] = by_lifetime.into();
+            let evidence = whole(
+                Dialect::Anthropic,
+                &serde_json::json!({ "usage": usage }).to_string(),
+            )
+            .unwrap();
+            let (tokens, presence) = (evidence.tokens, evidence.presence);
+            (
+                tokens.input,
+                presence.cache_write.then_some(tokens.cache_write),
+                presence.cache_write_1h.then_some(tokens.cache_write_1h),
+            )
+        };
+        assert_eq!(writes(Some(5), Some(3), Some(2)), (5, Some(5), Some(2)));
+        assert_eq!(writes(Some(5), Some(0), Some(0)), (5, Some(5), None));
+        assert_eq!(writes(None, Some(0), Some(0)), (0, Some(0), Some(0)));
+        assert_eq!(writes(None, None, None), (0, None, None));
+        assert_eq!(writes(Some(4), None, None), (4, Some(4), None));
+    }
+
+    #[test]
+    fn a_whole_messages_reply_adds_the_cache_counts_and_needs_a_real_count() {
+        let evidence = whole(
+            Dialect::Anthropic,
+            r#"{"type":"message","usage":{"input_tokens":10,"output_tokens":7,
+               "cache_read_input_tokens":20,"cache_creation_input_tokens":30}}"#,
+        )
+        .unwrap();
+        assert_eq!(evidence.tokens, Tokens::new(60, 20, 30, 7));
+        assert_eq!(
+            whole(
+                Dialect::Anthropic,
+                r#"{"usage":{"cache_read_input_tokens":3}}"#
+            ),
+            None,
+            "cache counts alone are not usage"
+        );
+        let zero = whole(
+            Dialect::Anthropic,
+            r#"{"usage":{"input_tokens":0,"output_tokens":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(zero.tokens, Tokens::default(), "a known zero stays known");
+    }
+
+    #[test]
+    fn a_metered_decoder_stops_at_a_line_over_its_limit_and_a_ledger_skips_it() {
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n";
+        let mut metered = Decoder::stream(Dialect::OpenAi).metered().line_limit(16);
+        metered.observe(b"data: 0123456789");
+        assert!(!metered.overflowed());
+        metered.observe(b"0123456789");
+        assert!(metered.overflowed());
+        assert_eq!(metered.buf.capacity(), 0, "the long line is not held");
+        metered.observe(usage.as_bytes());
+        metered.observe(b"data: [DONE]\n\n");
+        assert_eq!(metered.evidence(), None);
+        assert_eq!(metered.finish(), bytes::Bytes::new());
+
+        let mut ledger = Decoder::stream(Dialect::OpenAi).line_limit(16 * 1024);
+        let long = format!("data: {}\n\n", "x".repeat(32 * 1024));
+        for chunk in long.as_bytes().chunks(4096) {
+            ledger.observe(chunk);
+        }
+        ledger.observe(usage.as_bytes());
+        assert!(ledger.overflowed());
+        assert_eq!(ledger.tokens(), Some(Tokens::new(7, 0, 0, 2)));
+    }
+
+    #[test]
+    fn a_line_split_at_every_byte_reads_the_same_when_metered() {
+        let stream = SPLIT
+            .iter()
+            .chain(&[r#"{"type":"message_stop"}"#])
+            .map(|event| format!("event: x\ndata: {event}\n\n"))
+            .collect::<String>();
+        let want = metered_stream(
+            Dialect::Anthropic,
+            &[SPLIT[0], SPLIT[2], r#"{"type":"message_stop"}"#],
+        );
+        for split in 1..stream.len() {
+            let mut decoder = Decoder::stream(Dialect::Anthropic).metered();
+            decoder.observe(&stream.as_bytes()[..split]);
+            decoder.observe(&stream.as_bytes()[split..]);
+            assert_eq!(decoder.evidence(), want, "split at {split}");
+        }
+    }
+
+    /// The limit is on a line, not on how it arrives: a line read whole in
+    /// one chunk is held to it like one split across chunks.
+    #[test]
+    fn a_line_over_the_limit_is_over_it_in_one_read_too() {
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n";
+        let line = usage.lines().next().unwrap().len();
+        let read = |limit: usize, metered: bool, split: bool| {
+            let mut decoder = Decoder::stream(Dialect::OpenAi).line_limit(limit);
+            if metered {
+                decoder = decoder.metered();
+            }
+            if split {
+                let (a, b) = usage.split_at(10);
+                decoder.observe(a.as_bytes());
+                decoder.observe(b.as_bytes());
+            } else {
+                decoder.observe(usage.as_bytes());
+            }
+            (decoder.overflowed(), decoder.tokens())
+        };
+        for split in [false, true] {
+            assert_eq!(read(line - 1, true, split), (true, None), "split {split}");
+            assert_eq!(
+                read(line - 1, false, split),
+                (true, None),
+                "a ledger skips it, split {split}"
+            );
+            assert_eq!(
+                read(line, true, split),
+                (false, Some(Tokens::new(7, 0, 0, 2))),
+                "a line at the limit is read, split {split}"
+            );
+        }
+    }
+
+    /// A stream sent under a document's content type and cut off after an
+    /// interim report is not a whole reply.
+    #[test]
+    fn a_stream_read_as_a_document_is_not_complete_for_being_read() {
+        let interim = "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+        let cut = Decoder::document(Dialect::Responses)
+            .read_evidence(interim.as_bytes())
+            .unwrap();
+        assert_eq!(cut.tokens, Tokens::new(3, 0, 0, 1));
+        assert!(!cut.complete);
+        let closed = format!(
+            "{interim}data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":3,\"output_tokens\":9}}}}}}\n\n"
+        );
+        let done = Decoder::document(Dialect::Responses)
+            .read_evidence(closed.as_bytes())
+            .unwrap();
+        assert_eq!(done.tokens, Tokens::new(3, 0, 0, 9));
+        assert!(done.complete);
+        let whole = Decoder::document(Dialect::Responses)
+            .read_evidence(br#"{"usage":{"input_tokens":3,"output_tokens":9}}"#)
+            .unwrap();
+        assert!(whole.complete, "a real document is whole");
+    }
+
+    /// A usage chunk with no choices ends a single-choice stream; with
+    /// several, it ends the stream only once every choice has finished.
+    #[test]
+    fn a_choiceless_usage_chunk_waits_for_every_choice() {
+        let usage = r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+        let finish =
+            |index: u64| format!(r#"{{"choices":[{{"index":{index},"finish_reason":"stop"}}]}}"#);
+        let complete = |events: &[String]| {
+            let mut decoder = Decoder::stream(Dialect::OpenAi).metered().choices(2);
+            for event in events {
+                decoder.observe(format!("data: {event}\n\n").as_bytes());
+            }
+            decoder.evidence().map(|e| e.complete)
+        };
+        assert_eq!(complete(&[finish(0), usage.to_string()]), Some(false));
+        assert_eq!(
+            complete(&[finish(0), finish(1), usage.to_string()]),
+            Some(true)
+        );
+        assert_eq!(complete(&[usage.to_string()]), Some(false));
+    }
+
+    #[test]
+    fn a_timings_report_does_not_replace_usage_that_was_accepted() {
+        let evidence = metered_stream(
+            Dialect::OpenAi,
+            &[
+                r#"{"choices":[],"usage":{"completion_tokens":12}}"#,
+                r#"{"choices":[],"timings":{"prompt_n":4,"predicted_n":7,"cache_n":0}}"#,
+            ],
+        )
+        .unwrap();
+        assert_eq!(evidence.tokens.output, 12);
+        let only_timings = metered_stream(
+            Dialect::OpenAi,
+            &[r#"{"choices":[],"timings":{"prompt_n":4,"predicted_n":7,"cache_n":0}}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            (only_timings.tokens.input, only_timings.tokens.output),
+            (4, 7)
+        );
+    }
+
+    #[test]
+    fn ollama_and_gemini_name_only_the_counts_they_reported() {
+        let ollama = whole(Dialect::Ollama, r#"{"done":true,"prompt_eval_count":12}"#).unwrap();
+        assert_eq!(ollama.tokens, Tokens::new(12, 0, 0, 0));
+        assert_eq!(
+            ollama.presence,
+            Presence {
+                input: true,
+                ..Presence::default()
+            }
+        );
+        let zeros = whole(
+            Dialect::Ollama,
+            r#"{"done":true,"prompt_eval_count":12,"eval_count":0,"prompt_eval_cached_count":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            zeros.presence,
+            Presence {
+                cache_read: true,
+                ..Presence::INPUT_OUTPUT
+            }
+        );
+        let gemini = whole(
+            Dialect::Gemini,
+            r#"{"usageMetadata":{"promptTokenCount":9}}"#,
+        )
+        .unwrap();
+        assert_eq!(gemini.tokens, Tokens::new(9, 0, 0, 0));
+        assert_eq!(
+            gemini.presence,
+            Presence {
+                input: true,
+                ..Presence::default()
+            }
+        );
+        let thoughts = whole(
+            Dialect::Gemini,
+            r#"{"usageMetadata":{"promptTokenCount":9,"thoughtsTokenCount":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(thoughts.tokens.output, 4);
+        assert_eq!(
+            thoughts.presence,
+            Presence {
+                input: true,
+                output: true,
+                reasoning: true,
+                ..Presence::default()
+            }
+        );
+    }
+
+    /// Counts built by hand can name more reasoning than output; pricing
+    /// does not underflow on them.
+    #[test]
+    fn reasoning_over_output_does_not_underflow_the_dollar_cost() {
+        let tokens = Tokens {
+            output: 1,
+            reasoning: 5,
+            ..Tokens::default()
+        };
+        let rate = Rate::of(&Cost::flat(1.0, 2.0), 0);
+        assert!(rate.cost(&tokens) > 0.0);
+        assert_eq!(rate.cost_nano_usd(&tokens), 10_000);
+    }
+
+    #[test]
+    fn a_huge_rate_saturates_instead_of_overflowing() {
+        let mut rate = Rate::of(&flat(1e30, 1e30, 1e30), 0);
+        rate.cache_write = 1e30;
+        let tokens = Tokens::new(u64::MAX, u64::MAX / 2, 5, u64::MAX / 2);
+        assert_eq!(rate.cost_nano_usd(&tokens), u64::MAX);
+        assert_eq!(
+            rate.cost_nano_usd(&Tokens::new(2, 0, 0, 0)),
+            u64::MAX,
+            "two tokens at an absurd rate"
+        );
+    }
+
+    #[test]
+    fn choices_finish_in_any_order_and_only_with_an_index_when_there_are_several() {
+        let finish = |index: Option<u64>, reason: Value| {
+            let mut choice = serde_json::json!({ "finish_reason": reason });
+            if let Some(index) = index {
+                choice["index"] = index.into();
+            }
+            choice
+        };
+        let mut two = ChoiceFinishes::new(2);
+        assert!(!two.observe(&[finish(Some(1), "stop".into())]));
+        // Repeats, a bad index and a non-string reason finish nothing.
+        for choices in [
+            vec![finish(Some(1), "stop".into())],
+            vec![finish(Some(2), "stop".into()), finish(Some(0), true.into())],
+            vec![finish(None, "stop".into())],
+            vec![finish(Some(0), Value::Null), finish(Some(1), "stop".into())],
+            vec![],
+        ] {
+            assert!(!two.observe(&choices), "{choices:?}");
+        }
+        assert!(two.observe(&[finish(Some(0), "length".into())]));
+        let mut one = ChoiceFinishes::new(1);
+        assert!(one.observe(&[finish(None, "stop".into())]));
+        // Past the bitmap nothing can be told apart.
+        assert!(!ChoiceFinishes::new(129).observe(&[finish(Some(0), "stop".into())]));
+    }
+
+    #[test]
+    fn terminal_events_are_those_that_close_a_reply() {
+        for kind in [
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "message_stop",
+        ] {
+            assert!(is_terminal_event(kind), "{kind}");
+        }
+        for kind in [
+            "response.created",
+            "message_delta",
+            "response.output_text.done",
+        ] {
+            assert!(!is_terminal_event(kind), "{kind}");
+        }
+    }
+
+    fn flat(input: f64, output: f64, cache_read: f64) -> Cost {
+        Cost {
+            cache_read: Some(cache_read),
+            ..Cost::flat(input, output)
+        }
+    }
+
+    #[test]
+    fn nano_dollars_price_each_class_of_token_and_round_up() {
+        let cost = flat(0.15, 0.60, 0.075);
+        let tokens = Tokens::new(1_000_000, 200_000, 0, 500_000);
+        // 800k * 0.15 + 200k * 0.075 + 500k * 0.60 = 0.12 + 0.015 + 0.30 USD.
+        assert_eq!(cost.nano_usd(&tokens), 435_000_000);
+        assert_eq!(
+            cost.nano_usd(&Tokens::new(1, 0, 0, 0)),
+            150,
+            "0.15 USD per million is 150 nano per token"
+        );
+        let tiny = Cost::flat(0.000_000_001, 0.0);
+        assert_eq!(
+            tiny.nano_usd(&Tokens::new(1, 0, 0, 0)),
+            1,
+            "a fraction rounds up"
+        );
+        assert_eq!(tiny.nano_usd(&Tokens::default()), 0);
+    }
+
+    #[test]
+    fn nano_dollars_price_cache_writes_and_their_longer_lifetime() {
+        let cost = Cost {
+            cache_write: Some(0.30),
+            ..flat(0.15, 0.60, 0.075)
+        };
+        let written = Tokens::new(1_000_000, 200_000, 300_000, 0);
+        // 500k * 0.15 + 200k * 0.075 + 300k * 0.30 = 0.075 + 0.015 + 0.09 USD.
+        assert_eq!(cost.nano_usd(&written), 180_000_000);
+        // An over-report is clamped into the prompt, never priced past it.
+        let clamped = Tokens::new(10, 8, 1_000, 0);
+        assert_eq!(
+            cost.nano_usd(&clamped),
+            (8 * 75_000_000u64 + 2 * 300_000_000u64).div_ceil(1_000_000)
+        );
+        // Without a longer-lived rate, those writes cost the same.
+        let split = written.with_cache_write_1h(100_000);
+        assert_eq!(cost.nano_usd(&split), 180_000_000);
+        let priced = Cost {
+            cache_write_1h: Some(0.60),
+            ..cost
+        };
+        // 200k of the writes at 0.30 and 100k at 0.60: 0.03 USD more.
+        assert_eq!(priced.nano_usd(&split), 210_000_000);
+        assert!((Rate::of(&priced, split.input).cost(&split) - 0.21).abs() < 1e-12);
+    }
+
+    /// Reasoning is part of the output; at the output rate it adds nothing.
+    #[test]
+    fn nano_dollars_agree_with_dollars() {
+        let cost = Cost {
+            reasoning: Some(2.1),
+            ..flat(0.2, 0.7, 0.1)
+        };
+        let tokens = Tokens::new(1_000, 100, 0, 1_000).with_reasoning(600);
+        let usd = Rate::of(&cost, tokens.input).cost(&tokens);
+        let nanos = cost.nano_usd(&tokens);
+        assert!((nanos as f64 / 1e9 - usd).abs() < 1e-9, "{nanos} vs {usd}");
+        let plain = Tokens::new(1_000, 100, 0, 1_000);
+        assert_eq!(
+            cost.nano_usd(&plain.with_reasoning(600)),
+            Cost {
+                reasoning: None,
+                ..cost.clone()
+            }
+            .nano_usd(&plain)
+                + (600 * 1_400_000_000u64).div_ceil(1_000_000)
+        );
+    }
+
+    #[test]
+    fn tokens_without_a_long_write_serialize_as_they_always_did() {
+        let tokens = Tokens::new(10, 4, 6, 1);
+        let json = serde_json::to_value(tokens).unwrap();
+        assert!(json.get("cache_write_1h").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<Tokens>(json).unwrap(), tokens);
+        let long = tokens.with_cache_write_1h(99);
+        assert_eq!(long.cache_write_1h, 6, "clamped into the writes");
+        let json = serde_json::to_value(long).unwrap();
+        assert_eq!(json["cache_write_1h"], 6);
+        assert_eq!(serde_json::from_value::<Tokens>(json).unwrap(), long);
+        let mut total = long;
+        total.add(&long);
+        assert_eq!(total.cache_write_1h, 12);
+        let rate = Rate::of(&Cost::flat(1.0, 2.0), 10);
+        assert!(serde_json::to_value(rate)
+            .unwrap()
+            .get("cache_write_1h")
+            .is_none());
+    }
+
+    /// The same reply read whole and as a stream gives the same tokens, in
+    /// every dialect.
+    #[test]
+    fn every_dialect_reads_a_whole_reply_and_a_stream() {
+        let expected = Tokens::new(100, 40, 0, 30).with_reasoning(0);
+        let cases: [(Dialect, &str, &str, Tokens); 5] = [
+            (
+                Dialect::OpenAi,
+                r#"{"usage":{"prompt_tokens":100,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":40}}}"#,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,",
+                    "\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+                expected,
+            ),
+            (
+                Dialect::Anthropic,
+                r#"{"usage":{"input_tokens":60,"cache_read_input_tokens":40,"output_tokens":30}}"#,
+                concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{",
+                    "\"input_tokens\":60,\"cache_read_input_tokens\":40,\"output_tokens\":1}}}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":30}}\n\n",
+                ),
+                expected,
+            ),
+            (
+                Dialect::Responses,
+                r#"{"usage":{"input_tokens":100,"output_tokens":30,"input_tokens_details":{"cached_tokens":40}}}"#,
+                concat!(
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{",
+                    "\"input_tokens\":100,\"output_tokens\":30,",
+                    "\"input_tokens_details\":{\"cached_tokens\":40}}}}\n\n",
+                ),
+                expected,
+            ),
+            (
+                Dialect::Ollama,
+                r#"{"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":40,"eval_count":30}"#,
+                concat!(
+                    "{\"done\":false,\"response\":\"x\"}\n",
+                    "{\"done\":true,\"prompt_eval_count\":100,",
+                    "\"prompt_eval_cached_count\":40,\"eval_count\":30}\n",
+                ),
+                expected,
+            ),
+            (
+                Dialect::Gemini,
+                r#"{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":30}}"#,
+                concat!(
+                    "data: {\"usageMetadata\":{\"promptTokenCount\":100,",
+                    "\"cachedContentTokenCount\":40,\"candidatesTokenCount\":30}}\n\n",
+                ),
+                expected,
+            ),
+        ];
+        for (dialect, body, stream, tokens) in cases {
+            let whole = Decoder::document(dialect).read_all(body.as_bytes());
+            assert_eq!(whole, Some(tokens), "{dialect:?} whole");
+            let streamed = Decoder::stream(dialect).read_all(stream.as_bytes());
+            assert_eq!(streamed, Some(tokens), "{dialect:?} stream");
+            // By content type, as the daemon picks it.
+            let by_type = |content_type| {
+                let mut decoder = Decoder::new(dialect, Some(content_type), false);
+                decoder.feed(Bytes::copy_from_slice(stream.as_bytes()));
+                decoder.finish();
+                decoder.tokens()
+            };
+            let ct = if dialect == Dialect::Ollama {
+                "application/x-ndjson"
+            } else {
+                "text/event-stream; charset=utf-8"
+            };
+            assert_eq!(by_type(ct), Some(tokens), "{dialect:?} by content type");
+        }
+        assert_eq!(Decoder::document(Dialect::OpenAi).read_all(b"{}"), None);
     }
 }

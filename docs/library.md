@@ -1,0 +1,234 @@
+# Using llmman as a library
+
+The `llmman` crate has two layers, chosen with Cargo features.
+
+```toml
+# The library layer alone: no Go toolchain, no web UI, no cloud SDK.
+llmman = { version = "0.1", default-features = false, features = ["gateway"] }
+```
+
+`daemon` is the default feature and brings in everything else, `gateway`
+included, so the library layer is the same code in both builds. `client` adds
+`reqwest` and the request types of `authscheme` and `credentials`; `sigv4`
+adds the AWS signing crates and the `sigv4` module. Both are in `daemon`.
+
+## What is light and what is the daemon
+
+| | `gateway` (the library layer) | `daemon` only |
+|---|---|---|
+| Translation | `wire`: five client dialects, two upstream wires, stream transcoder | the serve handlers that call it (`cmd::serve`) |
+| Thinking | `reasoning`: request to upstream parameters, offered levels | |
+| Catalog | `providers`: types, built-in endpoints, models.dev parsing, layers, subscription and cloud providers read from environment variables | the models.dev download and its cache, key lookup from the store, `llmman.conf` |
+| Usage | `usage`: `Decoder`, `Evidence`, `Presence`, `Tokens`, `Rate`, `Entry` | the `usage.jsonl` ledger file |
+| Credentials | `credentials`: `Secret`, `Resolved`, `RequestSigner`, `Status`; `authscheme`: where a credential goes on a request | stored keys, OAuth logins, external sources, cloud credential chains |
+| Endpoints | `endpoints`: Bedrock and Vertex base URLs, the `anthropic-beta` values Bedrock accepts | |
+| Signing | `sigv4` (feature `sigv4`): the headers that SigV4-sign a request | |
+| Everything else | `thinking`, `harmony`, `chat_template`, `ordered` | CLI, container and process backends, llama.cpp and MLX, web UI, Go shim, S3 source, Xet downloads |
+
+The layer takes no file, environment variable or global state of its own: the
+caller passes the models.dev JSON, the variable lookup and the config in. It
+starts no server and no runtime, and with `gateway` alone links no HTTP client.
+
+CI builds the layer with a `go` first on `PATH` that only fails, and checks
+its `cargo tree` against a list of crates it must not pull in (`aws-config`,
+`aws-sdk-s3`, `hf-xet`, `tokenizers`, `image`, `portable-pty`, `libloading`,
+`axum-server`, `multer`, `axum`).
+
+## One request, end to end
+
+```text
+client body ──► wire::translate_request(dialect, upstream wire, body, target)
+                  │   (reasoning::apply_to_chat runs inside, from target.facts)
+                  ▼
+        Translated { body, route, headers, streaming, reply }
+                  │   caller: URL = Provider::url(route),
+                  │           Auth::apply(wire, request, credential), send
+                  ▼
+        upstream bytes ──► usage::Decoder::feed ──► wire::Transcoder::feed ──► client bytes
+                               │                                   │
+                          tokens() or evidence(),                 finish() at the end
+                          Rate::of(cost, input).cost()
+```
+
+`examples/support/mod.rs` is this loop with a config and usage totals;
+`examples/provider_gateway.rs` and `examples/ollama_api_server.rs` are the
+routes on top of it, and `tests/gateway_examples.rs` runs both against a fake
+upstream on loopback. They need the `gateway` and `client` features (axum is
+the examples' own dependency):
+
+```sh
+cargo run --example provider_gateway --no-default-features --features gateway,client \
+    -- --config gateway.toml --listen 127.0.0.1:4000
+```
+
+- `Translated::streaming` is whether the *client* asked to stream. The upstream
+  is asked for a stream in every case but an OpenAI chat client that did not
+  stream. A client that did not stream gets nothing from `Transcoder::feed` and
+  the whole JSON object from `finish`; answer 502 if `Transcoder::failed` is set
+  after it.
+- A chat client's stream has no usage chunk unless it sets
+  `stream_options.include_usage`. To bill it anyway, set that option on the
+  upstream request and build the decoder with `Decoder::new(dialect,
+  content_type, true)`, which drops the chunk the client did not ask for.
+- The Messages wire counts cached tokens beside `input_tokens`, the other wires
+  inside the prompt count; `Decoder` folds both into `Tokens`.
+
+## Metering what a reply cost
+
+`usage::Decoder` reads token counts off a reply as its bytes pass, whole or
+streamed, holding one line at a time. `Decoder::tokens` is what a ledger wants.
+A caller that bills what it reads builds it with `Decoder::metered` and asks
+for `Decoder::evidence`:
+
+- `Evidence::tokens`: input, output, and the cache read, cache write (and the
+  longer-lived part of it) and reasoning counts, clamped into the first two so
+  an over-report never bills a token twice.
+- `Evidence::presence`: one flag per counter the reply named; a counter left
+  out is zero in `tokens` and `false` here.
+- `Evidence::complete`: whether the reply marked the counts as its last word.
+  A Responses stream completes at its closing event, a Messages stream at
+  `message_stop`, a chat stream when the chunk with usage finishes every choice
+  (`Decoder::choices` says how many), a whole reply always.
+- A metered decoder counts only what the upstream stood behind: not a Responses
+  stream's interim reports nor the placeholder output of `message_start`. The
+  OpenAI dialects take either spelling of the counts and one count alone.
+- `Decoder::line_limit` bounds a line. A line over it is skipped, and by a
+  metered decoder ends the reading (`Decoder::overflowed`).
+
+`Rate::of(&cost, input)` picks the tier, `Rate::cost` gives US dollars, and
+`Rate::cost_nano_usd` (or `Cost::nano_usd`) gives billionths of a dollar,
+rounded up, in integer arithmetic, so a sum comes out the same in any order. A
+`Cost` may carry a rate for longer-lived cache writes
+(`Cost::cache_write_1h`); models.dev publishes none, so a caller supplies it.
+
+## Extension points
+
+### Model facts: `Overrides`
+
+`reasoning::Facts` says what is known about a model: its thinking levels,
+whether it reasons, whether it accepts `verbosity`. `Facts::from_model` reads
+them from the catalog. A caller that knows better supplies an `Overrides`
+(any closure of the right shape), which `Facts::resolve` consults after the
+catalog:
+
+```rust
+use llmman::reasoning::Facts;
+
+let overrides = |provider: Option<&str>, model: &str, mut facts: Facts| {
+    if provider == Some("acme") && model.starts_with("acme-r") {
+        facts.reasons = Some(true);
+        facts.levels = Some(vec!["low".into(), "high".into()]);
+    }
+    facts
+};
+let facts = Facts::resolve(Some("acme"), "acme-r1", Facts::default(), &overrides);
+assert_eq!(facts.reasons, Some(true));
+```
+
+Pass the result to `wire::Target::facts` and `reasoning::upstream_params`. A
+`None` field lets the client's value through as written;
+`reasoning::offered_levels(&facts)` lists the levels for a model listing.
+
+A request already in the dialect of its provider is mapped in place by
+`reasoning::apply_to_chat` and `reasoning::apply_to_responses`, which keep what
+the client set (a `null` counts as unset). A Messages request has no such
+function: its `thinking` and `output_config` are already the upstream's
+vocabulary.
+
+### Serving replies you did not choose: `Options`, `Limits`, failures
+
+A caller serving other people's clients usually wants more of a reply than a
+daemon on one machine does. Each is a field of the `wire::ReplyContext` and
+off by default.
+
+- `wire::Limits` bounds a reply: the longest line of the upstream's stream
+  (every dialect) and, for Responses, the tool calls, the bytes of arguments
+  and tool name, and the bytes of text and of reasoning. A reply over a bound
+  fails, and a Responses client is told with `response.failed`. A reply held
+  whole is not held to the line bound, which its replayed stream would break.
+- `wire::responses::Options`: `honest_finish` reports a reply cut short as
+  `incomplete` and an unknown finish reason as a failure; `reasoning_text`
+  returns reasoning as `reasoning_text` content and reads it back on the next
+  request, as thinking models expect across tool calls; `generic_errors` makes
+  `response.failed` say only what kind of failure it was.
+- `Transcoder::failure` and `TranslatedResponse::failure` say why a Responses
+  reply failed: a `wire::Failure` whose `FailureKind` (`Upstream`,
+  `Unsupported`, `Limit`, `Malformed`) is safe to log and whose `detail` may
+  quote the stream and is not.
+
+`wire::responses::unsupported` names the first thing in a request that
+translating would drop or cannot carry, for a caller that would rather answer
+`400`. `wire::responses::references_state` says whether a request refers to
+stored state, which is refused whatever else is set, and
+`wire::responses::forget_minted_reasoning_ids` takes the ids this crate gave
+reasoning items out of a request bound for an upstream that speaks Responses.
+
+### Catalog overlays
+
+A `Catalog` is built in layers, each winning over the one before:
+
+1. `Catalog::from_json_with(models_dev_json, &Sources)`: the models.dev
+   document the caller supplies; `Sources` says where the variables of a
+   templated base URL come from and whether login-only providers are offered.
+2. `Catalog::with_configured_using(&[ConfiguredProvider], &auth_of)`:
+   providers defined by hand (`from_configured_using` for those alone). One
+   with a catalog id replaces the catalog's, which is how a proxy goes in front
+   of a hosted API. `auth_of` gives each provider's `authscheme::Auth`.
+3. `Catalog::with_provider(Provider)`: a provider built in code.
+4. `Catalog::with_model_facts(provider, model, ModelFacts)`: prices, reply
+   ceiling, window, thinking levels, capabilities. Each `Some` field replaces
+   the catalog's value; a model the provider does not list is added.
+
+### `LineConverter`
+
+`wire::LineConverter` is the trait the Responses, Messages, Gemini and Ollama
+stream converters implement: one chat-completions SSE line at a time (`line`),
+the end of the stream (`finish`), and folding a held reply into one object
+(`fold`). `wire::Transcoder` builds one from its `Dialect`; a converter of your
+own is driven directly, with `wire::sse::LineBuffer` cutting the bytes into
+lines:
+
+```rust
+use llmman::wire::sse::LineBuffer;
+use llmman::wire::LineConverter;
+
+fn relay(converter: &mut impl LineConverter, chunk: &[u8], lines: &mut LineBuffer) -> String {
+    lines.push(chunk).iter().map(|line| converter.line(line)).collect()
+}
+```
+
+## Adding a client dialect
+
+A client dialect is a request shape and a reply shape; everything is made a
+chat completion in between.
+
+1. Add a variant to `wire::Dialect` and its content type in
+   `Dialect::content_type`.
+2. Write the request translator, `fn(&Value, ...) -> anyhow::Result<Value>`,
+   returning a chat completion with `"stream": true` and
+   `"stream_options": {"include_usage": true}`. Read the client's thinking with
+   `reasoning::Request` (add a `from_*` reader for a new spelling) and write it
+   with `Request::write_chat`.
+3. Write a `StreamConverter` with `line`, `finish`, `failed` and `fold`, and add
+   it to the `line_converter!` list in `wire/mod.rs`.
+4. Add the arm to `wire::translate_request` and to `Transcoder::new`.
+5. In `usage`, add the dialect to `Dialect::of_route` and to the `Decoder`'s
+   markers and counters, if it reports tokens.
+6. Test it against `wire::SAMPLE_CHAT_STREAM` and a whole-completion reply, as
+   the tests in `wire/mod.rs` do.
+
+## Adding an upstream wire
+
+An upstream wire is a request shape and a stream shape the gateway sends to.
+
+1. Add a variant to `providers::Wire`, with its `as_str` name (also the
+   `wire = "..."` value of a configured provider).
+2. Give it a default credential placement in `authscheme::Scheme::effective`.
+3. Write the request builder from a chat completion (as
+   `wire::anthropic::upstream_request` does) and add the arm to
+   `wire::translate_request` with the route and headers it needs.
+4. Write a converter from the wire's stream to chat-completions SSE (as
+   `wire::anthropic::StreamConverter` does) and hook it in `Transcoder::new`.
+5. Map the wire to a `usage::Dialect` so `Decoder` can read its tokens.
+6. Add the wire to `reasoning::upstream_params` if it takes its thinking
+   parameters elsewhere (the Messages wire does).

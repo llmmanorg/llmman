@@ -519,20 +519,7 @@ impl ProviderConf {
     }
 }
 
-/// A provider `llmman.conf` defines, merged across every file that
-/// mentions it. What `crate::providers` turns into a `Provider`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfiguredProvider {
-    pub id: String,
-    /// `name` from the file, else the id.
-    pub name: String,
-    /// Without its trailing slash, as `Provider::base_url` is kept.
-    pub base_url: String,
-    pub wire: crate::providers::Wire,
-    /// `api_key_env`, when set. The `api_key` itself is not here: it is
-    /// reached through [`provider_api_key`], behind the file-mode gate.
-    pub key_env: Option<String>,
-}
+pub use crate::providers::ConfiguredProvider;
 
 /// The `[verify]` section. [`crate::verify`] owns what these strings
 /// mean; this module only spells out their shape.

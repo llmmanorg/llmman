@@ -394,9 +394,9 @@ llmman launch claude --model qwen3.8          # starts on that pulled model
 llmman launch claude                          # the model it last ran, else the loaded or latest pulled one, else a provider you have a key for
 ```
 
-(Copilot CLI and Gemini CLI take one model, so only the starting one is
-configured. Only claude, codex, opencode, hermes and openclaw have a "last
-ran" model llmman reads; the others go to the loaded or latest pulled model.)
+(Gemini CLI takes one model, so only the starting one is configured. Only
+claude, codex, opencode, hermes and openclaw have a "last ran" model llmman
+reads; the others go to the loaded or latest pulled model.)
 
 Run `llmman launch` with no arguments to list the supported integrations
 (Claude Code, OpenCode, Codex, GitHub Copilot CLI, Factory Droid, Pi, OMP, Cline, Aider,
@@ -428,26 +428,52 @@ llmman launch claude --model qwen3.8 --optimizer tk
 
 Claude Code is told the model's context window in
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so it doesn't warn that it doesn't recognize
-the model. llmman sets it when it knows a window for the launched model, the
-session runs that model (no `--model`, an alias, or the same model), and you
-haven't set it yourself.
+the model: the model's window where llmman knows one, else 128000. llmman sets
+it when the session runs the launched model and you haven't set it yourself.
+llmman's own key (its placeholder, or a launch's session token) is recorded as
+approved in `~/.claude.json` (in `CLAUDE_CONFIG_DIR` if set), so there is no
+"Detected a custom API key" question on a fresh home; a session token is taken
+out again when Claude Code exits. A key of your own (`LLMMAN_API_KEY`) is yours
+to answer for, and none of it is written.
 
-Codex runs with a profile llmman writes to `~/.codex/llmman.config.toml`,
-keeping what Codex saves there. The project it runs in (its repository root,
-or the directory; `--cd`/`-C` is followed) is marked trusted, so Codex doesn't
-ask every time. That lets Codex load the repository's own `.codex/config.toml`,
-so review a project before launching Codex in it. A decision Codex already has
-for the project, there or in `~/.codex/config.toml`, is kept.
+Codex runs with `-c` overrides rather than `--profile` (which would run it
+without its shared background server): a provider named `llmman` at the
+daemon, and the model catalog. The project it runs in (its repository root, or
+the directory; `--cd`/`-C` is followed) is marked trusted for the run, so Codex
+doesn't ask every time. That lets Codex load the repository's own
+`.codex/config.toml`, so review a project before launching Codex in it. A
+decision Codex already has for the project in `~/.codex/config.toml` is kept.
+Only OpenAI's own models are told they take a verbosity. An
+`llmman.config.toml` an earlier llmman left in `~/.codex` is no longer read.
 
 GitHub Copilot uses the standalone `copilot` CLI (`npm install -g
 @github/copilot`) in BYOK mode, so a local-model launch does not
-require a GitHub login.
+require a GitHub login. llmman declares the launch's models, with their levels
+and windows, in a `providers.json` private to the launch
+(`COPILOT_PROVIDERS_CONFIG`, removed when Copilot exits; your `~/.copilot` is
+untouched), so `/model` switches among them. Copilot sends every declared
+model in each request's prompt, which must fit the starting model's window, so
+llmman declares as many from the front of the list as fit, at most 256, and
+says how many. An image `--sandbox` cannot see the file, so Copilot gets the
+one model it starts on through its environment variables.
+
+OpenClaw's first-run onboarding runs with `--auth-choice skip`, which
+registers no model provider and so pulls nothing. The provider and every model
+of the launch, with `/think` choices, are written on every launch.
 
 AGY requires version 1.1.13 or newer for Gemini API-key and custom-endpoint
 support. llmman writes Gemini mode to its own stable settings directory at
 `~/.gemini/llmman/`; your AGY settings stay untouched. The model list needs an
 AGY with `--settings` (checked in its `--help`); an older one, such as 1.2.2,
-starts on the selected model alone and llmman says so.
+starts on the selected model alone and llmman says so. AGY's `/model` lists the
+launched provider's models first, and its effort level is passed on as the
+reasoning effort. A launch trusts the folder you launch from and marks AGY's
+colour and terms screens done; no data-collection consent is recorded. The
+"Gemini API key" in AGY's header is its name for the sign-in mode.
+
+Hermes asks "Help improve Hermes?" before its first chat. A launch records
+"No thanks" (collection and upload off) in `config.yaml` when it holds no
+answer yet; an answer you gave stays.
 
 Cline merges the Ollama provider into `~/.cline/data/settings/providers.json`
 and `globalState.json`, honouring `CLINE_DIR` like Cline does.
@@ -553,6 +579,33 @@ agent images, so the integration does not need to be installed on your
 machine. What each sandbox shares, and how it reaches `llmman serve`, is
 in [docs/sandbox.md](docs/sandbox.md).
 
+## Use llmman as a library
+
+The translation layer under `llmman serve` is a Rust crate you can build on
+without the daemon: the provider catalog, translation between client dialects
+(OpenAI chat completions, Responses, Anthropic Messages, Gemini, Ollama) and
+upstream wires, the mapping of a thinking request to provider parameters, and
+token and cost accounting. Turn off the default features and ask for
+`gateway`; there is no Go toolchain, web UI or cloud SDK in that build.
+
+```toml
+llmman = { version = "0.1", default-features = false, features = ["gateway"] }
+```
+
+Two runnable examples need only those and `client` (the HTTP client). They read
+a small TOML config of providers and model aliases:
+
+```sh
+cargo run --example provider_gateway --no-default-features --features gateway,client \
+    -- --config gateway.toml                 # /v1/chat/completions, /v1/responses, /v1/messages, /usage
+cargo run --example ollama_api_server --no-default-features --features gateway,client \
+    -- --config gateway.toml --listen 127.0.0.1:11434   # /api/chat, /api/generate, /api/tags
+```
+
+The modules, the extension points and how to add a dialect or a wire are in
+[docs/library.md](docs/library.md); the API docs are on
+[docs.rs](https://docs.rs/llmman).
+
 ## Documentation
 
 | | |
@@ -571,3 +624,4 @@ in [docs/sandbox.md](docs/sandbox.md).
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
+| [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |

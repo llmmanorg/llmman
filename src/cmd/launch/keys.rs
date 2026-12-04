@@ -166,9 +166,11 @@ pub(super) fn check_start(
         return Ok(());
     }
     if start.daemon_key_usable() {
+        // The daemon says it will spend a key of its own (an `api_key_command`
+        // or login, say): nothing for the user to act on.
         if !daemon_authenticates {
-            eprintln!(
-                "[llmman] warning: no API key for {} here; using the key llmman serve has",
+            crate::debug_log!(
+                "no API key for {} here; using the key llmman serve has",
                 start.name
             );
         }

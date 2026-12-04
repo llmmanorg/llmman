@@ -41,7 +41,7 @@
 //! Bedrock API key) and Google Vertex AI (OpenAI-compatible endpoint, ADC),
 //! built from their models.dev entries by [`cloud_providers`]; their
 //! credentials, and Azure's Entra ID, Databricks', watsonx's and SAP AI
-//! Core's, are the chains of [`crate::chains`].
+//! Core's, are the chains of `crate::chains`.
 //!
 //! Still absent: every `npm` driver that is neither OpenAI-compatible nor
 //! vetted by hand, GitLab's and watsonx's and SAP AI Core's own APIs (their
@@ -53,38 +53,82 @@
 //! `github-copilot` and the two subscription providers (`openai-chatgpt`,
 //! `xai-supergrok`) need a login rather than a variable, and are offered
 //! where `llmman serve` can use one ([`Sources::logins`]); see
-//! [`crate::logins`].
+//! `crate::logins`.
 //!
 //! The one way past the filter is `llmman.conf`: a `[providers.<id>]`
 //! with a `base_url` defines a provider by hand and is merged into the
-//! catalog in [`catalog`]. The rules above vet a list fetched from the
+//! catalog in `catalog`. The rules above vet a list fetched from the
 //! network; a URL the user wrote needs none, so a defined provider may be
 //! plain `http` and may take no key ([`Provider::key_optional`]).
 
+//!
+//! # Building a catalog in code
+//!
+//! No network and no file: the caller supplies the models.dev JSON
+//! ([`Catalog::from_json_with`], with [`Sources`] for the variables of a
+//! templated base URL), then layers its own providers
+//! ([`Catalog::with_provider`], [`Catalog::with_configured_using`]) and
+//! per-model facts ([`Catalog::with_model_facts`], field by field) on top.
+//! Each layer wins over the one before.
+//!
+//! ```
+//! use llmman::providers::{Catalog, Cost, ModelFacts, Provider, Sources, Wire};
+//!
+//! let json = br#"{
+//!     "groq": {
+//!         "name": "Groq",
+//!         "api": "https://api.groq.com/openai/v1",
+//!         "npm": "@ai-sdk/openai-compatible",
+//!         "env": ["GROQ_API_KEY"],
+//!         "models": { "llama": { "limit": { "context": 131072, "output": 8192 } } }
+//!     }
+//! }"#;
+//! let sources = Sources::with_vars(&|_, _| None, false);
+//! let catalog = Catalog::from_json_with(json, &sources).unwrap();
+//!
+//! let catalog = catalog
+//!     .with_provider(Provider::new("acme", "https://llm.acme.test/v1/", Wire::OpenAi))
+//!     .with_model_facts(
+//!         "acme",
+//!         "acme-large",
+//!         ModelFacts {
+//!             cost: Some(Cost::flat(1.0, 4.0)),
+//!             max_context: Some(200_000),
+//!             thinking: Some(vec!["none".into(), "low".into(), "high".into()]),
+//!             ..ModelFacts::default()
+//!         },
+//!     )
+//!     .unwrap()
+//!     .with_model_facts(
+//!         "groq",
+//!         "llama",
+//!         ModelFacts {
+//!             max_output: Some(4096),
+//!             ..ModelFacts::default()
+//!         },
+//!     )
+//!     .unwrap();
+//!
+//! assert_eq!(catalog.get("acme").unwrap().base_url, "https://llm.acme.test/v1");
+//! let large = catalog.model("acme", "acme-large").unwrap();
+//! assert_eq!(large.max_context, Some(200_000));
+//! // A field the overlay leaves unset keeps the catalog's.
+//! let llama = catalog.model("groq", "llama").unwrap();
+//! assert_eq!((llama.max_output, llama.max_context), (Some(4096), Some(131072)));
+//! assert!(catalog.model("acme", "missing").is_none());
+//! ```
+
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use serde::Deserialize;
 
-/// Where the catalog is fetched from.
-const CATALOG_URL: &str = "https://models.dev/api.json";
+pub mod listing;
 
-/// Cache filename under [`crate::default_cache`].
-const CACHE_FILE: &str = "models-dev.json";
-
-/// How long a cached catalog is served without re-fetching. Long,
-/// deliberately: the provider list moves in days, while a fetch on every
-/// `llmman launch` would put a network round-trip in front of an
-/// otherwise instant command.
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Bounded so a hung models.dev can't wedge `llmman launch`; a failed
-/// fetch falls back to any cached copy, however stale.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "daemon")]
+mod runtime;
+#[cfg(feature = "daemon")]
+pub use runtime::*;
 
 /// The AI SDK driver packages that speak the OpenAI wire format, which
 /// [`Wire::OpenAi`] drives. See this module's own doc comment.
@@ -98,7 +142,7 @@ const OPENAI_COMPATIBLE_NPM: &[&str] = &[
 /// credential header, and whether a request is translated on the way.
 ///
 /// `Deserialize` for the `wire = "openai"` field of a provider defined in
-/// `llmman.conf` (see [`crate::config`]), spelled as [`Wire::as_str`]
+/// `llmman.conf` (see `crate::config`), spelled as [`Wire::as_str`]
 /// reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -241,6 +285,36 @@ const BUILTIN_ENDPOINTS: &[Builtin] = &[
     },
 ];
 
+/// A provider's built-in endpoint: where it is and what it speaks, for a
+/// caller that names the provider but not the endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinEndpoint {
+    /// The catalog's provider id.
+    pub id: &'static str,
+    /// The base URL a wire's route is appended to. A `${VAR}` in it is a
+    /// per-account value ([`crate::authscheme::expand`]).
+    pub base_url: &'static str,
+    /// The conventional environment variable holding its API key.
+    pub key_env: &'static str,
+    /// What is spoken there.
+    pub wire: Wire,
+}
+
+/// The built-in endpoint of provider `id` (`openai`, `anthropic`, `google`,
+/// `groq`, ...); `None` for one whose endpoint the catalog document itself
+/// carries.
+pub fn builtin_endpoint(id: &str) -> Option<BuiltinEndpoint> {
+    BUILTIN_ENDPOINTS
+        .iter()
+        .find(|builtin| builtin.id == id)
+        .map(|builtin| BuiltinEndpoint {
+            id: builtin.id,
+            base_url: builtin.base_url,
+            key_env: builtin.key_env,
+            wire: builtin.wire,
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Remote model references
 // ---------------------------------------------------------------------------
@@ -378,6 +452,61 @@ pub struct Model {
     pub released: Option<String>,
 }
 
+impl Model {
+    /// A model known by its id alone: a chat model unless the id names
+    /// another kind ([`Caps::of_id`]).
+    pub fn new(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            caps: Caps::of_id(&id),
+            cost: None,
+            max_output: None,
+            max_context: None,
+            thinking: None,
+            released: None,
+            id,
+        }
+    }
+}
+
+/// What a caller knows about a model, to overlay on a catalog's entry: each
+/// `Some` replaces what the catalog says, each `None` leaves it. See
+/// [`Catalog::with_model_facts`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelFacts {
+    pub cost: Option<Cost>,
+    pub max_output: Option<u32>,
+    pub max_context: Option<u64>,
+    /// The `reasoning_effort` levels the model offers; see [`Model::thinking`].
+    pub thinking: Option<Vec<String>>,
+    pub caps: Option<Caps>,
+    pub released: Option<String>,
+}
+
+impl ModelFacts {
+    /// Overlays these facts on `model`.
+    pub fn apply(&self, model: &mut Model) {
+        if let Some(cost) = &self.cost {
+            model.cost = Some(cost.clone());
+        }
+        if let Some(max_output) = self.max_output {
+            model.max_output = Some(max_output);
+        }
+        if let Some(max_context) = self.max_context {
+            model.max_context = Some(max_context);
+        }
+        if let Some(thinking) = &self.thinking {
+            model.thinking = Some(thinking.clone());
+        }
+        if let Some(caps) = self.caps {
+            model.caps = caps;
+        }
+        if let Some(released) = &self.released {
+            model.released = Some(released.clone());
+        }
+    }
+}
+
 /// What models.dev says a model is and takes. The default is what a model
 /// the catalog says nothing about gets: a chat model, text only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,6 +636,9 @@ pub struct Cost {
     /// `None` where models.dev publishes none, which is not free.
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
+    /// What a cache write of the longer lifetime some providers offer costs;
+    /// models.dev publishes none, so it is a caller's overlay.
+    pub cache_write_1h: Option<f64>,
     pub reasoning: Option<f64>,
     /// Rates for a prompt past a context size, ascending by `above`.
     pub tiers: Vec<Tier>,
@@ -520,6 +652,7 @@ impl Cost {
             output,
             cache_read: None,
             cache_write: None,
+            cache_write_1h: None,
             reasoning: None,
             tiers: Vec::new(),
         }
@@ -535,18 +668,35 @@ pub struct Tier {
 }
 
 impl Provider {
-    /// This provider's API key, or `None` when neither the environment
-    /// nor `llmman.conf` has one. See [`key_for`].
-    pub fn api_key(&self) -> Option<String> {
-        key_for(&self.id, self.key_env.as_deref())
+    /// A provider at `base_url` (trailing slash dropped) over `wire`, with the
+    /// wire's default credential scheme, no models and no key required; set
+    /// [`Provider::key_env`] and clear [`Provider::key_optional`] for one that needs it.
+    pub fn new(id: impl Into<String>, base_url: &str, wire: Wire) -> Self {
+        let id = id.into();
+        Self {
+            name: id.clone(),
+            id,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            key_env: None,
+            wire,
+            key_optional: true,
+            models: Vec::new(),
+            auth: crate::authscheme::Auth::default(),
+        }
+    }
+
+    /// The model `id`, if this provider lists it.
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        self.models.iter().find(|m| m.id == id)
     }
 
     /// The model id upstream is sent: the catalog's, except where the
     /// provider spells it differently (Vertex's OpenAI-compatible endpoint
-    /// wants Google's models as `google/<id>`; see [`crate::gcp::wire_model`]).
+    /// wants Google's models as `google/<id>`; see
+    /// [`crate::endpoints::gcp::wire_model`]).
     pub fn wire_model(&self, model: &str) -> String {
-        if self.id == crate::chains::VERTEX {
-            crate::gcp::wire_model(model)
+        if self.id == crate::endpoints::gcp::PROVIDER_ID {
+            crate::endpoints::gcp::wire_model(model)
         } else {
             model.to_string()
         }
@@ -558,9 +708,9 @@ impl Provider {
         rebase_url(&self.base_url, route)
     }
 
-    /// A provider as `llmman.conf` defines it. No models: `cmd::serve`
-    /// asks the endpoint when a caller wants the list.
-    pub fn from_configured(conf: &crate::config::ConfiguredProvider) -> Self {
+    /// A provider as `llmman.conf` defines it, with the `auth` that file
+    /// gives it. No models: a caller asks the endpoint when it wants the list.
+    pub fn from_configured_with(conf: &ConfiguredProvider, auth: crate::authscheme::Auth) -> Self {
         Self {
             id: conf.id.clone(),
             name: conf.name.clone(),
@@ -569,268 +719,26 @@ impl Provider {
             wire: conf.wire,
             key_optional: true,
             models: Vec::new(),
-            auth: crate::config::provider_auth(&conf.id),
-        }
-    }
-
-    /// Whether this daemon holds a credential for it, of any kind: a key
-    /// in the environment or `llmman.conf`, a stored login, or a command
-    /// or file that yields one. Never runs the command or refreshes.
-    ///
-    /// One that has run out for good (`expired`: a token past its date)
-    /// does not count: it cannot be spent, and saying so lets the caller
-    /// point at `llmman login`.
-    pub fn has_credential(&self) -> bool {
-        self.credential_status()
-            .is_some_and(|status| status.state != "expired")
-    }
-
-    /// The kind and health of the credential [`Provider::credential`]
-    /// would spend, without spending it — no secret, no network, no
-    /// command: `env`, `config`, or what the store holds
-    /// ([`crate::credentials::Credential::kind`]).
-    pub fn credential_status(&self) -> Option<crate::credentials::Status> {
-        use crate::credentials::Status;
-        let ready = |kind| {
-            Some(Status {
-                kind,
-                state: "ready",
-                expires_at_ms: None,
-            })
-        };
-        if self.key_env.as_deref().and_then(key_from_env).is_some() {
-            return ready("env");
-        }
-        if let Some(stored) = crate::credentials::Store::user().and_then(|s| s.get(&self.id)) {
-            return Some(stored.status(crate::credentials::now_ms()));
-        }
-        if crate::config::provider_api_key(&self.id).is_some() {
-            return ready("config");
-        }
-        if let Some(source) = crate::config::provider_external(&self.id) {
-            return match source {
-                crate::credentials::ExternalSource::Command { .. } => ready("command"),
-                crate::credentials::ExternalSource::File { .. } => ready("file"),
-                crate::credentials::ExternalSource::CliLogin { .. } => ready("cli_login"),
-            };
-        }
-        // Last, as a request looks last: the cloud chain, if the machine
-        // says there is one ([`crate::chains`]).
-        crate::chains::chain_for(&self.id)?.status(&self.id)
-    }
-
-    /// The credential to spend, in the order environment variable, stored
-    /// credential, `llmman.conf` (`api_key`, then `api_key_command` /
-    /// `api_key_file`). The environment wins as it always has: it is the
-    /// deliberate this-session override. A stored login outranks the file
-    /// because it is the newer, explicit act (`llmman login`), and a
-    /// `llmman.conf` key may be a leftover from before it.
-    ///
-    /// Blocking: an OAuth credential is refreshed here and a command run.
-    /// `Ok(None)` when there is none; a stored login that can no longer
-    /// be used is an error ([`crate::credentials::ReloginRequired`]), not
-    /// a silent fall back to a lesser credential.
-    ///
-    /// A login's token is only handed back for a destination that login
-    /// owns ([`crate::logins::destination_allowed`]): `llmman.conf` can
-    /// point a provider anywhere, and a subscription token must not follow.
-    pub fn credential(&self) -> anyhow::Result<Option<crate::credentials::Resolved>> {
-        let Some(mut resolved) = self.unshaped_credential()? else {
-            return Ok(None);
-        };
-        crate::logins::shape(&mut resolved);
-        if let Some(flow) = resolved.flow.as_deref() {
-            let to = self.base_url_for(&resolved);
-            anyhow::ensure!(
-                !crate::logins::fixed_host(flow)
-                    || crate::logins::destination_allowed_with(flow, &to, &resolved.metadata),
-                "the {flow} login for provider {:?} is only sent to its own https host, and this provider's base URL is {to}",
-                self.id
-            );
-        }
-        Ok(Some(resolved))
-    }
-
-    /// Where requests spending `credential` go: the base URL, unless the
-    /// login learned a better one (Copilot's per-plan API host).
-    pub fn base_url_for(&self, credential: &crate::credentials::Resolved) -> String {
-        credential
-            .flow
-            .as_deref()
-            .and_then(|flow| crate::logins::endpoint_for(flow, &credential.metadata))
-            .unwrap_or_else(|| self.base_url.clone())
-    }
-
-    fn unshaped_credential(&self) -> anyhow::Result<Option<crate::credentials::Resolved>> {
-        use crate::credentials::Resolved;
-        let plain = Resolved::from_key;
-        if let Some(key) = self.key_env.as_deref().and_then(key_from_env) {
-            return Ok(Some(plain(key, "env")));
-        }
-        if let Some(store) = crate::credentials::Store::user() {
-            let refresher = crate::logins::Live::new();
-            if let Some(resolved) =
-                store.resolve(&self.id, &refresher, crate::credentials::now_ms())?
-            {
-                return Ok(Some(resolved));
-            }
-            // A stored chain selection ranks as a login does.
-            if matches!(
-                store.get(&self.id),
-                Some(crate::credentials::Credential::Chain(_))
-            ) {
-                if let Some(chain) = crate::chains::chain_for(&self.id) {
-                    return chain.resolve(&self.id, &self.base_url);
-                }
-            }
-        }
-        if let Some(key) = crate::config::provider_api_key(&self.id)
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-        {
-            return Ok(Some(plain(key, "config")));
-        }
-        if let Some(source) = crate::config::provider_external(&self.id) {
-            let (secret, kind) = crate::credentials::read_external(&source)?;
-            return Ok(Some(plain(secret.expose().to_string(), kind)));
-        }
-        match crate::chains::chain_for(&self.id) {
-            Some(chain) => chain.resolve(&self.id, &self.base_url),
-            None => Ok(None),
+            auth,
         }
     }
 }
 
-/// `run \`llmman login --provider <id>\``, for a provider that has a login
-/// of its own, to put in a missing-credential message.
-pub fn login_hint(id: &str) -> Option<String> {
-    crate::logins::profile(id).map(|_| format!("run `llmman login --provider {id}`"))
-}
-
-/// The API key for provider `id` that *this process* can send with a
-/// request: `var` from the environment, else the `[providers.<id>]` entry
-/// in `llmman.conf` (see [`crate::config`]). `None` when neither has one.
-///
-/// The environment wins, as it does for `aws` and `gh`: the file is the
-/// standing answer, an `export` the deliberate this-session-only
-/// override. The reverse would make `OPENAI_API_KEY=... llmman run`
-/// silently spend the wrong key.
-///
-/// A stored login, or a key command or file, is not a string this process
-/// should put in a request: the daemon holds it and resolves it itself
-/// ([`Provider::credential`]). When one exists the `llmman.conf` key is
-/// not sent either — the login outranks it — so `None` here does not
-/// mean "no credential"; ask [`Provider::has_credential`].
-///
-/// Free-standing because a `/llmman/providers` client learns only the id
-/// and the variable's *name* from the daemon, never a [`Provider`].
-pub fn key_for(id: &str, var: Option<&str>) -> Option<String> {
-    let from_env = var.and_then(key_from_env);
-    if from_env.is_none() && held_by_the_daemon(id) {
-        return None;
-    }
-    resolve_key(from_env, crate::config::provider_api_key(id).as_deref())
-}
-
-/// The variable that holds `id`'s key, as this process itself knows it and
-/// not as a daemon says: `llmman.conf`, else a built-in endpoint, else the
-/// catalog this process holds or has cached on disk (whatever its age).
-/// Nothing is fetched. `None` where it cannot place `id`; `Some(None)` where
-/// it can and the provider names no variable.
-///
-/// A daemon's own `key_env` names the variable only to its own client, and
-/// a client that reads whatever a daemon names would hand it any secret
-/// in its environment.
-pub fn own_key_env(id: &str) -> Option<Option<String>> {
-    if let Some(conf) = crate::config::configured_providers()
-        .iter()
-        .find(|p| p.id == id)
-    {
-        return Some(conf.key_env.clone());
-    }
-    if let Some(var) = login_only_key_env(id) {
-        return Some(Some(var.to_string()));
-    }
-    if let Some(builtin) = BUILTIN_ENDPOINTS.iter().find(|b| b.id == id) {
-        return Some(Some(builtin.key_env.to_string()));
-    }
-    own_catalog()?.get(id).map(|p| p.key_env.clone())
-}
-
-/// The catalog this process holds, else the one cached on disk, read once.
-fn own_catalog() -> Option<Arc<Catalog>> {
-    static CACHED: OnceLock<Option<Arc<Catalog>>> = OnceLock::new();
-    if let Some((_, _, Ok(held))) = CATALOG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Some(held.clone());
-    }
-    CACHED
-        .get_or_init(|| {
-            let raw = std::fs::read(cache_path()?).ok()?;
-            Catalog::from_json_with(&raw, &Sources::live())
-                .ok()
-                .map(Arc::new)
-        })
-        .clone()
-}
-
-/// Whether a stored login or a key command/file outranks `llmman.conf`'s
-/// `api_key` for `id`.
-fn held_by_the_daemon(id: &str) -> bool {
-    crate::credentials::Store::user().is_some_and(|s| s.get(id).is_some())
-        || crate::config::provider_external(id).is_some()
-        || crate::chains::chain_for(id).is_some_and(|c| c.status(id).is_some())
-}
-
-/// Split out so the precedence is testable without touching the process
-/// environment or the filesystem.
-fn resolve_key(from_env: Option<String>, from_conf: Option<&str>) -> Option<String> {
-    from_env.or_else(|| {
-        from_conf
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-    })
-}
-
-/// An API key read out of `var`, or `None` when it is unset or blank.
-pub(crate) fn key_from_env(var: &str) -> Option<String> {
-    std::env::var(var)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-/// What to do about a missing key, for every error that reports one.
-/// `config set` rather than a hand edit: it rejects a misspelt key and
-/// makes the file owner-only, without which the key is ignored.
-pub fn key_hint(id: &str, var: Option<&str>) -> String {
-    // A subscription provider has no key to set: it has a login.
-    if var.is_none() {
-        if let Some(login) = login_hint(id) {
-            return login;
-        }
-    }
-    let key = shell_word(&format!(
-        "providers.{}.api_key",
-        crate::config::toml_key(id)
-    ));
-    let set = format!("run `llmman config set {key} <key>`");
-    match var {
-        Some(var) => format!("set {var} in the environment, or {set}"),
-        None => set,
-    }
-}
-
-/// `word` as one POSIX shell word, single-quoted unless it is plain.
-fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-    if plain {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-    }
+/// A provider `llmman.conf` defines, merged across every file that
+/// mentions it, or a caller supplies directly (see
+/// [`Catalog::with_configured_using`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfiguredProvider {
+    pub id: String,
+    /// `name` from the file, else the id.
+    pub name: String,
+    /// Without its trailing slash, as `Provider::base_url` is kept.
+    pub base_url: String,
+    pub wire: Wire,
+    /// `api_key_env`, when set. The `api_key` itself is not here: the daemon
+    /// reaches it through `crate::config::provider_api_key`, behind the
+    /// file-mode gate.
+    pub key_env: Option<String>,
 }
 
 /// The provider id `--provider` names: `None` when the flag is absent,
@@ -995,6 +903,93 @@ impl Catalog {
         self.providers.is_empty()
     }
 
+    /// Adds `provider`, one the caller builds ([`Provider::new`]). One with
+    /// an id the catalog already has replaces that entry, models and all,
+    /// the way to put a proxy in front of a hosted API.
+    pub fn with_provider(mut self, mut provider: Provider) -> Self {
+        provider.models.sort_by(|a, b| a.id.cmp(&b.id));
+        self.providers.insert(provider.id.clone(), provider);
+        self
+    }
+
+    /// Overlays `facts` on `model` of `provider`: each fact set replaces the
+    /// catalog's, and an unlisted model is added with those facts alone. Fails
+    /// for an unknown provider.
+    pub fn with_model_facts(
+        mut self,
+        provider: &str,
+        model: &str,
+        facts: ModelFacts,
+    ) -> anyhow::Result<Self> {
+        let entry = self
+            .providers
+            .get_mut(provider)
+            .with_context(|| format!("no provider {provider:?} in the catalog"))?;
+        let index = match entry.models.binary_search_by(|m| m.id.as_str().cmp(model)) {
+            Ok(index) => index,
+            Err(index) => {
+                entry.models.insert(index, Model::new(model));
+                index
+            }
+        };
+        facts.apply(&mut entry.models[index]);
+        Ok(self)
+    }
+
+    /// The model `model` of `provider`, if the catalog lists it.
+    pub fn model(&self, provider: &str, model: &str) -> Option<&Model> {
+        self.get(provider)?.model(model)
+    }
+
+    /// The providers `configured` defines and nothing else.
+    pub fn from_configured_using(
+        configured: &[ConfiguredProvider],
+        auth_of: &dyn Fn(&str) -> crate::authscheme::Auth,
+    ) -> Self {
+        Self::default().with_configured_using(configured, auth_of)
+    }
+
+    /// Adds `configured`, providers defined by hand; one with a catalog id
+    /// shadows the catalog's (a proxy in front of a hosted API). `auth_of`
+    /// gives each provider's authentication by id.
+    pub fn with_configured_using(
+        self,
+        configured: &[ConfiguredProvider],
+        auth_of: &dyn Fn(&str) -> crate::authscheme::Auth,
+    ) -> Self {
+        self.merge_configured(configured, auth_of, &mut |_| {})
+    }
+
+    /// [`Catalog::with_configured_using`], showing `inspect` each provider
+    /// before it is inserted.
+    fn merge_configured(
+        mut self,
+        configured: &[ConfiguredProvider],
+        auth_of: &dyn Fn(&str) -> crate::authscheme::Auth,
+        inspect: &mut dyn FnMut(&Provider),
+    ) -> Self {
+        // The configuration can change how a catalog provider authenticates
+        // (a header, a scheme) without defining it.
+        for provider in self.providers.values_mut() {
+            provider.auth = provider.auth.overlaid(&auth_of(&provider.id));
+        }
+        for conf in configured {
+            let provider = Provider::from_configured_with(conf, auth_of(&conf.id));
+            inspect(&provider);
+            if self
+                .providers
+                .insert(provider.id.clone(), provider)
+                .is_some()
+            {
+                crate::debug_log!(
+                    "provider catalog: {} from llmman.conf shadows the models.dev entry",
+                    conf.id
+                );
+            }
+        }
+        self
+    }
+
     /// Parses a models.dev `api.json` body, keeping only the entries this
     /// module's doc comment describes as reachable.
     ///
@@ -1010,7 +1005,7 @@ impl Catalog {
     /// [`Catalog::from_json`] read with `sources`: the variables a
     /// templated base URL is filled from, and whether the providers that
     /// need a login are offered. `llmman serve` loads with
-    /// [`Sources::live`].
+    /// `Sources::live`.
     pub fn from_json_with(raw: &[u8], sources: &Sources<'_>) -> anyhow::Result<Self> {
         let raw: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(raw).context("parse models.dev api.json")?;
@@ -1051,46 +1046,6 @@ impl Catalog {
             }
         }
         Ok(Self { providers })
-    }
-
-    /// The providers `llmman.conf` defines and nothing else (see [`catalog`]).
-    pub fn from_configured(configured: &[crate::config::ConfiguredProvider]) -> Self {
-        Self::default().with_configured(configured)
-    }
-
-    /// Adds the providers `llmman.conf` defines. One with a catalog id
-    /// shadows the catalog entry — the way to put a proxy in front of
-    /// `api.openai.com`. A plain-http `base_url` with a key behind it is
-    /// warned about once per load, not refused: the URL is the user's own.
-    pub fn with_configured(mut self, configured: &[crate::config::ConfiguredProvider]) -> Self {
-        // `llmman.conf` can change how a catalog provider authenticates
-        // (a header, a scheme) without defining it.
-        for provider in self.providers.values_mut() {
-            provider.auth = provider
-                .auth
-                .overlaid(&crate::config::provider_auth(&provider.id));
-        }
-        for conf in configured {
-            let provider = Provider::from_configured(conf);
-            if provider.base_url.starts_with("http://") && provider.has_credential() {
-                eprintln!(
-                    "[llmman] warning: provider {} has an API key and a plain-http base_url \
-                     ({}); the key will cross the network in cleartext",
-                    provider.id, provider.base_url
-                );
-            }
-            if self
-                .providers
-                .insert(provider.id.clone(), provider)
-                .is_some()
-            {
-                crate::debug_log!(
-                    "provider catalog: {} from llmman.conf shadows the models.dev entry",
-                    conf.id
-                );
-            }
-        }
-        self
     }
 }
 
@@ -1347,7 +1302,7 @@ fn builtin_auth(id: &str) -> crate::authscheme::Auth {
 ///
 /// [`Sources::none`] is the catalog on a machine with no variables and no
 /// logins — deterministic, so a fixture means the same thing on every
-/// developer's machine. [`Sources::live`] is what `llmman serve` loads.
+/// developer's machine. `Sources::live` is what `llmman serve` loads.
 pub struct Sources<'a> {
     vars: &'a dyn Fn(&str, &str) -> Option<String>,
     logins: bool,
@@ -1358,19 +1313,6 @@ impl Sources<'static> {
         Self {
             vars: &|_, _| None,
             logins: false,
-        }
-    }
-
-    /// Variables from the environment, then `[providers.<id>] vars`;
-    /// login-driven providers on.
-    pub fn live() -> Self {
-        Self {
-            vars: &|id, var| {
-                key_from_env(var)
-                    .or_else(|| crate::config::provider_var(id, var))
-                    .or_else(|| crate::logins::browser::login_var(id, var))
-            },
-            logins: true,
         }
     }
 }
@@ -1500,7 +1442,7 @@ fn models_of(
 const CLOUD_ENTRIES: &[&str] = &["amazon-bedrock", "google-vertex"];
 
 /// The cloud providers a catalog entry stands for, each reachable only
-/// through a credential chain ([`crate::chains`]) and an endpoint that
+/// through a credential chain (`crate::chains`) and an endpoint that
 /// models.dev leaves to its SDK. Offered when the entry is in the catalog:
 ///
 /// * `amazon-bedrock` — Bedrock's OpenAI-compatible Chat Completions route
@@ -1528,7 +1470,7 @@ fn cloud_providers(entries: Vec<(String, RawProvider)>, sources: &Sources<'_>) -
                     } else {
                         raw.name.clone()
                     },
-                    base_url: crate::aws::runtime_base(&region),
+                    base_url: crate::endpoints::aws::runtime_base(&region),
                     key_env: Some("AWS_BEARER_TOKEN_BEDROCK".into()),
                     wire: Wire::OpenAi,
                     key_optional: false,
@@ -1549,7 +1491,7 @@ fn cloud_providers(entries: Vec<(String, RawProvider)>, sources: &Sources<'_>) -
                     } else {
                         raw.name.clone()
                     },
-                    base_url: crate::gcp::openapi_base(&project, &location),
+                    base_url: crate::endpoints::gcp::openapi_base(&project, &location),
                     key_env: None,
                     wire: Wire::OpenAi,
                     key_optional: false,
@@ -1568,38 +1510,70 @@ fn cloud_providers(entries: Vec<(String, RawProvider)>, sources: &Sources<'_>) -
 }
 
 /// Bedrock's region: `AWS_REGION` / `AWS_DEFAULT_REGION` (or `[providers.
-/// amazon-bedrock] vars`), else what [`crate::aws`] finds in the profile.
+/// amazon-bedrock] vars`), else what the daemon finds in the AWS profile
+/// ([`crate::aws`]), else [`crate::endpoints::aws::DEFAULT_REGION`].
 fn bedrock_region(sources: &Sources<'_>) -> String {
-    let id = crate::chains::BEDROCK;
+    use crate::endpoints::aws::{region_ok, PROVIDER_ID};
     ["AWS_REGION", "AWS_DEFAULT_REGION"]
         .iter()
-        .find_map(|v| (sources.vars)(id, v).filter(|r| crate::aws::region_ok(r).is_ok()))
-        .unwrap_or_else(|| {
-            // Tests never read the real AWS configuration.
-            if cfg!(test) {
-                return crate::aws::DEFAULT_REGION.to_string();
-            }
-            let chain = match crate::chains::chain_for(id) {
-                Some(crate::chains::Chain::Aws(c)) => c,
-                _ => crate::aws::AwsChain::default(),
-            };
-            chain.region(&crate::aws::Runtime::live())
-        })
+        .find_map(|v| (sources.vars)(PROVIDER_ID, v).filter(|r| region_ok(r).is_ok()))
+        .unwrap_or_else(profile_region)
 }
 
-/// Vertex's project and location, or `None` without a project: the `gcp`
-/// table, then the variables ([`crate::gcp::GcpChain::project`]).
+#[cfg(feature = "daemon")]
+fn profile_region() -> String {
+    // Tests never read the real AWS configuration.
+    if cfg!(test) {
+        return crate::endpoints::aws::DEFAULT_REGION.to_string();
+    }
+    let chain = match crate::chains::chain_for(crate::chains::BEDROCK) {
+        Some(crate::chains::Chain::Aws(c)) => c,
+        _ => crate::aws::AwsChain::default(),
+    };
+    chain.region(&crate::aws::Runtime::live())
+}
+
+#[cfg(not(feature = "daemon"))]
+fn profile_region() -> String {
+    crate::endpoints::aws::DEFAULT_REGION.to_string()
+}
+
+/// Vertex's project and location, or `None` without a project: the daemon's
+/// `gcp` table, then the variables ([`crate::gcp::GcpChain::project`]).
+#[cfg(feature = "daemon")]
 fn vertex_target(sources: &Sources<'_>) -> Option<(String, String)> {
-    let id = crate::chains::VERTEX;
-    let chain = match crate::chains::chain_for(id) {
+    let chain = match crate::chains::chain_for(crate::chains::VERTEX) {
         Some(crate::chains::Chain::Gcp(c)) => c,
         _ => crate::gcp::GcpChain::default(),
     };
     let rt = crate::gcp::Runtime::live();
-    let var = |names: &[&str]| names.iter().find_map(|v| (sources.vars)(id, v));
-    let project = chain
-        .project
-        .clone()
+    vertex_target_from(
+        sources,
+        chain.project.clone(),
+        chain.location.clone(),
+        // gcloud's own configuration and the credentials file; tests never
+        // read the real ones.
+        || (!cfg!(test)).then(|| chain.project(&rt)).flatten(),
+    )
+}
+
+/// Vertex's project and location, or `None` without a project: the variables.
+#[cfg(not(feature = "daemon"))]
+fn vertex_target(sources: &Sources<'_>) -> Option<(String, String)> {
+    vertex_target_from(sources, None, None, || None)
+}
+
+/// [`vertex_target`] given what the daemon's `gcp` table names and a way to
+/// ask the machine's own configuration for a project.
+fn vertex_target_from(
+    sources: &Sources<'_>,
+    table_project: Option<String>,
+    table_location: Option<String>,
+    discovered_project: impl FnOnce() -> Option<String>,
+) -> Option<(String, String)> {
+    use crate::endpoints::gcp::{location_ok, project_ok, PROVIDER_ID};
+    let var = |names: &[&str]| names.iter().find_map(|v| (sources.vars)(PROVIDER_ID, v));
+    let project = table_project
         .or_else(|| {
             var(&[
                 "GOOGLE_VERTEX_PROJECT",
@@ -1608,13 +1582,9 @@ fn vertex_target(sources: &Sources<'_>) -> Option<(String, String)> {
                 "GCLOUD_PROJECT",
             ])
         })
-        // gcloud's own configuration and the credentials file; tests never
-        // read the real ones.
-        .or_else(|| (!cfg!(test)).then(|| chain.project(&rt)).flatten())
-        .filter(|p| crate::gcp::project_ok(p).is_ok())?;
-    let location = chain
-        .location
-        .clone()
+        .or_else(discovered_project)
+        .filter(|p| project_ok(p).is_ok())?;
+    let location = table_location
         .or_else(|| {
             var(&[
                 "GOOGLE_VERTEX_LOCATION",
@@ -1622,7 +1592,7 @@ fn vertex_target(sources: &Sources<'_>) -> Option<(String, String)> {
                 "VERTEX_LOCATION",
             ])
         })
-        .filter(|l| crate::gcp::location_ok(l).is_ok())
+        .filter(|l| location_ok(l).is_ok())
         .unwrap_or_else(|| "global".into());
     Some((project, location))
 }
@@ -1707,362 +1677,11 @@ fn base_url_of(api: &str) -> String {
         .to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Fetch + cache
-// ---------------------------------------------------------------------------
-
-/// How long a failed load is remembered before the next call retries.
-/// Short, because `llmman serve` outlives the transient failure that
-/// produced it — but not zero, or every request on a machine that cannot
-/// reach models.dev would pay [`FETCH_TIMEOUT`] again.
-const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
-
-/// The soonest [`catalog_listing`] re-fetches after any fetch, so a model
-/// models.dev never lists (a typo) costs one download, not one per request.
-const MISS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-
-static GATE: Gate = Gate::new(MISS_REFRESH_COOLDOWN);
-
-/// Serializes catalog downloads (the background refresh and
-/// [`catalog_listing`] share one) and remembers when the last one ran, so
-/// a queued download that another already covered is skipped.
-struct Gate {
-    cooldown: Duration,
-    turn: Mutex<()>,
-    last: Mutex<Option<Instant>>,
-}
-
-impl Gate {
-    /// A gate whose downloads are `cooldown` apart at the soonest.
-    const fn new(cooldown: Duration) -> Self {
-        Self {
-            cooldown,
-            turn: Mutex::new(()),
-            last: Mutex::new(None),
-        }
-    }
-
-    /// Notes that models.dev was just asked, whatever came of it.
-    fn record(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    }
-
-    /// When models.dev was last asked.
-    fn last(&self) -> Option<Instant> {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Runs the background `load` in its turn, unless a download finished
-    /// while it queued: that one already answered.
-    fn background(&self, load: impl FnOnce()) {
-        self.background_since(Instant::now(), load);
-    }
-
-    /// [`Gate::background`] for a `load` queued at `queued`.
-    fn background_since(&self, queued: Instant, load: impl FnOnce()) {
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        if self.last().is_none_or(|at| at < queued) {
-            load();
-        }
-    }
-
-    /// `held()`, replaced by `fetch()` when it lacks `model` and no download
-    /// ran within the cooldown. A failed fetch keeps the held catalog.
-    fn listing(
-        &self,
-        provider: &str,
-        model: &str,
-        held: impl Fn() -> anyhow::Result<Arc<Catalog>>,
-        fetch: impl FnOnce() -> anyhow::Result<Arc<Catalog>>,
-    ) -> anyhow::Result<Arc<Catalog>> {
-        let current = held()?;
-        if !current.lacks_model(provider, model) {
-            return Ok(current);
-        }
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        // A download that ran while this waited may already list it.
-        let current = held()?;
-        let cooling = self.last().is_some_and(|at| at.elapsed() < self.cooldown);
-        if !current.lacks_model(provider, model) || cooling {
-            return Ok(current);
-        }
-        fetch().or_else(|e| {
-            eprintln!("[llmman] could not refresh the provider list ({e:#})");
-            Ok(current)
-        })
-    }
-}
-
-/// The last [`load`], when it happened, and how long it is good for. The
-/// error is kept as a message rather than an `anyhow::Error`, which is
-/// not cloneable.
-type Cached = (Instant, Duration, Result<Arc<Catalog>, String>);
-static CATALOG: Mutex<Option<Cached>> = Mutex::new(None);
-
-/// Holds `json` as the catalog for an hour, so a test of a route that
-/// looks a provider up does not reach models.dev.
-#[cfg(test)]
-pub(crate) fn hold_catalog_for_tests(json: &str) {
-    hold_catalog_with_for_tests(json, &Sources::none());
-}
-
-/// Holds exactly `providers` as the catalog, for a test that needs one
-/// pointed at a local server over plain http, which no catalog entry may
-/// be.
-#[cfg(test)]
-pub(crate) fn hold_providers_for_tests(providers: Vec<Provider>) {
-    let catalog = Catalog {
-        providers: providers.into_iter().map(|p| (p.id.clone(), p)).collect(),
-    };
-    *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-        Instant::now(),
-        Duration::from_secs(3600),
-        Ok(Arc::new(catalog)),
-    ));
-}
-
-/// [`hold_catalog_for_tests`], read with `sources`.
-#[cfg(test)]
-pub(crate) fn hold_catalog_with_for_tests(json: &str, sources: &Sources<'_>) {
-    let catalog = Catalog::from_json_with(json.as_bytes(), sources).expect("test catalog parses");
-    *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-        Instant::now(),
-        Duration::from_secs(3600),
-        Ok(Arc::new(catalog)),
-    ));
-}
-
-/// Whether a background refresh (see [`catalog`]) is in flight.
-static REFRESHING: AtomicBool = AtomicBool::new(false);
-
-/// The routable provider catalog, fetched from models.dev on first use,
-/// with the providers `llmman.conf` defines merged on top
-/// ([`Catalog::with_configured`]).
-///
-/// Memoized, but not for the life of the process: `llmman serve` runs for
-/// days, so a success is re-checked after [`CACHE_TTL`] and a failure
-/// after [`RETRY_COOLDOWN`]. An expired *success* is served as-is while
-/// a background thread refreshes it, so a request never waits on
-/// models.dev once there is anything to serve — in particular on an
-/// offline machine, where the configured providers stand alone and the
-/// retry would otherwise block a request for [`FETCH_TIMEOUT`] every
-/// cooldown. Only the first load, or one after a total failure, runs
-/// inline; the lock is held across it so concurrent callers wait for one
-/// load rather than racing several. Blocking: callers on an async
-/// runtime (`cmd::serve`) must go through `spawn_blocking`.
-pub fn catalog() -> anyhow::Result<Arc<Catalog>> {
-    let mut cached = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
-    match cached.as_ref() {
-        Some((at, good_for, result)) if at.elapsed() < *good_for => result_of(result),
-        Some((_, _, Ok(stale))) => {
-            let stale = stale.clone();
-            if !REFRESHING.swap(true, Ordering::AcqRel) {
-                std::thread::spawn(|| {
-                    // Cleared on the way out however the load ends.
-                    struct Done;
-                    impl Drop for Done {
-                        fn drop(&mut self) {
-                            REFRESHING.store(false, Ordering::Release);
-                        }
-                    }
-                    let _done = Done;
-                    GATE.background(|| {
-                        let entry = load_entry();
-                        *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
-                    });
-                });
-            }
-            Ok(stale)
-        }
-        _ => {
-            let entry = load_entry();
-            let result = result_of(&entry.2);
-            *cached = Some(entry);
-            result
-        }
-    }
-}
-
-/// [`catalog`], re-fetched first if `provider` is a models.dev entry that
-/// does not list `model`: the snapshot may predate the model. Waits out a
-/// background refresh rather than duplicating it, re-fetches at most once
-/// per [`MISS_REFRESH_COOLDOWN`], and keeps the held catalog if the fetch
-/// fails. Blocking, like [`catalog`].
-pub fn catalog_listing(provider: &str, model: &str) -> anyhow::Result<Arc<Catalog>> {
-    GATE.listing(provider, model, catalog, || {
-        let fresh = entry(Instant::now(), refresh(cache_path().as_deref())?, CACHE_TTL);
-        let result = result_of(&fresh.2);
-        *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-        result
-    })
-}
-
-fn result_of(result: &Result<Arc<Catalog>, String>) -> anyhow::Result<Arc<Catalog>> {
-    result.clone().map_err(anyhow::Error::msg)
-}
-
-/// One load, as [`catalog`] caches it. A failed load still yields a
-/// catalog when `llmman.conf` defines providers: a machine with no route
-/// out and a vLLM on the LAN is exactly where those are wanted. A stale
-/// or configured-only result is held only for [`RETRY_COOLDOWN`], since
-/// what produced it was a failed refresh.
-fn load_entry() -> Cached {
-    let configured = crate::config::configured_providers();
-    let now = Instant::now();
-    match load() {
-        Ok(loaded) => {
-            let good_for = loaded.good_for();
-            entry(now, loaded.into_catalog(), good_for)
-        }
-        Err(e) if !configured.is_empty() => {
-            eprintln!(
-                "[llmman] using only the {} provider(s) defined in llmman.conf ({e:#})",
-                configured.len()
-            );
-            (
-                now,
-                RETRY_COOLDOWN,
-                Ok(Arc::new(Catalog::from_configured(configured))),
-            )
-        }
-        Err(e) => (now, RETRY_COOLDOWN, Err(format!("{e:#}"))),
-    }
-}
-
-/// `catalog` with `llmman.conf`'s providers merged in, as [`catalog`]
-/// caches it.
-fn entry(at: Instant, catalog: Catalog, good_for: Duration) -> Cached {
-    let configured = crate::config::configured_providers();
-    (
-        at,
-        good_for,
-        Ok(Arc::new(catalog.with_configured(configured))),
-    )
-}
-
-fn cache_path() -> Option<PathBuf> {
-    crate::default_cache().ok().map(|d| d.join(CACHE_FILE))
-}
-
-/// Whether `path` was written within [`CACHE_TTL`]. An mtime that can't
-/// be read, or is in the future on a machine whose clock moved, counts as
-/// stale: re-fetching is cheap, serving something unbounded is not.
-fn is_fresh(path: &std::path::Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age < CACHE_TTL)
-}
-
-/// A loaded catalog, and whether it is the result llmman wanted.
-///
-/// [`Loaded::Stale`] is a success the caller should not settle into: the
-/// refresh behind it failed, so [`catalog`] re-tries it on
-/// [`RETRY_COOLDOWN`] rather than the full [`CACHE_TTL`] it gives a real
-/// one. Without the distinction, going offline once for a second would
-/// pin an out-of-date provider list for a day.
-enum Loaded {
-    Fresh(Catalog),
-    Stale(Catalog),
-}
-
-impl Loaded {
-    /// How long [`catalog`] may serve this without loading again.
-    fn good_for(&self) -> Duration {
-        match self {
-            Self::Fresh(_) => CACHE_TTL,
-            Self::Stale(_) => RETRY_COOLDOWN,
-        }
-    }
-
-    fn into_catalog(self) -> Catalog {
-        match self {
-            Self::Fresh(c) | Self::Stale(c) => c,
-        }
-    }
-}
-
-/// Cache-first catalog load: a fresh cache is used as-is, otherwise
-/// models.dev is fetched and the result cached. If that refresh fails,
-/// falls back to a stale cache — an out-of-date provider list beats no
-/// provider list on a machine that is merely offline.
-fn load() -> anyhow::Result<Loaded> {
-    let path = cache_path();
-
-    if let Some(path) = path.as_deref().filter(|p| is_fresh(p)) {
-        if let Ok(raw) = std::fs::read(path) {
-            if let Ok(catalog) = Catalog::from_json_with(&raw, &Sources::live()) {
-                crate::debug_log!("provider catalog: {} cached", path.display());
-                return Ok(Loaded::Fresh(catalog));
-            }
-        }
-    }
-
-    match refresh(path.as_deref()) {
-        Ok(catalog) => Ok(Loaded::Fresh(catalog)),
-        Err(err) => {
-            let stale = path
-                .as_deref()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|raw| Catalog::from_json_with(&raw, &Sources::live()).ok());
-            match stale {
-                Some(catalog) => {
-                    eprintln!("[llmman] using cached provider list ({err:#})");
-                    Ok(Loaded::Stale(catalog))
-                }
-                None => Err(err.context(format!(
-                    "could not fetch the provider list from {CATALOG_URL}, and no cached \
-                     copy is available"
-                ))),
-            }
-        }
-    }
-}
-
-/// Fetches models.dev whatever the cache says, and caches what it sent.
-/// Parsing is part of it: a truncated body or a captive portal's HTML is a
-/// failed refresh, which [`load`] answers from the stale cache.
-fn refresh(path: Option<&std::path::Path>) -> anyhow::Result<Catalog> {
-    crate::debug_log!("provider catalog: fetching {CATALOG_URL}");
-    let fetched = fetch(CATALOG_URL);
-    GATE.record();
-    let raw = fetched?;
-    let catalog = Catalog::from_json_with(&raw, &Sources::live())?;
-    // Best-effort: an unwritable cache costs a fetch next time, nothing
-    // more, so it must not fail the load.
-    if let Some(path) = path {
-        let _ = write_cache(path, &raw);
-    }
-    Ok(catalog)
-}
-
-/// Writes the cache atomically (`fsutil::write_atomic`), as opencode does
-/// for its own copy: `llmman launch` and `llmman serve` refresh it
-/// independently and do overlap, and a plain write leaves a window in
-/// which the other reads a half-written file.
-fn write_cache(path: &std::path::Path, raw: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    crate::fsutil::write_atomic(path, raw)
-}
-
-fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = crate::auth::trusted_blocking_client()?
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .context("build HTTP client")?
-        .get(url)
-        .send()
-        .with_context(|| format!("GET {url}"))?;
-    let status = resp.status();
-    anyhow::ensure!(status.is_success(), "GET {url} returned {status}");
-    Ok(resp.bytes().context("read models.dev response")?.to_vec())
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "daemon"))]
 mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// Every builtin must name a plausible HTTPS endpoint and a key
@@ -2099,6 +1718,25 @@ mod tests {
             );
             assert!(!b.key_env.is_empty(), "{} has no key_env", b.id);
         }
+    }
+
+    #[test]
+    fn a_built_in_endpoint_is_found_by_provider_id() {
+        let anthropic = builtin_endpoint("anthropic").unwrap();
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(anthropic.wire, Wire::Anthropic);
+        assert_eq!(anthropic.key_env, "ANTHROPIC_API_KEY");
+        let google = builtin_endpoint("google").unwrap();
+        assert_eq!(
+            google.base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(google.wire, Wire::OpenAi);
+        assert_eq!(
+            builtin_endpoint("openai").unwrap().base_url,
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(builtin_endpoint("no-such-provider"), None);
     }
 
     #[test]
@@ -4068,5 +3706,112 @@ mod tests {
         let status = provider.credential_status().unwrap();
         assert_eq!((status.kind, status.state), ("aws_sigv4", "ready"));
         assert!(provider.has_credential());
+    }
+}
+
+#[cfg(test)]
+mod layers {
+    use super::*;
+
+    fn base() -> Catalog {
+        let json = br#"{
+            "groq": {
+                "name": "Groq", "api": "https://api.groq.com/openai/v1",
+                "npm": "@ai-sdk/openai-compatible", "env": ["GROQ_API_KEY"],
+                "models": {
+                    "b": { "cost": { "input": 1.0, "output": 2.0 }, "limit": { "context": 1000, "output": 100 } },
+                    "d": {}
+                }
+            }
+        }"#;
+        Catalog::from_json_with(json, &Sources::with_vars(&|_, _| None, false)).unwrap()
+    }
+
+    #[test]
+    fn a_provider_added_in_code_replaces_one_of_the_same_id() {
+        let mut mine = Provider::new("groq", "http://proxy.test/v1//", Wire::OpenAi);
+        mine.models = vec![Model::new("z"), Model::new("a")];
+        let catalog = base().with_provider(mine);
+        let groq = catalog.get("groq").unwrap();
+        assert_eq!(groq.base_url, "http://proxy.test/v1");
+        assert!(groq.key_optional);
+        let ids: Vec<&str> = groq.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "z"]);
+        assert_eq!(catalog.len(), 1);
+    }
+
+    #[test]
+    fn model_facts_replace_field_by_field_and_add_what_is_missing() {
+        let catalog = base()
+            .with_model_facts(
+                "groq",
+                "b",
+                ModelFacts {
+                    max_output: Some(50),
+                    thinking: Some(vec!["low".into()]),
+                    ..ModelFacts::default()
+                },
+            )
+            .unwrap()
+            .with_model_facts(
+                "groq",
+                "c",
+                ModelFacts {
+                    caps: Some(Caps {
+                        vision: true,
+                        ..Caps::default()
+                    }),
+                    ..ModelFacts::default()
+                },
+            )
+            .unwrap();
+        let b = catalog.model("groq", "b").unwrap();
+        assert_eq!(b.max_output, Some(50));
+        assert_eq!(b.max_context, Some(1000));
+        assert_eq!(b.cost, Some(Cost::flat(1.0, 2.0)));
+        assert_eq!(b.thinking, Some(vec!["low".to_string()]));
+        // A model the catalog lacked is added in order, known by its facts.
+        let ids: Vec<&str> = catalog
+            .get("groq")
+            .unwrap()
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "c", "d"]);
+        assert!(catalog.model("groq", "c").unwrap().caps.vision);
+        assert!(catalog.model("groq", "nope").is_none());
+        assert!(catalog.model("nope", "b").is_none());
+    }
+
+    #[test]
+    fn model_facts_for_an_unknown_provider_are_an_error() {
+        let error = match base().with_model_facts("nope", "m", ModelFacts::default()) {
+            Ok(_) => panic!("an unknown provider takes no facts"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn a_model_known_by_id_alone_is_a_chat_model_unless_its_id_says_otherwise() {
+        assert!(Model::new("some-chat-model").caps.chat);
+        assert!(!Model::new("text-embedding-3").caps.chat);
+    }
+
+    #[test]
+    fn a_configured_provider_is_added_with_no_files_or_environment() {
+        let conf = ConfiguredProvider {
+            id: "mine".into(),
+            name: "Mine".into(),
+            base_url: "https://mine.test/v1".into(),
+            key_env: None,
+            wire: Wire::Anthropic,
+        };
+        let catalog =
+            base().with_configured_using(&[conf], &|_| crate::authscheme::Auth::default());
+        let mine = catalog.get("mine").unwrap();
+        assert_eq!((mine.wire, mine.name.as_str()), (Wire::Anthropic, "Mine"));
+        assert_eq!(catalog.len(), 2);
     }
 }

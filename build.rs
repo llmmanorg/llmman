@@ -339,6 +339,11 @@ fn configure_go_for_android(cmd: &mut Command, out_dir: &Path) {
 
 fn main() {
     emit_version();
+    // The library layer (`--no-default-features --features gateway`) links
+    // no Go shim and embeds no web UI, so it needs neither Go nor `webui/`.
+    if env::var_os("CARGO_FEATURE_DAEMON").is_none() {
+        return;
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let shim_dir = manifest_dir.join("go-shim");
