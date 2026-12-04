@@ -4,7 +4,7 @@
 //! `safetensorsMediaType`, since deleted — this is the only
 //! implementation now.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -968,12 +968,7 @@ pub fn select_license_file(files: &[HfFile]) -> Option<HfFile> {
 /// repos ship a standalone chat_template.jinja, and doc-type layers are
 /// dropped before serving, which would silently hide the chat template.
 pub fn safetensors_media_type(path: &str) -> &'static str {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let ext = base
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+    match extension(path).as_str() {
         // "xml": OpenVINO IR network topology paired with its ".bin" weights.
         "safetensors" | "bin" | "pt" | "pth" | "xml" => oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
         "json" | "model" | "txt" | "tiktoken" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
@@ -987,13 +982,12 @@ pub fn safetensors_media_type(path: &str) -> &'static str {
 /// weights are not swept up here. `crate::sources::should_pack` is the wider
 /// equivalent for sources that have no such second pass.
 fn should_download_safetensors(path: &str) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let base = basename_lower(path);
     if base.starts_with('.') {
         return false;
     }
-    let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if matches!(
-        ext,
+        ext_of(&base),
         "safetensors"
             | "bin"
             | "pt"
@@ -1013,18 +1007,74 @@ fn should_download_safetensors(path: &str) -> bool {
     )
 }
 
+/// The extension of a lowercase file name, or "".
+fn ext_of(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(_, e)| e)
+}
+
+fn extension(path: &str) -> String {
+    ext_of(&basename_lower(path)).to_string()
+}
+
+fn is_pickle_weight(path: &str) -> bool {
+    matches!(extension(path).as_str(), "bin" | "pt" | "pth")
+}
+
+/// `(index, count)` from a `-00001-of-00003` name suffix; `None` if unsharded.
+type Shard = Option<(u32, u32)>;
+
+/// A weight file's directory, format-neutral name (`pytorch_model` matches
+/// `model`) and shard position.
+fn weight_family(path: &str) -> (&str, String, Shard) {
+    let name = basename_lower(path);
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+    let sharded = stem.rsplit_once("-of-").and_then(|(head, total)| {
+        let (base, idx) = head.rsplit_once('-')?;
+        Some((base, (idx.parse().ok()?, total.parse().ok()?)))
+    });
+    let (stem, shard) = match sharded {
+        Some((base, shard)) => (base, Some(shard)),
+        None => (stem, None),
+    };
+    let stem = stem.strip_prefix("pytorch_").unwrap_or(stem);
+    (dirname(path), stem.to_string(), shard)
+}
+
 /// Filters `files` down to the plain files `should_download_safetensors`
-/// accepts, ignoring directories. Empty unless one is a weight file (safetensors, bin, pt, pth):
-/// a README, configs, or an unpaired `.xml` alone are not a model.
+/// accepts, ignoring directories. Pickle weights are dropped when a complete
+/// safetensors set beside them replaces them. Empty unless one is a weight
+/// file (safetensors, bin, pt, pth): a README, configs or lone `.xml` is not a model.
 pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
-    let picked: Vec<HfFile> = files
+    let mut safetensors: HashMap<(&str, String), HashSet<Shard>> = HashMap::new();
+    let picked: Vec<&HfFile> = files
         .iter()
         .filter(|f| f.kind == "file" && should_download_safetensors(&f.path))
+        .collect();
+    for f in picked
+        .iter()
+        .filter(|f| extension(&f.path) == "safetensors")
+    {
+        let (dir, stem, shard) = weight_family(&f.path);
+        safetensors.entry((dir, stem)).or_default().insert(shard);
+    }
+    let replaced = |path: &str| {
+        let (dir, stem, _) = weight_family(path);
+        safetensors.get(&(dir, stem)).is_some_and(|set| {
+            set.contains(&None)
+                || set
+                    .iter()
+                    .flatten()
+                    .any(|&(_, n)| n > 0 && (1..=n).all(|i| set.contains(&Some((i, n)))))
+        })
+    };
+    let picked: Vec<HfFile> = picked
+        .into_iter()
+        .filter(|f| !(is_pickle_weight(&f.path) && replaced(&f.path)))
         .cloned()
         .collect();
     let has_weights = picked.iter().any(|f| {
         safetensors_media_type(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-            && !f.path.to_ascii_lowercase().ends_with(".xml")
+            && extension(&f.path) != "xml"
     });
     if has_weights {
         picked
@@ -1467,6 +1517,70 @@ mod tests {
     #[test]
     fn parse_hf_ref_rejects_malformed_ref() {
         assert!(parse_hf_ref("not-enough-parts").is_err());
+    }
+
+    #[test]
+    fn pickle_weights_are_skipped_only_beside_safetensors() {
+        let picked = |files: &[&str]| -> Vec<String> {
+            let files: Vec<HfFile> = files.iter().map(|p| file(p, 1)).collect();
+            select_downloadable_hf_files(&files)
+                .into_iter()
+                .map(|f| f.path)
+                .collect()
+        };
+        assert_eq!(
+            picked(&["config.json", "model.safetensors", "pytorch_model.bin"]),
+            ["config.json", "model.safetensors"]
+        );
+        assert_eq!(
+            picked(&[
+                "model_index.json",
+                "transformer/diffusion_pytorch_model.safetensors",
+                "transformer/diffusion_pytorch_model.bin",
+                "text_encoder/pytorch_model.bin",
+            ]),
+            [
+                "model_index.json",
+                "transformer/diffusion_pytorch_model.safetensors",
+                "text_encoder/pytorch_model.bin",
+            ]
+        );
+        assert_eq!(
+            picked(&["config.json", "pytorch_model.bin"]),
+            ["config.json", "pytorch_model.bin"]
+        );
+        let adapter = [
+            "adapter_model.safetensors",
+            "pytorch_model.bin.index.json",
+            "pytorch_model-00001-of-00002.bin",
+            "pytorch_model-00002-of-00002.bin",
+        ];
+        assert_eq!(picked(&adapter), adapter);
+        assert_eq!(
+            picked(&[
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+                "pytorch_model-00001-of-00002.bin",
+                "pytorch_model-00002-of-00002.bin",
+            ]),
+            [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ]
+        );
+        let partial = [
+            "model-00001-of-00002.safetensors",
+            "pytorch_model-00001-of-00002.bin",
+            "pytorch_model-00002-of-00002.bin",
+        ];
+        assert_eq!(picked(&partial), partial);
+        let duplicate_index = [
+            "model-00001-of-00002.safetensors",
+            "pytorch_model-00001-of-00002.safetensors",
+            "pytorch_model-00001-of-00002.bin",
+            "pytorch_model-00002-of-00002.bin",
+        ];
+        assert_eq!(picked(&duplicate_index), duplicate_index);
     }
 
     #[test]
