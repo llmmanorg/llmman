@@ -3436,8 +3436,9 @@ fn spawn_test_daemon(host: &str, env: &[(&str, &str)]) -> std::process::Child {
 /// appended to `args_var`, and the engine must still listen only on
 /// loopback ([`assert_engine_listens_only_on_loopback`]). The daemon is
 /// torn down afterwards. The shared daemon's [`MODEL`] is
-/// unloaded first: its 256k context is several GiB a CPU engine start on
-/// a 16GB runner cannot spare. `--think false --num-predict 32`: see
+/// unloaded first, and its memory waited for ([`unload_model_and_wait`]):
+/// its 256k context is several GiB a CPU engine start on a 16GB runner
+/// cannot spare. `--think false --num-predict 32`: see
 /// `warm_model`.
 #[cfg(unix)]
 fn serve_with_engine(
@@ -3447,11 +3448,7 @@ fn serve_with_engine(
     model: &str,
     env: &[(&str, &str)],
 ) {
-    let _ = Command::new(llmman_bin())
-        .args(["stop", MODEL])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    unload_model_and_wait();
 
     log_available_memory(&format!("before {engine}"));
     let host = format!("127.0.0.1:{}", free_loopback_port());
@@ -3530,13 +3527,73 @@ fn serve_with_engine(
     }
 }
 
-/// Logs `MemAvailable` (Linux): a runner out of memory dies without a failure to say so.
+/// `MemAvailable` in kB: `None` where there is no `/proc/meminfo` (macOS).
+#[cfg(unix)]
+fn mem_available_kb() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Logs `MemAvailable` and the three largest processes (Linux): a runner out
+/// of memory dies without a failure to say so.
 #[cfg(unix)]
 fn log_available_memory(when: &str) {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    if let Some(line) = meminfo.lines().find(|l| l.starts_with("MemAvailable:")) {
-        eprintln!("[test] {when}: {line}");
+    if let Some(kb) = mem_available_kb() {
+        eprintln!("[test] {when}: MemAvailable: {kb} kB");
+        // Only reached with /proc/meminfo: macOS `ps` has no `--sort`.
+        let ps = Command::new("ps")
+            .args(["-eo", "rss=,comm=", "--sort=-rss"])
+            .output();
+        if let Ok(ps) = ps {
+            let ps = String::from_utf8_lossy(&ps.stdout);
+            let top: Vec<&str> = ps.lines().take(3).map(str::trim).collect();
+            eprintln!("[test] {when}: largest by RSS (kB): {}", top.join("; "));
+        }
     }
+}
+
+/// Unloads [`MODEL`] from the shared daemon and waits, at most 60s, until
+/// `/api/ps` no longer lists it and `MemAvailable` has stopped rising. The
+/// unload only signals llama-server; its memory is back once the kernel has
+/// torn the process down.
+#[cfg(unix)]
+fn unload_model_and_wait() {
+    if !llmman::daemon::server_alive() {
+        return;
+    }
+    let reference = model_reference();
+    if let Err(error) = llmman::daemon::unload(&reference) {
+        eprintln!("[test] unloading {MODEL} failed: {error:#}");
+    }
+    let start = Instant::now();
+    let mut last = mem_available_kb();
+    let settled = loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = mem_available_kb();
+        // Over 64 MiB gained since the last poll: still being freed.
+        let rising = matches!((last, now), (Some(last), Some(now)) if now >= last + 65536);
+        last = now;
+        let gone = llmman::daemon::running_context_length(&reference).is_none();
+        if gone && !rising {
+            break true;
+        }
+        if start.elapsed() >= Duration::from_secs(60) {
+            break false;
+        }
+    };
+    let outcome = if settled {
+        "unloaded"
+    } else {
+        "still loaded or being freed"
+    };
+    eprintln!("[test] {MODEL} {outcome} after {:?}", start.elapsed());
 }
 
 /// `llmman serve`'s `vllm` backend end to end, wherever CI installs vLLM
