@@ -1363,9 +1363,6 @@ fn inner_with_peers(peers: Vec<String>, memory: u64) -> Inner {
     let mut inner = test_inner(dir);
     inner.peers = peers;
     inner.memory = memory;
-    if !inner.peers.is_empty() {
-        inner.fit_memory.set(memory);
-    }
     inner
 }
 

@@ -349,11 +349,6 @@ struct Inner {
     peers: Vec<String>,
     // See hostgpu::memory_bytes; what `aggregation` weighs this node by.
     memory: u64,
-    // Model memory for `/llmman/search?fit=1` (GPU VRAM when present, else
-    // system RAM). Seeded from `memory` when startup already probed with
-    // aggregation peers; otherwise probed lazily (single-flight, bounded) on
-    // the first `?fit=1` request so peerless daemon startup stays probe-free.
-    fit_memory: crate::cmd::search::FitMemoryCache,
     store_path: PathBuf,
     cache_path: PathBuf,
     // LLMMAN_MODEL_DIRS: model directories served in place.
@@ -5642,21 +5637,21 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // The accelerator probe only weighs this node in aggregation, so
     // it's skipped without peers. spawn_blocking: it spawns a subprocess.
     let ctx_size_explicit = context_length_from_env();
-    let startup_probe = if !peers.is_empty() {
-        tokio::task::spawn_blocking(crate::hostgpu::try_detect_with_vram)
+    let vram = if !peers.is_empty() {
+        tokio::task::spawn_blocking(crate::hostgpu::detect_with_vram)
             .await
             .context("hostgpu probe task panicked")?
+            .1
     } else {
-        None
+        0
     };
-    let vram = startup_probe.map_or(0, |(_, vram)| vram);
     let ctx_size = ctx_size_explicit.or(Some(DEFAULT_CTX_SIZE));
     // Read once so the budget and the flag below cannot disagree about
     // what the environment said.
     let hybrid_local_bytes_env = std::env::var("LLMMAN_HYBRID_LOCAL_BYTES").ok();
     let memory = crate::hostgpu::memory_bytes(vram);
-    let fit_memory = crate::cmd::search::FitMemoryCache::from_startup_probe(startup_probe);
     if !peers.is_empty() {
+        crate::cmd::search::seed_fit_memory(memory);
         eprintln!(
             "[llmman] aggregation peers: {} (this node: {} of model memory)",
             peers.join(", "),
@@ -5808,7 +5803,6 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         max_loaded_models: max_loaded_models_from_env(),
         peers,
         memory,
-        fit_memory,
         store_path,
         cache_path,
         mounted,

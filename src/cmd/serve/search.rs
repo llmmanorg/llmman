@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{AppError, AppState};
+use super::AppError;
 use crate::cmd::search::{self, Hit, ModelCard, DEFAULT_LIMIT, MAX_LIMIT};
 
 #[derive(Deserialize)]
@@ -42,7 +42,6 @@ pub(super) struct SearchResponse {
 /// A registry that cannot be reached is the daemon's upstream failing,
 /// so both registries failing is a 502, not a 500.
 pub(super) async fn handle_search(
-    State(state): State<AppState>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let query = params.q.trim();
@@ -57,7 +56,7 @@ pub(super) async fn handle_search(
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
     if want_fit(params.fit.as_deref()) {
-        let fits = search::fits_cached(&models, &state.0.fit_memory).await;
+        let fits = search::fits(&models).await;
         search::attach_fits(&mut models, &fits);
     }
     Ok(Json(SearchResponse { models }))
@@ -73,7 +72,6 @@ pub(super) struct PopularParams {
 /// `GET /llmman/search/popular[?limit=<n>][&fit=1]`: what to show before
 /// a search, the same row shape as `/llmman/search`.
 pub(super) async fn handle_popular(
-    State(state): State<AppState>,
     Query(params): Query<PopularParams>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
@@ -81,7 +79,7 @@ pub(super) async fn handle_popular(
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
     if want_fit(params.fit.as_deref()) {
-        let fits = search::fits_cached(&models, &state.0.fit_memory).await;
+        let fits = search::fits(&models).await;
         search::attach_fits(&mut models, &fits);
     }
     Ok(Json(SearchResponse { models }))
@@ -289,13 +287,6 @@ mod tests {
                 }
             ]})
         );
-    }
-
-    #[test]
-    fn peerless_state_defers_fit_memory_instead_of_trusting_ram_fallback() {
-        let state = test_state();
-        assert!(state.0.peers.is_empty());
-        assert!(state.0.fit_memory.get().is_none());
     }
 
     #[test]
