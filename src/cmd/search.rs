@@ -14,8 +14,9 @@
 //! Hugging Face goes through `hf::api::search_models`, with the user's
 //! token when configured.
 //!
-//! The CLI adds a FIT column; it costs a request per row, so
-//! `/llmman/search` does not.
+//! The CLI adds a FIT column (and `--json` includes `size` and `fit`);
+//! it costs a request per row, so `/llmman/search` omits them unless
+//! `fit=1` is passed.
 
 use std::time::Duration;
 
@@ -77,6 +78,10 @@ pub struct SearchArgs {
     /// Only search one registry instead of both
     #[arg(long, value_enum)]
     pub registry: Option<Registry>,
+
+    /// Print results as JSON (including `size` and `fit`)
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +92,16 @@ pub enum Registry {
     /// Hugging Face (hf.co)
     #[value(alias = "huggingface", alias = "hf.co")]
     Hf,
+}
+
+/// Default-download size and hardware fit for one [`Hit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FitInfo {
+    /// Bytes `pull` downloads for the default variant, if known.
+    pub size: Option<u64>,
+    /// Percent of this machine's model memory `size` takes, rounded up,
+    /// if both size and memory are known.
+    pub fit: Option<u64>,
 }
 
 /// One table row, from either registry; also a `/llmman/search` result.
@@ -100,6 +115,10 @@ pub struct Hit {
     pub likes: Option<u64>,
     /// RFC 3339 timestamp of the last update, if reported.
     pub updated: Option<String>,
+    /// Default-download `size` and `fit` percent, present only when looked
+    /// up (`llmman search --json` and `/llmman/search?fit=1`).
+    #[serde(flatten)]
+    pub fit: Option<FitInfo>,
 }
 
 pub fn run(args: &SearchArgs) -> Result<()> {
@@ -107,16 +126,25 @@ pub fn run(args: &SearchArgs) -> Result<()> {
     anyhow::ensure!(!query.is_empty(), "search query must not be empty");
 
     let runtime = tokio::runtime::Runtime::new().context("start tokio runtime")?;
-    let hits = runtime.block_on(search(query, args.limit, args.registry))?;
+    let mut hits = runtime.block_on(search(query, args.limit, args.registry))?;
 
     if hits.is_empty() {
+        if args.json {
+            runtime.shutdown_background();
+            return crate::pager::emit("search", "[]\n", false);
+        }
         anyhow::bail!("no models found for {query:?}");
     }
     let fits = runtime.block_on(fits(&hits));
-    let out = render(&hits, &fits, stdout_color());
+    let out = if args.json {
+        attach_fits(&mut hits, &fits);
+        render_json(&hits)?
+    } else {
+        render(&hits, &fits, stdout_color())
+    };
     // Not `drop`, which would wait out a hung memory probe.
     runtime.shutdown_background();
-    crate::pager::emit("search", &out, !args.no_pager)
+    crate::pager::emit("search", &out, !args.no_pager && !args.json)
 }
 
 /// Docker Hub's rows first. With both registries selected, one failing
@@ -270,6 +298,7 @@ fn docker_hub_hits(pages: Vec<HubSearchResponse>, limit: u32) -> Vec<Hit> {
                 pulls: r.raw_pull_count,
                 likes: Some(r.star_count),
                 updated: r.updated_at,
+                fit: None,
             }
         })
         .collect()
@@ -320,6 +349,7 @@ fn hugging_face_hit(model: hf::api::SearchHit) -> Hit {
         pulls: Some(model.downloads),
         likes: Some(model.likes),
         updated: model.last_modified,
+        fit: None,
     }
 }
 
@@ -668,23 +698,55 @@ fn fit_color(percent: u64) -> &'static str {
     }
 }
 
-/// Each hit's [`fit_percent`] for its default download, in order; `None`
-/// where a lookup failed or timed out. Failures are silent.
-async fn fits(hits: &[Hit]) -> Vec<Option<u64>> {
+/// Each hit's default download [`FitInfo`], in order; unknown fields are
+/// `None`. Failures and timeouts are silent.
+pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
     let Ok(client) = hf::api_client() else {
-        return vec![None; hits.len()];
+        return vec![FitInfo::default(); hits.len()];
     };
     let endpoint = hf::hf_endpoint("hf.co");
     let token = hf::token();
-    let (client, endpoint, token) = (&client, &endpoint, token.as_deref());
+    lookup_fits(&client, &endpoint, token.as_deref(), hits, None).await
+}
+
+/// Same lookups as [`fits`], against a caller-supplied model-memory figure
+/// (such as `llmman serve`'s startup-probed `state.memory`).
+pub async fn fits_for_memory(hits: &[Hit], memory: u64) -> Vec<FitInfo> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = hf::api_client() else {
+        return vec![FitInfo::default(); hits.len()];
+    };
+    let endpoint = hf::hf_endpoint("hf.co");
+    let token = hf::token();
+    lookup_fits(&client, &endpoint, token.as_deref(), hits, Some(memory)).await
+}
+
+async fn lookup_fits(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: Option<&str>,
+    hits: &[Hit],
+    known_memory: Option<u64>,
+) -> Vec<FitInfo> {
     let deadline = tokio::time::Instant::now() + FIT_BUDGET;
     // A subprocess on Linux/Windows, so it runs alongside the lookups.
-    let probe =
-        tokio::task::spawn_blocking(|| hostgpu::memory_bytes(hostgpu::detect_with_vram().1));
+    let probe = known_memory.is_none().then(|| {
+        tokio::task::spawn_blocking(|| hostgpu::memory_bytes(hostgpu::detect_with_vram().1))
+    });
     // Unordered, so a stalled lookup does not hold up the rest.
-    let found: Vec<(usize, Option<u64>)> = stream::iter(hits.iter().enumerate())
-        .map(|(i, hit)| async move {
-            let size = default_size(client, endpoint, token, &hit.name);
+    let names: Vec<(usize, String)> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, hit)| (i, hit.name.clone()))
+        .collect();
+    let found: Vec<(usize, Option<u64>)> = stream::iter(names)
+        .map(|(i, name)| async move {
+            let size = default_size(client, endpoint, token, &name);
             (
                 i,
                 tokio::time::timeout_at(deadline, size).await.ok().flatten(),
@@ -698,14 +760,29 @@ async fn fits(hits: &[Hit]) -> Vec<Option<u64>> {
         sizes[i] = size;
     }
     // A probe that hangs or fails leaves system RAM.
-    let memory = match tokio::time::timeout_at(deadline, probe).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => hostgpu::memory_bytes(0),
+    let memory = match (known_memory, probe) {
+        (Some(bytes), _) => bytes,
+        (None, Some(handle)) => match tokio::time::timeout_at(deadline, handle).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => hostgpu::memory_bytes(0),
+        },
+        (None, None) => hostgpu::memory_bytes(0),
     };
     sizes
         .into_iter()
-        .map(|size| fit_percent(size?, memory))
+        .map(|size| FitInfo {
+            size,
+            fit: size.and_then(|s| fit_percent(s, memory)),
+        })
         .collect()
+}
+
+/// Attaches looked-up [`FitInfo`] rows onto `hits` in place so JSON output
+/// includes `size` and `fit` on every row.
+pub fn attach_fits(hits: &mut [Hit], fits: &[FitInfo]) {
+    for (hit, info) in hits.iter_mut().zip(fits) {
+        hit.fit = Some(*info);
+    }
 }
 
 /// Bytes `pull` downloads for `name` with no tag: the default variant of
@@ -739,11 +816,11 @@ async fn default_size(
 
 /// `list`-style columns; with `color`, each FIT is painted by its tier.
 /// `fits` runs alongside `hits`.
-fn render(hits: &[Hit], fits: &[Option<u64>], color: bool) -> String {
+fn render(hits: &[Hit], fits: &[FitInfo], color: bool) -> String {
     let dash = || "-".to_string();
     let header = ["NAME", "PULLS", "LIKES", "UPDATED", "FIT"].map(String::from);
     let mut rows = vec![header.to_vec()];
-    for (h, fit) in hits.iter().zip(fits) {
+    for (h, info) in hits.iter().zip(fits) {
         rows.push(vec![
             h.name.clone(),
             h.pulls.map(human_count).unwrap_or_else(dash),
@@ -752,10 +829,15 @@ fn render(hits: &[Hit], fits: &[Option<u64>], color: bool) -> String {
                 .as_deref()
                 .map(relative_time_rfc3339)
                 .unwrap_or_else(dash),
-            fit.map_or_else(dash, |p| paint(&format!("{p}%"), fit_color(p), color)),
+            info.fit
+                .map_or_else(dash, |p| paint(&format!("{p}%"), fit_color(p), color)),
         ]);
     }
     columns(&rows, 4)
+}
+
+fn render_json(hits: &[Hit]) -> Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(hits)?))
 }
 
 #[cfg(test)]
@@ -846,6 +928,7 @@ mod tests {
                 pulls: Some(614283),
                 likes: Some(210),
                 updated: Some("2026-08-17T14:03:18.618971Z".into()),
+                fit: None,
             }
         );
         assert_eq!(hits[3].pulls, None);
@@ -868,6 +951,7 @@ mod tests {
                 pulls: Some(12853002),
                 likes: Some(989),
                 updated: Some("2025-07-31T10:27:38.000Z".into()),
+                fit: None,
             }
         );
         assert_eq!(hits[1].pulls, Some(0));
@@ -968,7 +1052,12 @@ mod tests {
             pulls: Some(pulls),
             likes: Some(likes),
             updated: None,
+            fit: None,
         }
+    }
+
+    fn fit_only(fit: Option<u64>) -> FitInfo {
+        FitInfo { size: None, fit }
     }
 
     #[test]
@@ -977,7 +1066,7 @@ mod tests {
             hit("docker.io/ai/qwen3", 614_283, 210),
             hit("hf.co/unsloth/Qwen3-8B-GGUF", 12_853_002, 989),
         ];
-        let out = render(&hits, &[Some(42), None], false);
+        let out = render(&hits, &[fit_only(Some(42)), fit_only(None)], false);
         assert_eq!(
             out,
             "NAME                           PULLS     LIKES    UPDATED    FIT\n\
@@ -1022,7 +1111,12 @@ mod tests {
             hit("docker.io/ai/c", 1, 1),
             hit("docker.io/ai/d", 1, 1),
         ];
-        let fits = [Some(30), Some(75), Some(140), None];
+        let fits = [
+            fit_only(Some(30)),
+            fit_only(Some(75)),
+            fit_only(Some(140)),
+            fit_only(None),
+        ];
         let plain = render(&hits, &fits, false);
         let colored = render(&hits, &fits, true);
         assert_eq!(
@@ -1039,5 +1133,117 @@ mod tests {
             .replace(RED, "")
             .replace("\x1b[0m", "");
         assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn render_json_includes_size_and_fit_and_nulls_unknowns() {
+        let mut hits = vec![
+            hit("docker.io/ai/qwen3", 614_283, 210),
+            hit("hf.co/unsloth/Qwen3-8B-GGUF", 12_853_002, 989),
+        ];
+        // Without attach_fits, size and fit stay absent (default /llmman/search shape).
+        let base: serde_json::Value = serde_json::from_str(&render_json(&hits).unwrap()).unwrap();
+        assert!(base[0].get("size").is_none());
+        assert!(base[0].get("fit").is_none());
+
+        attach_fits(
+            &mut hits,
+            &[
+                FitInfo {
+                    size: Some(4_200_000_000),
+                    fit: Some(27),
+                },
+                FitInfo {
+                    size: None,
+                    fit: None,
+                },
+            ],
+        );
+        let got: serde_json::Value = serde_json::from_str(&render_json(&hits).unwrap()).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!([
+                {
+                    "name": "docker.io/ai/qwen3",
+                    "pulls": 614_283,
+                    "likes": 210,
+                    "updated": null,
+                    "size": 4_200_000_000u64,
+                    "fit": 27,
+                },
+                {
+                    "name": "hf.co/unsloth/Qwen3-8B-GGUF",
+                    "pulls": 12_853_002,
+                    "likes": 989,
+                    "updated": null,
+                    "size": null,
+                    "fit": null,
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn search_args_accepts_json_flag() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            search: SearchArgs,
+        }
+        let parsed = Cli::try_parse_from(["search", "qwen", "--json", "--limit", "5"]).unwrap();
+        assert!(parsed.search.json);
+        assert_eq!(parsed.search.query, "qwen");
+        assert_eq!(parsed.search.limit, 5);
+    }
+
+    #[tokio::test]
+    async fn lookup_fits_resolves_default_size_and_fit_over_http() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/models/org/demo/tree/main",
+            get(|| async {
+                Json(serde_json::json!([
+                    {"path": "demo-Q4_K_M.gguf", "size": 500, "type": "file"},
+                    {"path": "mmproj-F16.gguf", "size": 100, "type": "file"},
+                    {"path": "demo-Q8_0.gguf", "size": 900, "type": "file"},
+                ]))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let endpoint = format!("http://{addr}/");
+        let hits = vec![hit("hf.co/org/demo", 10, 2), hit("hf.co/org/missing", 5, 1)];
+        let got = lookup_fits(&client, &endpoint, None, &hits, Some(1_000)).await;
+        assert_eq!(
+            got,
+            vec![
+                FitInfo {
+                    size: Some(600),
+                    fit: Some(60),
+                },
+                FitInfo {
+                    size: None,
+                    fit: None,
+                },
+            ]
+        );
+        // Zero memory keeps size while reporting fit as unknown.
+        let no_mem = lookup_fits(&client, &endpoint, None, &hits[..1], Some(0)).await;
+        assert_eq!(
+            no_mem,
+            vec![FitInfo {
+                size: Some(600),
+                fit: None,
+            }]
+        );
+        server.abort();
     }
 }
