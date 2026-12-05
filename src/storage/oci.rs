@@ -768,8 +768,8 @@ fn classify_model_layer(rel_path: &str) -> &'static str {
 
     match ext {
         // "xml": OpenVINO IR network topology paired with its ".bin" weights.
-        "safetensors" | "bin" | "pt" | "pth" | "gguf" | "ggml" | "ot" | "engine" | "trt"
-        | "onnx" | "xml" => WEIGHT_TAR_MEDIA_TYPE,
+        "safetensors" | "bin" | "pt" | "pth" | "gguf" | "ggml" | "gguf_v2" | "ot" | "engine"
+        | "trt" | "onnx" | "xml" => WEIGHT_TAR_MEDIA_TYPE,
         // "jinja": a standalone chat_template.jinja file.
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => WEIGHT_CONFIG_TAR_MEDIA_TYPE,
@@ -1759,6 +1759,10 @@ mod tests {
                 ],
             )
             .as_deref(),
+            Some("gguf")
+        );
+        assert_eq!(
+            build_format("gguf-v2-wins", &["model.safetensors", "model.gguf_v2"],).as_deref(),
             Some("gguf")
         );
         assert_eq!(
