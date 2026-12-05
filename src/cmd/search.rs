@@ -723,30 +723,27 @@ fn fit_color(percent: u64) -> &'static str {
     }
 }
 
-type FitMemoryCache = std::sync::OnceLock<tokio::sync::watch::Receiver<Option<u64>>>;
-
 /// Process-wide model memory for FIT percentages (GPU VRAM when present, else
-/// system RAM). Probed once in a process-owned task on first use (or seeded at
-/// `serve` startup when aggregation peers already ran [`hostgpu::detect_with_vram`])
-/// and cached — including a timeout/error fallback to system RAM so handler
-/// cancellation or a stalled probe never retries or piles up.
-static FIT_MEMORY: FitMemoryCache = std::sync::OnceLock::new();
+/// system RAM). Probed once on first use (or seeded at `serve` startup when
+/// aggregation peers already ran [`hostgpu::detect_with_vram`]) and cached —
+/// including a timeout/error fallback to system RAM so a stalled probe never
+/// retries or piles up.
+static FIT_MEMORY: tokio::sync::OnceCell<u64> = tokio::sync::OnceCell::const_new();
 
 /// Seeds the shared FIT memory cache from an already-completed startup probe.
 pub(crate) fn seed_fit_memory(memory: u64) {
-    let _ = FIT_MEMORY.set(tokio::sync::watch::channel(Some(memory)).1);
+    let _ = FIT_MEMORY.set(memory);
 }
 
-/// Probes host model memory (GPU VRAM when present, else system RAM) via
-/// `detect`, falling back to system RAM when detection fails or times out.
-async fn probe_model_memory_with<F, Fut>(detect: F) -> u64
+/// Probes host model memory (GPU VRAM when present, else system RAM) within
+/// `budget`, falling back to system RAM on timeout or probe error.
+async fn probe_model_memory_with<F>(budget: Duration, detect: F) -> u64
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<(hostgpu::HostGpu, u64)>>,
+    F: FnOnce() -> (hostgpu::HostGpu, u64) + Send + 'static,
 {
-    let vram = match detect().await {
-        Some((_, vram)) => vram,
-        None => {
+    let vram = match tokio::time::timeout(budget, tokio::task::spawn_blocking(detect)).await {
+        Ok(Ok((_, vram))) => vram,
+        _ => {
             crate::debug_log!("fit memory probe failed or timed out; falling back to system RAM");
             0
         }
@@ -755,32 +752,15 @@ where
 }
 
 async fn probe_model_memory() -> u64 {
-    probe_model_memory_with(|| hostgpu::detect_with_vram_timeout(FIT_BUDGET)).await
+    probe_model_memory_with(FIT_BUDGET, hostgpu::detect_with_vram).await
 }
 
-async fn cached_model_memory<P, Fut>(cache: &FitMemoryCache, probe: P) -> u64
+async fn cached_model_memory<P, Fut>(cache: &tokio::sync::OnceCell<u64>, probe: P) -> u64
 where
     P: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = u64> + Send + 'static,
+    Fut: std::future::Future<Output = u64>,
 {
-    let mut rx = cache
-        .get_or_init(|| {
-            let (tx, rx) = tokio::sync::watch::channel(None);
-            let fut = probe();
-            tokio::spawn(async move {
-                let _ = tx.send(Some(fut.await));
-            });
-            rx
-        })
-        .clone();
-    if let Some(mem) = *rx.borrow() {
-        return mem;
-    }
-    rx.wait_for(|v| v.is_some())
-        .await
-        .ok()
-        .and_then(|v| *v)
-        .unwrap_or_else(|| hostgpu::memory_bytes(0))
+    *cache.get_or_init(probe).await
 }
 
 /// Each hit's default download [`FitInfo`], in order; unknown fields are
@@ -1472,22 +1452,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fit_memory_probes_once_survives_cancellation_and_caches_vram_and_ram_fallback() {
+    async fn fit_memory_probes_once_and_caches_vram_and_ram_fallback() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::{mpsc, Arc};
 
         const GIB: u64 = 1024 * 1024 * 1024;
         let gpu_vram = 8 * GIB;
         let system_ram = hostgpu::memory_bytes(0);
 
-        // GPU VRAM wins over system RAM and is cached after one probe.
-        let vram_cache = FitMemoryCache::new();
+        // GPU VRAM wins over system RAM and is cached in OnceCell after one probe.
+        let vram_cache = tokio::sync::OnceCell::new();
         let probes = Arc::new(AtomicUsize::new(0));
         let p1 = probes.clone();
         let first = cached_model_memory(&vram_cache, || {
-            probe_model_memory_with(move || async move {
+            probe_model_memory_with(Duration::from_secs(1), move || {
                 p1.fetch_add(1, Ordering::SeqCst);
-                Some((hostgpu::HostGpu::Cuda { major: 12 }, gpu_vram))
+                (hostgpu::HostGpu::Cuda { major: 12 }, gpu_vram)
             })
         })
         .await;
@@ -1501,18 +1481,21 @@ mod tests {
         assert_eq!(second, gpu_vram);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
 
-        // A timed-out/failed probe falls back to system RAM and caches that
-        // fallback too, so subsequent callers do not retry or pile up probes.
-        let fallback_cache = FitMemoryCache::new();
+        // A timed-out probe falls back to system RAM and caches that fallback too,
+        // so subsequent callers do not retry or pile up probes.
+        let fallback_cache = tokio::sync::OnceCell::new();
         let fallback_probes = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<()>();
         let fp1 = fallback_probes.clone();
         let timed_out = cached_model_memory(&fallback_cache, || {
-            probe_model_memory_with(move || async move {
+            probe_model_memory_with(Duration::from_millis(20), move || {
                 fp1.fetch_add(1, Ordering::SeqCst);
-                None
+                let _ = rx.recv();
+                (hostgpu::HostGpu::Cuda { major: 12 }, gpu_vram)
             })
         })
         .await;
+        let _ = tx.send(());
         assert_eq!(timed_out, system_ram);
         let fp2 = fallback_probes.clone();
         let reused = cached_model_memory(&fallback_cache, || async move {
@@ -1523,36 +1506,9 @@ mod tests {
         assert_eq!(reused, system_ram);
         assert_eq!(fallback_probes.load(Ordering::SeqCst), 1);
 
-        // Cancelling the initiating handler does not abandon the process-owned
-        // probe task or allow later requests to start duplicate probes.
-        let cancel_cache = FitMemoryCache::new();
-        let cancel_probes = Arc::new(AtomicUsize::new(0));
-        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<Option<(hostgpu::HostGpu, u64)>>();
-        let cp1 = cancel_probes.clone();
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(20),
-            cached_model_memory(&cancel_cache, || {
-                probe_model_memory_with(move || async move {
-                    cp1.fetch_add(1, Ordering::SeqCst);
-                    gate_rx.await.ok().flatten()
-                })
-            }),
-        )
-        .await;
-        assert!(cancelled.is_err(), "first caller should cancel mid-probe");
-        let _ = gate_tx.send(None);
-        let cp2 = cancel_probes.clone();
-        let after_cancel = cached_model_memory(&cancel_cache, || async move {
-            cp2.fetch_add(1, Ordering::SeqCst);
-            gpu_vram
-        })
-        .await;
-        assert_eq!(after_cancel, system_ram);
-        assert_eq!(cancel_probes.load(Ordering::SeqCst), 1);
-
-        // A pre-seeded cache returns the seeded value without probing.
-        let seeded = FitMemoryCache::new();
-        let _ = seeded.set(tokio::sync::watch::channel(Some(16 * GIB)).1);
+        // A pre-seeded OnceCell returns the seeded value without probing.
+        let seeded = tokio::sync::OnceCell::new();
+        let _ = seeded.set(16 * GIB);
         let seed_probes = Arc::new(AtomicUsize::new(0));
         let sp = seed_probes.clone();
         let got = cached_model_memory(&seeded, || async move {
