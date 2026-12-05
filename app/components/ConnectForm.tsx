@@ -45,7 +45,7 @@ export function ConnectForm({
   const keyInput = useRef<TextInputInstance>(null);
   // A token a code was already traded for: a code works once, so when the
   // check after it fails, trying again checks with this token instead.
-  const issued = useRef<{ url: string; code: string; token: string } | null>(null);
+  const [issued, setIssued] = useState<{ url: string; code: string; token: string } | null>(null);
 
   useEffect(() => () => abort.current?.abort(), []);
 
@@ -60,9 +60,9 @@ export function ConnectForm({
       let check = { address: entry.address, key: entry.key };
       if (pairing) {
         const url = normalizeServerUrl(entry.address);
-        const reuse =
-          url.ok && issued.current?.url === url.value && issued.current.code === normalizeCode(entry.code!);
-        if (!reuse) {
+        let token =
+          url.ok && issued?.url === url.value && issued.code === normalizeCode(entry.code!) ? issued : null;
+        if (!token) {
           const redeemed = await redeemCode(
             { address: entry.address, code: entry.code!, deviceName },
             { signal: controller.signal },
@@ -72,9 +72,10 @@ export function ConnectForm({
             if (redeemed.field === "key") keyInput.current?.focus();
             return;
           }
-          issued.current = { url: redeemed.url, code: redeemed.code, token: redeemed.token };
+          token = { url: redeemed.url, code: redeemed.code, token: redeemed.token };
+          setIssued(token);
         }
-        check = { address: issued.current!.url, key: issued.current!.token };
+        check = { address: token.url, key: token.token };
       }
       const outcome = await checkServer(check, { signal: controller.signal });
       if (!outcome.ok) {
@@ -83,7 +84,7 @@ export function ConnectForm({
         return;
       }
       await save({ url: outcome.url, key: outcome.key, ...(entry.name ? { name: entry.name } : {}) });
-      issued.current = null;
+      setIssued(null);
       onConnected();
     } catch (e) {
       if (!isAbort(e)) {
@@ -116,6 +117,9 @@ export function ConnectForm({
 
   const typed = normalizeServerUrl(address);
   const known = typed.ok && servers.some((s) => s.url === typed.value);
+  // With a token already issued for this code, a retry sends no name.
+  const named =
+    mode === "code" && typed.ok && issued?.url === typed.value && issued.code === normalizeCode(code);
 
   return (
     <View style={styles.root}>
@@ -209,8 +213,12 @@ export function ConnectForm({
             value={deviceName}
             onChangeText={setDeviceName}
             autoCorrect={false}
-            editable={!busy}
-            hint="How the computer lists this device, so you can revoke it later."
+            editable={!busy && !named}
+            hint={
+              named
+                ? "Already sent with this code. A new code can take another name."
+                : "How the computer lists this device, so you can revoke it later."
+            }
           />
         </>
       )}

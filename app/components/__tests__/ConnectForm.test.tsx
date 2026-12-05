@@ -80,6 +80,8 @@ describe("pairing codes", () => {
     check.mockResolvedValueOnce({ ok: true, url: "http://10.0.0.2:17434", key: "llmd_x", version: "0.1.0" });
     await pairWith("10.0.0.2", "gm53-07z3");
     expect(await screen.findByText("No answer")).toBeTruthy();
+    // The name went with the code; a retry cannot change it.
+    expect(screen.getByLabelText("This device's name").props.editable).toBe(false);
     await fireEvent.press(screen.getByRole("button", { name: "Pair" }));
     await waitFor(() => expect(onConnected).toHaveBeenCalled());
     expect(redeem).toHaveBeenCalledTimes(1);

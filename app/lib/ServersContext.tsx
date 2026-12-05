@@ -43,7 +43,14 @@ export function ServersProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<ServerList | null>(null);
   // Serializes writes so two quick taps cannot interleave storage updates;
   // `latest` is the list as of the last write, which the next one builds on.
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  // Writes start once the stored list is read: a save before it (an
+  // llmman://pair link opened at launch) would otherwise replace it.
+  const [firstRead] = useState(() => {
+    let done = () => {};
+    const promise = new Promise<void>((r) => (done = r));
+    return { promise, done };
+  });
+  const queue = useRef<Promise<unknown>>(firstRead.promise);
   const latest = useRef<ServerList>({ servers: [], active: null });
 
   useEffect(() => {
@@ -56,11 +63,12 @@ export function ServersProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         latest.current = l;
         setList(l);
+        firstRead.done();
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [firstRead]);
 
   const active = useMemo(() => list?.servers.find((s) => s.url === list.active) ?? null, [list]);
 
