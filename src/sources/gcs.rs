@@ -66,13 +66,18 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
     if objects.is_empty() {
         anyhow::bail!("no objects found at gs://{bucket}/{prefix}");
     }
+    let packable = super::packable_paths(
+        objects
+            .iter()
+            .filter_map(|obj| super::relative_to_prefix(&obj.name, prefix)),
+    );
     super::ensure_room(
         reference,
         target,
         objects
             .iter()
             .filter(|obj| {
-                super::relative_to_prefix(&obj.name, prefix).is_some_and(super::should_pack)
+                super::relative_to_prefix(&obj.name, prefix).is_some_and(|p| packable.contains(p))
             })
             .map(|obj| {
                 obj.size
@@ -88,7 +93,7 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
         let Some(rel_path) = super::relative_to_prefix(&obj.name, prefix) else {
             continue;
         };
-        if !super::should_pack(rel_path) {
+        if !packable.contains(rel_path) {
             continue;
         }
         // The object name is one path segment here, so every "/" in it
