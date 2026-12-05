@@ -98,7 +98,7 @@ fn lower_name(path: &Path) -> String {
 fn detect(path: &Path, head: &[u8]) -> &'static str {
     let ext = ext_of(path);
     let lower = lower_name(path);
-    if head.starts_with(b"GGUF") || ext == "gguf" {
+    if head.starts_with(b"GGUF") || crate::modelpack::is_gguf_ext(&ext) {
         "gguf"
     } else if ext == "safetensors" {
         "safetensors"
@@ -867,6 +867,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let r = scan_open(&path, file, &Options::default(), MAX_TEXT);
         assert_eq!(r.format, "gguf");
+        assert_eq!(detect(Path::new("model.gguf_v2"), b"not-gguf"), "gguf");
         assert_eq!(
             r.findings
                 .iter()

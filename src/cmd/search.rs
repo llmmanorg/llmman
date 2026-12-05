@@ -546,15 +546,15 @@ async fn docker_hub_tags(client: &reqwest::Client, base: &str) -> Result<Vec<Hub
     Ok(tags)
 }
 
-/// `Q4_K_M` from `Model-Q4_K_M.gguf` or `Model-Q4_K_M-00001-of-00002.gguf`;
-/// `None` for a projector or importance matrix.
+/// `Q4_K_M` from `Model-Q4_K_M.gguf` or `Model-Q4_K_M-00001-of-00002.gguf`
+/// (and `.gguf_v2` equivalents); `None` for a projector or importance matrix.
 fn gguf_quant_label(path: &str) -> Option<String> {
     let base = path.rsplit('/').next().unwrap_or(path);
     let lower = base.to_lowercase();
-    if !lower.ends_with(".gguf") || lower.contains("mmproj") || lower.contains("imatrix") {
+    if lower.contains("mmproj") || lower.contains("imatrix") {
         return None;
     }
-    let stem = &base[..base.len() - ".gguf".len()];
+    let stem = crate::modelpack::strip_gguf_ext(base)?;
     let stem = match stem.rsplit_once("-of-") {
         Some((head, total)) if total.chars().all(|c| c.is_ascii_digit()) => {
             head.rsplit_once('-').map(|(h, _)| h).unwrap_or(head)
@@ -897,7 +897,16 @@ mod tests {
             gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-of-00003.gguf").as_deref(),
             Some("Q8_0")
         );
+        assert_eq!(
+            gguf_quant_label("Qwen3.5-0.8B-Q4_K_M.gguf_v2").as_deref(),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-of-00003.gguf_v2").as_deref(),
+            Some("Q8_0")
+        );
         assert_eq!(gguf_quant_label("mmproj-F16.gguf"), None);
+        assert_eq!(gguf_quant_label("mmproj-F16.gguf_v2"), None);
         assert_eq!(gguf_quant_label("README.md"), None);
     }
 
