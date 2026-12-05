@@ -1,6 +1,6 @@
 /** @jest-environment node */
 
-import { checkServer } from "../connect";
+import { checkServer, redeemCode } from "../connect";
 import { fakeFetch, llmman401, response } from "@/test/fakeFetch";
 
 describe("checkServer", () => {
@@ -34,5 +34,37 @@ describe("checkServer", () => {
     expect(calls[0]!.init.headers).toEqual({ authorization: "Bearer k" });
     const r = await checkServer({ address: "h:1" }, { fetchImpl: fetch });
     expect(r.ok && r.key).toBeUndefined();
+  });
+});
+
+describe("redeemCode", () => {
+  it("trades the normalized code for a token, sending no key", async () => {
+    const { fetch, calls } = fakeFetch(() =>
+      response('{"token":"llmd_abc","device_id":"d1"}', { status: 201 }),
+    );
+    const outcome = await redeemCode(
+      { address: "10.0.0.2:17453", code: "gm53-07z3", deviceName: " Pat's iPhone " },
+      { fetchImpl: fetch },
+    );
+    expect(outcome).toEqual({ ok: true, url: "http://10.0.0.2:17453", code: "GM5307Z3", token: "llmd_abc" });
+    expect(calls[0]!.init.headers?.authorization).toBeUndefined();
+    expect(JSON.parse(calls[0]!.init.body!)).toEqual({ code: "GM5307Z3", device_name: "Pat's iPhone" });
+  });
+
+  it.each([
+    [410, "expired"],
+    [400, "expired"],
+    [429, "Too many wrong codes"],
+    // A daemon without pairing: no route, or (with keys) llmman's own 401 for it.
+    [404, "doesn't pair devices"],
+    [401, "doesn't pair devices"],
+  ])("explains a %i", async (status, words) => {
+    const { fetch } = fakeFetch(() => response('{"error":"x"}', { status }));
+    const outcome = await redeemCode(
+      { address: "10.0.0.2:17453", code: "AAAA1111", deviceName: "p" },
+      { fetchImpl: fetch },
+    );
+    expect(outcome.ok).toBe(false);
+    expect(!outcome.ok && outcome.message).toContain(words);
   });
 });

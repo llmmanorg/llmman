@@ -161,6 +161,19 @@ describe("ApiClient.request", () => {
     expect((err as ApiError).kind).toBe("timeout");
   });
 
+  it("times out a pairing answer whose body never finishes", async () => {
+    const fetch = async () => ({
+      ...response("", { status: 201 }),
+      text: () => new Promise<string>(() => {}),
+    });
+    const p = new ApiClient({ url: URL }, fetch)
+      .redeemPairing("AAAA1111", "p", { timeoutMs: 20 })
+      .catch((e) => e);
+    const err = await Promise.race([p, new Promise((r) => setTimeout(() => r("still waiting"), 500))]);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).kind).toBe("timeout");
+  });
+
   it("times out a body that stalls until aborted, as on the web", async () => {
     // The headers arrive; the body rejects only when the request is aborted.
     let fetchSignal: AbortSignal | undefined;

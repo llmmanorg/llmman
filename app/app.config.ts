@@ -63,10 +63,20 @@ const config: ExpoConfig = {
       },
     ],
     [
+      "expo-camera",
+      {
+        cameraPermission:
+          "llmman uses the camera to scan the pairing code your computer shows and to take photos for a chat.",
+        microphonePermission: false,
+        recordAudioAndroid: false,
+      },
+    ],
+    [
       "expo-image-picker",
       {
         photosPermission: "llmman attaches the photos you choose to a chat.",
-        cameraPermission: "llmman attaches the photos you take to a chat.",
+        cameraPermission:
+          "llmman uses the camera to scan the pairing code your computer shows and to take photos for a chat.",
         microphonePermission: false,
       },
     ],
