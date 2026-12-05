@@ -5664,6 +5664,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     let hybrid_local_bytes_env = std::env::var("LLMMAN_HYBRID_LOCAL_BYTES").ok();
     let memory = crate::hostgpu::memory_bytes(vram);
     if !peers.is_empty() {
+        crate::cmd::search::seed_fit_memory(memory);
         eprintln!(
             "[llmman] aggregation peers: {} (this node: {} of model memory)",
             peers.join(", "),

@@ -1,6 +1,7 @@
-//! `GET /llmman/search?q=<query>[&limit=<n>]`: `llmman search` over HTTP,
-//! for the web UI's Pull dialog. The same Docker Hub and Hugging Face
-//! rows, in the same order, each `name` ready for `/api/pull`.
+//! `GET /llmman/search?q=<query>[&limit=<n>][&fit=1]`: `llmman search`
+//! over HTTP, for the web UI's Pull dialog and programmatic clients. The
+//! same Docker Hub and Hugging Face rows, in the same order, each `name`
+//! ready for `/api/pull`. Pass `fit=1` to include default `size` and `fit`.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -20,6 +21,17 @@ pub(super) struct SearchParams {
     q: String,
     /// Rows per registry, as `--limit`; clamped rather than refused.
     limit: Option<u32>,
+    /// When `1` or `true`, look up each row's default `size` and `fit`
+    /// percent against this node's model memory.
+    #[serde(default)]
+    fit: Option<String>,
+}
+
+fn want_fit(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true")
+    })
 }
 
 #[derive(Serialize)]
@@ -40,26 +52,36 @@ pub(super) async fn handle_search(
         ));
     }
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let models = search::search(query, limit, None)
+    let mut models = search::search(query, limit, None)
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
+    if want_fit(params.fit.as_deref()) {
+        let fits = search::fits(&models).await;
+        search::attach_fits(&mut models, &fits);
+    }
     Ok(Json(SearchResponse { models }))
 }
 
 #[derive(Deserialize)]
 pub(super) struct PopularParams {
     limit: Option<u32>,
+    #[serde(default)]
+    fit: Option<String>,
 }
 
-/// `GET /llmman/search/popular[?limit=<n>]`: what to show before a search,
-/// the same row shape as `/llmman/search`.
+/// `GET /llmman/search/popular[?limit=<n>][&fit=1]`: what to show before
+/// a search, the same row shape as `/llmman/search`.
 pub(super) async fn handle_popular(
     Query(params): Query<PopularParams>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let models = search::popular(limit)
+    let mut models = search::popular(limit)
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
+    if want_fit(params.fit.as_deref()) {
+        let fits = search::fits(&models).await;
+        search::attach_fits(&mut models, &fits);
+    }
     Ok(Json(SearchResponse { models }))
 }
 
@@ -160,6 +182,7 @@ mod tests {
             pulls: None,
             likes: Some(7),
             updated: Some("2026-09-01T00:00:00Z".into()),
+            fit: None,
         };
         assert_eq!(
             serde_json::to_value(super::SearchResponse { models: vec![hit] }).unwrap(),
@@ -170,5 +193,79 @@ mod tests {
                 "updated": "2026-09-01T00:00:00Z",
             }]})
         );
+    }
+
+    #[test]
+    fn a_hit_with_fit_serializes_size_and_fit() {
+        let mut models = vec![
+            crate::cmd::search::Hit {
+                name: "hf.co/unsloth/Qwen3.5-0.8B-GGUF".into(),
+                pulls: Some(12),
+                likes: Some(7),
+                updated: None,
+                fit: None,
+            },
+            crate::cmd::search::Hit {
+                name: "docker.io/ai/qwen3".into(),
+                pulls: Some(99),
+                likes: None,
+                updated: None,
+                fit: None,
+            },
+        ];
+        crate::cmd::search::attach_fits(
+            &mut models,
+            &[
+                crate::cmd::search::FitInfo {
+                    size: Some(600),
+                    fit: Some(60),
+                },
+                crate::cmd::search::FitInfo::default(),
+            ],
+        );
+        assert_eq!(
+            serde_json::to_value(super::SearchResponse { models }).unwrap(),
+            serde_json::json!({"models": [
+                {
+                    "name": "hf.co/unsloth/Qwen3.5-0.8B-GGUF",
+                    "pulls": 12,
+                    "likes": 7,
+                    "updated": null,
+                    "size": 600,
+                    "fit": 60,
+                },
+                {
+                    "name": "docker.io/ai/qwen3",
+                    "pulls": 99,
+                    "likes": null,
+                    "updated": null,
+                    "size": null,
+                    "fit": null,
+                }
+            ]})
+        );
+    }
+
+    #[test]
+    fn fit_query_param_parses_opt_in_values() {
+        for truthy in ["1", "true", "TRUE", " 1 "] {
+            assert!(super::want_fit(Some(truthy)), "{truthy:?}");
+        }
+        assert!(!super::want_fit(None));
+        for falsy in ["", "0", "false", "no", "2"] {
+            assert!(!super::want_fit(Some(falsy)), "{falsy:?}");
+        }
+    }
+
+    /// `?fit=1` is accepted by query deserialization (no 400 on `fit=1`).
+    #[tokio::test]
+    async fn fit_query_param_deserializes_with_empty_query() {
+        let url = serve_router(test_state()).await;
+        let r = reqwest::get(format!("{url}/llmman/search?q=&fit=1"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("`q`"), "{body}");
     }
 }
