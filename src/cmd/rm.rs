@@ -5,7 +5,8 @@ use crate::storage::{gc, OciStore};
 
 #[derive(Args, Debug)]
 pub struct RmArgs {
-    /// Reference(s) to remove (e.g. registry.example.com/mymodel:latest)
+    /// Reference(s) or IDs (as `llmman ls` shows them) to remove
+    /// (e.g. registry.example.com/mymodel:latest)
     #[arg(value_name = "REFERENCE", required = true, num_args = 1..)]
     pub references: Vec<String>,
 }
@@ -19,15 +20,16 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
     let mut refs = Vec::new();
     let mounted = serve::mounted::MountedModels::lenient_from_env();
     for raw in &args.references {
-        if let Some(msg) = mounted.refusal(raw, "removed") {
-            eprintln!("Error removing {raw}: {msg}");
-            any_err = true;
-            continue;
-        }
-        match crate::shortnames::resolve(raw) {
-            Ok(r) => refs.push(r),
+        match crate::cmd::local_reference(raw) {
+            Ok(r) => match mounted.refusal(&r, "removed") {
+                Some(msg) => {
+                    eprintln!("Error removing {raw}: {msg}");
+                    any_err = true;
+                }
+                None => refs.push(r),
+            },
             Err(e) => {
-                eprintln!("Error removing {raw}: {e}");
+                eprintln!("Error removing {raw}: {e:#}");
                 any_err = true;
             }
         }

@@ -580,6 +580,50 @@ impl OciStore {
         Ok(name.to_owned())
     }
 
+    /// The stored reference whose manifest digest begins with `id`, as
+    /// [`parse_id`] gives it, or `None` when no stored manifest's does.
+    /// Prefixes of more than one manifest, or a manifest held by more
+    /// than one tag, are refused with the candidates listed: an ID names
+    /// content, and which tag to act on is not the store's to guess
+    /// (`remove` refuses a digest held by several tags the same way).
+    pub fn find_by_id(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let mut matches: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for desc in self.list_refs() {
+            let Some(name) = stored_ref_name(&desc) else {
+                continue;
+            };
+            let digest = desc.digest.to_ascii_lowercase();
+            if digest
+                .strip_prefix("sha256:")
+                .is_some_and(|hex| hex.starts_with(id))
+            {
+                matches.entry(digest).or_default().push(name.to_owned());
+            }
+        }
+        if matches.len() > 1 {
+            let models: Vec<String> = matches
+                .iter()
+                .map(|(digest, names)| format!("{digest} ({})", names.join(", ")))
+                .collect();
+            return Err(anyhow!(
+                "ID {id} matches more than one model: {}; give more of the ID",
+                models.join("; ")
+            ));
+        }
+        let Some((_, mut names)) = matches.into_iter().next() else {
+            return Ok(None);
+        };
+        names.sort();
+        names.dedup();
+        match names.as_slice() {
+            [name] => Ok(Some(name.clone())),
+            _ => Err(anyhow!(
+                "ID {id} is held by more than one tag: {}; name the tag",
+                names.join(", ")
+            )),
+        }
+    }
+
     // ------------------------------------------------------------------
     // Build helpers
     // ------------------------------------------------------------------
@@ -835,6 +879,16 @@ fn ref_matches_precise(desc: &Descriptor, reference: &str) -> bool {
         return true;
     }
     false
+}
+
+/// The lowercase hex of `raw` when it is spelled as an image ID: 4 to 64
+/// hex digits, optionally after `sha256:` — the `ID` column of `llmman ls`
+/// (a digest's first 12) or a whole manifest digest. Four is git's
+/// shortest abbreviation; fewer would match too much to name one model.
+pub fn parse_id(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    ((4..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 /// Splits `<name>[:tag]@<digest>` into the part before `@` and the digest.
@@ -1466,6 +1520,68 @@ mod tests {
         assert!(store.remove("docker.io/ai/m@sha256:aaaa").is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_id_takes_4_to_64_hex_digits_with_an_optional_algorithm() {
+        assert_eq!(parse_id("0123456789ab").as_deref(), Some("0123456789ab"));
+        assert_eq!(parse_id("ABCD").as_deref(), Some("abcd"));
+        assert_eq!(parse_id("sha256:abcd").as_deref(), Some("abcd"));
+        let full = "a".repeat(64);
+        assert_eq!(parse_id(&full).as_deref(), Some(full.as_str()));
+        for not_an_id in ["abc", "sha256:abc", "gemma4", "ai/abcd", "abcd:v1", ""] {
+            assert_eq!(parse_id(not_an_id), None, "{not_an_id}");
+        }
+        assert_eq!(parse_id(&"a".repeat(65)), None);
+    }
+
+    /// An ID prefix names the one stored reference of the one manifest it
+    /// starts, case aside; several manifests, or several tags of one, are
+    /// refused with the candidates named, and no match is `None`.
+    #[test]
+    fn find_by_id_names_one_stored_reference_or_refuses() {
+        let dir = temp_store_dir("find-by-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:aaaa1111"), "docker.io/ai/one:latest")
+            .unwrap();
+        store
+            .tag(desc("sha256:aaaa2222"), "docker.io/ai/two:latest")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v8")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v9")
+            .unwrap();
+
+        assert_eq!(
+            store.find_by_id("aaaa1").unwrap().as_deref(),
+            Some("docker.io/ai/one:latest")
+        );
+        assert_eq!(
+            store.find_by_id("aaaa2222").unwrap().as_deref(),
+            Some("docker.io/ai/two:latest")
+        );
+        assert_eq!(store.find_by_id("cccc").unwrap(), None);
+
+        let msg = store.find_by_id("aaaa").unwrap_err().to_string();
+        assert!(
+            msg.contains("sha256:aaaa1111 (docker.io/ai/one:latest)")
+                && msg.contains("sha256:aaaa2222 (docker.io/ai/two:latest)"),
+            "{msg}"
+        );
+        let msg = store.find_by_id("bbbb").unwrap_err().to_string();
+        assert!(
+            msg.contains("docker.io/ai/m:v8, docker.io/ai/m:v9"),
+            "{msg}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Same branch through `find`: stored under a tag, looked up by digest.

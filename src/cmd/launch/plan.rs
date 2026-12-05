@@ -129,7 +129,7 @@ pub(super) fn resolve(
     // Fallible: it validates the raw reference first (see shortnames::validate_reference).
     // Matches what the daemon resolves at request time (see ensure_model in cmd::serve).
     let local = match (provider, model_flag) {
-        (None, Some(model)) => Some(crate::shortnames::resolve(model)?),
+        (None, Some(model)) => Some(crate::cmd::local_reference(model)?),
         _ => None,
     };
     // Preloading the requested model, so the first request finds it warm. Nothing for a
@@ -319,7 +319,7 @@ pub(super) fn pair(
     let model = args
         .model
         .as_deref()
-        .map(crate::shortnames::resolve)
+        .map(crate::cmd::local_reference)
         .transpose()?
         .unwrap_or_default();
     crate::daemon::ensure_server(&model)?;

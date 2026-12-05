@@ -1353,6 +1353,81 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
 }
 
+/// The ID `ls` shows names a stored model to the commands that act on one:
+/// a name the store holds comes first, and an ID held by several tags is
+/// refused with them named.
+#[test]
+fn stored_models_are_named_by_the_id_ls_shows() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(
+            src.path(),
+            "docker.io/test/by-id:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let run = |args: &[&str]| {
+        let out = llmman()
+            .args(args)
+            .env("LLMMAN_MODELS", &store_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .expect("spawn llmman");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stdout, stderr)
+    };
+
+    let (ok, stdout, stderr) = run(&["ls", "--no-pager", "--format", "{{.ID}}"]);
+    assert!(ok, "{stderr}");
+    let id = stdout.trim().to_string();
+    assert_eq!(id.len(), 12, "{stdout}");
+
+    let (ok, _, stderr) = run(&["show", &id]);
+    assert!(ok, "show {id}: {stderr}");
+    let (ok, _, stderr) = run(&["cp", &id, "docker.io/test/copy:v1"]);
+    assert!(ok, "cp {id}: {stderr}");
+
+    let (ok, _, stderr) = run(&["rm", &id]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("held by more than one tag")
+            && stderr.contains("docker.io/test/by-id:latest")
+            && stderr.contains("docker.io/test/copy:v1"),
+        "{stderr}"
+    );
+
+    // A model named like the ID is what the ID names.
+    let (ok, _, stderr) = run(&["cp", "docker.io/test/copy:v1", &id]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run(&["rm", &id]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("Removed docker.io/ai/{id}").as_str())
+    );
+
+    let (ok, _, stderr) = run(&["rm", "docker.io/test/copy:v1"]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run(&["rm", &id[..6]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some("Removed docker.io/test/by-id:latest")
+    );
+
+    let (ok, _, stderr) = run(&["rm", &id]);
+    assert!(!ok);
+    assert!(stderr.contains(&format!("docker.io/ai/{id}")), "{stderr}");
+}
+
 #[test]
 fn build_honors_source_date_epoch_for_reproducible_manifest() {
     let home = tempfile::tempdir().unwrap();
