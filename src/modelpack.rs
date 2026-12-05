@@ -533,12 +533,12 @@ fn extract_gguf_layer(
 /// Split-metadata classification for a candidate GGUF weight file.
 enum ShardKind {
     /// Header declares `split.count > 1` (with 0-based `split.no`, default 0).
-    Split(u64),
+    Split { no: u64, count: u64 },
     /// Header omits `split.count` (not `<= 1`) but declares `split.no`.
     SplitNoOnly(u64),
     /// Confirmed non-split GGUF (`split.count <= 1`, or neither `split.count` nor `split.no`).
     Plain,
-    /// Header could not be parsed (e.g. oversized metadata string or stub fixture).
+    /// Header could not be parsed (e.g. oversized metadata string, truncated extra, or stub fixture).
     Unreadable,
 }
 
@@ -547,10 +547,128 @@ fn classify_gguf_shard(path: &Path) -> ShardKind {
         return ShardKind::Unreadable;
     };
     match (info.u64("split.count"), info.u64("split.no")) {
-        (Some(c), no) if c > 1 => ShardKind::Split(no.unwrap_or(0)),
+        (Some(count), no) if count > 1 => ShardKind::Split {
+            no: no.unwrap_or(0),
+            count,
+        },
         (None, Some(no)) => ShardKind::SplitNoOnly(no),
         _ => ShardKind::Plain,
     }
+}
+
+/// Selects and orders candidate GGUF shards for staging. When metadata defines
+/// a split set (`split.count > 1`, multiple `split.no` shards, or any `split.no > 0`),
+/// confirmed non-split GGUFs are dropped, readable shards keep their declared
+/// `split.no` slots, unused unreadable files are dropped once every declared
+/// slot is filled, and unreadable shards fill missing slots only when their
+/// count matches unambiguously.
+fn order_gguf_shards(
+    shards: Vec<(std::ffi::OsString, PathBuf)>,
+) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+    let mut known: Vec<(u64, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut unreadable: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut plain: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut declared_count: Option<u64> = None;
+
+    for (name, src) in shards {
+        match classify_gguf_shard(&src) {
+            ShardKind::Split { no, count } => {
+                declared_count = Some(declared_count.map_or(count, |prev| prev.max(count)));
+                known.push((no, name, src));
+            }
+            ShardKind::SplitNoOnly(no) => known.push((no, name, src)),
+            ShardKind::Plain => plain.push((name, src)),
+            ShardKind::Unreadable => unreadable.push((name, src)),
+        }
+    }
+
+    let is_split =
+        declared_count.is_some() || known.len() >= 2 || known.iter().any(|(no, _, _)| *no > 0);
+    if !is_split {
+        let mut all: Vec<(std::ffi::OsString, PathBuf)> = known
+            .into_iter()
+            .map(|(_, name, src)| (name, src))
+            .chain(unreadable)
+            .chain(plain)
+            .collect();
+        all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        return Ok(all);
+    }
+
+    known.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+    if unreadable.is_empty() {
+        return Ok(known
+            .into_iter()
+            .map(|(_, name, src)| (name, src))
+            .collect());
+    }
+
+    unreadable.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let unreadable_list = || {
+        unreadable
+            .iter()
+            .map(|(name, _)| name.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let max_candidates = known.len() + unreadable.len();
+    let expected = match declared_count {
+        Some(count) => {
+            let expected = usize::try_from(count).context("split.count exceeds usize")?;
+            anyhow::ensure!(
+                expected <= max_candidates,
+                "split GGUF declares {expected} shards, but only {} readable and {} unreadable candidate(s) were found ({})",
+                known.len(),
+                unreadable.len(),
+                unreadable_list(),
+            );
+            expected
+        }
+        None => {
+            let max_no = known.iter().map(|(no, _, _)| *no).max().unwrap_or(0);
+            let min_needed = usize::try_from(max_no.saturating_add(1)).unwrap_or(usize::MAX);
+            anyhow::ensure!(
+                min_needed <= max_candidates,
+                "split GGUF references shard {} without enough candidates ({} readable, {} unreadable: {})",
+                max_no,
+                known.len(),
+                unreadable.len(),
+                unreadable_list(),
+            );
+            max_candidates
+        }
+    };
+
+    let mut slots: Vec<Option<(std::ffi::OsString, PathBuf)>> = vec![None; expected];
+    for (no, name, src) in known {
+        let idx = usize::try_from(no).ok().filter(|&i| i < expected);
+        match idx {
+            Some(i) if slots[i].is_none() => slots[i] = Some((name, src)),
+            _ => anyhow::bail!(
+                "split GGUF has out-of-range or duplicate split.no {no} for {expected} shards ({})",
+                src.display()
+            ),
+        }
+    }
+
+    let missing = slots.iter().filter(|s| s.is_none()).count();
+    if missing == 0 {
+        return Ok(slots.into_iter().flatten().collect());
+    }
+    anyhow::ensure!(
+        unreadable.len() == missing,
+        "split GGUF declares {expected} shards with {missing} missing slot(s), but found {} unreadable GGUF file(s) ({})",
+        unreadable.len(),
+        unreadable_list(),
+    );
+    let mut extra = unreadable.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            *slot = extra.next();
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -612,38 +730,9 @@ fn resolve_gguf(
         return single(shards.into_iter().next().unwrap().1);
     }
 
-    let classified: Vec<_> = shards
-        .into_iter()
-        .map(|(name, src)| (classify_gguf_shard(&src), name, src))
-        .collect();
-    let has_split = classified
-        .iter()
-        .any(|(kind, _, _)| matches!(kind, ShardKind::Split(_)));
-    let mut ordered: Vec<_> = if has_split {
-        classified
-            .into_iter()
-            .filter(|(kind, _, _)| !matches!(kind, ShardKind::Plain))
-            .collect()
-    } else {
-        classified
-    };
-    let all_have_split_no = has_split
-        && ordered
-            .iter()
-            .all(|(kind, _, _)| matches!(kind, ShardKind::Split(_) | ShardKind::SplitNoOnly(_)));
-    if all_have_split_no {
-        ordered.sort_by(|a, b| {
-            let no = |kind: &ShardKind| match *kind {
-                ShardKind::Split(n) | ShardKind::SplitNoOnly(n) => n,
-                _ => u64::MAX,
-            };
-            (no(&a.0), &a.1, &a.2).cmp(&(no(&b.0), &b.1, &b.2))
-        });
-    } else {
-        ordered.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-    }
+    let ordered = order_gguf_shards(shards)?;
     if ordered.len() < 2 {
-        return single(ordered.into_iter().next().unwrap().2);
+        return single(ordered.into_iter().next().unwrap().1);
     }
 
     let dir = cache_path.join(format!(
@@ -660,7 +749,7 @@ fn resolve_gguf(
     };
 
     let total = ordered.len();
-    for (idx, (_, _, src)) in ordered.iter().enumerate() {
+    for (idx, (_, src)) in ordered.iter().enumerate() {
         let name = format!("model-{:05}-of-{total:05}.gguf", idx + 1);
         place_file(std::ffi::OsStr::new(&name), src)?;
     }
@@ -3486,16 +3575,49 @@ mod tests {
         );
         assert!(!nc_dir.join("model-00001-of-00003.gguf").exists());
 
-        // 6. An unreadable shard header is not treated as a confirmed non-split
-        // file: it stays staged in name order alongside readable shards while
-        // confirmed non-split `imatrix.gguf` is still excluded.
+        // 5b. All shards omitting `split.count` (only declaring `split.no`) are
+        // still recognized as a split set: `imatrix.gguf` is excluded and shards
+        // keep `split.no` order even when filenames sort oppositely.
+        let s0_no_count = {
+            let p = crate::gguf::write_test_gguf_with(&[("split.no", 0)]);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let (all_nc_store, all_nc_cache, all_nc_dir) = raw_gguf_model(
+            "all-split-no-only",
+            &[
+                ("imatrix.gguf", &imatrix),
+                ("a-second.gguf", &s1_no_count),
+                ("z-first.gguf", &s0_no_count),
+            ],
+        );
+        let ModelPath::Gguf(all_nc_first, None) = resolve_model(
+            all_nc_store.root(),
+            &all_nc_cache,
+            "example.invalid/all-split-no-only:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf when all shards declare only split.no");
+        };
+        assert_eq!(all_nc_first, all_nc_dir.join("model-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read(&all_nc_first).unwrap(), s0_no_count);
+        assert_eq!(
+            std::fs::read(all_nc_dir.join("model-00002-of-00002.gguf")).unwrap(),
+            s1_no_count
+        );
+        assert!(!all_nc_dir.join("model-00001-of-00003.gguf").exists());
+
+        // 6. An unreadable shard fills its missing slot while readable shards
+        // keep their declared `split.no` positions even when filenames sort
+        // oppositely, and confirmed non-split `imatrix.gguf` stays excluded.
         let unreadable_shard0 = b"GGUF\x03\x00\x00\x00truncated";
         let (ur_store, ur_cache, ur_dir) = raw_gguf_model(
             "split-unreadable-shard0",
             &[
                 ("imatrix.gguf", &imatrix),
-                ("model-00002-of-00002.gguf", &s1),
-                ("model-00001-of-00002.gguf", unreadable_shard0),
+                ("a-second.gguf", &s1),
+                ("z-first.gguf", unreadable_shard0),
             ],
         );
         let ModelPath::Gguf(ur_first, None) = resolve_model(
@@ -3513,6 +3635,59 @@ mod tests {
             s1
         );
         assert!(!ur_dir.join("model-00001-of-00003.gguf").exists());
+
+        // 7. An unreadable extra beside a complete split set must not inflate
+        // the staged shard count past `split.count`.
+        let (complete_store, complete_cache, complete_dir) = raw_gguf_model(
+            "split-complete-with-unreadable-extra",
+            &[
+                ("a-second.gguf", &s1),
+                ("z-first.gguf", &s0),
+                ("z-imatrix.gguf", unreadable_shard0),
+            ],
+        );
+        let ModelPath::Gguf(complete_first, None) = resolve_model(
+            complete_store.root(),
+            &complete_cache,
+            "example.invalid/split-complete-with-unreadable-extra:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf for complete split set with unreadable extra");
+        };
+        assert_eq!(
+            complete_first,
+            complete_dir.join("model-00001-of-00002.gguf")
+        );
+        assert_eq!(std::fs::read(&complete_first).unwrap(), s0);
+        assert_eq!(
+            std::fs::read(complete_dir.join("model-00002-of-00002.gguf")).unwrap(),
+            s1
+        );
+        assert!(!complete_dir.join("model-00001-of-00003.gguf").exists());
+        assert!(!complete_dir.join("model-00003-of-00003.gguf").exists());
+
+        // 8. An incomplete split set with more unreadable files than missing
+        // slots errors instead of inflating the total or guessing by filename.
+        let (amb_store, amb_cache, _) = raw_gguf_model(
+            "split-ambiguous-unreadable",
+            &[
+                ("a-second.gguf", &s1),
+                ("x-unreadable.gguf", unreadable_shard0),
+                ("z-unreadable.gguf", b"GGUF\x03\x00\x00\x00other"),
+            ],
+        );
+        let amb_err = resolve_model(
+            amb_store.root(),
+            &amb_cache,
+            "example.invalid/split-ambiguous-unreadable:v1",
+        )
+        .err()
+        .expect("expected ambiguous unreadable shards to fail");
+        let amb_msg = format!("{amb_err:#}");
+        assert!(
+            amb_msg.contains("x-unreadable.gguf") && amb_msg.contains("z-unreadable.gguf"),
+            "expected unreadable filenames in error, got: {amb_msg}"
+        );
     }
 
     #[test]
