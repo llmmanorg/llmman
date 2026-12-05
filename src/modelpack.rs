@@ -417,15 +417,24 @@ fn is_mmproj_name(name: &str) -> bool {
 // regardless — see docker/sandboxes' own llmmanCtxSize doc comment for the
 // model-selection fix that replaced this instead.
 
-/// Extracts a single GGUF layer into its underlying local file(s). Raw blobs
-/// and whole-GGUF blobs return one `(fallback_name, path)` entry; extracted tar
+/// Local file(s) extracted from a single GGUF layer, plus an optional
+/// companion projector bundled inside a weight tar archive.
+struct ExtractedGgufLayer {
+    files: Vec<(std::ffi::OsString, PathBuf)>,
+    mmproj: Option<PathBuf>,
+}
+
+/// Extracts a single GGUF layer into its underlying local file(s) and, when a
+/// tar archive bundles both model weights and a companion projector, the first
+/// embedded `mmproj` file. Raw blobs and whole-GGUF blobs return one
+/// `(fallback_name, path)` entry with no embedded projector; extracted tar
 /// archives return every primary GGUF file unpacked from the archive (falling
 /// back to mmproj files only when the archive holds nothing else).
 fn extract_gguf_layer_files(
     store_path: &Path,
     cache_path: &Path,
     layer: &crate::storage::oci::Descriptor,
-) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+) -> anyhow::Result<ExtractedGgufLayer> {
     let title = layer_filepath(layer).unwrap_or("model.gguf");
     let layer_hex = digest_hex(&layer.digest)?;
     let default_name = || -> std::ffi::OsString {
@@ -445,23 +454,25 @@ fn extract_gguf_layer_files(
         let blob_path = store_path.join("blobs").join("sha256").join(layer_hex);
         if blob_path.exists() && blob_is_gguf(&blob_path) {
             eprintln!("[llmman] using blob directly: {}", blob_path.display());
-            return Ok(vec![(default_name(), blob_path)]);
+            return Ok(ExtractedGgufLayer {
+                files: vec![(default_name(), blob_path)],
+                mmproj: None,
+            });
         }
     }
 
     // Warm cache: either a whole GGUF copied directly into `<cache>/<layer_hex>/`
     // or a previously unpacked tar tree at `<cache>/<layer_hex>/unpacked/files/`.
     let layer_dir = cache_path.join(layer_hex);
-    if let Some(direct) = std::fs::read_dir(&layer_dir).ok().and_then(|rd| {
-        rd.flatten()
-            .map(|e| e.path())
-            .find(|p| p.is_file() && is_gguf_fs_path(p))
-    }) {
+    if let Some(direct) = cached_direct_gguf(&layer_dir) {
         let name = direct
             .file_name()
             .map(std::ffi::OsStr::to_owned)
             .unwrap_or_else(default_name);
-        return Ok(vec![(name, direct)]);
+        return Ok(ExtractedGgufLayer {
+            files: vec![(name, direct)],
+            mmproj: None,
+        });
     }
 
     let dir = if let Some(extracted) = layers::extracted_files(&layer_dir) {
@@ -475,7 +486,10 @@ fn extract_gguf_layer_files(
                 .unwrap_or_else(|| std::ffi::OsStr::new("model.gguf"));
             let dest = layer_dir.join(name);
             cache_layer_file(&blob_path, &dest, layer.size)?;
-            return Ok(vec![(name.to_owned(), dest)]);
+            return Ok(ExtractedGgufLayer {
+                files: vec![(name.to_owned(), dest)],
+                mmproj: None,
+            });
         }
         layers::extract_tar_layer(
             store_path,
@@ -485,18 +499,20 @@ fn extract_gguf_layer_files(
         )?
     };
 
-    let ggufs = find_ggufs(&dir);
-    let weights: Vec<PathBuf> = ggufs
-        .iter()
-        .filter(|p| !is_mmproj_path(p))
-        .cloned()
-        .collect();
-    let chosen = if weights.is_empty() { ggufs } else { weights };
+    let (mmprojs, weights): (Vec<PathBuf>, Vec<PathBuf>) = find_ggufs(&dir)
+        .into_iter()
+        .partition(|p| is_mmproj_path(p));
+    let (chosen, mmproj) = if weights.is_empty() {
+        (mmprojs, None)
+    } else {
+        (weights, mmprojs.into_iter().next())
+    };
     anyhow::ensure!(!chosen.is_empty(), "no .gguf in tar layer {}", layer.digest);
-    Ok(chosen
+    let files = chosen
         .into_iter()
         .filter_map(|p| Some((p.file_name()?.to_owned(), p)))
-        .collect())
+        .collect();
+    Ok(ExtractedGgufLayer { files, mmproj })
 }
 
 /// Extracts a single GGUF layer to a local path, caching under `cache_path` —
@@ -507,17 +523,34 @@ fn extract_gguf_layer(
     layer: &crate::storage::oci::Descriptor,
 ) -> anyhow::Result<PathBuf> {
     Ok(extract_gguf_layer_files(store_path, cache_path, layer)?
+        .files
         .into_iter()
         .next()
         .unwrap()
         .1)
 }
 
-/// The 0-based `split.no` index from a GGUF shard's header when `split.count > 1`.
-fn gguf_split_no(path: &Path) -> Option<u64> {
-    let info = crate::gguf::read_info(path).ok()?;
-    info.u64("split.count").filter(|&c| c > 1)?;
-    Some(info.u64("split.no").unwrap_or(0))
+/// Split-metadata classification for a candidate GGUF weight file.
+enum ShardKind {
+    /// Header declares `split.count > 1` (with 0-based `split.no`, default 0).
+    Split(u64),
+    /// Header omits `split.count` (not `<= 1`) but declares `split.no`.
+    SplitNoOnly(u64),
+    /// Confirmed non-split GGUF (`split.count <= 1`, or neither `split.count` nor `split.no`).
+    Plain,
+    /// Header could not be parsed (e.g. oversized metadata string or stub fixture).
+    Unreadable,
+}
+
+fn classify_gguf_shard(path: &Path) -> ShardKind {
+    let Ok(info) = crate::gguf::read_info(path) else {
+        return ShardKind::Unreadable;
+    };
+    match (info.u64("split.count"), info.u64("split.no")) {
+        (Some(c), no) if c > 1 => ShardKind::Split(no.unwrap_or(0)),
+        (None, Some(no)) => ShardKind::SplitNoOnly(no),
+        _ => ShardKind::Plain,
+    }
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -530,10 +563,12 @@ pub(crate) const SPLIT_DIR_SUFFIX: &str = ".split";
 ///   multi-shard tar layer) hardlink every shard into `<cache>/<manifest hex>.split/`
 ///   in `split.no` order as `model-00001-of-MMMMM.gguf` ..
 ///   `model-MMMMM-of-MMMMM.gguf` (ignoring original prefix, case, and digit
-///   width), along with any companion mmproj. When shards declare `split.count > 1`,
-///   unrelated non-split GGUF files (such as `imatrix.gguf`) are left out so
-///   the staged total matches `split.count`. Files are hardlinked or copied,
-///   never symlinked: containers mount only this directory.
+///   width), along with any companion mmproj (whether in a separate layer or
+///   bundled inside a tar layer). When shards declare `split.count > 1`,
+///   confirmed non-split GGUF files (such as `imatrix.gguf`) are left out while
+///   later shards carrying `split.no` and unreadable shards are retained so the
+///   staged total matches `split.count`. Files are hardlinked or copied, never
+///   symlinked: containers mount only this directory.
 fn resolve_gguf(
     store_path: &Path,
     cache_path: &Path,
@@ -553,15 +588,23 @@ fn resolve_gguf(
     }
 
     let mut shards: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut embedded_mmproj: Option<PathBuf> = None;
     for layer in weight_layers {
-        shards.extend(extract_gguf_layer_files(store_path, cache_path, layer)?);
+        let extracted = extract_gguf_layer_files(store_path, cache_path, layer)?;
+        shards.extend(extracted.files);
+        if embedded_mmproj.is_none() {
+            embedded_mmproj = extracted.mmproj;
+        }
     }
 
     let single = |primary_path: PathBuf| -> anyhow::Result<Option<(PathBuf, Option<PathBuf>)>> {
-        let mmproj_path = mmproj
-            .map(|l| extract_gguf_layer(store_path, cache_path, l))
-            .transpose()
-            .context("extracting companion mmproj file")?;
+        let mmproj_path = match mmproj {
+            Some(l) => Some(
+                extract_gguf_layer(store_path, cache_path, l)
+                    .context("extracting companion mmproj file")?,
+            ),
+            None => embedded_mmproj.clone(),
+        };
         Ok(Some((primary_path, mmproj_path)))
     };
 
@@ -569,17 +612,36 @@ fn resolve_gguf(
         return single(shards.into_iter().next().unwrap().1);
     }
 
-    let (mut split_shards, mut plain): (Vec<_>, Vec<_>) = shards
+    let classified: Vec<_> = shards
         .into_iter()
-        .map(|(name, src)| (gguf_split_no(&src), name, src))
-        .partition(|(no, _, _)| no.is_some());
-    let ordered = if !split_shards.is_empty() {
-        split_shards.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
-        split_shards
+        .map(|(name, src)| (classify_gguf_shard(&src), name, src))
+        .collect();
+    let has_split = classified
+        .iter()
+        .any(|(kind, _, _)| matches!(kind, ShardKind::Split(_)));
+    let mut ordered: Vec<_> = if has_split {
+        classified
+            .into_iter()
+            .filter(|(kind, _, _)| !matches!(kind, ShardKind::Plain))
+            .collect()
     } else {
-        plain.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-        plain
+        classified
     };
+    let all_have_split_no = has_split
+        && ordered
+            .iter()
+            .all(|(kind, _, _)| matches!(kind, ShardKind::Split(_) | ShardKind::SplitNoOnly(_)));
+    if all_have_split_no {
+        ordered.sort_by(|a, b| {
+            let no = |kind: &ShardKind| match *kind {
+                ShardKind::Split(n) | ShardKind::SplitNoOnly(n) => n,
+                _ => u64::MAX,
+            };
+            (no(&a.0), &a.1, &a.2).cmp(&(no(&b.0), &b.1, &b.2))
+        });
+    } else {
+        ordered.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
+    }
     if ordered.len() < 2 {
         return single(ordered.into_iter().next().unwrap().2);
     }
@@ -603,17 +665,27 @@ fn resolve_gguf(
         place_file(std::ffi::OsStr::new(&name), src)?;
     }
     let first = dir.join(format!("model-00001-of-{total:05}.gguf"));
-    let mmproj_path = mmproj
-        .map(|l| -> anyhow::Result<PathBuf> {
-            let src = extract_gguf_layer(store_path, cache_path, l)?;
+    let mmproj_path = match mmproj {
+        Some(l) => {
+            let src = extract_gguf_layer(store_path, cache_path, l)
+                .context("extracting companion mmproj file")?;
             let name = layer_filepath(l)
                 .and_then(|p| Path::new(p).file_name())
                 .filter(|n| is_mmproj_name(&n.to_string_lossy()))
                 .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"));
-            place_file(name, &src)
-        })
-        .transpose()
-        .context("extracting companion mmproj file")?;
+            Some(place_file(name, &src)?)
+        }
+        None => embedded_mmproj
+            .as_deref()
+            .map(|src| {
+                let name = src
+                    .file_name()
+                    .filter(|n| is_mmproj_name(&n.to_string_lossy()))
+                    .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"));
+                place_file(name, src)
+            })
+            .transpose()?,
+    };
     Ok(Some((first, mmproj_path)))
 }
 
@@ -1036,15 +1108,19 @@ pub fn read_layer_text(
 /// The most [`read_layer_text`] reads out of a compressed layer.
 const MAX_COMPRESSED_TEXT: u64 = 64 << 20;
 
-/// The GGUF a tar layer was already extracted to, if any.
-fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
-    let layer_dir = cache_path.join(layer_hex);
-    std::fs::read_dir(&layer_dir)
+/// A whole GGUF cached directly under `<cache>/<layer_hex>/`.
+fn cached_direct_gguf(layer_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(layer_dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| is_gguf_fs_path(p))
-        .or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
+        .find(|p| p.is_file() && is_gguf_fs_path(p))
+}
+
+/// The GGUF a tar layer was already extracted to, if any.
+fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
+    let layer_dir = cache_path.join(layer_hex);
+    cached_direct_gguf(&layer_dir).or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
 }
 
 /// The manifest's primary GGUF layer and its companion mmproj layer, if
@@ -3277,6 +3353,166 @@ mod tests {
         );
         assert!(!tar_im_dir.join("model-00001-of-00003.gguf").exists());
         assert!(!tar_im_dir.join("model-00003-of-00003.gguf").exists());
+
+        // 4. A multi-shard tar layer carrying a companion projector preserves and
+        // stages that projector without counting it as a weight shard (both cold
+        // and warm cache); a separate manifest mmproj layer still takes precedence.
+        let tar_with_mmproj = tar_layer(
+            &im_store,
+            "weight",
+            "tar",
+            &[
+                ("sub/b-part2.gguf_v2", &s1),
+                ("sub/a-part1.gguf_v2", &s0),
+                ("mmproj-F16.gguf_v2", b"GGUFproj-in-tar"),
+            ],
+        );
+        let (_, mut m_proj) = manifest_with(vec![]);
+        m_proj.layers = vec![tar_with_mmproj.clone()];
+        let desc_proj = im_store.write_manifest(&m_proj).unwrap();
+        let tar_proj_dir = im_cache.join(format!(
+            "{}{SPLIT_DIR_SUFFIX}",
+            digest_hex(&desc_proj.digest).unwrap()
+        ));
+        im_store
+            .tag(desc_proj, "example.invalid/tar-with-mmproj:v1")
+            .unwrap();
+        for _ in 0..2 {
+            let ModelPath::Gguf(first_p, Some(mmproj_p)) = resolve_model(
+                im_store.root(),
+                &im_cache,
+                "example.invalid/tar-with-mmproj:v1",
+            )
+            .unwrap() else {
+                panic!("expected ModelPath::Gguf with embedded tar mmproj");
+            };
+            assert_eq!(first_p, tar_proj_dir.join("model-00001-of-00002.gguf"));
+            assert_eq!(mmproj_p, tar_proj_dir.join("mmproj-F16.gguf_v2"));
+            assert_eq!(std::fs::read(&first_p).unwrap(), s0);
+            assert_eq!(
+                std::fs::read(tar_proj_dir.join("model-00002-of-00002.gguf")).unwrap(),
+                s1
+            );
+            assert_eq!(std::fs::read(&mmproj_p).unwrap(), b"GGUFproj-in-tar");
+            assert!(!tar_proj_dir.join("model-00001-of-00003.gguf").exists());
+        }
+
+        // Single-file tar layer with bundled mmproj also surfaces the projector.
+        let single_tar_proj = tar_layer(
+            &im_store,
+            "weight",
+            "tar",
+            &[
+                ("model.gguf_v2", &imatrix),
+                ("mmproj-BF16.gguf_v2", b"GGUFsingle-proj"),
+            ],
+        );
+        let (_, mut m_single_proj) = manifest_with(vec![]);
+        m_single_proj.layers = vec![single_tar_proj];
+        let desc_sp = im_store.write_manifest(&m_single_proj).unwrap();
+        im_store
+            .tag(desc_sp, "example.invalid/tar-single-with-mmproj:v1")
+            .unwrap();
+        let ModelPath::Gguf(single_p, Some(single_mmproj)) = resolve_model(
+            im_store.root(),
+            &im_cache,
+            "example.invalid/tar-single-with-mmproj:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with single-file embedded tar mmproj");
+        };
+        assert_eq!(single_p.file_name().unwrap(), "model.gguf_v2");
+        assert_eq!(single_mmproj.file_name().unwrap(), "mmproj-BF16.gguf_v2");
+        assert_eq!(std::fs::read(&single_mmproj).unwrap(), b"GGUFsingle-proj");
+
+        // Separate manifest mmproj layer still wins over an embedded tar projector.
+        let mut sep_proj_layer = im_store
+            .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, b"GGUFsep-proj")
+            .unwrap();
+        sep_proj_layer.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "mmproj-separate.gguf_v2".into(),
+        )]));
+        let (_, mut m_sep) = manifest_with(vec![]);
+        m_sep.layers = vec![tar_with_mmproj, sep_proj_layer];
+        let desc_sep = im_store.write_manifest(&m_sep).unwrap();
+        let sep_dir = im_cache.join(format!(
+            "{}{SPLIT_DIR_SUFFIX}",
+            digest_hex(&desc_sep.digest).unwrap()
+        ));
+        im_store
+            .tag(desc_sep, "example.invalid/tar-with-separate-mmproj:v1")
+            .unwrap();
+        let ModelPath::Gguf(_, Some(sep_mmproj)) = resolve_model(
+            im_store.root(),
+            &im_cache,
+            "example.invalid/tar-with-separate-mmproj:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with separate mmproj override");
+        };
+        assert_eq!(sep_mmproj, sep_dir.join("mmproj-separate.gguf_v2"));
+        assert_eq!(std::fs::read(&sep_mmproj).unwrap(), b"GGUFsep-proj");
+
+        // 5. Later shard omitting `split.count` (only declaring `split.no`) stays
+        // in the split set while confirmed non-split `imatrix.gguf` is still dropped.
+        let s1_no_count = {
+            let p = crate::gguf::write_test_gguf_with(&[("split.no", 1)]);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let (nc_store, nc_cache, nc_dir) = raw_gguf_model(
+            "split-no-only",
+            &[
+                ("imatrix.gguf", &imatrix),
+                ("a-later-shard.gguf", &s1_no_count),
+                ("z-first-shard.gguf", &s0),
+            ],
+        );
+        let ModelPath::Gguf(nc_first, None) = resolve_model(
+            nc_store.root(),
+            &nc_cache,
+            "example.invalid/split-no-only:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf when later shard omits split.count");
+        };
+        assert_eq!(nc_first, nc_dir.join("model-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read(&nc_first).unwrap(), s0);
+        assert_eq!(
+            std::fs::read(nc_dir.join("model-00002-of-00002.gguf")).unwrap(),
+            s1_no_count
+        );
+        assert!(!nc_dir.join("model-00001-of-00003.gguf").exists());
+
+        // 6. An unreadable shard header is not treated as a confirmed non-split
+        // file: it stays staged in name order alongside readable shards while
+        // confirmed non-split `imatrix.gguf` is still excluded.
+        let unreadable_shard0 = b"GGUF\x03\x00\x00\x00truncated";
+        let (ur_store, ur_cache, ur_dir) = raw_gguf_model(
+            "split-unreadable-shard0",
+            &[
+                ("imatrix.gguf", &imatrix),
+                ("model-00002-of-00002.gguf", &s1),
+                ("model-00001-of-00002.gguf", unreadable_shard0),
+            ],
+        );
+        let ModelPath::Gguf(ur_first, None) = resolve_model(
+            ur_store.root(),
+            &ur_cache,
+            "example.invalid/split-unreadable-shard0:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf when one shard header is unreadable");
+        };
+        assert_eq!(ur_first, ur_dir.join("model-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read(&ur_first).unwrap(), unreadable_shard0);
+        assert_eq!(
+            std::fs::read(ur_dir.join("model-00002-of-00002.gguf")).unwrap(),
+            s1
+        );
+        assert!(!ur_dir.join("model-00001-of-00003.gguf").exists());
     }
 
     #[test]

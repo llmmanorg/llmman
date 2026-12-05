@@ -585,9 +585,14 @@ fn gguf_quant_label(path: &str) -> Option<String> {
         return None;
     }
     let stem = crate::modelpack::strip_gguf_ext(base)?;
-    let stem = match stem.rsplit_once("-of-") {
-        Some((head, total)) if total.chars().all(|c| c.is_ascii_digit()) => {
-            head.rsplit_once('-').map(|(h, _)| h).unwrap_or(head)
+    let stem_lower = stem.to_ascii_lowercase();
+    let stem = match stem_lower.rsplit_once("-of-") {
+        Some((head, total)) if !total.is_empty() && total.bytes().all(|b| b.is_ascii_digit()) => {
+            let orig_head = &stem[..head.len()];
+            orig_head
+                .rsplit_once('-')
+                .map(|(h, _)| h)
+                .unwrap_or(orig_head)
         }
         _ => stem,
     };
@@ -999,6 +1004,10 @@ mod tests {
         );
         assert_eq!(
             gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-of-00003.gguf_v2").as_deref(),
+            Some("Q8_0")
+        );
+        assert_eq!(
+            gguf_quant_label("Model-Q8_0-00001-OF-00002.GGUF_V2").as_deref(),
             Some("Q8_0")
         );
         assert_eq!(gguf_quant_label("mmproj-F16.gguf"), None);
