@@ -460,6 +460,18 @@ impl OciStore {
     /// doc comment on the direct pointer path and its fallback
     /// (`matching_index` over every stored reference).
     pub fn find(&self, reference: &str) -> anyhow::Result<Descriptor> {
+        if let Some(desc) = self.find_direct(reference)? {
+            return Ok(desc);
+        }
+        let refs = self.list_refs();
+        matching_index(&refs, reference)
+            .map(|i| refs[i].clone())
+            .ok_or_else(|| NotFound(reference.to_string()).into())
+    }
+
+    /// `find`'s direct path: the pointer at `reference`'s own current or
+    /// legacy path, if it holds `reference`. `None` sends `find` to its scan.
+    fn find_direct(&self, reference: &str) -> anyhow::Result<Option<Descriptor>> {
         let path = self.ref_path(reference);
         for current in [true, false] {
             // A corrupt current pointer is a broken store, not a typo. The
@@ -476,14 +488,11 @@ impl OciStore {
                 stored_ref_name(&desc).is_some_and(|stored| same_ref_name(stored, reference));
             match split_ref_digest(reference).1 {
                 Some(digest) if !desc.digest.eq_ignore_ascii_case(digest) => {}
-                Some(_) | None if same_name => return Ok(desc),
+                Some(_) | None if same_name => return Ok(Some(desc)),
                 _ => {}
             }
         }
-        let refs = self.list_refs();
-        matching_index(&refs, reference)
-            .map(|i| refs[i].clone())
-            .ok_or_else(|| NotFound(reference.to_string()).into())
+        Ok(None)
     }
 
     /// The real total size of an image: the sum of its layer sizes, not
@@ -580,16 +589,35 @@ impl OciStore {
         Ok(name.to_owned())
     }
 
-    /// The stored reference whose manifest digest begins with `id`, as
-    /// [`parse_id`] gives it, or `None` when no stored manifest's does.
+    /// What an argument spelled as an ID (see [`parse_id`]) names: `name`,
+    /// its resolution as a name if it has one, when the store holds that as
+    /// [`find`](Self::find) would find it; failing that, the one stored
+    /// reference whose manifest digest begins with `id`; failing both,
+    /// `None`. A name wins wherever its pointer sits in the walk.
+    ///
+    /// At most one walk of the store: the name's own pointer is read
+    /// directly, and only when that misses do `find`'s fallback match and
+    /// the digest prefix share one [`list_refs`](Self::list_refs). An
+    /// unreadable pointer at the name's path counts as held, for the
+    /// command's own lookup to report rather than this one to bypass.
+    ///
     /// Prefixes of more than one manifest, or a manifest held by more
     /// than one tag, are refused with the candidates listed: an ID names
     /// content, and which tag to act on is not the store's to guess
     /// (`remove` refuses a digest held by several tags the same way).
-    pub fn find_by_id(&self, id: &str) -> anyhow::Result<Option<String>> {
+    pub fn find_name_or_id(&self, name: Option<&str>, id: &str) -> anyhow::Result<Option<String>> {
+        if let Some(name) = name {
+            if !matches!(self.find_direct(name), Ok(None)) {
+                return Ok(Some(name.to_owned()));
+            }
+        }
+        let refs = self.list_refs();
+        if let Some(name) = name.filter(|n| matching_index(&refs, n).is_some()) {
+            return Ok(Some(name.to_owned()));
+        }
         let mut matches: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        for desc in self.list_refs() {
-            let Some(name) = stored_ref_name(&desc) else {
+        for desc in &refs {
+            let Some(name) = stored_ref_name(desc) else {
                 continue;
             };
             let digest = desc.digest.to_ascii_lowercase();
@@ -1536,10 +1564,11 @@ mod tests {
     }
 
     /// An ID prefix names the one stored reference of the one manifest it
-    /// starts, case aside; several manifests, or several tags of one, are
-    /// refused with the candidates named, and no match is `None`.
+    /// starts; several manifests, or several tags of one, are refused with
+    /// the candidates named, and no match is `None`. A held name wins over
+    /// the ID, and an absent one leaves it to the ID.
     #[test]
-    fn find_by_id_names_one_stored_reference_or_refuses() {
+    fn find_name_or_id_prefers_a_held_name_then_one_stored_reference() {
         let dir = temp_store_dir("find-by-id");
         let store = OciStore::open(&dir).unwrap();
         let desc = |digest: &str| {
@@ -1561,25 +1590,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.find_by_id("aaaa1").unwrap().as_deref(),
+            store.find_name_or_id(None, "aaaa1").unwrap().as_deref(),
             Some("docker.io/ai/one:latest")
         );
         assert_eq!(
-            store.find_by_id("aaaa2222").unwrap().as_deref(),
+            store.find_name_or_id(None, "aaaa2222").unwrap().as_deref(),
             Some("docker.io/ai/two:latest")
         );
-        assert_eq!(store.find_by_id("cccc").unwrap(), None);
+        assert_eq!(store.find_name_or_id(None, "cccc").unwrap(), None);
 
-        let msg = store.find_by_id("aaaa").unwrap_err().to_string();
+        let msg = store.find_name_or_id(None, "aaaa").unwrap_err().to_string();
         assert!(
             msg.contains("sha256:aaaa1111 (docker.io/ai/one:latest)")
                 && msg.contains("sha256:aaaa2222 (docker.io/ai/two:latest)"),
             "{msg}"
         );
-        let msg = store.find_by_id("bbbb").unwrap_err().to_string();
+        let msg = store.find_name_or_id(None, "bbbb").unwrap_err().to_string();
         assert!(
             msg.contains("docker.io/ai/m:v8, docker.io/ai/m:v9"),
             "{msg}"
+        );
+
+        assert_eq!(
+            store
+                .find_name_or_id(Some("docker.io/ai/aaaa1111"), "aaaa1111")
+                .unwrap()
+                .as_deref(),
+            Some("docker.io/ai/one:latest")
+        );
+        store.tag(desc("sha256:cccc"), "docker.io/ai/bbbb").unwrap();
+        assert_eq!(
+            store
+                .find_name_or_id(Some("docker.io/ai/bbbb"), "bbbb")
+                .unwrap()
+                .as_deref(),
+            Some("docker.io/ai/bbbb"),
+            "the held name wins over an ID held by two tags"
         );
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -42,14 +42,7 @@ pub fn local_reference(raw: &str) -> anyhow::Result<String> {
         return Ok(resolved?);
     }
     let store = crate::storage::OciStore::open(&store_path)?;
-    if let Ok(name) = &resolved {
-        match store.find(name) {
-            Err(e) if e.is::<crate::storage::oci::NotFound>() => {}
-            // Held, or a damaged store the command itself will report.
-            _ => return Ok(name.clone()),
-        }
-    }
-    match store.find_by_id(&id)? {
+    match store.find_name_or_id(resolved.as_deref().ok(), &id)? {
         Some(reference) => Ok(reference),
         None => Ok(resolved?),
     }
