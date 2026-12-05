@@ -24,10 +24,10 @@ pub fn run(args: &CpArgs) -> anyhow::Result<()> {
     // Both resolved before writing to the store: SOURCE to match how it's
     // stored (or the model its ID names), DESTINATION to be stored the way
     // run/rm/show look it up (a bare `mine:v1` becomes `docker.io/ai/mine:v1`).
-    let source = crate::cmd::local_reference(&args.source)?;
+    let source = crate::cmd::local_model(&args.source)?;
     let destination = crate::shortnames::resolve(&args.destination)?;
     let mounted = crate::cmd::serve::mounted::MountedModels::lenient_from_env();
-    if let Some(msg) = mounted.refusal(&source, "copied") {
+    if let Some(msg) = mounted.refusal(&source.name, "copied") {
         anyhow::bail!("{msg}");
     }
     if let Some(msg) = mounted.refusal(&destination, "replaced by a copy") {
@@ -36,7 +36,12 @@ pub fn run(args: &CpArgs) -> anyhow::Result<()> {
 
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;
-    copy(&store, &crate::default_cache()?, &source, &destination)?;
+    copy(
+        &store,
+        &crate::default_cache()?,
+        &source.pinned(),
+        &destination,
+    )?;
     println!("copied '{}' to '{}'", args.source, args.destination);
     Ok(())
 }

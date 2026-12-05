@@ -182,6 +182,33 @@ pub struct ImageSummary {
 // OciStore
 // ---------------------------------------------------------------------------
 
+/// What [`OciStore::find_name_or_id`] resolved an argument to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Named {
+    /// The name to act on: the one given, or the tag holding an ID's manifest.
+    pub name: String,
+    /// The manifest digest an ID named, as stored (`sha256:…`).
+    pub digest: Option<String>,
+}
+
+impl Named {
+    /// `name` pinned to the manifest an ID named (`name@sha256:…`): a
+    /// lookup by it finds that content or nothing, even once the tag is
+    /// pointed at other content, as `docker` acts on an ID's image and not
+    /// on whatever its tag holds later. A name that already carries a
+    /// digest, or an opaque one (a URI or an absolute path, the guard
+    /// [`split_ref_digest`] uses), is returned as it is.
+    pub fn pinned(&self) -> String {
+        let opaque = self.name.starts_with('/') || self.name.contains("://");
+        match &self.digest {
+            Some(digest) if !opaque && split_ref_digest(&self.name).1.is_none() => {
+                format!("{}@{digest}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+}
+
 pub struct OciStore {
     root: PathBuf,
 }
@@ -592,8 +619,9 @@ impl OciStore {
     /// What an argument spelled as an ID (see [`parse_id`]) names: `name`,
     /// its resolution as a name if it has one, when the store holds that as
     /// [`find`](Self::find) would find it; failing that, the one stored
-    /// reference whose manifest digest begins with `id`; failing both,
-    /// `None`. A name wins wherever its pointer sits in the walk.
+    /// reference whose manifest digest begins with `id`, with that digest;
+    /// failing both, `None`. A name wins wherever its pointer sits in the
+    /// walk.
     ///
     /// At most one walk of the store: the name's own pointer is read
     /// directly, and only when that misses do `find`'s fallback match and
@@ -605,15 +633,19 @@ impl OciStore {
     /// than one tag, are refused with the candidates listed: an ID names
     /// content, and which tag to act on is not the store's to guess
     /// (`remove` refuses a digest held by several tags the same way).
-    pub fn find_name_or_id(&self, name: Option<&str>, id: &str) -> anyhow::Result<Option<String>> {
+    pub fn find_name_or_id(&self, name: Option<&str>, id: &str) -> anyhow::Result<Option<Named>> {
+        let held = |name: &str| Named {
+            name: name.to_owned(),
+            digest: None,
+        };
         if let Some(name) = name {
             if !matches!(self.find_direct(name), Ok(None)) {
-                return Ok(Some(name.to_owned()));
+                return Ok(Some(held(name)));
             }
         }
         let refs = self.list_refs();
         if let Some(name) = name.filter(|n| matching_index(&refs, n).is_some()) {
-            return Ok(Some(name.to_owned()));
+            return Ok(Some(held(name)));
         }
         let mut matches: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for desc in &refs {
@@ -638,13 +670,16 @@ impl OciStore {
                 models.join("; ")
             ));
         }
-        let Some((_, mut names)) = matches.into_iter().next() else {
+        let Some((digest, mut names)) = matches.into_iter().next() else {
             return Ok(None);
         };
         names.sort();
         names.dedup();
         match names.as_slice() {
-            [name] => Ok(Some(name.clone())),
+            [name] => Ok(Some(Named {
+                name: name.clone(),
+                digest: Some(digest),
+            })),
             _ => Err(anyhow!(
                 "ID {id} is held by more than one tag: {}; name the tag",
                 names.join(", ")
@@ -1590,12 +1625,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.find_name_or_id(None, "aaaa1").unwrap().as_deref(),
-            Some("docker.io/ai/one:latest")
+            store
+                .find_name_or_id(None, "aaaa1")
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
         );
         assert_eq!(
-            store.find_name_or_id(None, "aaaa2222").unwrap().as_deref(),
-            Some("docker.io/ai/two:latest")
+            store
+                .find_name_or_id(None, "aaaa2222")
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/two:latest@sha256:aaaa2222".into())
         );
         assert_eq!(store.find_name_or_id(None, "cccc").unwrap(), None);
 
@@ -1615,19 +1656,76 @@ mod tests {
             store
                 .find_name_or_id(Some("docker.io/ai/aaaa1111"), "aaaa1111")
                 .unwrap()
-                .as_deref(),
-            Some("docker.io/ai/one:latest")
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
         );
         store.tag(desc("sha256:cccc"), "docker.io/ai/bbbb").unwrap();
         assert_eq!(
             store
                 .find_name_or_id(Some("docker.io/ai/bbbb"), "bbbb")
                 .unwrap()
-                .as_deref(),
-            Some("docker.io/ai/bbbb"),
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/bbbb".into()),
             "the held name wins over an ID held by two tags"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reference pinned to an ID's digest acts on that content or on
+    /// nothing: once its tag holds other content, `find` and `remove`
+    /// refuse rather than act on the replacement.
+    #[test]
+    fn a_pinned_id_does_not_follow_its_tag_to_new_content() {
+        let dir = temp_store_dir("pinned-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:aaaa1111"), "docker.io/ai/m:latest")
+            .unwrap();
+        let pinned = store
+            .find_name_or_id(Some("docker.io/ai/aaaa"), "aaaa")
+            .unwrap()
+            .unwrap()
+            .pinned();
+        assert_eq!(pinned, "docker.io/ai/m:latest@sha256:aaaa1111");
+        assert_eq!(store.find(&pinned).unwrap().digest, "sha256:aaaa1111");
+
+        store
+            .tag(desc("sha256:bbbb2222"), "docker.io/ai/m:latest")
+            .unwrap();
+        assert!(store.find(&pinned).is_err());
+        assert!(store.remove(&pinned).is_err());
+        assert_eq!(
+            store.find("docker.io/ai/m:latest").unwrap().digest,
+            "sha256:bbbb2222",
+            "the replacement is left alone"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only a plain registry name is pinned: one that carries a digest
+    /// already, or an opaque one, stays as it is.
+    #[test]
+    fn pinned_leaves_digest_and_opaque_names_alone() {
+        let named = |name: &str, digest: Option<&str>| Named {
+            name: name.into(),
+            digest: digest.map(Into::into),
+        };
+        assert_eq!(
+            named("docker.io/ai/m:v9", Some("sha256:aaaa")).pinned(),
+            "docker.io/ai/m:v9@sha256:aaaa"
+        );
+        assert_eq!(
+            named("docker.io/ai/m:v9", None).pinned(),
+            "docker.io/ai/m:v9"
+        );
+        for name in ["docker.io/ai/m@sha256:aaaa", "s3://bucket/m", "/models/m"] {
+            assert_eq!(named(name, Some("sha256:aaaa")).pinned(), name);
+        }
     }
 
     /// Same branch through `find`: stored under a tag, looked up by digest.

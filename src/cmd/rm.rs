@@ -20,13 +20,13 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
     let mut refs = Vec::new();
     let mounted = serve::mounted::MountedModels::lenient_from_env();
     for raw in &args.references {
-        match crate::cmd::local_reference(raw) {
-            Ok(r) => match mounted.refusal(&r, "removed") {
+        match crate::cmd::local_model(raw) {
+            Ok(model) => match mounted.refusal(&model.name, "removed") {
                 Some(msg) => {
                     eprintln!("Error removing {raw}: {msg}");
                     any_err = true;
                 }
-                None => refs.push(r),
+                None => refs.push(model.pinned()),
             },
             Err(e) => {
                 eprintln!("Error removing {raw}: {e:#}");
