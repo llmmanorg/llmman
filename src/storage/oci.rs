@@ -628,11 +628,10 @@ impl OciStore {
         let canonical_src = dunce::canonicalize(src_dir)
             .with_context(|| format!("canonicalize source dir {}", src_dir.display()))?;
 
-        let mut layers: Vec<Descriptor> = Vec::new();
-        let mut rel_paths: Vec<String> = Vec::new();
+        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
 
-        // One layer per file in deterministic path order (uncompressed tar,
-        // or the file itself with raw; filename preserved via annotations).
+        // Walk in deterministic path order first so unpaired `.xml` files can be
+        // dropped before writing any blobs or layers.
         for entry in WalkDir::new(&canonical_src)
             .follow_links(true)
             .sort_by_file_name()
@@ -669,6 +668,24 @@ impl OciStore {
                 .to_string_lossy()
                 .replace('\\', "/");
 
+            candidates.push((canonical_entry, rel));
+        }
+
+        let keep: std::collections::HashSet<String> =
+            crate::modelpack::keep_paired_xml_paths(candidates.iter().map(|(_, rel)| rel.as_str()))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+
+        let mut layers: Vec<Descriptor> = Vec::new();
+        let mut rel_paths: Vec<String> = Vec::new();
+
+        // One layer per file in deterministic path order (uncompressed tar,
+        // or the file itself with raw; filename preserved via annotations).
+        for (canonical_entry, rel) in candidates {
+            if !keep.contains(&rel) {
+                continue;
+            }
             let media_type = if raw {
                 crate::sources::classify_file(&rel)
             } else {
@@ -750,43 +767,19 @@ const WEIGHT_CONFIG_TAR_MEDIA_TYPE: &str = "application/vnd.cncf.model.weight.co
 const DOC_TAR_MEDIA_TYPE: &str = "application/vnd.cncf.model.doc.v1.tar";
 const CODE_TAR_MEDIA_TYPE: &str = "application/vnd.cncf.model.code.v1.tar";
 
-/// Maps a file's relative path to the appropriate CNCF model layer media
-/// type by extension, mirroring [`crate::sources::classify_file`] (used for
-/// HuggingFace/cloud-source pulls). Uses the `.tar` variants because
-/// `build()` wraps each file in its own uncompressed tar archive, rather
-/// than the `.raw` variants a pulled, un-archived blob gets.
+/// [`crate::sources::classify_file`] (used for HuggingFace/cloud-source
+/// pulls) with the `.tar` variants, because `build()` wraps each file in its
+/// own uncompressed tar archive, rather than the `.raw` variants a pulled,
+/// un-archived blob gets. One classifier, so the two cannot drift.
 fn classify_model_layer(rel_path: &str) -> &'static str {
-    let lower = rel_path.to_lowercase();
-    let base = Path::new(&lower)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(lower.as_str());
-    let ext = Path::new(base)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-
-    match ext {
-        // "xml": OpenVINO IR network topology paired with its ".bin" weights.
-        "safetensors" | "bin" | "pt" | "pth" | "gguf" | "ggml" | "ot" | "engine" | "trt"
-        | "onnx" | "xml" => WEIGHT_TAR_MEDIA_TYPE,
-        // "jinja": a standalone chat_template.jinja file.
-        "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
-        | "vocab" | "merges" | "spm" | "jinja" => WEIGHT_CONFIG_TAR_MEDIA_TYPE,
-        "txt" => {
-            if base.contains("vocab") || base.contains("merges") {
-                WEIGHT_CONFIG_TAR_MEDIA_TYPE
-            } else {
-                DOC_TAR_MEDIA_TYPE
-            }
-        }
-        "py" | "sh" | "js" | "ts" => CODE_TAR_MEDIA_TYPE,
-        "md" | "rst" | "pdf" => DOC_TAR_MEDIA_TYPE,
-        _ => {
-            // README, LICENSE, and anything unrecognized default to doc,
-            // same as the Go classifier's fallback.
-            DOC_TAR_MEDIA_TYPE
-        }
+    use crate::hf::oci::{
+        MEDIA_TYPE_MODEL_CODE_RAW, MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW, MEDIA_TYPE_MODEL_WEIGHT_RAW,
+    };
+    match crate::sources::classify_file(rel_path) {
+        MEDIA_TYPE_MODEL_WEIGHT_RAW => WEIGHT_TAR_MEDIA_TYPE,
+        MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW => WEIGHT_CONFIG_TAR_MEDIA_TYPE,
+        MEDIA_TYPE_MODEL_CODE_RAW => CODE_TAR_MEDIA_TYPE,
+        _ => DOC_TAR_MEDIA_TYPE,
     }
 }
 
@@ -1785,6 +1778,88 @@ mod tests {
             build_format("pt-only", &["weights.pt", "weights.pth"]),
             None
         );
+    }
+
+    #[test]
+    fn build_drops_unpaired_xml_and_keeps_paired_openvino_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let ctx = dir.path().join("ctx");
+        fs::create_dir_all(ctx.join("a")).unwrap();
+        fs::create_dir_all(ctx.join("b")).unwrap();
+        fs::write(ctx.join("openvino_model.xml"), b"<net/>").unwrap();
+        fs::write(ctx.join("openvino_model.bin"), b"weights").unwrap();
+        fs::write(ctx.join("stray.xml"), b"<note/>").unwrap();
+        fs::write(ctx.join("a").join("split.xml"), b"<split/>").unwrap();
+        fs::write(ctx.join("b").join("split.bin"), b"data").unwrap();
+        fs::write(ctx.join("config.json"), b"{}").unwrap();
+
+        for raw in [false, true] {
+            let desc = store
+                .build(
+                    &ctx,
+                    &format!("example.invalid/xml-filter-{raw}:v1"),
+                    &std::collections::HashMap::new(),
+                    raw,
+                )
+                .unwrap();
+            let manifest = store.read_manifest(&desc.digest).unwrap();
+            let paths: Vec<&str> = manifest
+                .layers
+                .iter()
+                .map(|l| l.annotations.as_ref().unwrap()["org.cncf.model.filepath"].as_str())
+                .collect();
+            assert_eq!(
+                paths,
+                vec![
+                    "b/split.bin",
+                    "config.json",
+                    "openvino_model.bin",
+                    "openvino_model.xml",
+                ],
+                "raw={raw}"
+            );
+        }
+
+        let stray_only = dir.path().join("stray-only");
+        fs::create_dir_all(&stray_only).unwrap();
+        fs::write(stray_only.join("stray.xml"), b"<note/>").unwrap();
+        let err = store
+            .build(
+                &stray_only,
+                "example.invalid/stray-only:v1",
+                &std::collections::HashMap::new(),
+                true,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("no files found"), "{err}");
+    }
+
+    #[test]
+    fn classify_model_layer_keeps_non_doc_text_files_as_config() {
+        for config_txt in ["vocab.txt", "prompt.txt", "tokenizer/labels.txt"] {
+            assert_eq!(
+                classify_model_layer(config_txt),
+                WEIGHT_CONFIG_TAR_MEDIA_TYPE,
+                "{config_txt} should stay weight-config"
+            );
+        }
+        for doc_txt in ["README.txt", "LICENSE.txt", "LICENCE.txt"] {
+            assert_eq!(
+                classify_model_layer(doc_txt),
+                DOC_TAR_MEDIA_TYPE,
+                "{doc_txt} should be doc"
+            );
+        }
+        for (name, want) in [
+            ("model.gguf_v2", WEIGHT_TAR_MEDIA_TYPE),
+            ("sub/Model.SafeTensors", WEIGHT_TAR_MEDIA_TYPE),
+            ("config.json", WEIGHT_CONFIG_TAR_MEDIA_TYPE),
+            ("handler.py", CODE_TAR_MEDIA_TYPE),
+            ("README.md", DOC_TAR_MEDIA_TYPE),
+        ] {
+            assert_eq!(classify_model_layer(name), want, "{name}");
+        }
     }
 
     #[test]

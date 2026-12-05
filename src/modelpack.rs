@@ -216,6 +216,15 @@ fn split_openvino_file(rel_path: &str) -> Option<(&str, &str, bool)> {
     }
 }
 
+/// True when `path` has an `.xml` extension (ASCII case-insensitive).
+fn is_xml_path(path: &str) -> bool {
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
+}
+
 /// Safe `.xml` paths from `paths` that have a matching `.bin` sibling
 /// (same directory and stem), as OpenVINO IR requires.
 fn openvino_paired_xml_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
@@ -237,6 +246,22 @@ fn openvino_paired_xml_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Ve
     xmls.into_iter()
         .filter(|(dir, stem, _)| bins.contains(&(*dir, *stem)))
         .map(|(_, _, p)| p)
+        .collect()
+}
+
+/// Returns the paths in `paths` with any `.xml` file dropped unless it has a
+/// safe sibling `.bin` (same directory and stem), matching [`has_openvino_ir_pair`].
+pub(crate) fn keep_paired_xml_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashSet<&'a str> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let paired_xmls: std::collections::HashSet<&str> =
+        openvino_paired_xml_paths(paths.iter().copied())
+            .into_iter()
+            .collect();
+    paths
+        .into_iter()
+        .filter(|p| !is_xml_path(p) || paired_xmls.contains(p))
         .collect()
 }
 
@@ -3585,5 +3610,49 @@ mod tests {
             ]),
             Some("openvino")
         );
+    }
+
+    #[test]
+    fn keep_paired_xml_paths_drops_stray_mismatched_and_unsafe_xml() {
+        let kept = keep_paired_xml_paths([
+            "openvino_model.xml",
+            "openvino_model.bin",
+            "fp16/Model.XML",
+            "fp16/Model.BIN",
+            "stray.xml",
+            "a/split.xml",
+            "b/split.bin",
+            "Case.xml",
+            "case.bin",
+            "../escape.xml",
+            "../escape.bin",
+            ".xml",
+            ".bin",
+            "model.safetensors",
+            "config.json",
+        ]);
+        for expected in [
+            "openvino_model.xml",
+            "openvino_model.bin",
+            "fp16/Model.XML",
+            "fp16/Model.BIN",
+            "b/split.bin",
+            "case.bin",
+            "../escape.bin",
+            ".bin",
+            "model.safetensors",
+            "config.json",
+        ] {
+            assert!(kept.contains(expected), "{expected} should be kept");
+        }
+        for dropped in [
+            "stray.xml",
+            "a/split.xml",
+            "Case.xml",
+            "../escape.xml",
+            ".xml",
+        ] {
+            assert!(!kept.contains(dropped), "{dropped} should be dropped");
+        }
     }
 }

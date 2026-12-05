@@ -90,6 +90,14 @@ pub(crate) async fn pull(reference: &str, ms_ref: &str, target: &Target<'_>) -> 
         });
     }
     let listing: MsListing = resp.json().await.context("ModelScope list decode")?;
+    let packable = super::packable_paths(
+        listing
+            .data
+            .files
+            .iter()
+            .filter(|f| !f.is_dir())
+            .map(|f| f.path.as_str()),
+    );
     super::ensure_room(
         reference,
         target,
@@ -97,14 +105,14 @@ pub(crate) async fn pull(reference: &str, ms_ref: &str, target: &Target<'_>) -> 
             .data
             .files
             .iter()
-            .filter(|f| !f.is_dir() && super::should_pack(&f.path))
+            .filter(|f| !f.is_dir() && packable.contains(f.path.as_str()))
             .map(|f| f.size),
     )?;
 
     let dl = crate::hf::download_client()?;
     let mut packed = Vec::new();
     for f in &listing.data.files {
-        if f.is_dir() || !super::should_pack(&f.path) {
+        if f.is_dir() || !packable.contains(f.path.as_str()) {
             continue;
         }
         let url = format!("{endpoint}/{owner}/{repo}/resolve/{revision}/{}", f.path);

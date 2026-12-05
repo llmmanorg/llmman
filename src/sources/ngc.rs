@@ -62,20 +62,21 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
     }
     let listing: NgcListing = resp.json().await.context("NGC list decode")?;
 
+    let packable = super::packable_paths(listing.model_files.iter().map(|f| f.name.as_str()));
     super::ensure_room(
         reference,
         target,
         listing
             .model_files
             .iter()
-            .filter(|f| super::should_pack(&f.name))
+            .filter(|f| packable.contains(f.name.as_str()))
             .map(|f| f.size),
     )?;
 
     let dl = crate::hf::download_client()?;
     let mut packed = Vec::new();
     for f in &listing.model_files {
-        if !super::should_pack(&f.name) {
+        if !packable.contains(f.name.as_str()) {
             continue;
         }
         let resp = dl
