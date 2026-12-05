@@ -548,6 +548,7 @@ mod tests {
     fn should_pack_accepts_every_weight_format_classify_file_knows() {
         for f in [
             "model.gguf",
+            "model.gguf_v2",
             "model.ggml",
             "model.onnx",
             "openvino_model.xml",

@@ -7407,9 +7407,38 @@ fn fake_llama_server_child() {
     };
     let number = |name: &str| flag(name).and_then(|n| n.parse::<u64>().ok());
     let port = number("--port").expect("--port <n>");
-    let trained = flag("--model")
-        .and_then(|model| crate::gguf::read_info(std::path::Path::new(&model)).ok())
-        .and_then(|info| info.context_length())
+    let model = flag("--model").expect("--model <path>");
+    let info = crate::gguf::read_info(std::path::Path::new(&model))
+        .unwrap_or_else(|e| panic!("unreadable --model {model}: {e}"));
+    // Mirror llama.cpp's `llama_get_list_splits` / `llama_split_prefix`: split
+    // GGUF sets must be named `<prefix>-NNNNN-of-MMMMM.gguf` (lowercase) and
+    // every sibling shard must sit beside the first shard with that exact name.
+    if let Some(split_count) = info.metadata.get("split.count").and_then(|v| v.as_u64()) {
+        if split_count > 1 {
+            let split_no = info
+                .metadata
+                .get("split.no")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let postfix = format!("-{:05}-of-{:05}.gguf", split_no + 1, split_count);
+            let prefix = model
+                .strip_suffix(&postfix)
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| panic!("invalid split file name: {model}"));
+            for idx in 0..split_count {
+                let shard = format!("{prefix}-{:05}-of-{:05}.gguf", idx + 1, split_count);
+                let shard_info = crate::gguf::read_info(std::path::Path::new(&shard))
+                    .unwrap_or_else(|e| panic!("failed to load GGUF split from {shard}: {e}"));
+                assert_eq!(
+                    shard_info.metadata.get("split.no").and_then(|v| v.as_u64()),
+                    Some(idx),
+                    "unexpected split.no in {shard}"
+                );
+            }
+        }
+    }
+    let trained = info
+        .context_length()
         .expect("a --model with a trained context");
     // llama-server's `n_ctx_slot`: `--ctx-size` (none or 0 is the trained
     // context) rounded up to 256, over `--parallel` slots rounded up again,
@@ -7605,6 +7634,121 @@ async fn num_ctx_sizes_the_load_and_a_different_one_reloads_it() {
             .map(|p| ports.iter().position(|q| q == p).unwrap())
             .collect::<Vec<_>>(),
         [0, 0, 0, 3, 4, 4, 4]
+    );
+}
+
+/// A split `.gguf_v2` model with arbitrary/mixed-case shard filenames is
+/// linked in `split.no` order as `model-NNNNN-of-MMMMM.gguf` and loads cleanly
+/// through the real `ensure_model` -> `resolve_model` -> `spawn_llama_server`
+/// path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn split_gguf_v2_model_stages_normalized_shards_and_loads_through_serve() {
+    let fake = FakeLlamaServer::new("split-gguf-v2");
+    let store_path = fake.dir.join("store");
+    let store = OciStore::open(&store_path).unwrap();
+
+    let gguf_v2_bytes = |u32s: &[(&str, u32)]| -> Vec<u8> {
+        let p = crate::gguf::write_test_gguf_with(u32s);
+        let mut bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes()); // GGUF v2 header
+        bytes
+    };
+
+    let shard1 = gguf_v2_bytes(&[("split.no", 0), ("split.count", 2)]);
+    let shard2 = gguf_v2_bytes(&[("split.no", 1), ("split.count", 2)]);
+    let mmproj = gguf_v2_bytes(&[]);
+
+    // Put `split.no = 1` first both in layer order and lexicographically to
+    // verify staging follows `split.no` rather than original filenames.
+    let mut layers = Vec::new();
+    for (filepath, bytes) in [
+        ("Q8_0/aaa-part-2.GGUF_V2", shard2.as_slice()),
+        ("Q8_0/zzz-1-of-2.gguf_v2", shard1.as_slice()),
+        ("mmproj-F16.gguf_v2", mmproj.as_slice()),
+    ] {
+        let mut layer = store
+            .write_blob("application/vnd.docker.ai.gguf.v3", bytes)
+            .unwrap();
+        layer.annotations = Some(HashMap::from([(
+            "org.cncf.model.filepath".to_string(),
+            filepath.to_string(),
+        )]));
+        layers.push(layer);
+    }
+    let config = store
+        .write_blob("application/vnd.cncf.model.config.v1+json", b"{}")
+        .unwrap();
+    let manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config,
+        layers,
+        annotations: None,
+    };
+    let mdesc = store
+        .write_blob(
+            "application/vnd.oci.image.manifest.v1+json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    store.tag(mdesc, "docker.io/ai/splitv2:latest").unwrap();
+
+    let mut inner = test_inner(store_path);
+    inner.runtime = runtime::Lazy::new(
+        runtime::Runtime::Path,
+        crate::llama_release::LlamaPin::Latest,
+        true,
+        Some(runtime::Resolved::Local {
+            source: runtime::Runtime::Path,
+            bin: fake.bin.clone(),
+        }),
+    );
+    let state = AppState(Arc::new(inner));
+
+    let (_name, target, guard) = ensure_model_for(
+        &state,
+        "docker.io/ai/splitv2",
+        None,
+        LoadOptions::default(),
+        Task::Other,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("split .gguf_v2 failed to load: {:#}", e.0));
+    assert!(matches!(target, Target::Local(_)));
+    drop(guard);
+
+    let logged = std::fs::read_to_string(&fake.log).unwrap();
+    let tokens: Vec<&str> = logged.split_whitespace().collect();
+    let model_arg = tokens
+        .iter()
+        .skip_while(|a| **a != "--model")
+        .nth(1)
+        .copied()
+        .expect("--model argument");
+    let mmproj_arg = tokens
+        .iter()
+        .skip_while(|a| **a != "--mmproj")
+        .nth(1)
+        .copied()
+        .expect("--mmproj argument");
+    assert!(
+        model_arg.ends_with("model-00001-of-00002.gguf"),
+        "expected model-00001-of-00002.gguf path, got {model_arg}"
+    );
+    assert!(
+        std::path::Path::new(model_arg)
+            .parent()
+            .unwrap()
+            .join("model-00002-of-00002.gguf")
+            .is_file(),
+        "expected model-00002-of-00002.gguf beside first shard"
+    );
+    assert!(
+        mmproj_arg.ends_with("mmproj-F16.gguf_v2"),
+        "expected mmproj path, got {mmproj_arg}"
     );
 }
 

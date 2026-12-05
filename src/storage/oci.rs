@@ -1755,6 +1755,10 @@ mod tests {
             Some("gguf")
         );
         assert_eq!(
+            build_format("gguf-v2-wins", &["model.safetensors", "model.gguf_v2"],).as_deref(),
+            Some("gguf")
+        );
+        assert_eq!(
             build_format(
                 "safetensors-wins",
                 &[
