@@ -420,7 +420,7 @@ fn extract_gguf_layer(
 
     // Otherwise extract from tar layer.
     if let Some(p) = cached_gguf(cache_path, layer_hex) {
-        return Ok(p);
+        return stage_extracted_split_dir(cache_path, layer_hex, p);
     }
     let blob_path = raw_blob_path(store_path, layer)?;
     // a GGUF stored whole under a tar media type
@@ -438,7 +438,99 @@ fn extract_gguf_layer(
         layer,
         layers::tar_compression(layer),
     )?;
-    find_gguf(&dir).ok_or_else(|| anyhow!("no .gguf in tar layer {}", layer.digest))
+    let primary =
+        find_gguf(&dir).ok_or_else(|| anyhow!("no .gguf in tar layer {}", layer.digest))?;
+    stage_extracted_split_dir(cache_path, layer_hex, primary)
+}
+
+/// Normalizes multi-part split GGUF shards unpacked from a single tar layer
+/// into `<cache>/<layer_hex>.split/` with canonical `-NNNNN-of-MMMMM.gguf`
+/// filenames so `llama.cpp` can load `.gguf_v2`, uppercase, or non-5-digit
+/// split archives without mutating the extracted archive tree used by
+/// [`resolve_model_tree`]. Leaves single-shard tar layers (staged at manifest
+/// level by [`split_gguf_dir`]) and already-canonical split sets untouched.
+fn stage_extracted_split_dir(
+    cache_path: &Path,
+    layer_hex: &str,
+    primary: PathBuf,
+) -> anyhow::Result<PathBuf> {
+    if is_mmproj_path(&primary) {
+        return Ok(primary);
+    }
+    let Some((prefix, _, total)) = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(split_shard_parts)
+        .filter(|(_, _, total)| *total > 1)
+    else {
+        return Ok(primary);
+    };
+    let Some(parent) = primary.parent() else {
+        return Ok(primary);
+    };
+
+    let mut siblings: Vec<(String, std::ffi::OsString, PathBuf)> = std::fs::read_dir(parent)
+        .with_context(|| format!("read extracted tar directory {}", parent.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_gguf_fs_path(p) && !is_mmproj_path(p))
+        .filter_map(|p| {
+            let orig = p.file_name()?.to_owned();
+            let (p_prefix, _, p_total) = orig.to_str().and_then(split_shard_parts)?;
+            if p_prefix.eq_ignore_ascii_case(prefix) && p_total == total {
+                Some((p_prefix.to_owned(), orig, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if siblings.len() < 2 {
+        return Ok(primary);
+    }
+    siblings.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let expected_prefix = &siblings[0].0;
+    for (p_prefix, _, _) in &siblings[1..] {
+        anyhow::ensure!(
+            p_prefix == expected_prefix,
+            "split GGUF shards have inconsistent prefix casing ({expected_prefix:?} vs {p_prefix:?})"
+        );
+    }
+
+    let mut staged: Vec<(std::ffi::OsString, PathBuf)> = siblings
+        .into_iter()
+        .map(|(_, orig, path)| (staged_split_shard_name(&orig), path))
+        .collect();
+    staged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in &staged {
+        anyhow::ensure!(
+            seen.insert(name),
+            "two split GGUF shards normalize to {}",
+            name.to_string_lossy()
+        );
+    }
+
+    let first = staged
+        .iter()
+        .find(|(name, _)| is_first_shard_name(&name.to_string_lossy()))
+        .unwrap_or(&staged[0]);
+    let any_renamed = staged
+        .iter()
+        .any(|(name, src)| src.file_name() != Some(name.as_os_str()));
+    if !any_renamed {
+        return Ok(first.1.clone());
+    }
+
+    let stage_dir = cache_path.join(format!("{layer_hex}{SPLIT_DIR_SUFFIX}"));
+    for (name, src) in &staged {
+        let size = std::fs::metadata(src)
+            .with_context(|| format!("stat {}", src.display()))?
+            .len();
+        cache_layer_file(src, &stage_dir.join(name), size)?;
+    }
+    Ok(stage_dir.join(&first.0))
 }
 
 /// Splits a `gguf-split` shard filename into `(prefix, index, total)` when it
@@ -532,6 +624,25 @@ fn split_gguf_dir(
         return Ok(None);
     }
     shards.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut split_prefixes: std::collections::HashMap<(String, u32), String> =
+        std::collections::HashMap::new();
+    for (name, _) in &shards {
+        if let Some((prefix, _, total)) = name
+            .to_str()
+            .and_then(split_shard_parts)
+            .filter(|(_, _, total)| *total > 1)
+        {
+            let key = (prefix.to_ascii_lowercase(), total);
+            if let Some(prev) = split_prefixes.get(&key) {
+                anyhow::ensure!(
+                    prev == prefix,
+                    "split GGUF shards have inconsistent prefix casing ({prev:?} vs {prefix:?})"
+                );
+            } else {
+                split_prefixes.insert(key, prefix.to_owned());
+            }
+        }
+    }
     let mmproj = match gguf_layers(manifest).and_then(|(_, mmproj)| mmproj) {
         Some(l) => Some(named(l).context("mmproj layer has no file name")?),
         None => None,
@@ -1326,23 +1437,35 @@ pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
             .and_then(split_shard_parts)
             .filter(|(_, _, total)| *total > 1)
         {
-            if let Some(bad) =
-                weights.iter().copied().find(|p| {
-                    p.file_name().is_some_and(|n| {
-                        n.to_str().and_then(split_shard_parts).is_some_and(
-                            |(p_prefix, _, p_total)| p_prefix == prefix && p_total == total,
-                        ) && staged_split_shard_name(n) != n
-                    })
-                })
-            {
-                anyhow::bail!(
-                    "{} contains split GGUF shards with non-canonical names ({}); \
-                     llama.cpp requires lowercase -NNNNN-of-MMMMM.gguf shard names — \
-                     import the directory with `llmman pull {}` so shards are staged as .gguf",
-                    dir.display(),
-                    bad.file_name().unwrap_or_default().to_string_lossy(),
-                    dir.display(),
-                );
+            for p in &weights {
+                let Some(n) = p.file_name() else {
+                    continue;
+                };
+                let Some((p_prefix, _, p_total)) = n.to_str().and_then(split_shard_parts) else {
+                    continue;
+                };
+                if !p_prefix.eq_ignore_ascii_case(prefix) || p_total != total {
+                    continue;
+                }
+                if p_prefix != prefix {
+                    anyhow::bail!(
+                        "{} contains split GGUF shards with inconsistent prefix casing ({:?} vs {:?}); \
+                         llama.cpp requires matching shard prefixes",
+                        dir.display(),
+                        primary.file_name().unwrap_or_default().to_string_lossy(),
+                        n.to_string_lossy(),
+                    );
+                }
+                if staged_split_shard_name(n) != n {
+                    anyhow::bail!(
+                        "{} contains split GGUF shards with non-canonical names ({}); \
+                         llama.cpp requires lowercase -NNNNN-of-MMMMM.gguf shard names — \
+                         import the directory with `llmman pull {}` so shards are staged as .gguf",
+                        dir.display(),
+                        n.to_string_lossy(),
+                        dir.display(),
+                    );
+                }
             }
         }
         let mmproj = ggufs.iter().find(|p| is_mmproj_path(p) && *p != primary);
@@ -3287,6 +3410,188 @@ mod tests {
             "{err:#}"
         );
         assert!(!clash_dir.exists());
+
+        // Mixed-case split prefixes across layers are rejected before staging
+        // so case-sensitive filesystems never get shards llama.cpp cannot load.
+        let (case_store, case_cache, case_dir) = raw_gguf_model(
+            "mixedcase",
+            &[
+                ("Model-00001-of-00002.gguf_v2", b"GGUFone"),
+                ("model-00002-of-00002.gguf_v2", b"GGUFtwo"),
+            ],
+        );
+        let err = resolve_model(
+            case_store.root(),
+            &case_cache,
+            "example.invalid/mixedcase:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").contains("inconsistent prefix casing"),
+            "{err:#}"
+        );
+        assert!(!case_dir.exists());
+
+        // Read-only directories also refuse mixed-case split prefixes (whether
+        // `.gguf` or `.gguf_v2`).
+        for pair in [
+            ["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf"],
+            ["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf_v2"],
+        ] {
+            let mixed_dir = model_dir(&pair);
+            let err = resolve_model_dir(mixed_dir.path())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("inconsistent prefix casing"), "{err}");
+        }
+    }
+
+    #[test]
+    fn single_tar_layer_with_multi_shard_gguf_v2_stages_canonically_without_mutating_tree() {
+        let (store, mut m) = manifest_with(vec![]);
+        let multi_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[
+                ("sub/Model-Q8_0-00002-OF-00002.GGUF_V2", b"GGUFtwo"),
+                ("sub/Model-Q8_0-1-of-2.gguf_v2", b"GGUFone"),
+                ("README.md", b"docs"),
+            ],
+        );
+        let layer_hex = digest_hex(&multi_tar.digest).unwrap().to_owned();
+        m.layers = vec![multi_tar];
+        let desc = store.write_manifest(&m).unwrap();
+        store.tag(desc, "example.invalid/tar-split-v2:v1").unwrap();
+        let cache = store.root().join("cache");
+        let stage_dir = cache.join(format!("{layer_hex}{SPLIT_DIR_SUFFIX}"));
+
+        // Cold and warm cache resolves both return the canonical shard-1 path
+        // inside `<layer_hex>.split/` with shard 2 staged alongside it.
+        for _ in 0..2 {
+            let ModelPath::Gguf(first, None) =
+                resolve_model(store.root(), &cache, "example.invalid/tar-split-v2:v1").unwrap()
+            else {
+                panic!("expected ModelPath::Gguf for multi-shard tar layer");
+            };
+            assert_eq!(first, stage_dir.join("Model-Q8_0-00001-of-00002.gguf"));
+            assert_eq!(std::fs::read(&first).unwrap(), b"GGUFone");
+            assert_eq!(
+                std::fs::read(stage_dir.join("Model-Q8_0-00002-of-00002.gguf")).unwrap(),
+                b"GGUFtwo"
+            );
+            assert!(!stage_dir.join("Model-Q8_0-1-of-2.gguf_v2").exists());
+        }
+
+        // Full tree checkout keeps the original archive paths untouched.
+        let tree =
+            resolve_model_tree(store.root(), &cache, "example.invalid/tar-split-v2:v1").unwrap();
+        assert!(tree.root.join("sub/Model-Q8_0-1-of-2.gguf_v2").is_file());
+        assert!(tree
+            .root
+            .join("sub/Model-Q8_0-00002-OF-00002.GGUF_V2")
+            .is_file());
+
+        // Already-canonical multi-shard tar layer is served in place without
+        // creating an extra `.split` directory.
+        let canon_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[
+                ("m-00001-of-00002.gguf", b"GGUFone"),
+                ("m-00002-of-00002.gguf", b"GGUFtwo"),
+            ],
+        );
+        let canon_hex = digest_hex(&canon_tar.digest).unwrap().to_owned();
+        let canon_path = extract_gguf_layer(store.root(), &cache, &canon_tar).unwrap();
+        assert_eq!(canon_path.file_name().unwrap(), "m-00001-of-00002.gguf");
+        assert!(!cache
+            .join(format!("{canon_hex}{SPLIT_DIR_SUFFIX}"))
+            .exists());
+
+        // Mixed-case prefixes and post-normalization collisions inside a single
+        // tar layer are rejected before creating `<layer_hex>.split/`.
+        let bad_case_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[
+                ("Model-00001-of-00002.gguf_v2", b"GGUFone"),
+                ("model-00002-of-00002.gguf_v2", b"GGUFtwo"),
+            ],
+        );
+        let bad_case_hex = digest_hex(&bad_case_tar.digest).unwrap().to_owned();
+        let err = extract_gguf_layer(store.root(), &cache, &bad_case_tar)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("inconsistent prefix casing"),
+            "{err:#}"
+        );
+        assert!(!cache
+            .join(format!("{bad_case_hex}{SPLIT_DIR_SUFFIX}"))
+            .exists());
+
+        let clash_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[
+                ("m-1-of-2.gguf", b"GGUFone"),
+                ("m-00001-of-00002.gguf_v2", b"GGUFdup"),
+            ],
+        );
+        let clash_hex = digest_hex(&clash_tar.digest).unwrap().to_owned();
+        let err = extract_gguf_layer(store.root(), &cache, &clash_tar)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("two split GGUF shards normalize to"),
+            "{err:#}"
+        );
+        assert!(!cache
+            .join(format!("{clash_hex}{SPLIT_DIR_SUFFIX}"))
+            .exists());
+
+        // Separate single-shard tar layers across a multi-layer manifest do not
+        // double-stage per layer; only the manifest `.split` directory is created.
+        let shard1_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[("sep-00001-of-00002.gguf_v2", b"GGUFone")],
+        );
+        let shard2_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[("sep-00002-of-00002.gguf_v2", b"GGUFtwo")],
+        );
+        let s1_hex = digest_hex(&shard1_tar.digest).unwrap().to_owned();
+        let s2_hex = digest_hex(&shard2_tar.digest).unwrap().to_owned();
+        let (_, mut m2) = manifest_with(vec![]);
+        m2.layers = vec![shard1_tar, shard2_tar];
+        let desc2 = store.write_manifest(&m2).unwrap();
+        let m2_hex = digest_hex(&desc2.digest).unwrap().to_owned();
+        store
+            .tag(desc2, "example.invalid/tar-two-layers:v1")
+            .unwrap();
+        let ModelPath::Gguf(sep_first, None) =
+            resolve_model(store.root(), &cache, "example.invalid/tar-two-layers:v1").unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for two single-shard tar layers");
+        };
+        assert_eq!(
+            sep_first,
+            cache
+                .join(format!("{m2_hex}{SPLIT_DIR_SUFFIX}"))
+                .join("sep-00001-of-00002.gguf")
+        );
+        assert!(!cache.join(format!("{s1_hex}{SPLIT_DIR_SUFFIX}")).exists());
+        assert!(!cache.join(format!("{s2_hex}{SPLIT_DIR_SUFFIX}")).exists());
     }
 
     #[test]

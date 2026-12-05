@@ -430,8 +430,19 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
             (p == prefix && t == total && dirname(&f.path) == chosen_dir).then(|| (idx, f.clone()))
         })
         .collect();
-    shards.sort_by_key(|(idx, _)| *idx);
-    shards.dedup_by_key(|(idx, _)| *idx);
+    shards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    // Collapse exact duplicate entries from the API listing, but fail if two
+    // distinct files claim the same shard index (e.g. `.gguf` alongside
+    // `.gguf_v2`, or `1-of-2` alongside `00001-of-00002`).
+    shards.dedup_by(|a, b| a.0 == b.0 && a.1.path == b.1.path);
+    if let Some(pair) = shards.windows(2).find(|w| w[0].0 == w[1].0) {
+        anyhow::bail!(
+            "conflicting GGUF shards for {prefix:?} index {}/{total}: {:?} and {:?}",
+            pair[0].0,
+            pair[0].1.path,
+            pair[1].1.path,
+        );
+    }
     if shards.len() as u32 != total {
         anyhow::bail!(
             "incomplete GGUF split {prefix:?}: found {} of {total} shards",
@@ -2044,6 +2055,39 @@ mod tests {
         ];
         let err = select_gguf(&mixed_case_prefix, "Q8_0").unwrap_err();
         assert!(err.to_string().contains("incomplete GGUF split"), "{err:#}");
+
+        // Conflicting duplicate files for the same shard index (e.g. `.gguf`
+        // alongside `.gguf_v2`, or mixed digit widths for the same index) fail
+        // rather than silently picking whichever entry came first, while an
+        // exact duplicate API entry still deduplicates harmlessly.
+        let dup_ext = vec![
+            file("Model-Q8_0-00001-of-00002.gguf", 120),
+            file("Model-Q8_0-00001-of-00002.gguf_v2", 120),
+            file("Model-Q8_0-00002-of-00002.gguf", 120),
+        ];
+        let err = select_gguf(&dup_ext, "Q8_0").unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting GGUF shards"),
+            "{err:#}"
+        );
+
+        let dup_width = vec![
+            file("Model-Q8_0-1-of-2.gguf_v2", 120),
+            file("Model-Q8_0-00001-of-00002.gguf_v2", 120),
+            file("Model-Q8_0-2-of-2.gguf_v2", 120),
+        ];
+        let err = select_gguf(&dup_width, "Q8_0").unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting GGUF shards"),
+            "{err:#}"
+        );
+
+        let exact_dup = vec![
+            file("Model-Q8_0-00001-of-00002.gguf_v2", 120),
+            file("Model-Q8_0-00001-of-00002.gguf_v2", 120),
+            file("Model-Q8_0-00002-of-00002.gguf_v2", 120),
+        ];
+        assert_eq!(select_gguf(&exact_dup, "Q8_0").unwrap().len(), 2);
 
         let mmproj = select_mmproj(&files).unwrap();
         assert_eq!(mmproj.path, "mmproj-F16.gguf_v2");
