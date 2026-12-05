@@ -52,9 +52,9 @@ export function parsePairUri(text: string): ParseResult<PairingInfo> {
   return { ok: true, value: { url: url.value, code, ...(name ? { name } : {}) } };
 }
 
-/** A pairing code as the daemon matches it: dashes and spaces dropped, upper case. */
+/** A pairing code as the daemon matches it: no dashes or spaces, upper case, I and L as 1, O as 0. */
 export function normalizeCode(code: string): string {
-  return code.replace(/[\s-]/g, "").toUpperCase();
+  return code.replace(/[\s-]/g, "").toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0");
 }
 
 /** `llmman://pair` for `url`, each value percent-encoded and `url` without a trailing slash. */

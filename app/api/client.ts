@@ -509,13 +509,36 @@ export class ApiClient {
   /**
    * Trades a one-time pairing code for this device's own token
    * (`POST /llmman/pair`, which needs no key). The token then works like an
-   * API key.
+   * API key. `timeoutMs` covers the body too: the code is spent once the
+   * daemon answers, so the form must not hang on it.
    */
-  async redeemPairing(code: string, deviceName: string, opts?: RequestOptions): Promise<{ token: string }> {
-    const r = await this.postJson("llmman/pair", { code, device_name: deviceName }, opts);
-    const body = parseJson<{ token?: string }>(await r.text());
-    if (!body.token) throw new ApiError("llmman answered the pairing without a token", r.status, "protocol");
-    return { token: body.token };
+  async redeemPairing(
+    code: string,
+    deviceName: string,
+    opts: RequestOptions = {},
+  ): Promise<{ token: string }> {
+    const relay = relayAbort(opts.signal);
+    const timeout = opts.timeoutMs
+      ? expireAfter(opts.timeoutMs, relay.controller, () => this.timeoutError())
+      : undefined;
+    const redeem = (async () => {
+      const r = await this.postJson(
+        "llmman/pair",
+        { code, device_name: deviceName },
+        { signal: relay.controller.signal },
+      );
+      const body = parseJson<{ token?: string }>(await r.text());
+      if (!body.token)
+        throw new ApiError("llmman answered the pairing without a token", r.status, "protocol");
+      return { token: body.token };
+    })();
+    redeem.catch(() => {}); // Only the race reads it.
+    try {
+      return await Promise.race([redeem, relay.aborted, ...(timeout ? [timeout.expired] : [])]);
+    } finally {
+      timeout?.clear();
+      relay.release();
+    }
   }
 
   /** A one-time code for a phone to trade for a token of its own. */

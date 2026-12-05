@@ -4,8 +4,8 @@
 // (QrScanner.web.tsx): there the page is usually served by llmman itself.
 
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from "expo-camera";
-import { useRef, useState } from "react";
-import { Linking, Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { AppState, Linking, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { parsePairUri, type PairingInfo } from "@/api/pairing";
@@ -40,7 +40,12 @@ function ScannerBody({
   onPairing: (info: PairingInfo) => void;
 }) {
   const c = useTheme();
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
+  // Back from Settings, where the camera may have been allowed meanwhile.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (s) => s === "active" && void getPermission());
+    return () => sub.remove();
+  }, [getPermission]);
   const [message, setMessage] = useState<string | null>(null);
   // The camera reports the same code many times a second: handle one.
   const done = useRef(false);

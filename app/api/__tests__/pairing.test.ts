@@ -1,4 +1,4 @@
-import { isLoopbackUrl, pairUri, parsePairUri } from "../pairing";
+import { isLoopbackUrl, normalizeCode, pairUri, parsePairUri } from "../pairing";
 
 test("the URI matches what llmman pair draws", () => {
   expect(pairUri("http://10.0.0.5:17434/", "ABCD2345", "Pat's Mac")).toBe(
@@ -62,4 +62,9 @@ describe("parsePairUri", () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toMatch(message);
   });
+});
+
+test("codes are matched as the daemon matches them", () => {
+  expect(normalizeCode(" gm53-o7z3 ")).toBe("GM5307Z3");
+  expect(normalizeCode("il1L")).toBe("1111");
 });
