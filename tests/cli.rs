@@ -635,6 +635,44 @@ fn run_uses_the_model_name_as_typed_with_an_ollama_at_llmman_host() {
     );
 }
 
+/// An Ollama at LLMMAN_HOST gets the model name as typed even when it is
+/// spelled like an ID that llmman's own store finds ambiguous: the store has
+/// no say in what the name means there.
+#[test]
+fn run_leaves_an_id_shaped_name_to_an_ollama_at_llmman_host() {
+    use llmman::storage::{oci::Descriptor, OciStore};
+    let home = tempfile::tempdir().unwrap();
+    let store = OciStore::open(home.path().join("store")).unwrap();
+    for (digest, name) in [
+        ("sha256:abcd1111", "docker.io/ai/one:latest"),
+        ("sha256:abcd2222", "docker.io/ai/two:latest"),
+    ] {
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            digest: digest.into(),
+            size: 0,
+            annotations: None,
+        };
+        store.tag(desc, name).unwrap();
+    }
+    let (addr, seen) = fake_ollama();
+    let out = llmman_at(&addr, home.path())
+        .args(["run", "abcd", "say hi"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn llmman");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("POST /api/chat ") && r.contains("\"abcd\"")),
+        "{seen:?}"
+    );
+}
+
 /// Commands that resolve a reference themselves name what it resolved to.
 #[test]
 fn local_commands_resolve_a_model_reference_by_one_rule() {

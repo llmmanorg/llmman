@@ -261,16 +261,19 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     let prompt = args.prompt.join(" ");
     check_keepalive(args.keepalive.as_deref())?;
 
-    // The daemon resolves this again for each /api/chat request, a no-op.
-    //
     // Not applied under `--provider`: that MODEL names a model on someone
     // else's servers, so no shortname aliasing, tag defaulting, store
     // lookup or pull applies — the same call ensure_model makes
-    // server-side. Resolved before the daemon starts, so a malformed
-    // local reference still fails without one.
+    // server-side. Validated before the daemon starts, so a malformed
+    // local reference still fails without one. The store lookup, an ID
+    // among it, waits for the server below: an Ollama takes the name as
+    // typed, and llmman's store has no say in what it means there.
     let route = match provider {
         Some(provider) => Route::Provider(provider),
-        None => Route::Local(crate::cmd::local_reference(&args.model)?),
+        None => {
+            crate::shortnames::resolve(&args.model)?;
+            Route::Local
+        }
     };
 
     // Starts `llmman serve` detached, left running indefinitely, if one
@@ -301,13 +304,14 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
             // /api/show has no capabilities for a provider-routed model.
             (model, key, false)
         }
-        Route::Local(model) => {
-            // Only llmman resolves a bare name to a registry reference; an
-            // Ollama knows the name as typed.
+        Route::Local => {
+            // Only llmman resolves a bare name to a registry reference, or an
+            // ID to a stored model; an Ollama knows the name as typed. The
+            // daemon resolves llmman's answer again per /api/chat, a no-op.
             let model = if crate::daemon::server_is_foreign() {
                 args.model.clone()
             } else {
-                model
+                crate::cmd::local_reference(&args.model)?
             };
             // Fail fast on a bad/unresolvable reference — mirrors ollama's
             // RunHandler, which resolves (Show, falling back to Pull) the
@@ -425,7 +429,7 @@ fn check_keepalive(keepalive: Option<&str>) -> anyhow::Result<()> {
 /// Where this chat goes: a local reference, already resolved (see `run`),
 /// or a provider id `provider_model` still has to validate.
 enum Route<'a> {
-    Local(String),
+    Local,
     Provider(&'a str),
 }
 
