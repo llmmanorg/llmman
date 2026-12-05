@@ -24,15 +24,15 @@ use super::relay::{
     stream_rewriting_model,
 };
 use super::responses::{
-    carry_engine_fields, is_responses_route, relay_translated, remote_responses,
-    sanitize_responses_request, translate_request, RESPONSES_ROUTE,
+    carry_engine_fields, relay_translated, remote_responses, translate_request,
+    RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES_ROUTE,
 };
 use super::sched::{begin_activity, resolve_keep_alive, ActivityGuard};
 use super::types::*;
 use super::{
     aggregation, backend_wire_model, ensure_model, ensure_model_for, provider_compat,
     running_by_digest, send_chat_completion, AppError, AppState, Engine, LoadOptions, Target, Task,
-    CHAT_COMPLETIONS_ROUTE,
+    CHAT_COMPLETIONS_ROUTE, CHAT_INPUT_TOKENS_ROUTE,
 };
 use crate::ordered::Ordered;
 use crate::reasoning::{apply_to_chat, Facts};
@@ -378,10 +378,8 @@ pub(super) async fn proxy_openai_generation_to(
     // route breaks clients that follow the API strictly, and mlx_lm.server
     // has none. A peer translates for its own engine.
     if llama_path == RESPONSES_ROUTE && matches!(target, Target::Local(_)) {
-        let mut chat_req = translate_request(&req)?;
-        carry_engine_fields(&req, &mut chat_req);
+        let mut chat_req = local_chat_from_responses(state, &target, &req).await?;
         apply_default_repeat_penalty(&mut chat_req);
-        fit_chat_to_template(state, &target, &mut chat_req).await;
         return relay_translated(
             &state.0.client,
             &target,
@@ -458,6 +456,17 @@ async fn fit_chat_to_template(state: &AppState, target: &Target, req: &mut serde
     };
     apply_to_chat(req, &crate::reasoning::Target::local(&model), &facts);
     consolidate_chat_system_messages(req);
+}
+
+async fn local_chat_from_responses(
+    state: &AppState,
+    target: &Target,
+    req: &serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    let mut chat_req = translate_request(req)?;
+    carry_engine_fields(req, &mut chat_req);
+    fit_chat_to_template(state, target, &mut chat_req).await;
+    Ok(chat_req)
 }
 
 /// Whether a stream's usage has to be asked for. Not of llama-server
@@ -545,7 +554,7 @@ pub(super) async fn proxy_openai_passthrough(
 
 /// [`proxy_openai_passthrough`] after the model is loaded: wire checks,
 /// then the proxy. Split out for [`handle_openai_media`].
-async fn forward_openai_request(
+pub(super) async fn forward_openai_request(
     state: &AppState,
     headers: &HeaderMap,
     mut req: serde_json::Value,
@@ -559,9 +568,15 @@ async fn forward_openai_request(
         drop(activity);
         return Ok(refusal);
     }
-    if is_responses_route(llama_path) && !target.is_remote() {
-        sanitize_responses_request(&mut req);
-    }
+    // Count the chat completion that a local `/v1/responses` generates from,
+    // so the count matches what the request costs.
+    let llama_path =
+        if llama_path == RESPONSES_INPUT_TOKENS_ROUTE && matches!(target, Target::Local(_)) {
+            req = local_chat_from_responses(state, &target, &req).await?;
+            CHAT_INPUT_TOKENS_ROUTE
+        } else {
+            llama_path
+        };
     // `!target.is_remote()`, not just `response_model_override.is_some()`:
     // a remote target *always* sets that override (it addresses the model
     // by its own unprefixed id — see `backend_wire_model`), so without

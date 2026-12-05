@@ -2,14 +2,11 @@ use super::anthropic::relay_anthropic_messages;
 use super::backend::would_use_mlx;
 use super::hybrid::{request_pin, resolve_hybrid_side, with_hybrid_fallback};
 use super::openai::{
-    apply_default_repeat_penalty, decode_f32s, encode_f32s, handle_tts, proxy_openai_generation_to,
-    DEFAULT_TRANSCRIPTION_PROMPT,
+    apply_default_repeat_penalty, decode_f32s, encode_f32s, forward_openai_request, handle_tts,
+    proxy_openai_generation_to, DEFAULT_TRANSCRIPTION_PROMPT,
 };
 use super::refusal::{explain_missing_route, unsupported_on_wire};
-use super::responses::{
-    consolidate_responses_instructions, filter_non_function_tools, remote_responses,
-    responses_input_item_text, RESPONSES_ROUTE,
-};
+use super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES_ROUTE};
 use super::sched::{reap_idle_models_once, DEFAULT_KEEP_ALIVE};
 use super::stream::stream_ollama;
 use super::test_support::{
@@ -465,8 +462,8 @@ async fn remote_responses_falls_back_only_on_a_missing_or_broken_route() {
     }
 }
 
-/// A local engine's `/v1/chat/completions`, its only route: keeps the
-/// request it was sent and streams one call to `muse_write_file`.
+/// Starts a stand-in llama-server and returns its port and the last request
+/// it received.
 async fn fake_local_chat() -> (u16, Arc<std::sync::Mutex<Option<serde_json::Value>>>) {
     use axum::routing::post;
     let seen = Arc::new(std::sync::Mutex::new(None));
@@ -484,6 +481,16 @@ async fn fake_local_chat() -> (u16, Arc<std::sync::Mutex<Option<serde_json::Valu
                      data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n\
                      data: [DONE]\n\n",
                 )
+            }
+        }),
+    );
+    let counted_by_engine = seen.clone();
+    let app = app.route(
+        CHAT_INPUT_TOKENS_ROUTE,
+        post(move |Json(body): Json<serde_json::Value>| {
+            *counted_by_engine.lock().unwrap() = Some(body);
+            async {
+                Json(serde_json::json!({"input_tokens": 356, "object": "response.input_tokens"}))
             }
         }),
     );
@@ -589,6 +596,72 @@ async fn a_local_responses_request_is_translated_to_a_chat_completion() {
     assert_eq!(call["item"]["arguments"], r#"{"path":"a.txt"}"#);
 }
 
+#[tokio::test]
+async fn a_local_input_tokens_count_uses_the_translated_chat_completion() {
+    let req = serde_json::json!({
+        "model": "qwen3.5:0.8b",
+        "reasoning": {"effort": "none"},
+        "instructions": "You are Muse Code.",
+        "tools": [{
+            "type": "namespace",
+            "name": "muse",
+            "description": "Muse Code tool set.",
+            "tools": [
+                {"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+                {"type": "function", "name": "write_file", "parameters": {"type": "object"}}
+            ]
+        }],
+        "input": [
+            {"type": "message", "role": "developer", "content": "Work in /tmp."},
+            {"type": "message", "role": "user", "content": "write a.txt"}
+        ]
+    });
+    let (port, counted) = fake_local_chat().await;
+    let state = test_state();
+    let resp = forward_openai_request(
+        &state,
+        &headers_with(&[("content-type", "application/json")]),
+        req,
+        Target::Local(port),
+        ActivityGuard::new(&state, "qwen3.5:0.8b"),
+        None,
+        RESPONSES_INPUT_TOKENS_ROUTE,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:#}", e.0));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"input_tokens": 356, "object": "response.input_tokens"})
+    );
+
+    let sent = counted
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the engine was asked");
+    let offered: Vec<&str> = sent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["muse_read_file", "muse_write_file"]);
+    let roles: Vec<&str> = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user"], "{sent:#}");
+    assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(sent.get("input").is_none(), "{sent:#}");
+}
+
 /// A local engine's error reaches the client with its own status, headers
 /// and body, as the passthrough routes relay it.
 #[tokio::test]
@@ -658,8 +731,8 @@ async fn a_local_responses_request_with_a_previous_response_id_is_refused() {
     assert!(seen.lock().unwrap().is_none(), "the engine was asked");
 }
 
-/// A peer daemon translates for its own engine, so it gets the request as
-/// the client sent it, `namespace` tool included.
+/// A peer daemon translates for its own engine, so it receives a generation
+/// and a token count exactly as the client sent them.
 #[tokio::test]
 async fn a_peer_gets_a_responses_request_as_sent() {
     let (origin, seen) = mock_peer(node(0, &[], &[])).await;
@@ -680,21 +753,34 @@ async fn a_peer_gets_a_responses_request_as_sent() {
     proxy_openai_generation_to(
         &state,
         &HeaderMap::new(),
-        req,
+        req.clone(),
         RESPONSES_ROUTE,
         "qwen3.5:0.8b",
         "qwen3.5:0.8b".to_string(),
-        target,
+        target.clone(),
         ActivityGuard::new(&state, "qwen3.5:0.8b"),
     )
     .await
     .unwrap_or_else(|e| panic!("{:#}", e.0));
+    forward_openai_request(
+        &state,
+        &HeaderMap::new(),
+        req,
+        target,
+        ActivityGuard::new(&state, "qwen3.5:0.8b"),
+        None,
+        RESPONSES_INPUT_TOKENS_ROUTE,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{:#}", e.0));
     let seen = seen.lock().await;
-    let (path, _, body) = seen.last().expect("the peer was asked");
-    assert_eq!(path, RESPONSES_ROUTE);
-    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
-    assert_eq!(body["tools"][0]["type"], "namespace", "{body:#}");
-    assert!(body.get("messages").is_none(), "{body:#}");
+    let paths: Vec<&str> = seen.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(paths, [RESPONSES_ROUTE, RESPONSES_INPUT_TOKENS_ROUTE]);
+    for (_, _, body) in seen.iter() {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["tools"][0]["type"], "namespace", "{body:#}");
+        assert!(body.get("messages").is_none(), "{body:#}");
+    }
 }
 
 /// A page the user merely visits can POST here — CORS gates reading
@@ -4356,124 +4442,6 @@ async fn blob_upload_refuses_a_body_that_does_not_match_and_keeps_nothing() {
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 }
 
-/// Regression test for the Codex tool-type bug described on
-/// `filter_non_function_tools`'s own doc comment.
-#[test]
-fn filter_non_function_tools_drops_non_function_entries_only() {
-    let mut req = serde_json::json!({
-        "tools": [
-            {"type": "function", "name": "exec_command"},
-            {"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "close_agent"}]},
-            {"type": "web_search"},
-            {"type": "function", "name": "update_plan"}
-        ]
-    });
-
-    filter_non_function_tools(&mut req);
-
-    assert_eq!(
-        req["tools"],
-        serde_json::json!([
-            {"type": "function", "name": "exec_command"},
-            {"type": "function", "name": "update_plan"}
-        ])
-    );
-}
-
-#[test]
-fn filter_non_function_tools_is_a_no_op_without_a_tools_field() {
-    let mut req = serde_json::json!({"model": "x"});
-    filter_non_function_tools(&mut req);
-    assert_eq!(req, serde_json::json!({"model": "x"}));
-}
-
-/// Regression test for the Codex Responses-API bug described on
-/// `consolidate_responses_instructions`'s own doc comment: a
-/// `developer`/`system`-role `input` item must be folded into
-/// `instructions` and removed from `input`, never left in place.
-#[test]
-fn consolidate_responses_instructions_folds_developer_and_system_input_items() {
-    let mut req = serde_json::json!({
-        "model": "docker.io/ai/qwen3.5:0.8b",
-        "instructions": "top-level instructions",
-        "input": [
-            {"type": "message", "role": "developer", "content": [
-                {"type": "input_text", "text": "permissions instructions"}
-            ]},
-            {"type": "message", "role": "user", "content": [
-                {"type": "input_text", "text": "hi"}
-            ]},
-            {"type": "message", "role": "system", "content": "a plain-string system item"}
-        ]
-    });
-
-    consolidate_responses_instructions(&mut req);
-
-    assert_eq!(
-        req["instructions"],
-        "top-level instructions\n\npermissions instructions\n\na plain-string system item"
-    );
-    assert_eq!(
-        req["input"],
-        serde_json::json!([
-            {"type": "message", "role": "user", "content": [
-                {"type": "input_text", "text": "hi"}
-            ]}
-        ])
-    );
-}
-
-#[test]
-fn consolidate_responses_instructions_is_a_no_op_without_developer_or_system_items() {
-    let mut req = serde_json::json!({
-        "instructions": "top-level instructions",
-        "input": [{"type": "message", "role": "user", "content": "hi"}]
-    });
-    let before = req.clone();
-    consolidate_responses_instructions(&mut req);
-    assert_eq!(req, before);
-}
-
-// -- Tests ported from ollama ---------------------------------------------
-//
-// The tests below are ported from ollama's own unit-test suites for the
-// equivalent conversion logic — file references point at ollama/ollama's
-// test files — adapted to llmman's own (narrower) semantics where the two
-// differ; each test's doc comment calls out any such adaptation.
-
-/// Ported from ollama's openai/responses_test.go polymorphic-input
-/// cases: a Responses-API input item's `content` is either a bare
-/// string or an array of text-bearing blocks (`input_text` /
-/// `output_text`), and anything else (a function_call item with no
-/// content, a non-string/array content) yields no text.
-#[test]
-fn responses_input_item_text_ported_ollama_polymorphic_input_cases() {
-    assert_eq!(
-        responses_input_item_text(&serde_json::json!({"role": "user", "content": "plain"})),
-        Some("plain".into())
-    );
-    assert_eq!(
-        responses_input_item_text(&serde_json::json!({"role": "user", "content": [
-            {"type": "input_text", "text": "a"},
-            {"type": "output_text", "text": "b"}
-        ]})),
-        Some("ab".into())
-    );
-    // Blocks without a text field contribute nothing.
-    assert_eq!(
-        responses_input_item_text(&serde_json::json!({"content": [{"type": "input_image"}]})),
-        Some(String::new())
-    );
-    assert_eq!(
-        responses_input_item_text(&serde_json::json!({"type": "function_call", "name": "f"})),
-        None
-    );
-    assert_eq!(
-        responses_input_item_text(&serde_json::json!({"content": 42})),
-        None
-    );
-}
-
 #[test]
 fn keyed_lock_is_per_key_and_release_only_drops_unreferenced_entries() {
     let registry: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =
@@ -7755,58 +7723,62 @@ impl RoleStandin {
     fn new(refusal: Option<&'static str>) -> Self {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let record = seen.clone();
-        let router = Router::new().route(
-            "/v1/chat/completions",
-            post(move |Json(req): Json<serde_json::Value>| {
-                let record = record.clone();
-                async move {
-                    record.lock().unwrap().push(req.clone());
-                    let roles: Vec<&str> = req["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|m| m["role"].as_str().unwrap_or(""))
-                        .filter(|role| *role != "system")
-                        .collect();
-                    if let Some(message) =
-                        refusal.filter(|_| roles.windows(2).any(|w| w[0] == w[1]))
-                    {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "error": {
-                                "code": 400, "message": message, "type": "invalid_request_error",
-                            } })),
-                        )
-                            .into_response();
-                    }
-                    let delta = |content: &str, finish: serde_json::Value| {
-                        let chunk = serde_json::json!({
-                            "id": "chatcmpl-1", "object": "chat.completion.chunk",
-                            "model": BACKEND_MODEL_PATH,
-                            "choices": [{ "index": 0, "delta": { "content": content },
-                                          "finish_reason": finish }],
-                        });
-                        format!("data: {chunk}\n\n")
-                    };
-                    if req["stream"] == true {
-                        let body = format!(
-                            "{}{}data: [DONE]\n\n",
-                            delta("Hel", serde_json::Value::Null),
-                            delta("lo", "stop".into())
-                        );
-                        return ([("content-type", "text/event-stream")], body).into_response();
-                    }
-                    Json(serde_json::json!({
-                        "id": "chatcmpl-1", "object": "chat.completion",
-                        "model": BACKEND_MODEL_PATH,
-                        "choices": [{ "index": 0, "finish_reason": "stop",
-                                      "message": { "role": "assistant", "content": "Hello" } }],
-                        "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
-                    }))
-                    .into_response()
+        let answer = move |uri: axum::http::Uri, Json(req): Json<serde_json::Value>| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push(req.clone());
+                let roles: Vec<&str> = req["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["role"].as_str().unwrap_or(""))
+                    .filter(|role| *role != "system")
+                    .collect();
+                if let Some(message) = refusal.filter(|_| roles.windows(2).any(|w| w[0] == w[1])) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": {
+                            "code": 400, "message": message, "type": "invalid_request_error",
+                        } })),
+                    )
+                        .into_response();
                 }
-            }),
-        );
+                if uri.path() == CHAT_INPUT_TOKENS_ROUTE {
+                    return Json(serde_json::json!({
+                        "input_tokens": 3, "object": "response.input_tokens",
+                    }))
+                    .into_response();
+                }
+                let delta = |content: &str, finish: serde_json::Value| {
+                    let chunk = serde_json::json!({
+                        "id": "chatcmpl-1", "object": "chat.completion.chunk",
+                        "model": BACKEND_MODEL_PATH,
+                        "choices": [{ "index": 0, "delta": { "content": content },
+                                      "finish_reason": finish }],
+                    });
+                    format!("data: {chunk}\n\n")
+                };
+                if req["stream"] == true {
+                    let body = format!(
+                        "{}{}data: [DONE]\n\n",
+                        delta("Hel", serde_json::Value::Null),
+                        delta("lo", "stop".into())
+                    );
+                    return ([("content-type", "text/event-stream")], body).into_response();
+                }
+                Json(serde_json::json!({
+                    "id": "chatcmpl-1", "object": "chat.completion",
+                    "model": BACKEND_MODEL_PATH,
+                    "choices": [{ "index": 0, "finish_reason": "stop",
+                                  "message": { "role": "assistant", "content": "Hello" } }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
+                }))
+                .into_response()
+            }
+        };
+        let router = Router::new()
+            .route("/v1/chat/completions", post(answer.clone()))
+            .route(CHAT_INPUT_TOKENS_ROUTE, post(answer));
         Self { router, seen }
     }
 
@@ -8133,6 +8105,26 @@ async fn a_template_that_needs_alternation_is_sent_merged_turns() {
     .unwrap();
     assert_eq!(reply["content"][0]["text"], "Hello");
     assert_eq!(last(&standin), turns(&[("user", "p\n\nq")]));
+
+    // A Responses token count is retried with merged turns too.
+    let reply: serde_json::Value = post_with(
+        &base,
+        "/v1/responses/input_tokens",
+        serde_json::json!({
+            "model": "gemma3:1b",
+            "input": [
+                { "type": "message", "role": "user", "content": "r" },
+                { "type": "message", "role": "user", "content": "s" },
+            ],
+        }),
+        serde_json::json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(reply["input_tokens"], 3);
+    assert_eq!(last(&standin), turns(&[("user", "r\n\ns")]));
 }
 
 /// Merging follows a refusal: a lenient template gets the turns as written,
