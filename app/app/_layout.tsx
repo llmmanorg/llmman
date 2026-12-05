@@ -72,6 +72,10 @@ export default function RootLayout() {
                       name="connect/index"
                       options={{ title: "Add a server", presentation: "modal" }}
                     />
+                    <Stack.Screen
+                      name="pair"
+                      options={{ title: "Pair this device", presentation: "modal" }}
+                    />
                     <Stack.Screen name="welcome" options={{ headerShown: false, gestureEnabled: false }} />
                     <Stack.Screen
                       name="server/[id]"

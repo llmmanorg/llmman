@@ -24,6 +24,7 @@ const TITLES: [prefix: string, title: string][] = [
   ["/servers", "Servers"],
   ["/server", "Server"],
   ["/connect", "Add a server"],
+  ["/pair", "Pair this device"],
   ["/welcome", "Connect"],
 ];
 
@@ -41,6 +42,7 @@ const SHEETS = new Set([
   "/chat-actions",
   "/provider-key",
   "/connect",
+  "/pair",
 ]);
 
 export function isSheet(pathname: string): boolean {

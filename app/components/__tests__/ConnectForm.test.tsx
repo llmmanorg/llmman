@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 
 import { ConnectForm } from "../ConnectForm";
-import { checkServer } from "@/lib/connect";
+import { checkServer, redeemCode } from "@/lib/connect";
 
+jest.mock("expo-camera", () => ({ CameraView: () => null, useCameraPermissions: () => [null, jest.fn()] }));
 jest.mock("expo-symbols", () => ({ SymbolView: () => null }));
-jest.mock("@/lib/connect", () => ({ checkServer: jest.fn() }));
+jest.mock("@/lib/connect", () => ({ checkServer: jest.fn(), redeemCode: jest.fn() }));
 
 const mockSave = jest.fn(async () => {});
 jest.mock("@/lib/ServersContext", () => ({
@@ -12,10 +13,12 @@ jest.mock("@/lib/ServersContext", () => ({
 }));
 
 const check = checkServer as jest.MockedFunction<typeof checkServer>;
+const redeem = redeemCode as jest.MockedFunction<typeof redeemCode>;
 
 beforeEach(() => {
   mockSave.mockClear();
   check.mockReset();
+  redeem.mockReset();
 });
 
 const savedServer = { url: "http://10.0.0.77:17435", key: "bad-key" };
@@ -51,4 +54,48 @@ it("saves only what passed the check", async () => {
   await fireEvent.press(screen.getByRole("button", { name: "Update server" }));
   await waitFor(() => expect(onConnected).toHaveBeenCalled());
   expect(mockSave).toHaveBeenCalledWith({ url: savedServer.url, key: "good" });
+});
+
+async function pairWith(address: string, code: string) {
+  await fill(address);
+  await fireEvent.press(screen.getByRole("button", { name: "Pairing code" }));
+  await fireEvent.changeText(screen.getByLabelText("Pairing code"), code);
+  await fireEvent.press(screen.getByRole("button", { name: "Pair" }));
+}
+
+describe("pairing codes", () => {
+  it("pairs with a typed code and saves the token", async () => {
+    redeem.mockResolvedValue({ ok: true, url: "http://10.0.0.2:17434", code: "GM5307Z3", token: "llmd_x" });
+    check.mockResolvedValue({ ok: true, url: "http://10.0.0.2:17434", key: "llmd_x", version: "0.1.0" });
+    await pairWith("10.0.0.2", "gm53-07z3");
+    await waitFor(() => expect(onConnected).toHaveBeenCalled());
+    expect(redeem.mock.calls[0]![0]).toMatchObject({ address: "10.0.0.2", code: "gm53-07z3" });
+    expect(check.mock.calls[0]![0]).toEqual({ address: "http://10.0.0.2:17434", key: "llmd_x" });
+    expect(mockSave).toHaveBeenCalledWith({ url: "http://10.0.0.2:17434", key: "llmd_x" });
+  });
+
+  it("keeps the token when the check after pairing fails, and retries with it", async () => {
+    redeem.mockResolvedValue({ ok: true, url: "http://10.0.0.2:17434", code: "GM5307Z3", token: "llmd_x" });
+    check.mockResolvedValueOnce({ ok: false, field: "address", problem: "timeout", message: "slow" });
+    check.mockResolvedValueOnce({ ok: true, url: "http://10.0.0.2:17434", key: "llmd_x", version: "0.1.0" });
+    await pairWith("10.0.0.2", "gm53-07z3");
+    expect(await screen.findByText("No answer")).toBeTruthy();
+    // The name went with the code; a retry cannot change it.
+    expect(screen.getByLabelText("This device's name").props.editable).toBe(false);
+    await fireEvent.press(screen.getByRole("button", { name: "Pair" }));
+    await waitFor(() => expect(onConnected).toHaveBeenCalled());
+    expect(redeem).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenLastCalledWith(
+      { address: "http://10.0.0.2:17434", key: "llmd_x" },
+      expect.anything(),
+    );
+  });
+
+  it("opens on the code for an llmman://pair link, and waits for Pair", async () => {
+    await render(
+      <ConnectForm initial={{ url: savedServer.url, code: "AAAA1111" }} onConnected={onConnected} />,
+    );
+    expect(screen.getByRole("button", { name: "Pair" })).toBeTruthy();
+    expect(redeem).not.toHaveBeenCalled();
+  });
 });
