@@ -310,7 +310,7 @@ const QUANT_PREFERENCE: &[&str] = &[
 /// projectors, imatrix importance files or DFlash drafts).
 fn is_model_gguf(path: &str) -> bool {
     let lower = path.to_lowercase();
-    lower.ends_with(".gguf")
+    crate::modelpack::is_gguf_filename(&lower)
         && !lower.contains("mmproj")
         && !lower.contains("imatrix")
         && !lower.contains("dflash")
@@ -318,25 +318,23 @@ fn is_model_gguf(path: &str) -> bool {
 
 /// True for a GGUF name that [`select_gguf`] never takes as the model (mmproj, imatrix, DFlash).
 pub fn is_skipped_gguf(name: &str) -> bool {
-    name.to_lowercase().ends_with(".gguf") && !is_model_gguf(name)
+    crate::modelpack::is_gguf_filename(name) && !is_model_gguf(name)
 }
 
 /// NVIDIA publishes Nemotron Transcribe as `<stem>-<quant>.gguf` decoders sharing one
 /// `<stem>-Encoder-F16.gguf`.
-const AUDIO_ENCODER_SUFFIX: &str = "-encoder-f16.gguf";
+const AUDIO_ENCODER_STEM_SUFFIX: &str = "-encoder-f16";
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Lowercased `<stem>` of `<stem>-<quant>.gguf` or `<stem>-<quant>-NNNNN-of-MMMMM.gguf`.
+/// Lowercased `<stem>` of `<stem>-<quant>.gguf` or `<stem>-<quant>-NNNNN-of-MMMMM.gguf`
+/// (and `.gguf_v2` equivalents).
 fn gguf_stem(path: &str) -> Option<String> {
     let unsplit = match parse_gguf_shard(path) {
-        Some((prefix, _, _)) => prefix,
-        None => basename(path)
-            .to_lowercase()
-            .strip_suffix(".gguf")?
-            .to_owned(),
+        Some((prefix, _, _)) => prefix.to_lowercase(),
+        None => crate::modelpack::strip_gguf_ext(&basename(path).to_lowercase())?.to_owned(),
     };
     unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
 }
@@ -345,9 +343,9 @@ fn gguf_stem(path: &str) -> Option<String> {
 /// directory. The whole stem must match (`m-v2-<quant>` is not a decoder of `m-Encoder-F16`),
 /// and encoders are excluded so encoder-only repos (T5) never pair their own files.
 fn is_decoder_of_encoder(encoder: &HfFile, decoder: &HfFile) -> bool {
-    let Some(stem) = basename(&encoder.path)
-        .to_lowercase()
-        .strip_suffix(AUDIO_ENCODER_SUFFIX)
+    let base = basename(&encoder.path).to_lowercase();
+    let Some(stem) = crate::modelpack::strip_gguf_ext(&base)
+        .and_then(|s| s.strip_suffix(AUDIO_ENCODER_STEM_SUFFIX))
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
     else {
@@ -375,9 +373,9 @@ pub fn select_speculative_draft(
     primary: &HfFile,
     encoder: &HfFile,
 ) -> Option<HfFile> {
-    let stem = basename(&encoder.path)
-        .to_lowercase()
-        .strip_suffix(AUDIO_ENCODER_SUFFIX)?
+    let base = basename(&encoder.path).to_lowercase();
+    let stem = crate::modelpack::strip_gguf_ext(&base)?
+        .strip_suffix(AUDIO_ENCODER_STEM_SUFFIX)?
         .to_owned();
     if !is_decoder_of_encoder(encoder, primary) {
         return None;
@@ -390,24 +388,20 @@ pub fn select_speculative_draft(
             f.kind == "file"
                 && dirname(&f.path) == dirname(&encoder.path)
                 && name.starts_with(&prefix)
-                && name.ends_with(".gguf")
+                && crate::modelpack::is_gguf_filename(&name)
         })
         .min_by_key(|f| f.path.clone())
         .cloned()
 }
 
 /// Parses llama.cpp's gguf-split naming convention —
-/// "&lt;name&gt;-NNNNN-of-MMMMM.gguf" — without a regex dependency.
-/// Returns `(prefix, index, total)`. Case-insensitive (matches
-/// `is_model_gguf`'s own lowercasing), so a split isn't silently missed
-/// over a `.GGUF`/`-OF-` casing difference.
+/// "&lt;name&gt;-NNNNN-of-MMMMM.gguf" (or `.gguf_v2`) — without a regex dependency.
+/// Returns `(prefix, index, total)`. Matches `-of-` and the GGUF extension
+/// case-insensitively while preserving `prefix` casing so mixed-case shard
+/// sets are not selected and then rejected by llama.cpp at load time.
 fn parse_gguf_shard(path: &str) -> Option<(String, u32, u32)> {
-    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let base = base.strip_suffix(".gguf")?;
-    let (rest, total_str) = base.rsplit_once("-of-")?;
-    let total: u32 = total_str.parse().ok()?;
-    let (prefix, index_str) = rest.rsplit_once('-')?;
-    let index: u32 = index_str.parse().ok()?;
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let (prefix, index, total) = crate::modelpack::split_shard_parts(base)?;
     Some((prefix.to_string(), index, total))
 }
 
@@ -494,7 +488,7 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
 // ---------------------------------------------------------------------------
 
 fn is_weights_file(lower: &str) -> bool {
-    lower.ends_with(".gguf") || lower.ends_with(".safetensors")
+    crate::modelpack::is_gguf_filename(lower) || lower.ends_with(".safetensors")
 }
 
 /// True when the repo ships a diffusion model: a transformer GGUF next to
@@ -857,7 +851,7 @@ pub fn sidecar_layer(mut d: oci::Descriptor, file: &HfFile, role: &str) -> oci::
 /// The layer of a file taken from another repository: a GGUF (text encoder,
 /// vision tower) keeps its GGUF media type, anything else is a [`sidecar_layer`].
 pub fn borrowed_layer(mut d: oci::Descriptor, file: &HfFile, role: &str) -> oci::Descriptor {
-    if !file.path.to_lowercase().ends_with(".gguf") {
+    if !crate::modelpack::is_gguf_filename(&file.path) {
         return sidecar_layer(d, file, role);
     }
     let name = file.path.rsplit('/').next().unwrap_or(&file.path);
@@ -934,14 +928,16 @@ pub fn select_mmproj(files: &[HfFile]) -> Option<HfFile> {
         .filter(|f| {
             f.kind == "file"
                 && f.path.to_lowercase().contains("mmproj")
-                && f.path.to_lowercase().ends_with(".gguf")
+                && crate::modelpack::is_gguf_filename(&f.path)
         })
         .collect();
     for pref in MMPROJ_PREFERENCE {
         for f in &candidates {
             let base = f.path.rsplit('/').next().unwrap_or(&f.path).to_uppercase();
-            if base == format!("{pref}.GGUF") || base.ends_with(&format!("-{pref}.GGUF")) {
-                return Some((*f).clone());
+            if let Some(stem) = crate::modelpack::strip_gguf_ext(&base) {
+                if stem == *pref || stem.ends_with(&format!("-{pref}")) {
+                    return Some((*f).clone());
+                }
             }
         }
     }
@@ -1984,5 +1980,91 @@ mod tests {
             vec!["image"],
             "unknown: at least an image model"
         );
+    }
+
+    #[test]
+    fn gguf_v2_files_work_across_selection_shards_mmproj_and_audio_sidecars() {
+        let files = vec![
+            file("Model-Q8_0-00002-of-00002.gguf_v2", 200),
+            file("Model-Q8_0-00001-of-00002.gguf_v2", 200),
+            file("Model-Q4_K_M.gguf_v2", 150),
+            file("mmproj-BF16.gguf_v2", 50),
+            file("mmproj-F16.gguf_v2", 50),
+            file("imatrix.gguf_v2", 10),
+        ];
+        assert!(is_skipped_gguf("mmproj-F16.gguf_v2"));
+        assert!(is_skipped_gguf("imatrix.gguf_v2"));
+        assert!(!is_skipped_gguf("Model-Q4_K_M.gguf_v2"));
+
+        let auto = select_gguf(&files, "").unwrap();
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].path, "Model-Q4_K_M.gguf_v2");
+
+        let shards = select_gguf(&files, "Q8_0").unwrap();
+        let shard_paths: Vec<&str> = shards.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            shard_paths,
+            [
+                "Model-Q8_0-00001-of-00002.gguf_v2",
+                "Model-Q8_0-00002-of-00002.gguf_v2",
+            ]
+        );
+
+        // Mixed-width split shard names group consistently with modelpack's
+        // staging normalizer, while out-of-range shard indices (0 or > total)
+        // are not treated as valid shards.
+        let mixed_width = vec![
+            file("Model-Q4_K_M-2-of-00002.gguf_v2", 120),
+            file("Model-Q4_K_M-00001-of-2.gguf_v2", 120),
+        ];
+        let mixed_shards = select_gguf(&mixed_width, "Q4_K_M").unwrap();
+        let mixed_paths: Vec<&str> = mixed_shards.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            mixed_paths,
+            [
+                "Model-Q4_K_M-00001-of-2.gguf_v2",
+                "Model-Q4_K_M-2-of-00002.gguf_v2",
+            ]
+        );
+        assert_eq!(parse_gguf_shard("Model-00000-of-00002.gguf_v2"), None);
+        assert_eq!(parse_gguf_shard("Model-00003-of-00002.gguf_v2"), None);
+
+        // Same-case prefix with differing `-OF-`/extension casing still groups,
+        // while mixed prefix casing within one split set is rejected at selection
+        // so serving is never handed shards with mismatched prefixes.
+        let same_prefix_diff_ext = vec![
+            file("Model-Q8_0-00002-of-00002.gguf_v2", 120),
+            file("Model-Q8_0-00001-OF-00002.GGUF_V2", 120),
+        ];
+        assert_eq!(select_gguf(&same_prefix_diff_ext, "Q8_0").unwrap().len(), 2);
+
+        let mixed_case_prefix = vec![
+            file("Model-Q8_0-1-of-2.gguf_v2", 120),
+            file("model-Q8_0-2-of-2.gguf_v2", 120),
+        ];
+        let err = select_gguf(&mixed_case_prefix, "Q8_0").unwrap_err();
+        assert!(err.to_string().contains("incomplete GGUF split"), "{err:#}");
+
+        let mmproj = select_mmproj(&files).unwrap();
+        assert_eq!(mmproj.path, "mmproj-F16.gguf_v2");
+
+        let audio = vec![
+            file("nemotron-Q8_0.gguf_v2", 400),
+            file("nemotron-Encoder-F16.gguf_v2", 300),
+            file("nemotron-DFlash2-BF16.gguf_v2", 100),
+        ];
+        let picked = select_gguf(&audio, "").unwrap();
+        assert_eq!(picked[0].path, "nemotron-Q8_0.gguf_v2");
+        let encoder = select_audio_encoder(&audio, &picked[0]).unwrap();
+        assert_eq!(encoder.path, "nemotron-Encoder-F16.gguf_v2");
+        let draft = select_speculative_draft(&audio, &picked[0], &encoder).unwrap();
+        assert_eq!(draft.path, "nemotron-DFlash2-BF16.gguf_v2");
+
+        let d = oci::Descriptor {
+            media_type: "application/vnd.docker.ai.gguf.v3".to_string(),
+            ..Default::default()
+        };
+        let kept = borrowed_layer(d, &file("sub/enc.gguf_v2", 10), "text_encoder");
+        assert_eq!(kept.media_type, "application/vnd.docker.ai.gguf.v3");
     }
 }

@@ -161,13 +161,44 @@ fn diffusion_role(l: &crate::storage::oci::Descriptor) -> Option<&str> {
     })
 }
 
+/// True when `ext` names a GGUF file extension (`.gguf` or `.gguf_v2`,
+/// ASCII case-insensitive).
+pub(crate) fn is_gguf_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("gguf_v2")
+}
+
+/// Strips a `.gguf` or `.gguf_v2` extension (ASCII case-insensitive) from
+/// `path`, returning the prefix before the extension dot when the filename
+/// has a non-empty stem (so dotfiles like `.gguf` / `.gguf_v2` return `None`).
+///
+/// Only splits on `/` so native Unix basenames containing literal backslashes
+/// (e.g. `model\.gguf` from `Path::file_name`) keep their non-empty stem.
+pub(crate) fn strip_gguf_ext(path: &str) -> Option<&str> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let (base_stem, ext) = base.rsplit_once('.')?;
+    if base_stem.is_empty() || !is_gguf_ext(ext) {
+        return None;
+    }
+    Some(&path[..path.len() - ext.len() - 1])
+}
+
+/// True when `path` has a non-empty filename stem and a `.gguf` or `.gguf_v2`
+/// extension (ASCII case-insensitive).
+pub(crate) fn is_gguf_filename(path: &str) -> bool {
+    strip_gguf_ext(path).is_some()
+}
+
+fn is_gguf_fs_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_gguf_ext)
+}
+
 fn is_gguf_layer(l: &crate::storage::oci::Descriptor) -> bool {
     if l.media_type == HF_GGUF_MEDIA_TYPE {
         return true;
     }
-    layer_filepath(l)
-        .map(|p| p.to_lowercase().ends_with(".gguf"))
-        .unwrap_or(false)
+    layer_filepath(l).map(is_gguf_filename).unwrap_or(false)
 }
 
 fn is_safetensors_layer(l: &crate::storage::oci::Descriptor) -> bool {
@@ -247,7 +278,7 @@ fn has_openvino_ir_pair<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 /// Weight format inferred from a set of relative file paths:
-/// `"gguf"` (`.gguf` / `.ggml`) > `"safetensors"` (`.safetensors`) > `"openvino"`
+/// `"gguf"` (`.gguf` / `.gguf_v2` / `.ggml`) > `"safetensors"` (`.safetensors`) > `"openvino"`
 /// (a matching `<stem>.xml` / `<stem>.bin` pair in the same directory), or
 /// `None` when no recognized weight format is present (such as PyTorch
 /// `.pt`/`.pth` checkpoints, unpaired `.bin`, `.onnx`, or config-only trees).
@@ -255,7 +286,7 @@ fn has_openvino_ir_pair<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 /// `.pt`/`.pth` files are intentionally not treated as `"safetensors"` and do
 /// not shadow a valid OpenVINO IR pair, matching [`manifest_format`].
 /// Unsafe relative paths (per `sources::is_safe_relative_path`) and entries
-/// without a filename stem (e.g. `.gguf`, `.xml`) are ignored. Extensions are
+/// without a filename stem (e.g. `.gguf`, `.gguf_v2`, `.xml`) are ignored. Extensions are
 /// matched ASCII case-insensitively; OpenVINO directory and stem matching is
 /// case-sensitive.
 pub(crate) fn weight_format<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
@@ -268,7 +299,7 @@ pub(crate) fn weight_format<'a>(paths: impl IntoIterator<Item = &'a str>) -> Opt
         let Some((_, _, ext)) = split_dir_stem_ext(p) else {
             continue;
         };
-        if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("ggml") {
+        if is_gguf_ext(ext) || ext.eq_ignore_ascii_case("ggml") {
             return Some("gguf");
         }
         has_safetensors |= ext.eq_ignore_ascii_case("safetensors");
@@ -410,15 +441,52 @@ fn extract_gguf_layer(
     find_gguf(&dir).ok_or_else(|| anyhow!("no .gguf in tar layer {}", layer.digest))
 }
 
-/// Whether `name` is a `gguf-split` first shard: `<stem>-00001-of-NNNNN.gguf`.
+/// Splits a `gguf-split` shard filename into `(prefix, index, total)` when it
+/// matches `<prefix>-<index>-of-<total>.<gguf|gguf_v2>` (matching `-of-`
+/// and the extension ASCII case-insensitively while preserving `prefix`
+/// casing, requiring positive `u32` integers with `1 <= index <= total`).
+pub(crate) fn split_shard_parts(name: &str) -> Option<(&str, u32, u32)> {
+    let stem = strip_gguf_ext(name)?;
+    let lower = stem.to_ascii_lowercase();
+    let of_pos = lower.rfind("-of-")?;
+    let total_str = &stem[of_pos + 4..];
+    if total_str.is_empty() || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total: u32 = total_str.parse().ok()?;
+    let head = &stem[..of_pos];
+    let (prefix, index_str) = head.rsplit_once('-')?;
+    if prefix.is_empty() || index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index: u32 = index_str.parse().ok()?;
+    if index == 0 || total == 0 || index > total {
+        return None;
+    }
+    Some((prefix, index, total))
+}
+
+/// Whether `name` is a multi-part `gguf-split` first shard (`index == 1` and
+/// `total > 1`, e.g. `<stem>-00001-of-NNNNN.gguf` or `.gguf_v2`, case-insensitive).
 fn is_first_shard_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".gguf") else {
-        return false;
+    split_shard_parts(name).is_some_and(|(_, index, total)| index == 1 && total > 1)
+}
+
+/// Normalizes a multi-part split shard filename (`total > 1`) to the lowercase
+/// `<prefix>-NNNNN-of-MMMMM.gguf` (`%05d-of-%05d.gguf`) form `llama.cpp`'s
+/// `llama_split_prefix` / `llama_split_path` require when staging shards into
+/// `<manifest>.split/`. Existing canonical five-digit `.gguf` names, single-shard
+/// filenames (`total == 1`), and non-split filenames are returned unchanged.
+fn staged_split_shard_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let Some(s) = name.to_str() else {
+        return name.to_owned();
     };
-    let Some((head, total)) = stem.rsplit_once("-of-") else {
-        return false;
-    };
-    head.ends_with("-00001") && !total.is_empty() && total.bytes().all(|b| b.is_ascii_digit())
+    match split_shard_parts(s) {
+        Some((prefix, index, total)) if total > 1 => {
+            std::ffi::OsString::from(format!("{prefix}-{index:05}-of-{total:05}.gguf"))
+        }
+        _ => name.to_owned(),
+    }
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -427,8 +495,10 @@ pub(crate) const SPLIT_DIR_SUFFIX: &str = ".split";
 
 /// A split GGUF (see [`gguf_shard_count`]) as llama.cpp loads it: every shard
 /// and the mmproj by file name in one directory, since it finds the other
-/// shards through the `-0000N-of-0000M` in the first one's name. Files are
-/// hardlinked or copied, never symlinked: containers mount only this
+/// shards through the `-0000N-of-0000M.gguf` in the first one's name. Shard
+/// filenames are normalized to lowercase `-of-` / `.gguf` (including `.gguf_v2`
+/// shards) because llama.cpp's `llama_split_prefix` requires that exact suffix.
+/// Files are hardlinked or copied, never symlinked: containers mount only this
 /// directory. Returns the first shard and the mmproj, or `None` where the
 /// model is not split or a shard has no file name.
 fn split_gguf_dir(
@@ -445,11 +515,15 @@ fn split_gguf_dir(
         let name = layer_filepath(l).and_then(|p| Path::new(p).file_name())?;
         Some((name.to_owned(), l))
     };
+    let named_shard = |l| {
+        let (name, l) = named(l)?;
+        Some((staged_split_shard_name(&name), l))
+    };
     let Some(mut shards) = manifest
         .layers
         .iter()
         .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .map(named)
+        .map(named_shard)
         .collect::<Option<Vec<Named>>>()
     else {
         return Ok(None);
@@ -498,15 +572,13 @@ fn split_gguf_dir(
     Ok(Some((dir.join(&first.0), mmproj)))
 }
 
-/// The first `.gguf` file under `dir`, in name order.
+/// The first `.gguf` (or `.gguf_v2`) file under `dir`, in name order.
 fn find_gguf(dir: &Path) -> Option<PathBuf> {
     walkdir::WalkDir::new(dir)
         .sort_by_file_name()
         .into_iter()
         .flatten()
-        .find(|e| {
-            e.file_type().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("gguf")
-        })
+        .find(|e| e.file_type().is_file() && is_gguf_fs_path(e.path()))
         .map(walkdir::DirEntry::into_path)
 }
 
@@ -920,7 +992,7 @@ fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("gguf"))
+        .find(|p| is_gguf_fs_path(p))
         .or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
 }
 
@@ -1214,19 +1286,13 @@ pub fn resolve_model(
     })
 }
 
-/// The `.gguf` files at the root of `dir`, by name.
+/// The `.gguf` (or `.gguf_v2`) files at the root of `dir`, by name.
 fn root_ggufs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut ggufs: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("read model directory {}", dir.display()))?
         .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .to_lowercase()
-                .ends_with(".gguf")
-        })
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| is_gguf_fs_path(p) && p.is_file())
         .collect();
     ggufs.sort();
     Ok(ggufs)
@@ -1252,7 +1318,33 @@ pub fn dir_gguf_shard_count(dir: &Path) -> usize {
 /// pipeline is refused: the media backend loads it from the store.
 pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
     let ggufs = root_ggufs(dir)?;
-    if let Some(primary) = ggufs.iter().find(|p| !is_mmproj_path(p)).or(ggufs.first()) {
+    let weights: Vec<&PathBuf> = ggufs.iter().filter(|p| !is_mmproj_path(p)).collect();
+    if let Some(primary) = weights.first().copied().or(ggufs.first()) {
+        if let Some((prefix, _, total)) = primary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(split_shard_parts)
+            .filter(|(_, _, total)| *total > 1)
+        {
+            if let Some(bad) =
+                weights.iter().copied().find(|p| {
+                    p.file_name().is_some_and(|n| {
+                        n.to_str().and_then(split_shard_parts).is_some_and(
+                            |(p_prefix, _, p_total)| p_prefix == prefix && p_total == total,
+                        ) && staged_split_shard_name(n) != n
+                    })
+                })
+            {
+                anyhow::bail!(
+                    "{} contains split GGUF shards with non-canonical names ({}); \
+                     llama.cpp requires lowercase -NNNNN-of-MMMMM.gguf shard names — \
+                     import the directory with `llmman pull {}` so shards are staged as .gguf",
+                    dir.display(),
+                    bad.file_name().unwrap_or_default().to_string_lossy(),
+                    dir.display(),
+                );
+            }
+        }
         let mmproj = ggufs.iter().find(|p| is_mmproj_path(p) && *p != primary);
         return Ok(ModelPath::Gguf(primary.clone(), mmproj.cloned()));
     }
@@ -2998,18 +3090,203 @@ mod tests {
 
     #[test]
     fn the_first_shard_is_the_one_named_00001_of_n() {
-        for name in ["m-00001-of-00002.gguf", "a-b-00001-of-00010.gguf"] {
+        for name in [
+            "m-00001-of-00002.gguf",
+            "a-b-00001-of-00010.gguf",
+            "m-00001-of-00002.gguf_v2",
+            "m-00001-of-00002.GGUF_V2",
+            "m-00001-OF-00002.GGUF",
+            "m-1-of-2.gguf_v2",
+            "m-00001-of-2.gguf_v2",
+        ] {
             assert!(is_first_shard_name(name), "{name}");
         }
         for name in [
             "m-00002-of-00002.gguf",
+            "m-00002-of-00002.gguf_v2",
+            "m-00000-of-00002.gguf",
+            "m-00001-of-00000.gguf",
+            "m-00001-of-00001.gguf",
+            "m-1-of-1.gguf_v2",
+            "m-00003-of-00002.gguf",
             "m-00001-of-.gguf",
             "m-00001-of-00002.bin",
+            "-00001-of-00002.gguf",
             "m.gguf",
+            "m.gguf_v2",
+            ".gguf_v2",
             "m00001-of-00002.gguf",
         ] {
             assert!(!is_first_shard_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn mixed_width_split_shards_normalize_to_five_digit_gguf_and_preserve_canonical_names() {
+        // Canonical five-digit (and >=5-digit) `.gguf` names stay unchanged.
+        for canonical in [
+            "m-00001-of-00002.gguf",
+            "Model-Q8_0-00002-of-00010.gguf",
+            "big-00001-of-100000.gguf",
+            "m-1-of-1.gguf",
+            "m-00001-of-00001.gguf_v2",
+            "ordinary.gguf",
+        ] {
+            assert_eq!(
+                staged_split_shard_name(std::ffi::OsStr::new(canonical)),
+                canonical
+            );
+        }
+
+        // Non-five-digit and mixed-width shard names normalize to `%05d-of-%05d.gguf`.
+        for (input, expected) in [
+            ("m-00001-of-2.gguf_v2", "m-00001-of-00002.gguf"),
+            ("model-1-of-2.gguf_v2", "model-00001-of-00002.gguf"),
+            ("model-002-of-00002.GGUF", "model-00002-of-00002.gguf"),
+            (
+                "model-000001-of-000002.gguf_v2",
+                "model-00001-of-00002.gguf",
+            ),
+        ] {
+            assert_eq!(
+                staged_split_shard_name(std::ffi::OsStr::new(input)),
+                expected,
+                "{input}"
+            );
+        }
+
+        // Mixed-width split `.gguf_v2` manifest stages to llama.cpp five-digit names.
+        let (store, cache, dir) = raw_gguf_model(
+            "mixedwidth",
+            &[
+                ("Q8_0/Model-Q8_0-2-of-00002.GGUF_V2", b"GGUFtwo"),
+                ("Q8_0/Model-Q8_0-00001-of-2.gguf_v2", b"GGUFone"),
+            ],
+        );
+        let ModelPath::Gguf(first, None) =
+            resolve_model(store.root(), &cache, "example.invalid/mixedwidth:v1").unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for mixed-width split .gguf_v2");
+        };
+        assert_eq!(first, dir.join("Model-Q8_0-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"GGUFone");
+        assert_eq!(
+            std::fs::read(dir.join("Model-Q8_0-00002-of-00002.gguf")).unwrap(),
+            b"GGUFtwo"
+        );
+
+        // Collisions created by normalizing different digit widths are rejected
+        // before writing anything to the `.split` staging directory.
+        let (clash_store, clash_cache, clash_dir) = raw_gguf_model(
+            "widthclash",
+            &[
+                ("m-1-of-2.gguf_v2", b"GGUFone"),
+                ("m-00001-of-00002.gguf", b"GGUFdup"),
+            ],
+        );
+        let err = resolve_model(
+            clash_store.root(),
+            &clash_cache,
+            "example.invalid/widthclash:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").contains("two layers are named"),
+            "{err:#}"
+        );
+        assert!(!clash_dir.exists());
+
+        // Read-only mounted dir refuses non-five-digit split `.gguf` shards in the
+        // selected primary's split set, while allowing unrelated files and
+        // single-shard (`-1-of-1`) models.
+        let non_five = model_dir(&["m-00001-of-2.gguf", "m-00002-of-2.gguf"]);
+        let err = resolve_model_dir(non_five.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("llmman pull"), "{err}");
+
+        let unrelated_dir = model_dir(&["a.gguf", "z-1-of-1.gguf", "z-1-of-2.gguf_v2"]);
+        let ModelPath::Gguf(selected, None) = resolve_model_dir(unrelated_dir.path()).unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for valid primary alongside unrelated files");
+        };
+        assert_eq!(selected.file_name().unwrap(), "a.gguf");
+
+        let single_shard_dir = model_dir(&["z-1-of-1.gguf_v2"]);
+        let ModelPath::Gguf(single, None) = resolve_model_dir(single_shard_dir.path()).unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for single-shard model");
+        };
+        assert_eq!(single.file_name().unwrap(), "z-1-of-1.gguf_v2");
+
+        let canonical_with_unrelated = model_dir(&[
+            "m-00001-of-00002.gguf",
+            "m-00002-of-00002.gguf",
+            "z-1-of-2.gguf_v2",
+        ]);
+        let ModelPath::Gguf(canon, None) =
+            resolve_model_dir(canonical_with_unrelated.path()).unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for canonical split alongside unrelated split");
+        };
+        assert_eq!(canon.file_name().unwrap(), "m-00001-of-00002.gguf");
+    }
+
+    #[test]
+    fn split_gguf_v2_and_uppercase_shards_stage_with_lowercase_gguf_names() {
+        let (store, cache, dir) = raw_gguf_model(
+            "splitv2",
+            &[
+                ("Q8_0/Model-Q8_0-00002-OF-00002.GGUF_V2", b"GGUFtwo"),
+                ("Q8_0/Model-Q8_0-00001-of-00002.gguf_v2", b"GGUFone"),
+                ("mmproj-F16.gguf_v2", b"GGUFproj"),
+            ],
+        );
+        let ModelPath::Gguf(first, Some(mmproj)) =
+            resolve_model(store.root(), &cache, "example.invalid/splitv2:v1").unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for split .gguf_v2");
+        };
+        assert_eq!(first, dir.join("Model-Q8_0-00001-of-00002.gguf"));
+        assert_eq!(mmproj, dir.join("mmproj-F16.gguf_v2"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"GGUFone");
+        assert_eq!(
+            std::fs::read(dir.join("Model-Q8_0-00002-of-00002.gguf")).unwrap(),
+            b"GGUFtwo"
+        );
+        assert_eq!(std::fs::read(&mmproj).unwrap(), b"GGUFproj");
+        assert!(!dir.join("Model-Q8_0-00001-of-00002.gguf_v2").exists());
+
+        // Full tree checkout keeps original manifest filepaths untouched.
+        let tree = resolve_model_tree(store.root(), &cache, "example.invalid/splitv2:v1").unwrap();
+        assert!(tree
+            .root
+            .join("Q8_0/Model-Q8_0-00001-of-00002.gguf_v2")
+            .is_file());
+
+        // Collisions created by normalizing `.gguf` and `.gguf_v2` are rejected
+        // before writing anything to the `.split` staging directory.
+        let (clash_store, clash_cache, clash_dir) = raw_gguf_model(
+            "clashv2",
+            &[
+                ("m-00001-of-00002.gguf", b"GGUFone"),
+                ("m-00001-of-00002.gguf_v2", b"GGUFdup"),
+            ],
+        );
+        let err = resolve_model(
+            clash_store.root(),
+            &clash_cache,
+            "example.invalid/clashv2:v1",
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").contains("two layers are named"),
+            "{err:#}"
+        );
+        assert!(!clash_dir.exists());
     }
 
     #[test]
@@ -3194,7 +3471,215 @@ mod tests {
         // drop it instead of finding a companion.
         assert!(is_gguf_layer(&descriptor("sha256:a", "mmproj-F16.gguf")));
         assert!(is_gguf_layer(&descriptor("sha256:b", "model.Q4_K_M.gguf")));
-        assert!(!is_gguf_layer(&descriptor("sha256:c", "model.safetensors")));
+        assert!(is_gguf_layer(&descriptor("sha256:c", "model.gguf_v2")));
+        assert!(is_gguf_layer(&descriptor("sha256:d", "sub/MODEL.GGUF_V2")));
+        assert!(is_gguf_layer(&descriptor("sha256:e", "mmproj-F16.gguf_v2")));
+        assert!(!is_gguf_layer(&descriptor("sha256:f", ".gguf")));
+        assert!(!is_gguf_layer(&descriptor("sha256:g", ".gguf_v2")));
+        assert!(!is_gguf_layer(&descriptor("sha256:h", "model.safetensors")));
+    }
+
+    #[test]
+    fn gguf_v2_resolves_across_raw_tar_cache_dir_and_mixed_artifacts() {
+        let tmp_gguf = crate::gguf::write_test_gguf_with(&[]);
+        let mut gguf = std::fs::read(&tmp_gguf).unwrap();
+        std::fs::remove_file(&tmp_gguf).ok();
+        gguf[4..8].copy_from_slice(&2u32.to_le_bytes()); // GGUF v2 header
+
+        // 1. Solo `.gguf_v2` built in tar mode: format, tar extraction, and cache hit.
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let tar_ctx = dir.path().join("tar-ctx");
+        std::fs::create_dir_all(&tar_ctx).unwrap();
+        std::fs::write(tar_ctx.join("model.gguf_v2"), &gguf).unwrap();
+        let tar_desc = store
+            .build(
+                &tar_ctx,
+                "example.invalid/gguf-v2-tar:v1",
+                &std::collections::HashMap::new(),
+                false,
+            )
+            .unwrap();
+        let tar_manifest = store.read_manifest(&tar_desc.digest).unwrap();
+        let tar_config: crate::storage::oci::CncfModelConfig =
+            serde_json::from_slice(&store.read_blob(&tar_manifest.config.digest).unwrap()).unwrap();
+        assert_eq!(tar_config.config.format.as_deref(), Some("gguf"));
+        assert_eq!(manifest_format(&tar_manifest), Some(ModelFormat::Gguf));
+
+        let cache = dir.path().join("cache");
+        let ModelPath::Gguf(extracted, None) =
+            resolve_model(store.root(), &cache, "example.invalid/gguf-v2-tar:v1").unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for tar-mode .gguf_v2");
+        };
+        assert_eq!(extracted.file_name().unwrap(), "model.gguf_v2");
+        assert_eq!(std::fs::read(&extracted).unwrap(), gguf);
+
+        let layer_hex = digest_hex(&tar_manifest.layers[0].digest).unwrap();
+        assert_eq!(cached_gguf(&cache, layer_hex), Some(extracted.clone()));
+        assert_eq!(
+            gguf_info(store.root(), &cache, &tar_manifest)
+                .and_then(|info| info.architecture().map(str::to_string))
+                .as_deref(),
+            Some("llama")
+        );
+
+        // 1b. Mixed tar layer containing non-GGUF files alongside `.gguf_v2` finds
+        // the `.gguf_v2`, while an ordinary `.gguf` tar layer resolves unchanged.
+        let mixed_tar = tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[("README.md", b"docs"), ("sub/MODEL.GGUF_V2", &gguf)],
+        );
+        let mixed_tar_path = extract_gguf_layer(store.root(), &cache, &mixed_tar).unwrap();
+        assert_eq!(mixed_tar_path.file_name().unwrap(), "MODEL.GGUF_V2");
+        assert_eq!(std::fs::read(&mixed_tar_path).unwrap(), gguf);
+        assert_eq!(
+            cached_gguf(&cache, digest_hex(&mixed_tar.digest).unwrap()),
+            Some(mixed_tar_path)
+        );
+
+        let plain_tar = tar_layer(&store, "weight", "tar", &[("ordinary.gguf", &gguf)]);
+        let plain_tar_path = extract_gguf_layer(store.root(), &cache, &plain_tar).unwrap();
+        assert_eq!(plain_tar_path.file_name().unwrap(), "ordinary.gguf");
+        assert_eq!(
+            cached_gguf(&cache, digest_hex(&plain_tar.digest).unwrap()),
+            Some(plain_tar_path)
+        );
+
+        // 2. Mixed raw artifact (`model.safetensors` + `model.gguf_v2`): config.format
+        // and manifest_format both report GGUF and resolve_model serves the GGUF file.
+        let mixed_ctx = dir.path().join("mixed-ctx");
+        std::fs::create_dir_all(&mixed_ctx).unwrap();
+        std::fs::write(mixed_ctx.join("model.safetensors"), b"sf-weights").unwrap();
+        std::fs::write(mixed_ctx.join("config.json"), b"{}").unwrap();
+        std::fs::write(mixed_ctx.join("model.gguf_v2"), &gguf).unwrap();
+        let mixed_desc = store
+            .build(
+                &mixed_ctx,
+                "example.invalid/gguf-v2-mixed:v1",
+                &std::collections::HashMap::new(),
+                true,
+            )
+            .unwrap();
+        let mixed_manifest = store.read_manifest(&mixed_desc.digest).unwrap();
+        let mixed_config: crate::storage::oci::CncfModelConfig =
+            serde_json::from_slice(&store.read_blob(&mixed_manifest.config.digest).unwrap())
+                .unwrap();
+        assert_eq!(mixed_config.config.format.as_deref(), Some("gguf"));
+        assert_eq!(manifest_format(&mixed_manifest), Some(ModelFormat::Gguf));
+        let ModelPath::Gguf(mixed_path, None) =
+            resolve_model(store.root(), &cache, "example.invalid/gguf-v2-mixed:v1").unwrap()
+        else {
+            panic!("expected ModelPath::Gguf for mixed safetensors + .gguf_v2");
+        };
+        assert_eq!(std::fs::read(&mixed_path).unwrap(), gguf);
+
+        // Mixed manifest with OpenVINO IR + `.gguf_v2` also resolves as GGUF.
+        let (_, ov_mixed) = manifest_with(vec![
+            descriptor("sha256:a", "openvino_model.xml"),
+            descriptor("sha256:b", "openvino_model.bin"),
+            descriptor("sha256:c", "model.gguf_v2"),
+        ]);
+        assert_eq!(manifest_format(&ov_mixed), Some(ModelFormat::Gguf));
+
+        // 3. Direct top-level cache entry (whole `.gguf_v2` stored under a tar media type)
+        // is written by name and hit by cached_gguf on reuse.
+        let mut whole_layer = store
+            .write_blob("application/vnd.cncf.model.weight.v1.tar", &gguf)
+            .unwrap();
+        whole_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "dir/whole.gguf_v2".to_string(),
+            )]
+            .into(),
+        );
+        let whole_path = extract_gguf_layer(store.root(), &cache, &whole_layer).unwrap();
+        assert_eq!(whole_path.file_name().unwrap(), "whole.gguf_v2");
+        let whole_hex = digest_hex(&whole_layer.digest).unwrap();
+        assert_eq!(cached_gguf(&cache, whole_hex), Some(whole_path));
+
+        // 4. Local model directory resolution (`resolve_model_dir` & `dir_gguf_shard_count`).
+        let solo_dir = dir.path().join("solo-dir");
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        std::fs::write(solo_dir.join("model.gguf_v2"), &gguf).unwrap();
+        std::fs::write(solo_dir.join("mmproj-F16.gguf_v2"), &gguf).unwrap();
+        let ModelPath::Gguf(dir_primary, Some(dir_mmproj)) = resolve_model_dir(&solo_dir).unwrap()
+        else {
+            panic!("expected ModelPath::Gguf with companion mmproj for .gguf_v2 dir");
+        };
+        assert_eq!(dir_primary.file_name().unwrap(), "model.gguf_v2");
+        assert_eq!(dir_mmproj.file_name().unwrap(), "mmproj-F16.gguf_v2");
+        assert_eq!(dir_gguf_shard_count(&solo_dir), 1);
+
+        // Mixed directory (`config.json` + `.gguf_v2`) resolves as GGUF, while
+        // an empty-stem `.gguf_v2` dotfile does not shadow `config.json`.
+        std::fs::write(solo_dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(resolve_model_dir(&solo_dir).unwrap().format(), "gguf");
+
+        let dot_dir = dir.path().join("dot-dir");
+        std::fs::create_dir_all(&dot_dir).unwrap();
+        std::fs::write(dot_dir.join(".gguf_v2"), &gguf).unwrap();
+        std::fs::write(dot_dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(resolve_model_dir(&dot_dir).unwrap().format(), "safetensors");
+
+        // On Unix, a backslash is a legal filename byte (not a separator), and
+        // non-UTF-8 basenames with ASCII `.gguf`/`.gguf_v2` extensions remain
+        // valid native paths.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            for (idx, name) in ["model\\.gguf", "model\\.gguf_v2"].into_iter().enumerate() {
+                let bs_dir = dir.path().join(format!("backslash-{idx}"));
+                std::fs::create_dir_all(&bs_dir).unwrap();
+                std::fs::write(bs_dir.join(name), &gguf).unwrap();
+                let ModelPath::Gguf(found, None) = resolve_model_dir(&bs_dir).unwrap() else {
+                    panic!("expected ModelPath::Gguf for Unix filename {name:?}");
+                };
+                assert_eq!(found.file_name().unwrap(), name);
+                assert_eq!(find_gguf(&bs_dir), Some(found));
+            }
+            for bytes in [
+                b"model-\xff.gguf".as_slice(),
+                b"model-\xff.gguf_v2".as_slice(),
+                b"\xff.GGUF".as_slice(),
+            ] {
+                let p = Path::new(std::ffi::OsStr::from_bytes(bytes));
+                assert!(is_gguf_fs_path(p), "{p:?}");
+            }
+            assert!(!is_gguf_fs_path(Path::new(std::ffi::OsStr::from_bytes(
+                b"model.gguf\xff"
+            ))));
+            assert!(!is_gguf_fs_path(Path::new(".gguf")));
+            assert!(!is_gguf_fs_path(Path::new(".gguf_v2")));
+
+            // On filesystems that allow raw non-UTF-8 filenames (e.g. Linux),
+            // verify find_gguf, cached_gguf, and resolve_model_dir end-to-end.
+            let raw_dir = dir.path().join("non-utf8");
+            std::fs::create_dir_all(&raw_dir).unwrap();
+            let raw_name = std::ffi::OsStr::from_bytes(b"model-\xff.gguf_v2");
+            let raw_path = raw_dir.join(raw_name);
+            if std::fs::write(&raw_path, &gguf).is_ok() {
+                assert_eq!(find_gguf(&raw_dir), Some(raw_path.clone()));
+                assert_eq!(cached_gguf(dir.path(), "non-utf8"), Some(raw_path.clone()));
+                let ModelPath::Gguf(found, None) = resolve_model_dir(&raw_dir).unwrap() else {
+                    panic!("expected ModelPath::Gguf for non-UTF-8 Unix filename");
+                };
+                assert_eq!(found, raw_path);
+            }
+        }
+
+        // A read-only mounted directory with split `.gguf_v2` shards is refused
+        // up front because llama.cpp requires lowercase `-NNNNN-of-MMMMM.gguf`
+        // shard names (unlike stored models staged through `split_gguf_dir`).
+        let split_v2_dir = dir.path().join("split-v2-dir");
+        std::fs::create_dir_all(&split_v2_dir).unwrap();
+        std::fs::write(split_v2_dir.join("m-00001-of-00002.gguf_v2"), &gguf).unwrap();
+        std::fs::write(split_v2_dir.join("m-00002-of-00002.gguf_v2"), &gguf).unwrap();
+        let err = resolve_model_dir(&split_v2_dir).err().unwrap().to_string();
+        assert!(err.contains("llmman pull"), "{err}");
     }
 
     #[test]
@@ -3509,6 +3994,10 @@ mod tests {
             Some("gguf")
         );
         assert_eq!(
+            weight_format(["model.safetensors", "sub/MODEL.GGUF_V2"]),
+            Some("gguf")
+        );
+        assert_eq!(
             weight_format(["FP16/Model.XML", "FP16/Model.BIN", "WEIGHTS.SAFETENSORS",]),
             Some("safetensors")
         );
@@ -3564,8 +4053,9 @@ mod tests {
         // Empty-stem dotfiles and extensionless names are ignored.
         assert_eq!(weight_format([".xml", ".bin"]), None);
         assert_eq!(weight_format([".gguf"]), None);
+        assert_eq!(weight_format([".gguf_v2"]), None);
         assert_eq!(weight_format([".safetensors"]), None);
-        assert_eq!(weight_format(["gguf", "safetensors"]), None);
+        assert_eq!(weight_format(["gguf", "gguf_v2", "safetensors"]), None);
 
         // Unsafe relative paths are ignored for all formats.
         for unsafe_case in [
