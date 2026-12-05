@@ -633,7 +633,17 @@ impl OciStore {
     /// than one tag, are refused with the candidates listed: an ID names
     /// content, and which tag to act on is not the store's to guess
     /// (`remove` refuses a digest held by several tags the same way).
-    pub fn find_name_or_id(&self, name: Option<&str>, id: &str) -> anyhow::Result<Option<Named>> {
+    ///
+    /// With `complete`, a walk that cannot read every pointer is an error
+    /// rather than a lossy [`list_refs`](Self::list_refs): an unreadable
+    /// pointer can hide a second tag of the manifest, or a second manifest
+    /// with the prefix, and a removal must not act on the one left visible.
+    pub fn find_name_or_id(
+        &self,
+        name: Option<&str>,
+        id: &str,
+        complete: bool,
+    ) -> anyhow::Result<Option<Named>> {
         let held = |name: &str| Named {
             name: name.to_owned(),
             digest: None,
@@ -643,7 +653,15 @@ impl OciStore {
                 return Ok(Some(held(name)));
             }
         }
-        let refs = self.list_refs();
+        let refs = if complete {
+            let mut refs = self.list_refs_strict().with_context(|| {
+                format!("cannot tell what ID {id} names: the store cannot be read in full; name the model instead")
+            })?;
+            dedup_refs(&mut refs);
+            refs
+        } else {
+            self.list_refs()
+        };
         if let Some(name) = name.filter(|n| matching_index(&refs, n).is_some()) {
             return Ok(Some(held(name)));
         }
@@ -1626,27 +1644,33 @@ mod tests {
 
         assert_eq!(
             store
-                .find_name_or_id(None, "aaaa1")
+                .find_name_or_id(None, "aaaa1", false)
                 .unwrap()
                 .map(|n| n.pinned()),
             Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
         );
         assert_eq!(
             store
-                .find_name_or_id(None, "aaaa2222")
+                .find_name_or_id(None, "aaaa2222", false)
                 .unwrap()
                 .map(|n| n.pinned()),
             Some("docker.io/ai/two:latest@sha256:aaaa2222".into())
         );
-        assert_eq!(store.find_name_or_id(None, "cccc").unwrap(), None);
+        assert_eq!(store.find_name_or_id(None, "cccc", false).unwrap(), None);
 
-        let msg = store.find_name_or_id(None, "aaaa").unwrap_err().to_string();
+        let msg = store
+            .find_name_or_id(None, "aaaa", false)
+            .unwrap_err()
+            .to_string();
         assert!(
             msg.contains("sha256:aaaa1111 (docker.io/ai/one:latest)")
                 && msg.contains("sha256:aaaa2222 (docker.io/ai/two:latest)"),
             "{msg}"
         );
-        let msg = store.find_name_or_id(None, "bbbb").unwrap_err().to_string();
+        let msg = store
+            .find_name_or_id(None, "bbbb", false)
+            .unwrap_err()
+            .to_string();
         assert!(
             msg.contains("docker.io/ai/m:v8, docker.io/ai/m:v9"),
             "{msg}"
@@ -1654,7 +1678,7 @@ mod tests {
 
         assert_eq!(
             store
-                .find_name_or_id(Some("docker.io/ai/aaaa1111"), "aaaa1111")
+                .find_name_or_id(Some("docker.io/ai/aaaa1111"), "aaaa1111", false)
                 .unwrap()
                 .map(|n| n.pinned()),
             Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
@@ -1662,7 +1686,7 @@ mod tests {
         store.tag(desc("sha256:cccc"), "docker.io/ai/bbbb").unwrap();
         assert_eq!(
             store
-                .find_name_or_id(Some("docker.io/ai/bbbb"), "bbbb")
+                .find_name_or_id(Some("docker.io/ai/bbbb"), "bbbb", false)
                 .unwrap()
                 .map(|n| n.pinned()),
             Some("docker.io/ai/bbbb".into()),
@@ -1687,7 +1711,7 @@ mod tests {
             .tag(desc("sha256:aaaa1111"), "docker.io/ai/m:latest")
             .unwrap();
         let pinned = store
-            .find_name_or_id(Some("docker.io/ai/aaaa"), "aaaa")
+            .find_name_or_id(Some("docker.io/ai/aaaa"), "aaaa", false)
             .unwrap()
             .unwrap()
             .pinned();
@@ -1704,6 +1728,41 @@ mod tests {
             "sha256:bbbb2222",
             "the replacement is left alone"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pointer that cannot be read can hide a second tag of an ID. The
+    /// lossy walk then sees one tag and names it; the complete walk `rm`
+    /// uses refuses instead of acting on the tag left visible.
+    #[test]
+    fn a_complete_lookup_refuses_an_id_an_unreadable_pointer_may_share() {
+        let dir = temp_store_dir("complete-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v8")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v9")
+            .unwrap();
+        fs::write(store.ref_path("docker.io/ai/m:v9"), b"not json").unwrap();
+
+        assert_eq!(
+            store
+                .find_name_or_id(None, "bbbb", false)
+                .unwrap()
+                .map(|n| n.name),
+            Some("docker.io/ai/m:v8".into())
+        );
+        let msg = format!(
+            "{:#}",
+            store.find_name_or_id(None, "bbbb", true).unwrap_err()
+        );
+        assert!(msg.contains("cannot be read in full"), "{msg}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

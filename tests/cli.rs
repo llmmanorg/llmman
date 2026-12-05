@@ -1390,6 +1390,24 @@ fn stored_models_are_named_by_the_id_ls_shows() {
     let id = stdout.trim().to_string();
     assert_eq!(id.len(), 12, "{stdout}");
 
+    // A model directory served under the ID's spelling is a name, and a
+    // name wins over an ID: `rm` refuses it and the stored model stays.
+    let mounted = tempfile::tempdir().unwrap();
+    let out = llmman()
+        .args(["rm", &id])
+        .env(
+            "LLMMAN_MODEL_DIRS",
+            format!("{id}={}", mounted.path().display()),
+        )
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("LLMMAN_MODEL_DIRS"), "{stderr}");
+
     let (ok, _, stderr) = run(&["show", &id]);
     assert!(ok, "show {id}: {stderr}");
     let (ok, _, stderr) = run(&["cp", &id, "docker.io/test/copy:v1"]);

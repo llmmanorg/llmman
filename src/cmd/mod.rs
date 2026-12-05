@@ -44,6 +44,17 @@ pub fn local_reference(raw: &str) -> anyhow::Result<String> {
 /// `rm` and `cp` check the name against `LLMMAN_MODEL_DIRS`, and `launch`
 /// hands the name to an agent that finds it in the daemon's model list.
 pub fn local_model(raw: &str) -> anyhow::Result<Named> {
+    lookup(raw, false)
+}
+
+/// [`local_model`] for `rm`: an ID is resolved only from a store read in
+/// full, so a pointer that cannot be read never hides a second tag or
+/// model the ID names and leaves the removal acting on the visible one.
+pub fn local_model_to_remove(raw: &str) -> anyhow::Result<Named> {
+    lookup(raw, true)
+}
+
+fn lookup(raw: &str, complete: bool) -> anyhow::Result<Named> {
     let resolved = crate::shortnames::resolve(raw);
     let as_name = |resolved: Result<String, _>| -> anyhow::Result<Named> {
         Ok(Named {
@@ -54,12 +65,20 @@ pub fn local_model(raw: &str) -> anyhow::Result<Named> {
     let Some(id) = crate::storage::oci::parse_id(raw) else {
         return as_name(resolved);
     };
+    // A model directory served under this name is a name too, and a name
+    // wins over an ID: `rm` and `cp` refuse it, and `run` asks for it.
+    if serve::mounted::MountedModels::lenient_from_env()
+        .find(raw)
+        .is_some()
+    {
+        return as_name(resolved);
+    }
     let store_path = crate::default_store()?;
     if !store_path.join("oci-layout").exists() {
         return as_name(resolved);
     }
     let store = crate::storage::OciStore::open(&store_path)?;
-    match store.find_name_or_id(resolved.as_deref().ok(), &id)? {
+    match store.find_name_or_id(resolved.as_deref().ok(), &id, complete)? {
         Some(named) => Ok(named),
         None => as_name(resolved),
     }
