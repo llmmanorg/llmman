@@ -28,31 +28,34 @@ export async function checkServer(
 }
 
 /**
- * Pairs with a server: trades the one-time `code` for this device's token
- * (`POST /llmman/pair`), then checks the server with it as `checkServer`
- * does. The token is in the outcome's `key`.
+ * Trades the one-time `code` for this device's token (`POST /llmman/pair`).
+ * The server is not checked yet: the caller does that with the token
+ * (`checkServer`), and keeps the token to try again if the check fails,
+ * since the code works only once. Nothing is saved here.
  */
-export async function pairServer(
+export async function redeemCode(
   input: { address: string; code: string; deviceName: string },
   opts: { signal?: AbortSignal; fetchImpl?: FetchLike } = {},
-): Promise<ConnectOutcome> {
+): Promise<RedeemOutcome> {
   const url = normalizeServerUrl(input.address);
   if (!url.ok) return { ok: false, field: "address", problem: "invalid", message: url.error };
   const code = normalizeCode(input.code);
   if (!code) return { ok: false, field: "key", problem: "invalid", message: "Enter the pairing code." };
-  let token: string;
   try {
-    ({ token } = await new ApiClient({ url: url.value }, opts.fetchImpl).redeemPairing(
+    const { token } = await new ApiClient({ url: url.value }, opts.fetchImpl).redeemPairing(
       code,
       input.deviceName.trim() || "Phone",
       { signal: opts.signal, timeoutMs: 8000 },
-    ));
+    );
+    return { ok: true, url: url.value, code, token };
   } catch (e) {
     if (isAbort(e) || !(e instanceof ApiError)) throw e;
     return pairingFailure(e, url.value);
   }
-  return checkServer({ address: url.value, key: token }, opts);
 }
+
+export type RedeemOutcome =
+  { ok: true; url: string; code: string; token: string } | Extract<ConnectOutcome, { ok: false }>;
 
 /** What a failed pairing means, in the words the screen shows. */
 function pairingFailure(e: ApiError, url: string): Extract<ConnectOutcome, { ok: false }> {

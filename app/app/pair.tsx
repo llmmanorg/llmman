@@ -14,12 +14,17 @@ import { readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
 export default function Pair() {
   const c = useTheme();
   const sizeKey = useTextSizeKey();
-  const params = useLocalSearchParams<{ url?: string; code?: string; name?: string }>();
-  const url = normalizeServerUrl(params.url ?? "");
+  const params = useLocalSearchParams<{
+    url?: string | string[];
+    code?: string | string[];
+    name?: string | string[];
+  }>();
+  const raw = { url: first(params.url), code: first(params.code), name: first(params.name) };
+  const url = normalizeServerUrl(raw.url);
   const initial = {
-    url: url.ok ? url.value : (params.url ?? ""),
-    code: normalizeCode(params.code ?? ""),
-    ...(params.name ? { name: params.name } : {}),
+    url: url.ok ? url.value : raw.url,
+    code: normalizeCode(raw.code),
+    ...(raw.name ? { name: raw.name } : {}),
   };
   return (
     <KeyboardAvoidingView key={sizeKey} style={{ flex: 1, backgroundColor: c.background }} behavior="padding">
@@ -27,8 +32,18 @@ export default function Pair() {
         contentContainerStyle={[{ padding: spacing.xl }, readable]}
         keyboardShouldPersistTaps="handled"
       >
-        <ConnectForm initial={initial} onConnected={() => router.dismissTo("/")} />
+        {/* Keyed by the link: another one opened over this screen starts afresh. */}
+        <ConnectForm
+          key={JSON.stringify(initial)}
+          initial={initial}
+          onConnected={() => router.dismissTo("/")}
+        />
       </ScrollView>
     </KeyboardAvoidingView>
   );
+}
+
+/** A parameter given more than once arrives as an array: the first, as the scanner reads it. */
+function first(v: string | string[] | undefined): string {
+  return (Array.isArray(v) ? v[0] : v) ?? "";
 }

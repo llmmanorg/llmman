@@ -9,13 +9,13 @@ import { useEffect, useRef, useState } from "react";
 import { Platform, StyleSheet, Text, View, type TextInputInstance } from "react-native";
 
 import { isAbort } from "@/api/client";
-import type { PairingInfo } from "@/api/pairing";
+import { normalizeCode, type PairingInfo } from "@/api/pairing";
 import { normalizeServerUrl } from "@/api/serverUrl";
 import { Icon } from "@/components/Icon";
 import { Segments } from "@/components/models/bits";
 import { QrScanner } from "@/components/QrScanner";
 import { Button, Field, Notice } from "@/components/ui";
-import { checkServer, pairServer, type ConnectOutcome } from "@/lib/connect";
+import { checkServer, redeemCode, type ConnectOutcome } from "@/lib/connect";
 import { useServers } from "@/lib/ServersContext";
 import { font, spacing, useTheme } from "@/lib/theme";
 
@@ -43,6 +43,9 @@ export function ConnectForm({
   const [failure, setFailure] = useState<Failure | null>(null);
   const abort = useRef<AbortController | null>(null);
   const keyInput = useRef<TextInputInstance>(null);
+  // A token a code was already traded for: a code works once, so when the
+  // check after it fails, trying again checks with this token instead.
+  const issued = useRef<{ url: string; code: string; token: string } | null>(null);
 
   useEffect(() => () => abort.current?.abort(), []);
 
@@ -54,18 +57,33 @@ export function ConnectForm({
     setFailure(null);
     try {
       const pairing = entry.code !== undefined;
-      const outcome = pairing
-        ? await pairServer(
+      let check = { address: entry.address, key: entry.key };
+      if (pairing) {
+        const url = normalizeServerUrl(entry.address);
+        const reuse =
+          url.ok && issued.current?.url === url.value && issued.current.code === normalizeCode(entry.code!);
+        if (!reuse) {
+          const redeemed = await redeemCode(
             { address: entry.address, code: entry.code!, deviceName },
             { signal: controller.signal },
-          )
-        : await checkServer(entry, { signal: controller.signal });
+          );
+          if (!redeemed.ok) {
+            setFailure({ ...redeemed, triedKey: true });
+            if (redeemed.field === "key") keyInput.current?.focus();
+            return;
+          }
+          issued.current = { url: redeemed.url, code: redeemed.code, token: redeemed.token };
+        }
+        check = { address: issued.current!.url, key: issued.current!.token };
+      }
+      const outcome = await checkServer(check, { signal: controller.signal });
       if (!outcome.ok) {
         setFailure({ ...outcome, triedKey: pairing || Boolean(entry.key.trim()) });
         if (outcome.field === "key") keyInput.current?.focus();
         return;
       }
       await save({ url: outcome.url, key: outcome.key, ...(entry.name ? { name: entry.name } : {}) });
+      issued.current = null;
       onConnected();
     } catch (e) {
       if (!isAbort(e)) {
@@ -183,6 +201,7 @@ export function ConnectForm({
             returnKeyType="go"
             onSubmitEditing={submit}
             editable={!busy}
+            error={failure?.field === "key" && failure.problem === "invalid" ? failure.message : null}
             hint="On the computer: llmman pair, or the web UI's Settings → Connect a phone. Codes last 5 minutes."
           />
           <Field

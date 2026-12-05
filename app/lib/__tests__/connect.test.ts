@@ -1,6 +1,6 @@
 /** @jest-environment node */
 
-import { checkServer, pairServer } from "../connect";
+import { checkServer, redeemCode } from "../connect";
 import { fakeFetch, llmman401, response } from "@/test/fakeFetch";
 
 describe("checkServer", () => {
@@ -37,21 +37,18 @@ describe("checkServer", () => {
   });
 });
 
-describe("pairServer", () => {
-  it("trades the code for a token without a key, then tests the server with it", async () => {
-    const { fetch, calls } = fakeFetch((url) =>
-      url.endsWith("/llmman/pair")
-        ? response('{"token":"llmd_abc","device_id":"d1"}', { status: 201 })
-        : response('{"version":"0.3.0"}'),
+describe("redeemCode", () => {
+  it("trades the normalized code for a token, sending no key", async () => {
+    const { fetch, calls } = fakeFetch(() =>
+      response('{"token":"llmd_abc","device_id":"d1"}', { status: 201 }),
     );
-    const outcome = await pairServer(
+    const outcome = await redeemCode(
       { address: "10.0.0.2:17453", code: "gm53-07z3", deviceName: " Pat's iPhone " },
       { fetchImpl: fetch },
     );
-    expect(outcome).toMatchObject({ ok: true, key: "llmd_abc", url: "http://10.0.0.2:17453" });
+    expect(outcome).toEqual({ ok: true, url: "http://10.0.0.2:17453", code: "GM5307Z3", token: "llmd_abc" });
     expect(calls[0]!.init.headers?.authorization).toBeUndefined();
     expect(JSON.parse(calls[0]!.init.body!)).toEqual({ code: "GM5307Z3", device_name: "Pat's iPhone" });
-    expect(calls[1]!.init.headers?.authorization).toBe("Bearer llmd_abc");
   });
 
   it.each([
@@ -63,7 +60,7 @@ describe("pairServer", () => {
     [401, "doesn't pair devices"],
   ])("explains a %i", async (status, words) => {
     const { fetch } = fakeFetch(() => response('{"error":"x"}', { status }));
-    const outcome = await pairServer(
+    const outcome = await redeemCode(
       { address: "10.0.0.2:17453", code: "AAAA1111", deviceName: "p" },
       { fetchImpl: fetch },
     );
