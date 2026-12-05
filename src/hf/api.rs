@@ -50,22 +50,6 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).with_context(|| format!("decode JSON from {url}"))
 }
 
-/// One-shot authenticated GET + JSON decode with no retry and no stderr
-/// noise, returning the underlying error so callers can distinguish a
-/// missing resource (404) from a registry or transport failure.
-pub(crate) async fn try_get_json_quiet<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
-    url: &str,
-    token: Option<&str>,
-) -> Result<T> {
-    let body = send_ok(client, url, token)
-        .await?
-        .bytes()
-        .await
-        .with_context(|| format!("read body of GET {url}"))?;
-    serde_json::from_slice(&body).with_context(|| format!("decode JSON from {url}"))
-}
-
 /// [`get_json`] for a lookup that may fail (no such tag, a gated repo):
 /// one try, no log line, `None` on any error.
 pub(crate) async fn get_json_quiet<T: serde::de::DeserializeOwned>(
@@ -73,7 +57,8 @@ pub(crate) async fn get_json_quiet<T: serde::de::DeserializeOwned>(
     url: &str,
     token: Option<&str>,
 ) -> Option<T> {
-    try_get_json_quiet(client, url, token).await.ok()
+    let body = send_ok(client, url, token).await.ok()?.bytes().await.ok()?;
+    serde_json::from_slice(&body).ok()
 }
 
 /// [`get_json`]'s authenticated GET for a body that isn't JSON, reading at

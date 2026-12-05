@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_with_fit_serializes_size_fit_and_optional_fit_error() {
+    fn a_hit_with_fit_serializes_size_and_fit() {
         let mut models = vec![
             crate::cmd::search::Hit {
                 name: "hf.co/unsloth/Qwen3.5-0.8B-GGUF".into(),
@@ -212,20 +212,6 @@ mod tests {
                 updated: None,
                 fit: None,
             },
-            crate::cmd::search::Hit {
-                name: "hf.co/org/failed".into(),
-                pulls: Some(10),
-                likes: None,
-                updated: None,
-                fit: None,
-            },
-            crate::cmd::search::Hit {
-                name: "hf.co/org/slow".into(),
-                pulls: Some(5),
-                likes: None,
-                updated: None,
-                fit: None,
-            },
         ];
         crate::cmd::search::attach_fits(
             &mut models,
@@ -233,19 +219,8 @@ mod tests {
                 crate::cmd::search::FitInfo {
                     size: Some(600),
                     fit: Some(60),
-                    fit_error: None,
                 },
                 crate::cmd::search::FitInfo::default(),
-                crate::cmd::search::FitInfo {
-                    size: None,
-                    fit: None,
-                    fit_error: Some(crate::cmd::search::FitError::LookupFailed),
-                },
-                crate::cmd::search::FitInfo {
-                    size: None,
-                    fit: None,
-                    fit_error: Some(crate::cmd::search::FitError::Timeout),
-                },
             ],
         );
         assert_eq!(
@@ -266,24 +241,6 @@ mod tests {
                     "updated": null,
                     "size": null,
                     "fit": null,
-                },
-                {
-                    "name": "hf.co/org/failed",
-                    "pulls": 10,
-                    "likes": null,
-                    "updated": null,
-                    "size": null,
-                    "fit": null,
-                    "fit_error": "lookup_failed",
-                },
-                {
-                    "name": "hf.co/org/slow",
-                    "pulls": 5,
-                    "likes": null,
-                    "updated": null,
-                    "size": null,
-                    "fit": null,
-                    "fit_error": "timeout",
                 }
             ]})
         );

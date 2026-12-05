@@ -94,17 +94,6 @@ pub enum Registry {
     Hf,
 }
 
-/// Why a [`FitInfo`] lookup could not determine a row's default download size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FitError {
-    /// Registry request failed (non-404 HTTP status, transport error, invalid
-    /// JSON, or HTTP client setup failure).
-    LookupFailed,
-    /// Lookup did not finish within the shared fit budget.
-    Timeout,
-}
-
 /// Default-download size and hardware fit for one [`Hit`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct FitInfo {
@@ -113,20 +102,6 @@ pub struct FitInfo {
     /// Percent of this machine's model memory `size` takes, rounded up,
     /// if both size and memory are known.
     pub fit: Option<u64>,
-    /// Present only when the size lookup failed or timed out, distinguishing
-    /// an unavailable lookup from a repo with no known default size.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fit_error: Option<FitError>,
-}
-
-impl FitInfo {
-    fn error(kind: FitError) -> Self {
-        Self {
-            size: None,
-            fit: None,
-            fit_error: Some(kind),
-        }
-    }
 }
 
 /// One table row, from either registry; also a `/llmman/search` result.
@@ -735,47 +710,15 @@ pub(crate) fn seed_fit_memory(memory: u64) {
     let _ = FIT_MEMORY.set(memory);
 }
 
-/// Probes host model memory (GPU VRAM when present, else system RAM) within
-/// `budget`, falling back to system RAM on timeout or probe error.
-async fn probe_model_memory_with<F>(budget: Duration, detect: F) -> u64
-where
-    F: FnOnce() -> (hostgpu::HostGpu, u64) + Send + 'static,
-{
-    let vram = match tokio::time::timeout(budget, tokio::task::spawn_blocking(detect)).await {
-        Ok(Ok((_, vram))) => vram,
-        _ => {
-            crate::debug_log!("fit memory probe failed or timed out; falling back to system RAM");
-            0
-        }
-    };
-    hostgpu::memory_bytes(vram)
-}
-
-async fn probe_model_memory() -> u64 {
-    probe_model_memory_with(FIT_BUDGET, hostgpu::detect_with_vram).await
-}
-
-async fn cached_model_memory<P, Fut>(cache: &tokio::sync::OnceCell<u64>, probe: P) -> u64
-where
-    P: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = u64>,
-{
-    *cache.get_or_init(probe).await
-}
-
-/// Each hit's default download [`FitInfo`], in order; unknown fields are
-/// `None`, and lookup failures/timeouts set `fit_error` (also debug-logged).
+/// Each hit's default download [`FitInfo`], in order; unknown or failed
+/// lookups produce `None` (rendered as `-` in tables and `null` in JSON).
 /// Shared between `llmman search` and `/llmman/search[/*]?fit=1`.
 pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
     if hits.is_empty() {
         return Vec::new();
     }
-    let client = match hf::api_client() {
-        Ok(client) => client,
-        Err(e) => {
-            crate::debug_log!("fit lookup client init failed: {e:#}");
-            return vec![FitInfo::error(FitError::LookupFailed); hits.len()];
-        }
+    let Ok(client) = hf::api_client() else {
+        return vec![FitInfo::default(); hits.len()];
     };
     let endpoint = hf::hf_endpoint("hf.co");
     let token = hf::token();
@@ -785,7 +728,22 @@ pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
         token.as_deref(),
         hits,
         FIT_BUDGET,
-        cached_model_memory(&FIT_MEMORY, probe_model_memory),
+        async {
+            *FIT_MEMORY
+                .get_or_init(|| async {
+                    let vram = match tokio::time::timeout(
+                        FIT_BUDGET,
+                        tokio::task::spawn_blocking(hostgpu::detect_with_vram),
+                    )
+                    .await
+                    {
+                        Ok(Ok((_, vram))) => vram,
+                        _ => 0,
+                    };
+                    hostgpu::memory_bytes(vram)
+                })
+                .await
+        },
     )
     .await
 }
@@ -809,14 +767,8 @@ async fn lookup_fits(
         stream::iter(names)
             .map(|(i, name)| async move {
                 let size = default_size(client, endpoint, token, &name);
-                let outcome = match tokio::time::timeout_at(deadline, size).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        crate::debug_log!("fit lookup for {name} timed out");
-                        Err(FitError::Timeout)
-                    }
-                };
-                (i, outcome)
+                let found = tokio::time::timeout_at(deadline, size).await.ok().flatten();
+                (i, found)
             })
             .buffer_unordered(SIZE_LOOKUPS)
             .collect::<Vec<_>>()
@@ -824,82 +776,49 @@ async fn lookup_fits(
     };
     // A subprocess on Linux/Windows, so it runs alongside the lookups.
     let (found, memory) = tokio::join!(size_lookups, resolve_memory);
-    let mut outcomes: Vec<Result<Option<u64>, FitError>> = vec![Ok(None); hits.len()];
-    for (i, outcome) in found {
-        outcomes[i] = outcome;
+    let mut sizes = vec![None; hits.len()];
+    for (i, size) in found {
+        sizes[i] = size;
     }
-    outcomes
+    sizes
         .into_iter()
-        .map(|outcome| match outcome {
-            Ok(size) => FitInfo {
-                size,
-                fit: size.and_then(|s| fit_percent(s, memory)),
-                fit_error: None,
-            },
-            Err(kind) => FitInfo::error(kind),
+        .map(|size| FitInfo {
+            size,
+            fit: size.and_then(|s| fit_percent(s, memory)),
         })
         .collect()
 }
 
 /// Attaches looked-up [`FitInfo`] rows onto `hits` in place so JSON output
-/// includes `size` and `fit` (plus `fit_error` on lookup failure/timeout) on
-/// every row.
+/// includes `size` and `fit` on every row.
 pub fn attach_fits(hits: &mut [Hit], fits: &[FitInfo]) {
     for (hit, info) in hits.iter_mut().zip(fits) {
         hit.fit = Some(*info);
     }
 }
 
-fn is_http_not_found(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|e| e.downcast_ref::<hf::client::HttpStatusError>())
-        .any(|e| e.status == 404)
-}
-
 /// Bytes `pull` downloads for `name` with no tag: the default variant of
-/// its web UI card. `Ok(None)` means the repo genuinely has no known default
-/// download size (missing `:latest`/`main` or no pullable weights); `Err`
-/// means the registry lookup itself failed.
+/// its web UI card. `None` on any error or when no default variant exists.
 async fn default_size(
     client: &reqwest::Client,
     endpoint: &str,
     token: Option<&str>,
     name: &str,
-) -> Result<Option<u64>, FitError> {
+) -> Option<u64> {
     if let Some(repo) = name.strip_prefix("hf.co/") {
-        let Some((owner, repo_name)) = repo.split_once('/') else {
-            return Ok(None);
-        };
+        let (owner, repo_name) = repo.split_once('/')?;
         let url = hf::api::files_url(endpoint, owner, repo_name, "main");
-        match hf::api::try_get_json_quiet::<Vec<hf::api::HfFile>>(client, &url, token).await {
-            Ok(files) => Ok(hugging_face_variants(name, &files)
-                .into_iter()
-                .find(|v| v.default)
-                .and_then(|v| v.size)),
-            Err(e) if is_http_not_found(&e) => Ok(None),
-            Err(e) => {
-                crate::debug_log!("fit lookup for {name} failed: {e:#}");
-                Err(FitError::LookupFailed)
-            }
-        }
+        let files: Vec<hf::api::HfFile> = hf::api::get_json_quiet(client, &url, token).await?;
+        hugging_face_variants(name, &files)
+            .into_iter()
+            .find(|v| v.default)
+            .and_then(|v| v.size)
     } else {
-        let Some((namespace, repo_name)) = name
-            .strip_prefix("docker.io/")
-            .and_then(|r| r.split_once('/'))
-        else {
-            return Ok(None);
-        };
+        let (namespace, repo_name) = name.strip_prefix("docker.io/")?.split_once('/')?;
         let url = format!("{}/tags/latest", docker_hub_repo_url(namespace, repo_name));
-        match hf::api::try_get_json_quiet::<HubTag>(client, &url, None).await {
-            Ok(tag) => Ok(tag
-                .full_size
-                .filter(|_| tag.media_type == MODELPACK_MANIFEST)),
-            Err(e) if is_http_not_found(&e) => Ok(None),
-            Err(e) => {
-                crate::debug_log!("fit lookup for {name} failed: {e:#}");
-                Err(FitError::LookupFailed)
-            }
-        }
+        let tag: HubTag = hf::api::get_json_quiet(client, &url, None).await?;
+        tag.full_size
+            .filter(|_| tag.media_type == MODELPACK_MANIFEST)
     }
 }
 
@@ -1150,11 +1069,7 @@ mod tests {
     }
 
     fn fit_only(fit: Option<u64>) -> FitInfo {
-        FitInfo {
-            size: None,
-            fit,
-            fit_error: None,
-        }
+        FitInfo { size: None, fit }
     }
 
     #[test]
@@ -1233,18 +1148,15 @@ mod tests {
     }
 
     #[test]
-    fn render_json_includes_size_and_fit_and_distinguishes_unknown_vs_errors() {
+    fn render_json_includes_size_and_fit_when_attached() {
         let mut hits = vec![
             hit("docker.io/ai/qwen3", 614_283, 210),
             hit("hf.co/unsloth/Qwen3-8B-GGUF", 12_853_002, 989),
-            hit("hf.co/org/unavailable", 100, 1),
-            hit("hf.co/org/slow", 50, 0),
         ];
-        // Without attach_fits, size, fit, and fit_error stay absent (default /llmman/search shape).
+        // Without attach_fits, size and fit stay absent (default /llmman/search shape).
         let base: serde_json::Value = serde_json::from_str(&render_json(&hits).unwrap()).unwrap();
         assert!(base[0].get("size").is_none());
         assert!(base[0].get("fit").is_none());
-        assert!(base[0].get("fit_error").is_none());
 
         attach_fits(
             &mut hits,
@@ -1252,11 +1164,8 @@ mod tests {
                 FitInfo {
                     size: Some(4_200_000_000),
                     fit: Some(27),
-                    fit_error: None,
                 },
                 FitInfo::default(),
-                FitInfo::error(FitError::LookupFailed),
-                FitInfo::error(FitError::Timeout),
             ],
         );
         let got: serde_json::Value = serde_json::from_str(&render_json(&hits).unwrap()).unwrap();
@@ -1278,24 +1187,6 @@ mod tests {
                     "updated": null,
                     "size": null,
                     "fit": null,
-                },
-                {
-                    "name": "hf.co/org/unavailable",
-                    "pulls": 100,
-                    "likes": 1,
-                    "updated": null,
-                    "size": null,
-                    "fit": null,
-                    "fit_error": "lookup_failed",
-                },
-                {
-                    "name": "hf.co/org/slow",
-                    "pulls": 50,
-                    "likes": 0,
-                    "updated": null,
-                    "size": null,
-                    "fit": null,
-                    "fit_error": "timeout",
                 }
             ])
         );
@@ -1316,7 +1207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_fits_distinguishes_known_unknown_error_and_timeout_over_http() {
+    async fn lookup_fits_returns_size_and_fit_or_null_on_failure_and_timeout() {
         use axum::{http::StatusCode, routing::get, Json, Router};
         use tokio::net::TcpListener;
 
@@ -1332,20 +1223,8 @@ mod tests {
                 }),
             )
             .route(
-                "/api/models/org/empty/tree/main",
-                get(|| async { Json(serde_json::json!([])) }),
-            )
-            .route(
                 "/api/models/org/broken/tree/main",
                 get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
-            )
-            .route(
-                "/api/models/org/gated/tree/main",
-                get(|| async { StatusCode::UNAUTHORIZED }),
-            )
-            .route(
-                "/api/models/org/badjson/tree/main",
-                get(|| async { "not-json" }),
             )
             .route(
                 "/api/models/org/slow/tree/main",
@@ -1364,13 +1243,10 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let endpoint = format!("http://{addr}/");
-        let mut hits = vec![
+        let hits = vec![
             hit("hf.co/org/demo", 10, 2),
-            hit("hf.co/org/empty", 9, 1),
             hit("hf.co/org/missing", 8, 1),
             hit("hf.co/org/broken", 7, 1),
-            hit("hf.co/org/gated", 6, 1),
-            hit("hf.co/org/badjson", 5, 1),
             hit("hf.co/org/slow", 4, 1),
         ];
         let got = lookup_fits(
@@ -1388,49 +1264,13 @@ mod tests {
                 FitInfo {
                     size: Some(600),
                     fit: Some(60),
-                    fit_error: None,
                 },
-                // 200 OK with no pullable default variant: genuinely unknown.
                 FitInfo::default(),
-                // 404 Not Found: genuinely unknown (no default tree/tag).
                 FitInfo::default(),
-                // 500 Internal Server Error: lookup failure.
-                FitInfo::error(FitError::LookupFailed),
-                // 401 Unauthorized: lookup failure.
-                FitInfo::error(FitError::LookupFailed),
-                // 200 OK with malformed JSON: lookup failure.
-                FitInfo::error(FitError::LookupFailed),
-                // Exceeded shared budget: timeout.
-                FitInfo::error(FitError::Timeout),
+                FitInfo::default(),
             ]
         );
 
-        // Table rendering keeps `-` for unknown, lookup_failed, and timeout rows.
-        let table = render(&hits, &got, false);
-        assert!(table.contains("60%"), "{table}");
-        assert_eq!(table.matches("    -\n").count(), 6, "{table}");
-
-        // JSON keeps `size`/`fit` nullable and emits `fit_error` only on error/timeout.
-        attach_fits(&mut hits, &got);
-        let json: serde_json::Value = serde_json::from_str(&render_json(&hits).unwrap()).unwrap();
-        assert_eq!(json[0]["size"], 600);
-        assert_eq!(json[0]["fit"], 60);
-        assert!(json[0].get("fit_error").is_none());
-        for idx in [1, 2] {
-            assert_eq!(json[idx]["size"], serde_json::Value::Null);
-            assert_eq!(json[idx]["fit"], serde_json::Value::Null);
-            assert!(json[idx].get("fit_error").is_none(), "idx={idx}");
-        }
-        for idx in [3, 4, 5] {
-            assert_eq!(json[idx]["size"], serde_json::Value::Null);
-            assert_eq!(json[idx]["fit"], serde_json::Value::Null);
-            assert_eq!(json[idx]["fit_error"], "lookup_failed", "idx={idx}");
-        }
-        assert_eq!(json[6]["size"], serde_json::Value::Null);
-        assert_eq!(json[6]["fit"], serde_json::Value::Null);
-        assert_eq!(json[6]["fit_error"], "timeout");
-
-        // Zero memory keeps size while reporting fit as unknown without fit_error.
         let no_mem = lookup_fits(
             &client,
             &endpoint,
@@ -1445,78 +1285,8 @@ mod tests {
             vec![FitInfo {
                 size: Some(600),
                 fit: None,
-                fit_error: None,
             }]
         );
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn fit_memory_probes_once_and_caches_vram_and_ram_fallback() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{mpsc, Arc};
-
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let gpu_vram = 8 * GIB;
-        let system_ram = hostgpu::memory_bytes(0);
-
-        // GPU VRAM wins over system RAM and is cached in OnceCell after one probe.
-        let vram_cache = tokio::sync::OnceCell::new();
-        let probes = Arc::new(AtomicUsize::new(0));
-        let p1 = probes.clone();
-        let first = cached_model_memory(&vram_cache, || {
-            probe_model_memory_with(Duration::from_secs(1), move || {
-                p1.fetch_add(1, Ordering::SeqCst);
-                (hostgpu::HostGpu::Cuda { major: 12 }, gpu_vram)
-            })
-        })
-        .await;
-        assert_eq!(first, gpu_vram);
-        let p2 = probes.clone();
-        let second = cached_model_memory(&vram_cache, || async move {
-            p2.fetch_add(1, Ordering::SeqCst);
-            0
-        })
-        .await;
-        assert_eq!(second, gpu_vram);
-        assert_eq!(probes.load(Ordering::SeqCst), 1);
-
-        // A timed-out probe falls back to system RAM and caches that fallback too,
-        // so subsequent callers do not retry or pile up probes.
-        let fallback_cache = tokio::sync::OnceCell::new();
-        let fallback_probes = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::channel::<()>();
-        let fp1 = fallback_probes.clone();
-        let timed_out = cached_model_memory(&fallback_cache, || {
-            probe_model_memory_with(Duration::from_millis(20), move || {
-                fp1.fetch_add(1, Ordering::SeqCst);
-                let _ = rx.recv();
-                (hostgpu::HostGpu::Cuda { major: 12 }, gpu_vram)
-            })
-        })
-        .await;
-        let _ = tx.send(());
-        assert_eq!(timed_out, system_ram);
-        let fp2 = fallback_probes.clone();
-        let reused = cached_model_memory(&fallback_cache, || async move {
-            fp2.fetch_add(1, Ordering::SeqCst);
-            gpu_vram
-        })
-        .await;
-        assert_eq!(reused, system_ram);
-        assert_eq!(fallback_probes.load(Ordering::SeqCst), 1);
-
-        // A pre-seeded OnceCell returns the seeded value without probing.
-        let seeded = tokio::sync::OnceCell::new();
-        let _ = seeded.set(16 * GIB);
-        let seed_probes = Arc::new(AtomicUsize::new(0));
-        let sp = seed_probes.clone();
-        let got = cached_model_memory(&seeded, || async move {
-            sp.fetch_add(1, Ordering::SeqCst);
-            0
-        })
-        .await;
-        assert_eq!(got, 16 * GIB);
-        assert_eq!(seed_probes.load(Ordering::SeqCst), 0);
     }
 }
