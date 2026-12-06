@@ -730,10 +730,6 @@ fn resolve_gguf(
         Ok(Some((primary_path, mmproj_path)))
     };
 
-    if shards.len() < 2 {
-        return single(shards.into_iter().next().unwrap().1);
-    }
-
     let ordered = order_gguf_shards(shards)?;
     if ordered.len() < 2 {
         return single(ordered.into_iter().next().unwrap().1);
@@ -816,11 +812,8 @@ fn resolve_gguf(
         }
     }
     if !layout_matches {
-        let active_shards: std::collections::HashSet<&std::ffi::OsStr> = staged
-            .iter()
-            .take(total)
-            .map(|(n, _, _)| n.as_os_str())
-            .collect();
+        let active_files: std::collections::HashSet<&std::ffi::OsStr> =
+            staged.iter().map(|(n, _, _)| n.as_os_str()).collect();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let fname = entry.file_name();
@@ -828,7 +821,7 @@ fn resolve_gguf(
                 if s.starts_with("model-")
                     && s.contains("-of-")
                     && s.ends_with(".gguf")
-                    && !active_shards.contains(fname.as_os_str())
+                    && !active_files.contains(fname.as_os_str())
                 {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -1063,6 +1056,30 @@ pub fn with_projector_caps(
 /// Whether the manifest holds a companion mmproj layer, extracted or not.
 pub fn has_projector_layer(manifest: &crate::storage::oci::Manifest) -> bool {
     gguf_layers(manifest).is_some_and(|(_, mmproj)| mmproj.is_some())
+}
+
+/// Whether the manifest still has an unextracted tar weight layer that may
+/// carry an embedded companion mmproj once unpacked. Read-only: never extracts.
+pub fn has_unextracted_weight_tar(
+    store_path: &Path,
+    cache_path: &Path,
+    manifest: &crate::storage::oci::Manifest,
+) -> bool {
+    manifest
+        .layers
+        .iter()
+        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+        .any(|l| {
+            let Ok(hex) = digest_hex(&l.digest) else {
+                return false;
+            };
+            if raw_blob_path(store_path, l).is_ok_and(|p| blob_is_gguf(&p)) {
+                return false;
+            }
+            let layer_dir = cache_path.join(hex);
+            cached_direct_gguf(&layer_dir).is_none()
+                && layers::extracted_files(&layer_dir).is_none()
+        })
 }
 
 /// Whether the manifest holds a speech-LM audio encoder layer, extracted or not.
@@ -3882,7 +3899,7 @@ mod tests {
             "weight",
             "tar",
             &[
-                ("weights.gguf", &s0),
+                ("weights.gguf", &imatrix),
                 ("mmproj-vision.gguf", &vision_mmproj),
             ],
         );
@@ -3905,6 +3922,103 @@ mod tests {
             .expect("expected projector_info to discover extracted embedded mmproj");
         assert_eq!(
             with_projector_caps(capabilities(&vis_store, &vis_manifest), Some(&proj)),
+            ["completion", "vision"]
+        );
+
+        // 13. A single candidate shard declaring `split.count=2` fails slot
+        // validation instead of bypassing `order_gguf_shards`.
+        let (lone_split_store, lone_split_cache, _) =
+            raw_gguf_model("lone-split-shard", &[("only-part.gguf", &s0)]);
+        let lone_err = resolve_model(
+            lone_split_store.root(),
+            &lone_split_cache,
+            "example.invalid/lone-split-shard:v1",
+        )
+        .err()
+        .expect("expected lone shard declaring split.count=2 to fail");
+        assert!(
+            format!("{lone_err:#}").contains("declares 2 shards"),
+            "unexpected error: {lone_err:#}"
+        );
+
+        // 14. A projector whose basename matches `model-*-of-*.gguf` (e.g.
+        // `model-mmproj-00001-of-00002.gguf`) is protected during stale-shard
+        // cleanup while obsolete weight shards are still removed.
+        let (proj_clean_store, proj_clean_cache, proj_clean_dir) = raw_gguf_model(
+            "split-projector-model-of-name",
+            &[
+                ("part0.gguf", &s0),
+                ("part1.gguf", &s1),
+                ("model-mmproj-00001-of-00002.gguf", b"GGUFproj-named"),
+            ],
+        );
+        std::fs::create_dir_all(&proj_clean_dir).unwrap();
+        std::fs::write(proj_clean_dir.join("model-00003-of-00003.gguf"), b"stale").unwrap();
+        let ModelPath::Gguf(pc_first, Some(pc_mmproj)) = resolve_model(
+            proj_clean_store.root(),
+            &proj_clean_cache,
+            "example.invalid/split-projector-model-of-name:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with protected projector");
+        };
+        assert_eq!(pc_first, proj_clean_dir.join("model-00001-of-00002.gguf"));
+        assert_eq!(
+            pc_mmproj,
+            proj_clean_dir.join("model-mmproj-00001-of-00002.gguf")
+        );
+        assert_eq!(std::fs::read(&pc_mmproj).unwrap(), b"GGUFproj-named");
+        assert!(!proj_clean_dir.join("model-00003-of-00003.gguf").exists());
+
+        // 15. `has_unextracted_weight_tar` reports true while a weight tar
+        // layer alongside a raw primary shard is unextracted, and false after
+        // extraction (so model-facts caching never freezes completion-only).
+        let raw_primary_layer = {
+            let mut l = vis_store
+                .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &s0)
+                .unwrap();
+            l.annotations = Some(std::collections::HashMap::from([(
+                crate::hf::oci::ANNOTATION_FILEPATH.into(),
+                "part0.gguf".into(),
+            )]));
+            l
+        };
+        let second_tar_layer = tar_layer(
+            &vis_store,
+            "weight",
+            "tar",
+            &[("part1.gguf", &s1), ("mmproj-vision.gguf", &vision_mmproj)],
+        );
+        let (_, mut mixed_manifest) = manifest_with(vec![]);
+        mixed_manifest.layers = vec![raw_primary_layer, second_tar_layer];
+        let desc_mixed = vis_store.write_manifest(&mixed_manifest).unwrap();
+        vis_store
+            .tag(desc_mixed, "example.invalid/raw-plus-tar-vision:v1")
+            .unwrap();
+        assert!(has_unextracted_weight_tar(
+            vis_store.root(),
+            &vis_cache,
+            &mixed_manifest
+        ));
+        assert!(gguf_info(vis_store.root(), &vis_cache, &mixed_manifest).is_some());
+        assert!(projector_info(vis_store.root(), &vis_cache, &mixed_manifest).is_none());
+        let ModelPath::Gguf(_, Some(_)) = resolve_model(
+            vis_store.root(),
+            &vis_cache,
+            "example.invalid/raw-plus-tar-vision:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf for raw primary + tar embedded projector");
+        };
+        assert!(!has_unextracted_weight_tar(
+            vis_store.root(),
+            &vis_cache,
+            &mixed_manifest
+        ));
+        let mixed_proj = projector_info(vis_store.root(), &vis_cache, &mixed_manifest)
+            .expect("expected projector_info after extracting second weight tar");
+        assert_eq!(
+            with_projector_caps(capabilities(&vis_store, &mixed_manifest), Some(&mixed_proj)),
             ["completion", "vision"]
         );
     }

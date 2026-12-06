@@ -387,9 +387,13 @@ pub(super) fn listed_model_facts(
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer projector is unextracted.
-            let projector_pending =
-                projector.is_none() && crate::modelpack::has_projector_layer(&manifest);
+            // Not cached while a tar-layer projector (separate or embedded in an
+            // unextracted weight tar) is unextracted.
+            let projector_pending = projector.is_none()
+                && (crate::modelpack::has_projector_layer(&manifest)
+                    || crate::modelpack::has_unextracted_weight_tar(
+                        store_path, cache_path, &manifest,
+                    ));
             if gguf.is_some() && !projector_pending {
                 MODEL_FACTS
                     .lock()
@@ -2778,5 +2782,106 @@ mod tests {
         let json = model_info_json(&info);
         assert_eq!(json["at.ceiling"].as_array().map(Vec::len), Some(1024));
         assert_eq!(json["past.ceiling"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn listed_model_facts_refreshes_after_embedded_projector_tar_extracts() {
+        let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
+            let p = crate::gguf::write_test_gguf_with(&[
+                ("split.no", split_no),
+                ("split.count", split_count),
+            ]);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let s0 = gguf_shard(0, 2);
+        let s1 = gguf_shard(1, 2);
+        let mut vision_mmproj = Vec::new();
+        vision_mmproj.extend_from_slice(b"GGUF");
+        vision_mmproj.extend_from_slice(&3u32.to_le_bytes());
+        vision_mmproj.extend_from_slice(&0u64.to_le_bytes());
+        vision_mmproj.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"clip.has_vision_encoder";
+        vision_mmproj.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        vision_mmproj.extend_from_slice(key);
+        vision_mmproj.extend_from_slice(&7u32.to_le_bytes());
+        vision_mmproj.push(1u8);
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, data) in [
+                ("part1.gguf", s1.as_slice()),
+                ("mmproj-vision.gguf", vision_mmproj.as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OciStore::open(tmp.path()).unwrap();
+        let cache = tmp.path().join("cache");
+        let cfg = store
+            .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+            .unwrap();
+        let mut raw_l = store
+            .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &s0)
+            .unwrap();
+        raw_l.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "part0.gguf".into(),
+        )]));
+        let mut tar_l = store
+            .write_blob("application/vnd.cncf.model.weight.v1.tar", &tar_bytes)
+            .unwrap();
+        tar_l.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "part1.gguf".into(),
+        )]));
+        let manifest = crate::storage::oci::Manifest {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            artifact_type: None,
+            config: cfg,
+            layers: vec![raw_l, tar_l],
+            annotations: None,
+        };
+        let desc = store.write_manifest(&manifest).unwrap();
+        store
+            .tag(desc, "example.invalid/raw-plus-tar-facts:v1")
+            .unwrap();
+
+        let list = store.list().unwrap();
+        let before = listed_model_facts(&store, store.root(), &cache, &list);
+        assert!(!before[0]
+            .capabilities
+            .iter()
+            .any(|c| c == crate::modelpack::CAPABILITY_VISION));
+        assert_eq!(cached_model_facts(store.root()), 0);
+
+        let crate::modelpack::ModelPath::Gguf(_, Some(_)) = crate::modelpack::resolve_model(
+            store.root(),
+            &cache,
+            "example.invalid/raw-plus-tar-facts:v1",
+        )
+        .unwrap() else {
+            panic!("expected Gguf with embedded projector");
+        };
+
+        let after = listed_model_facts(&store, store.root(), &cache, &list);
+        assert!(after[0]
+            .capabilities
+            .iter()
+            .any(|c| c == crate::modelpack::CAPABILITY_VISION));
+        assert_eq!(cached_model_facts(store.root()), 1);
+
+        // Evict the temp store entry from the process-wide cache.
+        listed_model_facts(&store, store.root(), &cache, &[]);
     }
 }
