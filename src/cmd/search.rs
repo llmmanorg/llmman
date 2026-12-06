@@ -585,9 +585,17 @@ fn gguf_quant_label(path: &str) -> Option<String> {
         return None;
     }
     let stem = crate::modelpack::strip_gguf_ext(base)?;
-    let stem = match stem.rsplit_once("-of-") {
-        Some((head, total)) if total.chars().all(|c| c.is_ascii_digit()) => {
-            head.rsplit_once('-').map(|(h, _)| h).unwrap_or(head)
+    let stem_lower = stem.to_ascii_lowercase();
+    let stem = match stem_lower.rsplit_once("-of-") {
+        Some((head, total)) if !total.is_empty() && total.bytes().all(|b| b.is_ascii_digit()) => {
+            match stem[..head.len()].rsplit_once('-') {
+                Some((prefix, index))
+                    if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    prefix
+                }
+                _ => stem,
+            }
         }
         _ => stem,
     };
@@ -1001,6 +1009,18 @@ mod tests {
             gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-of-00003.gguf_v2").as_deref(),
             Some("Q8_0")
         );
+        assert_eq!(
+            gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-OF-00003.GGUF").as_deref(),
+            Some("Q8_0")
+        );
+        assert_eq!(
+            gguf_quant_label("Q8_0/Big-Model-Q8_0-00001-Of-00003.GGUF_V2").as_deref(),
+            Some("Q8_0")
+        );
+        assert_eq!(
+            gguf_quant_label("İ-Q8_0-00001-OF-00003.GGUF").as_deref(),
+            Some("Q8_0")
+        );
         assert_eq!(gguf_quant_label("mmproj-F16.gguf"), None);
         assert_eq!(gguf_quant_label("mmproj-F16.gguf_v2"), None);
         assert_eq!(gguf_quant_label("README.md"), None);
@@ -1053,6 +1073,20 @@ mod tests {
                 ("hf.co/o/M:Q4_K_M", Some(590), true),
                 ("hf.co/o/M:Q8_0", Some(890), false),
             ]
+        );
+
+        let upper_files = [
+            file("M-Q8_0-00001-OF-00002.GGUF_V2", 400),
+            file("M-Q8_0-00002-OF-00002.GGUF_V2", 400),
+            file("mmproj-F16.GGUF_V2", 90),
+        ];
+        let upper_variants: Vec<_> = hugging_face_variants("hf.co/o/U", &upper_files)
+            .into_iter()
+            .map(|v| (v.name, v.size, v.default))
+            .collect();
+        assert_eq!(
+            upper_variants,
+            [("hf.co/o/U:Q8_0".to_string(), Some(890), true)]
         );
 
         // A safetensors repo is one download, named as a tagless pull is stored.
