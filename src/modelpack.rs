@@ -596,20 +596,17 @@ fn order_gguf_shards(
     }
 
     known.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
-    if unreadable.is_empty() {
-        return Ok(known
-            .into_iter()
-            .map(|(_, name, src)| (name, src))
-            .collect());
-    }
-
     unreadable.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let unreadable_list = || {
-        unreadable
-            .iter()
-            .map(|(name, _)| name.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(", ")
+        if unreadable.is_empty() {
+            "none".to_string()
+        } else {
+            unreadable
+                .iter()
+                .map(|(name, _)| name.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
     };
 
     let max_candidates = known.len() + unreadable.len();
@@ -662,10 +659,17 @@ fn order_gguf_shards(
         unreadable.len(),
         unreadable_list(),
     );
-    let mut extra = unreadable.into_iter();
+    anyhow::ensure!(
+        missing == 1,
+        "split GGUF declares {expected} shards with {missing} missing slots and {} unreadable GGUF files ({}); cannot determine shard order without split.no metadata",
+        unreadable.len(),
+        unreadable_list(),
+    );
+    let sole_unreadable = unreadable.into_iter().next();
     for slot in &mut slots {
         if slot.is_none() {
-            *slot = extra.next();
+            *slot = sole_unreadable;
+            break;
         }
     }
     Ok(slots.into_iter().flatten().collect())
@@ -739,43 +743,108 @@ fn resolve_gguf(
         "{}{SPLIT_DIR_SUFFIX}",
         digest_hex(manifest_digest)?
     ));
-    let place_file = |name: &std::ffi::OsStr, src: &Path| -> anyhow::Result<PathBuf> {
-        let size = std::fs::metadata(src)
-            .with_context(|| format!("stat {}", src.display()))?
-            .len();
-        let dest = dir.join(name);
-        cache_layer_file(src, &dest, size)?;
-        Ok(dest)
-    };
 
     let total = ordered.len();
-    for (idx, (_, src)) in ordered.iter().enumerate() {
-        let name = format!("model-{:05}-of-{total:05}.gguf", idx + 1);
-        place_file(std::ffi::OsStr::new(&name), src)?;
+    let mut staged: Vec<(std::ffi::OsString, PathBuf, u64)> = Vec::with_capacity(total + 1);
+    for (idx, (_, src)) in ordered.into_iter().enumerate() {
+        let size = std::fs::metadata(&src)
+            .with_context(|| format!("stat {}", src.display()))?
+            .len();
+        let name = std::ffi::OsString::from(format!("model-{:05}-of-{total:05}.gguf", idx + 1));
+        staged.push((name, src, size));
     }
-    let first = dir.join(format!("model-00001-of-{total:05}.gguf"));
-    let mmproj_path = match mmproj {
+    let mmproj_entry: Option<(std::ffi::OsString, PathBuf, u64)> = match mmproj {
         Some(l) => {
             let src = extract_gguf_layer(store_path, cache_path, l)
                 .context("extracting companion mmproj file")?;
+            let size = std::fs::metadata(&src)
+                .with_context(|| format!("stat {}", src.display()))?
+                .len();
             let name = layer_filepath(l)
                 .and_then(|p| Path::new(p).file_name())
                 .filter(|n| is_mmproj_name(&n.to_string_lossy()))
-                .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"));
-            Some(place_file(name, &src)?)
+                .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"))
+                .to_owned();
+            Some((name, src, size))
         }
         None => embedded_mmproj
-            .as_deref()
-            .map(|src| {
+            .map(|src| -> anyhow::Result<_> {
+                let size = std::fs::metadata(&src)
+                    .with_context(|| format!("stat {}", src.display()))?
+                    .len();
                 let name = src
                     .file_name()
                     .filter(|n| is_mmproj_name(&n.to_string_lossy()))
-                    .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"));
-                place_file(name, src)
+                    .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"))
+                    .to_owned();
+                Ok((name, src, size))
             })
             .transpose()?,
     };
-    Ok(Some((first, mmproj_path)))
+    let mmproj_dest = mmproj_entry.as_ref().map(|(name, _, _)| dir.join(name));
+    if let Some(entry) = mmproj_entry {
+        staged.push(entry);
+    }
+
+    // Record the exact staged name -> source path & size mapping so an upgrade
+    // that fixes shard order or shard count replaces equal-sized stale files
+    // instead of reusing them by size alone.
+    let mut expected_layout = Vec::new();
+    for (name, src, size) in &staged {
+        let nb = name.as_encoded_bytes();
+        let sb = src.as_os_str().as_encoded_bytes();
+        expected_layout.extend_from_slice(format!("{}:", nb.len()).as_bytes());
+        expected_layout.extend_from_slice(nb);
+        expected_layout.push(0);
+        expected_layout.extend_from_slice(format!("{}:", sb.len()).as_bytes());
+        expected_layout.extend_from_slice(sb);
+        expected_layout.extend_from_slice(format!("\0{size}\n").as_bytes());
+    }
+    let layout_path = dir.join(".layout");
+    let layout_matches =
+        std::fs::read(&layout_path).ok().as_deref() == Some(expected_layout.as_slice());
+
+    if !layout_matches {
+        std::fs::create_dir_all(&dir)?;
+    }
+    for (name, src, size) in &staged {
+        let dest = dir.join(name);
+        if layout_matches {
+            cache_layer_file(src, &dest, *size)?;
+        } else {
+            link_or_copy_file(src, &dest, *size)?;
+        }
+    }
+    if !layout_matches {
+        let active_shards: std::collections::HashSet<&std::ffi::OsStr> = staged
+            .iter()
+            .take(total)
+            .map(|(n, _, _)| n.as_os_str())
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if s.starts_with("model-")
+                    && s.contains("-of-")
+                    && s.ends_with(".gguf")
+                    && !active_shards.contains(fname.as_os_str())
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let tmp = cache_copy_temp_path(&layout_path);
+        std::fs::write(&tmp, &expected_layout)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &layout_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("commit {}", layout_path.display()));
+        }
+    }
+
+    let first = dir.join(format!("model-00001-of-{total:05}.gguf"));
+    Ok(Some((first, mmproj_dest)))
 }
 
 /// Every `.gguf` (or `.gguf_v2`) file under `dir`, in name order.
@@ -969,7 +1038,15 @@ pub fn with_projector_caps(
     let Some(projector) = projector.map(crate::gguf::Info::projector_caps) else {
         return caps;
     };
-    if !projector.vision {
+    if projector.vision {
+        if !caps.iter().any(|c| c == CAPABILITY_VISION) {
+            let at = caps
+                .iter()
+                .position(|c| c == CAPABILITY_COMPLETION)
+                .map_or(caps.len(), |i| i + 1);
+            caps.insert(at, CAPABILITY_VISION.to_string());
+        }
+    } else {
         caps.retain(|c| c != CAPABILITY_VISION);
     }
     if projector.audio && !caps.iter().any(|c| c == CAPABILITY_AUDIO) {
@@ -1094,11 +1171,28 @@ pub fn projector_info(
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<crate::gguf::Info> {
     let (_, projector) = gguf_layers(manifest)?;
-    let projector = projector?;
-    let path = raw_blob_path(store_path, projector)
-        .ok()
-        .filter(|p| blob_is_gguf(p))
-        .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))?;
+    let path = match projector {
+        Some(projector) => raw_blob_path(store_path, projector)
+            .ok()
+            .filter(|p| blob_is_gguf(p))
+            .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))?,
+        None => manifest
+            .layers
+            .iter()
+            .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+            .find_map(|l| {
+                let layer_dir = cache_path.join(digest_hex(&l.digest).ok()?);
+                let (mmprojs, weights): (Vec<PathBuf>, Vec<PathBuf>) =
+                    find_ggufs(&layers::extracted_files(&layer_dir)?)
+                        .into_iter()
+                        .partition(|p| is_mmproj_path(p));
+                if weights.is_empty() {
+                    None
+                } else {
+                    mmprojs.into_iter().next()
+                }
+            })?,
+    };
     crate::gguf::read_info(&path).ok()
 }
 
@@ -3687,6 +3781,131 @@ mod tests {
         assert!(
             amb_msg.contains("x-unreadable.gguf") && amb_msg.contains("z-unreadable.gguf"),
             "expected unreadable filenames in error, got: {amb_msg}"
+        );
+
+        // 9. An incomplete readable-only split set (e.g. shards 0 and 2 of a
+        // 3-shard model, missing shard 1) errors instead of staging as 2 shards.
+        let s3_0 = gguf_shard(0, 3);
+        let s3_2 = gguf_shard(2, 3);
+        let (gap_store, gap_cache, _) = raw_gguf_model(
+            "split-missing-slot-readable",
+            &[("part0.gguf", &s3_0), ("part2.gguf", &s3_2)],
+        );
+        let gap_err = resolve_model(
+            gap_store.root(),
+            &gap_cache,
+            "example.invalid/split-missing-slot-readable:v1",
+        )
+        .err()
+        .expect("expected incomplete 3-shard set without shard 1 to fail");
+        assert!(
+            format!("{gap_err:#}").contains("declares 3 shards"),
+            "unexpected error: {gap_err:#}"
+        );
+
+        // 10. Two missing slots with two unreadable files cannot establish
+        // which file belongs in which slot and must error instead of guessing.
+        let (two_unreadable_store, two_unreadable_cache, _) = raw_gguf_model(
+            "split-two-missing-two-unreadable",
+            &[
+                ("part0.gguf", &s3_0),
+                ("a-unreadable.gguf", unreadable_shard0),
+                ("z-unreadable.gguf", b"GGUF\x03\x00\x00\x00other"),
+            ],
+        );
+        let two_err = resolve_model(
+            two_unreadable_store.root(),
+            &two_unreadable_cache,
+            "example.invalid/split-two-missing-two-unreadable:v1",
+        )
+        .err()
+        .expect("expected 2 missing slots with 2 unreadable files to fail");
+        let two_msg = format!("{two_err:#}");
+        assert!(
+            two_msg.contains("cannot determine shard order")
+                && two_msg.contains("a-unreadable.gguf")
+                && two_msg.contains("z-unreadable.gguf"),
+            "unexpected error: {two_msg}"
+        );
+
+        // 11. Upgrading over an existing `.split/` cache holding equal-sized
+        // shards in the wrong order (and a stale `-of-00003.gguf` file) replaces
+        // them in the right `split.no` order and cleans up stale shard links.
+        assert_eq!(s0_no_count.len(), s1_no_count.len());
+        let (stale_store, stale_cache, stale_dir) = raw_gguf_model(
+            "split-stale-cache-order",
+            &[
+                ("a-second.gguf", &s1_no_count),
+                ("z-first.gguf", &s0_no_count),
+            ],
+        );
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        // Pre-seed reversed equal-sized files without `.layout` (old cache) + stale 3rd shard.
+        std::fs::write(stale_dir.join("model-00001-of-00002.gguf"), &s1_no_count).unwrap();
+        std::fs::write(stale_dir.join("model-00002-of-00002.gguf"), &s0_no_count).unwrap();
+        std::fs::write(stale_dir.join("model-00003-of-00003.gguf"), b"stale").unwrap();
+        let ModelPath::Gguf(fixed_first, None) = resolve_model(
+            stale_store.root(),
+            &stale_cache,
+            "example.invalid/split-stale-cache-order:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf after stale cache invalidation");
+        };
+        assert_eq!(fixed_first, stale_dir.join("model-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read(&fixed_first).unwrap(), s0_no_count);
+        assert_eq!(
+            std::fs::read(stale_dir.join("model-00002-of-00002.gguf")).unwrap(),
+            s1_no_count
+        );
+        assert!(!stale_dir.join("model-00003-of-00003.gguf").exists());
+        assert!(stale_dir.join(".layout").exists());
+
+        // 12. Embedded vision projector inside a weight tar is found by
+        // `projector_info` once extracted (never extracted eagerly) and adds
+        // `vision` through `with_projector_caps`.
+        let mut vision_mmproj = Vec::new();
+        vision_mmproj.extend_from_slice(b"GGUF");
+        vision_mmproj.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        vision_mmproj.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        vision_mmproj.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"clip.has_vision_encoder";
+        vision_mmproj.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        vision_mmproj.extend_from_slice(key);
+        vision_mmproj.extend_from_slice(&7u32.to_le_bytes()); // GGUF_TYPE_BOOL
+        vision_mmproj.push(1u8); // true
+        let vis_tmp = tempfile::tempdir().unwrap();
+        let vis_store = OciStore::open(vis_tmp.path()).unwrap();
+        let vis_cache = vis_tmp.path().join("cache");
+        let vis_layer = tar_layer(
+            &vis_store,
+            "weight",
+            "tar",
+            &[
+                ("weights.gguf", &s0),
+                ("mmproj-vision.gguf", &vision_mmproj),
+            ],
+        );
+        let (_, mut vis_manifest) = manifest_with(vec![]);
+        vis_manifest.layers = vec![vis_layer];
+        let desc_vis = vis_store.write_manifest(&vis_manifest).unwrap();
+        vis_store
+            .tag(desc_vis, "example.invalid/embedded-vision-tar:v1")
+            .unwrap();
+        assert!(projector_info(vis_store.root(), &vis_cache, &vis_manifest).is_none());
+        let ModelPath::Gguf(_, Some(_)) = resolve_model(
+            vis_store.root(),
+            &vis_cache,
+            "example.invalid/embedded-vision-tar:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with embedded vision projector");
+        };
+        let proj = projector_info(vis_store.root(), &vis_cache, &vis_manifest)
+            .expect("expected projector_info to discover extracted embedded mmproj");
+        assert_eq!(
+            with_projector_caps(capabilities(&vis_store, &vis_manifest), Some(&proj)),
+            ["completion", "vision"]
         );
     }
 
