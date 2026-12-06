@@ -325,8 +325,8 @@ fn cgroup_v2_cpu_quota_from(cgroup_file: &std::path::Path, root: &std::path::Pat
 }
 
 /// The tightest cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` quota,
-/// in CPUs, from this process's `cpu` controller node up to its mount
-/// point; `None` without one.
+/// in CPUs, across this process's mounted `cpu` controller views up to
+/// each mount point; `None` without one.
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_v1_cpu_quota_from(
     cgroup_file: &std::path::Path,
@@ -340,41 +340,46 @@ fn cgroup_v1_cpu_quota_from(
         return None;
     }
 
-    // Prefer mounts whose root is a path prefix of `rel` (longest first,
-    // handling bind-mounted container cgroups), then fall back to raw
-    // `rel` under each cpu mount for cgroup-namespaced processes.
-    let mut matched: Vec<(usize, &std::path::Path, &str)> = mounts
-        .iter()
-        .filter_map(|(mount_root, mount_point)| {
-            strip_cgroup_mount_root(rel, mount_root)
-                .map(|subpath| (mount_root.len(), mount_point.as_path(), subpath))
-        })
-        .collect();
-    matched.sort_by_key(|b| std::cmp::Reverse(b.0));
-
-    let candidates = matched
-        .into_iter()
-        .map(|(_, mount_point, subpath)| (mount_point, subpath))
-        .chain(mounts.iter().map(|(_, mp)| (mp.as_path(), rel)));
-
-    for (mount_point, subpath) in candidates {
+    // Combine quotas across all mounted views whose root is a path prefix of
+    // `rel` so a narrower bind mount cannot mask a tighter ancestor visible
+    // through a full-hierarchy mount. Fall back to raw `rel` only when no
+    // prefix-matched view is mounted (e.g. cgroup-namespaced processes).
+    let mut saw_matched_view = false;
+    let mut min_quota: Option<f64> = None;
+    for (mount_root, mount_point) in &mounts {
+        let Some(subpath) = strip_cgroup_mount_root(rel, mount_root) else {
+            continue;
+        };
         if !mount_point.is_dir() {
             continue;
         }
-        let Some(leaf) = join_cgroup_subpath(mount_point, subpath) else {
-            continue;
-        };
-        return leaf
-            .ancestors()
-            .take_while(|d| d.starts_with(mount_point))
-            .filter_map(|d| {
-                let quota = std::fs::read_to_string(d.join("cpu.cfs_quota_us")).ok()?;
-                let period = std::fs::read_to_string(d.join("cpu.cfs_period_us")).ok()?;
-                parse_cfs_quota(&quota, &period)
-            })
-            .reduce(f64::min);
+        saw_matched_view = true;
+        if let Some(q) = cgroup_v1_chain_quota(mount_point, subpath) {
+            min_quota = Some(min_quota.map_or(q, |cur| cur.min(q)));
+        }
     }
-    None
+    if saw_matched_view {
+        return min_quota;
+    }
+
+    mounts
+        .iter()
+        .filter(|(_, mp)| mp.is_dir())
+        .filter_map(|(_, mp)| cgroup_v1_chain_quota(mp, rel))
+        .reduce(f64::min)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v1_chain_quota(mount_point: &std::path::Path, subpath: &str) -> Option<f64> {
+    let leaf = join_cgroup_subpath(mount_point, subpath)?;
+    leaf.ancestors()
+        .take_while(|d| d.starts_with(mount_point))
+        .filter_map(|d| {
+            let quota = std::fs::read_to_string(d.join("cpu.cfs_quota_us")).ok()?;
+            let period = std::fs::read_to_string(d.join("cpu.cfs_period_us")).ok()?;
+            parse_cfs_quota(&quota, &period)
+        })
+        .reduce(f64::min)
 }
 
 /// Extract the cgroup v1 `cpu` controller path from `/proc/self/cgroup`.
@@ -1222,6 +1227,47 @@ mod tests {
         assert_eq!(
             warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1)),
             Some(0.5)
+        );
+
+        // Dual mounted views: job bind mount (/parent/job = 2.0) listed before
+        // the full hierarchy (/parent = 0.5, /parent/job = 2.0). Must combine
+        // both mapped views so the tighter parent ancestor quota still binds.
+        let full_root = tmp.path().join("dual-full-v1");
+        let full_parent = full_root.join("parent");
+        let full_job = full_parent.join("job");
+        let job_bind = tmp.path().join("dual-job-bind-v1");
+        std::fs::create_dir_all(&full_job).unwrap();
+        std::fs::create_dir_all(&job_bind).unwrap();
+        std::fs::write(job_bind.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(job_bind.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(&cgroup, "4:cpu,cpuacct:/parent/job\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "45 30 0:29 /parent/job {} ro - cgroup cgroup rw,cpu,cpuacct\n\
+                 34 25 0:29 / {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&job_bind),
+                escape_mountinfo_path(&full_root)
+            ),
+        )
+        .unwrap();
+        let dual_limit =
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1));
+        assert_eq!(dual_limit, Some(0.5));
+        assert!(num_thread_oversubscription_warning("m:v1", 2, dual_limit, Some(1)).is_some());
+
+        // When no mapped view supplies a quota (-1 everywhere), host_cpu_limit
+        // fallback (e.g. affinity) is still preserved.
+        std::fs::write(job_bind.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
+            Some(2.0)
         );
     }
 
