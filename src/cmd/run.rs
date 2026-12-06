@@ -270,7 +270,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     // local reference still fails without one.
     let route = match provider {
         Some(provider) => Route::Provider(provider),
-        None => Route::Local(crate::shortnames::resolve(&args.model)?),
+        None => Route::Local(crate::cmd::local_model(&args.model)?),
     };
 
     // Starts `llmman serve` detached, left running indefinitely, if one

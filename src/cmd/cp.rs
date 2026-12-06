@@ -4,7 +4,7 @@ use crate::storage::OciStore;
 
 #[derive(Args, Debug)]
 pub struct CpArgs {
-    /// Existing local reference to copy
+    /// Existing local reference to copy, or its ID as `llmman ls` shows it
     #[arg(value_name = "SOURCE")]
     pub source: String,
 
@@ -31,7 +31,7 @@ pub fn run(args: &CpArgs) -> anyhow::Result<()> {
     // Both resolved before touching the store: SOURCE to match how it's
     // stored, DESTINATION to be stored the way run/rm/show look it up (a bare
     // `mine:v1` becomes `docker.io/ai/mine:v1`).
-    let source = crate::shortnames::resolve(&args.source)?;
+    let source = crate::cmd::local_model(&args.source)?;
     let destination = crate::shortnames::resolve(&args.destination)?;
 
     let store_root = crate::default_store()?;

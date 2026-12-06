@@ -172,7 +172,7 @@ fn find_stored(store_path: &Path, reference: &str) -> anyhow::Result<Option<Desc
 }
 
 pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
-    let reference = crate::shortnames::resolve(&args.reference)?;
+    let reference = crate::cmd::local_model(&args.reference)?;
 
     let store_path = crate::default_store()?;
     let cache_path = args

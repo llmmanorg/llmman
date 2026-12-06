@@ -25,3 +25,29 @@ pub mod tk;
 pub mod transfer;
 pub mod usage;
 pub mod verify;
+
+/// `raw` as the stored model a command acts on: a name the store holds, else
+/// the one stored tag an ID names (see [`crate::storage::OciStore::find_by_id`]),
+/// else `raw` resolved as a name. Looking never creates the store.
+pub fn local_model(raw: &str) -> anyhow::Result<String> {
+    let resolved = crate::shortnames::resolve(raw);
+    let Some(id) = crate::storage::oci::parse_id(raw) else {
+        return Ok(resolved?);
+    };
+    let store_path = crate::default_store()?;
+    if !store_path.join("oci-layout").exists() {
+        return Ok(resolved?);
+    }
+    let store = crate::storage::OciStore::open(&store_path)?;
+    if let Ok(name) = &resolved {
+        match store.find(name) {
+            Ok(_) => return Ok(name.clone()),
+            Err(e) if e.is::<crate::storage::oci::NotFound>() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match store.find_by_id(&id)? {
+        Some(name) => Ok(name),
+        None => Ok(resolved?),
+    }
+}
