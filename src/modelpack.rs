@@ -602,37 +602,37 @@ fn order_gguf_shards(
         );
     }
 
-    let expected_u64 = split[0].1;
-    let expected = usize::try_from(expected_u64).context("split.count exceeds usize")?;
-    let mut slots: Vec<Option<(std::ffi::OsString, PathBuf)>> = vec![None; expected];
+    let expected = split[0].1;
+    let mut slots: std::collections::BTreeMap<u64, (std::ffi::OsString, PathBuf)> =
+        std::collections::BTreeMap::new();
     for (no, count, name, src) in split {
-        let name_str = name.to_string_lossy();
-        anyhow::ensure!(
-            count == expected_u64,
-            "split GGUF {name_str}: header declares split.count={count}, expected {expected_u64}"
-        );
-        if let Some((file_idx, file_count)) = parse_split_suffix(&name_str) {
+        {
+            let name_str = name.to_string_lossy();
             anyhow::ensure!(
-                file_idx == no.saturating_add(1) && file_count == count,
-                "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
-                 but header declares split.no={no} of {count}"
+                count == expected,
+                "split GGUF {name_str}: header declares split.count={count}, expected {expected}"
+            );
+            if let Some((file_idx, file_count)) = parse_split_suffix(&name_str) {
+                anyhow::ensure!(
+                    no.checked_add(1) == Some(file_idx) && file_count == count,
+                    "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
+                     but header declares split.no={no} of {count}"
+                );
+            }
+            anyhow::ensure!(
+                no < expected && !slots.contains_key(&no),
+                "split GGUF {name_str}: out-of-range or duplicate split.no={no} for {expected} shards"
             );
         }
-        let idx = usize::try_from(no).ok().filter(|&i| i < expected);
-        match idx {
-            Some(i) if slots[i].is_none() => slots[i] = Some((name, src)),
-            _ => anyhow::bail!(
-                "split GGUF {name_str}: out-of-range or duplicate split.no={no} for {expected} shards"
-            ),
-        }
+        slots.insert(no, (name, src));
     }
 
-    let found = slots.iter().filter(|s| s.is_some()).count();
+    let found = slots.len() as u64;
     anyhow::ensure!(
         found == expected,
         "split GGUF declares {expected} shards, found {found}"
     );
-    Ok(slots.into_iter().flatten().collect())
+    Ok(slots.into_values().collect())
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -3577,6 +3577,7 @@ mod tests {
         // shards, and incomplete split sets fail naming the offending file.
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
+        let s_huge = gguf_shard(0, u32::MAX);
         let corrupt = b"GGUF   truncated".as_slice();
         for (tag, files, expected_sub) in [
             (
@@ -3620,6 +3621,11 @@ mod tests {
                 "split-lone-shard",
                 vec![("only-part.gguf", s0.as_slice())],
                 "declares 2 shards",
+            ),
+            (
+                "split-oversized-count",
+                vec![("huge-part.gguf", s_huge.as_slice())],
+                "declares 4294967295 shards",
             ),
         ] {
             let (st, c, _) = raw_gguf_model(tag, &files);
