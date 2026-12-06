@@ -1353,6 +1353,58 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
 }
 
+/// The ID `ls` shows names a stored model; a stored name wins over it, and
+/// an ID held by several tags is refused.
+#[test]
+fn stored_models_are_named_by_the_id_ls_shows() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(
+            src.path(),
+            "docker.io/test/by-id:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let run = |args: &[&str]| {
+        let out = llmman()
+            .args(args)
+            .env("LLMMAN_MODELS", &store_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .expect("spawn llmman");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        stdout
+    };
+    let id = run(&["ls", "--no-pager", "--format", "{{.ID}}"])
+        .trim()
+        .to_string();
+
+    run(&["show", &id]);
+    run(&["cp", &id, "docker.io/test/copy:v1"]);
+    let out = llmman()
+        .args(["rm", &id])
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .output()
+        .expect("spawn llmman");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("held by more than one tag"));
+
+    run(&["cp", "docker.io/test/copy:v1", &id]);
+    assert!(run(&["rm", &id]).starts_with(&format!("Removed docker.io/ai/{id}")));
+    run(&["rm", "docker.io/test/copy:v1"]);
+    assert!(run(&["rm", &id[..6]]).starts_with("Removed docker.io/test/by-id:latest"));
+}
+
 #[test]
 fn build_honors_source_date_epoch_for_reproducible_manifest() {
     let home = tempfile::tempdir().unwrap();

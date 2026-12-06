@@ -5,7 +5,7 @@ use crate::storage::{gc, OciStore};
 
 #[derive(Args, Debug)]
 pub struct RmArgs {
-    /// Reference(s) to remove (e.g. registry.example.com/mymodel:latest)
+    /// Reference(s) or IDs (as `llmman ls` shows them) to remove
     #[arg(value_name = "REFERENCE", required = true, num_args = 1..)]
     pub references: Vec<String>,
 }
@@ -24,7 +24,7 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
             any_err = true;
             continue;
         }
-        match crate::shortnames::resolve(raw) {
+        match crate::cmd::local_model(raw) {
             Ok(r) => refs.push(r),
             Err(e) => {
                 eprintln!("Error removing {raw}: {e}");

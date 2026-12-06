@@ -60,7 +60,7 @@ fn resolve_target(model: &str, no_pull: bool) -> anyhow::Result<Target> {
             extra: Vec::new(),
         });
     }
-    let reference = crate::shortnames::resolve(model)?;
+    let reference = crate::cmd::local_model(model)?;
     let store_path = crate::default_store()?;
     let refuse = no_pull.then(|| {
         let named = if reference == model {

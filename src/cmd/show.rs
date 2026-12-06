@@ -19,7 +19,7 @@ use crate::storage::OciStore;
 
 #[derive(Args, Debug)]
 pub struct ShowArgs {
-    /// Model to show
+    /// Model to show, or its ID as `llmman ls` shows it
     #[arg(value_name = "MODEL")]
     pub model: String,
 
@@ -43,7 +43,7 @@ pub struct ShowArgs {
 pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
     // Resolve/validate before opening the store so a bad ref never creates
     // the store tree, matching cp.rs/build.rs.
-    let reference = crate::shortnames::resolve(&args.model)?;
+    let reference = crate::cmd::local_model(&args.model)?;
     let store_path = crate::default_store()?;
     let store = OciStore::open(&store_path)?;
     let desc = store.find(&reference)?;
