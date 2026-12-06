@@ -135,19 +135,56 @@ fn parse_num_parallel(value: Option<&str>) -> Option<u32> {
     (n != 0).then_some(n)
 }
 
+/// Available CPUs for this daemon from `std::thread::available_parallelism`,
+/// which on Linux already reflects a cgroup quota or a narrowed affinity mask.
+pub(super) fn available_cpus() -> Option<u32> {
+    let available = std::thread::available_parallelism().ok()?.get();
+    Some(u32::try_from(available).unwrap_or(u32::MAX))
+}
+
 /// `--threads <n>` for every `llama-server` this daemon spawns:
-/// [`default_threads`] of `std::thread::available_parallelism`, which
-/// already reflects a cgroup quota or a narrowed affinity mask.
-/// `LLAMA_ARG_THREADS` set wins: `None` here, llama-server reads it
-/// itself (in a container, via `LLAMA_CPP_ENV_PASSTHROUGH_VARS`).
+/// [`default_threads`] of [`available_cpus`], which already reflects a cgroup
+/// quota or a narrowed affinity mask. `LLAMA_ARG_THREADS` set wins: `None`
+/// here, llama-server reads it itself (in a container, via
+/// `LLAMA_CPP_ENV_PASSTHROUGH_VARS`).
 pub(super) fn threads_from_env_or_host() -> Option<u32> {
+    threads_for_cpus(available_cpus())
+}
+
+pub(super) fn threads_for_cpus(available: Option<u32>) -> Option<u32> {
     if std::env::var_os("LLAMA_ARG_THREADS").is_some() {
         return None;
     }
-    let available = std::thread::available_parallelism().ok()?.get();
-    Some(default_threads(
-        u32::try_from(available).unwrap_or(u32::MAX),
-    ))
+    Some(default_threads(available?))
+}
+
+/// Warning logged when a request's Ollama `options.num_thread` exceeds the
+/// daemon's effective CPU limit (`cpu_limit` from a binding cgroup quota or
+/// affinity mask when present, else `available_cpus` from
+/// `std::thread::available_parallelism`).
+pub(super) fn num_thread_oversubscription_warning(
+    model_ref: &str,
+    requested: u32,
+    cpu_limit: Option<f64>,
+    available_cpus: Option<u32>,
+) -> Option<String> {
+    if let Some(limit) = cpu_limit.filter(|l| l.is_finite() && *l > 0.0) {
+        if f64::from(requested) > limit {
+            return Some(format!(
+                "[llmman] warning: {model_ref}: options.num_thread={requested} exceeds the \
+                 daemon's CPU limit ({limit}); passing --threads {requested} to llama-server unchanged"
+            ));
+        }
+        return None;
+    }
+    let avail = available_cpus?;
+    if requested > avail {
+        return Some(format!(
+            "[llmman] warning: {model_ref}: options.num_thread={requested} exceeds the \
+             {avail} available CPUs; passing --threads {requested} to llama-server unchanged"
+        ));
+    }
+    None
 }
 
 /// Above this many available CPUs, [`default_threads`] uses half.
@@ -187,22 +224,86 @@ fn host_cpu_limit() -> Option<u32> {
 pub(super) fn container_cpu_limit() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
-        let online = online_cpu_count()?;
-        let limit = match cgroup_v2_cpu_quota() {
-            Some(q) => q.min(f64::from(affinity_cpu_count().unwrap_or(online))),
-            None => f64::from(host_cpu_limit()?),
-        };
-        (limit < f64::from(online)).then_some(limit)
+        container_cpu_limit_from(
+            std::path::Path::new("/sys/devices/system/cpu/online"),
+            std::path::Path::new("/proc/self/cgroup"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            std::path::Path::new("/proc/self/status"),
+            host_cpu_limit,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     None
 }
 
+/// Effective CPU limit for the per-request `options.num_thread`
+/// oversubscription warning.
+///
+/// Matches [`container_cpu_limit`] for cgroup v2 quotas, affinity masks,
+/// and the [`host_cpu_limit`] fallback, while also reading fractional
+/// cgroup v1 CFS quotas (`cpu.cfs_quota_us` / `cpu.cfs_period_us`) so a
+/// sub-core or fractional v1 quota (e.g. `0.5`) is preserved instead of
+/// floored to whole CPUs by `std::thread::available_parallelism`.
+pub(super) fn warning_cpu_limit() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        warning_cpu_limit_from(
+            std::path::Path::new("/sys/devices/system/cpu/online"),
+            std::path::Path::new("/proc/self/cgroup"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            std::path::Path::new("/proc/self/mountinfo"),
+            std::path::Path::new("/proc/self/status"),
+            host_cpu_limit,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn container_cpu_limit_from(
+    online_file: &std::path::Path,
+    cgroup_file: &std::path::Path,
+    cgroup_v2_root: &std::path::Path,
+    status_file: &std::path::Path,
+    host_limit: impl FnOnce() -> Option<u32>,
+) -> Option<f64> {
+    let online = online_cpu_count_from(online_file)?;
+    let limit = match cgroup_v2_cpu_quota_from(cgroup_file, cgroup_v2_root) {
+        Some(q) => q.min(f64::from(
+            affinity_cpu_count_from(status_file).unwrap_or(online),
+        )),
+        None => f64::from(host_limit()?),
+    };
+    (limit < f64::from(online)).then_some(limit)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn warning_cpu_limit_from(
+    online_file: &std::path::Path,
+    cgroup_file: &std::path::Path,
+    cgroup_v2_root: &std::path::Path,
+    mountinfo_file: &std::path::Path,
+    status_file: &std::path::Path,
+    host_limit: impl FnOnce() -> Option<u32>,
+) -> Option<f64> {
+    let online = online_cpu_count_from(online_file)?;
+    let limit = match cgroup_v2_cpu_quota_from(cgroup_file, cgroup_v2_root)
+        .or_else(|| cgroup_v1_cpu_quota_from(cgroup_file, mountinfo_file))
+    {
+        Some(q) => q.min(f64::from(
+            affinity_cpu_count_from(status_file).unwrap_or(online),
+        )),
+        None => f64::from(host_limit()?),
+    };
+    (limit < f64::from(online)).then_some(limit)
+}
+
 /// CPUs in this process's affinity mask, from `Cpus_allowed_list` in
 /// /proc/self/status.
-#[cfg(target_os = "linux")]
-fn affinity_cpu_count() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+#[cfg(any(target_os = "linux", test))]
+fn affinity_cpu_count_from(status_file: &std::path::Path) -> Option<u32> {
+    let status = std::fs::read_to_string(status_file).ok()?;
     let list = status
         .lines()
         .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
@@ -211,27 +312,188 @@ fn affinity_cpu_count() -> Option<u32> {
 
 /// The tightest `cpu.max` quota, in CPUs, from this process's cgroup v2
 /// node up to the root; `None` without one.
-#[cfg(target_os = "linux")]
-fn cgroup_v2_cpu_quota() -> Option<f64> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v2_cpu_quota_from(cgroup_file: &std::path::Path, root: &std::path::Path) -> Option<f64> {
+    let cgroup = std::fs::read_to_string(cgroup_file).ok()?;
     let rel = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    root.join(rel.trim_start_matches('/'))
-        .ancestors()
+    let leaf = join_cgroup_subpath(root, rel)?;
+    leaf.ancestors()
         .take_while(|d| d.starts_with(root))
         .filter_map(|d| std::fs::read_to_string(d.join("cpu.max")).ok())
         .filter_map(|s| parse_cpu_max(&s))
         .reduce(f64::min)
 }
 
+/// The tightest cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` quota,
+/// in CPUs, across this process's mounted `cpu` controller views up to
+/// each mount point; `None` without one.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v1_cpu_quota_from(
+    cgroup_file: &std::path::Path,
+    mountinfo_file: &std::path::Path,
+) -> Option<f64> {
+    let cgroup = std::fs::read_to_string(cgroup_file).ok()?;
+    let rel = parse_cgroup_v1_cpu_path(&cgroup)?;
+    let mountinfo = std::fs::read_to_string(mountinfo_file).ok()?;
+    let mounts = parse_cgroup_v1_cpu_mounts(&mountinfo);
+    if mounts.is_empty() {
+        return None;
+    }
+
+    // Combine quotas across all mounted views whose root is a path prefix of
+    // `rel` so a narrower bind mount cannot mask a tighter ancestor visible
+    // through a full-hierarchy mount. Fall back to raw `rel` only when no
+    // prefix-matched view is mounted (e.g. cgroup-namespaced processes).
+    let mut saw_matched_view = false;
+    let mut min_quota: Option<f64> = None;
+    for (mount_root, mount_point) in &mounts {
+        let Some(subpath) = strip_cgroup_mount_root(rel, mount_root) else {
+            continue;
+        };
+        if !mount_point.is_dir() {
+            continue;
+        }
+        saw_matched_view = true;
+        if let Some(q) = cgroup_v1_chain_quota(mount_point, subpath) {
+            min_quota = Some(min_quota.map_or(q, |cur| cur.min(q)));
+        }
+    }
+    if saw_matched_view {
+        return min_quota;
+    }
+
+    mounts
+        .iter()
+        .filter(|(_, mp)| mp.is_dir())
+        .filter_map(|(_, mp)| cgroup_v1_chain_quota(mp, rel))
+        .reduce(f64::min)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_v1_chain_quota(mount_point: &std::path::Path, subpath: &str) -> Option<f64> {
+    let leaf = join_cgroup_subpath(mount_point, subpath)?;
+    leaf.ancestors()
+        .take_while(|d| d.starts_with(mount_point))
+        .filter_map(|d| {
+            let quota = std::fs::read_to_string(d.join("cpu.cfs_quota_us")).ok()?;
+            let period = std::fs::read_to_string(d.join("cpu.cfs_period_us")).ok()?;
+            parse_cfs_quota(&quota, &period)
+        })
+        .reduce(f64::min)
+}
+
+/// Extract the cgroup v1 `cpu` controller path from `/proc/self/cgroup`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_v1_cpu_path(cgroup_content: &str) -> Option<&str> {
+    cgroup_content.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let _hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?.trim();
+        controllers.split(',').any(|c| c == "cpu").then_some(path)
+    })
+}
+
+/// Extract `(mount_root, mount_point)` pairs for cgroup v1 `cpu` mounts
+/// from `/proc/self/mountinfo`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_v1_cpu_mounts(mountinfo: &str) -> Vec<(String, PathBuf)> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let mut before_fields = before.split_ascii_whitespace();
+            let root = before_fields.nth(3)?;
+            let mount_point = before_fields.next()?;
+            let mut after_fields = after.split_ascii_whitespace();
+            let fstype = after_fields.next()?;
+            let _source = after_fields.next()?;
+            let super_opts = after_fields.next()?;
+            if fstype != "cgroup" || !super_opts.split(',').any(|o| o == "cpu") {
+                return None;
+            }
+            Some((
+                unescape_mountinfo(root),
+                PathBuf::from(unescape_mountinfo(mount_point)),
+            ))
+        })
+        .collect()
+}
+
+/// Unescape kernel octal sequences (`\040`, `\011`, `\012`, `\134`, ...)
+/// from `/proc/self/mountinfo` in a single pass.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let (a, b, c) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b'0'..=b'3').contains(&a)
+                && (b'0'..=b'7').contains(&b)
+                && (b'0'..=b'7').contains(&c)
+            {
+                out.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn strip_cgroup_mount_root<'a>(cgroup_path: &'a str, mount_root: &str) -> Option<&'a str> {
+    let root = mount_root.trim_end_matches('/');
+    if root.is_empty() {
+        return Some(cgroup_path);
+    }
+    let rest = cgroup_path.strip_prefix(root)?;
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn join_cgroup_subpath(mount_point: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let mut out = mount_point.to_path_buf();
+    for comp in std::path::Path::new(rel.trim_start_matches('/')).components() {
+        match comp {
+            std::path::Component::Normal(seg) => out.push(seg),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// `cpu.max`'s `<quota> <period>` in microseconds as CPUs; `max <period>`
 /// (unlimited) or malformed content is `None`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpu_max(content: &str) -> Option<f64> {
     let mut parts = content.split_whitespace();
     let quota: f64 = parts.next()?.parse().ok()?;
     let period: f64 = parts.next()?.parse().ok()?;
     (quota > 0.0 && period > 0.0).then(|| quota / period)
+}
+
+/// Cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` in microseconds as
+/// CPUs; `-1` (unlimited), non-positive values, or malformed content is
+/// `None`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cfs_quota(quota_content: &str, period_content: &str) -> Option<f64> {
+    let quota: i64 = quota_content.trim().parse().ok()?;
+    let period: i64 = period_content.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    let cpus = (quota as f64) / (period as f64);
+    (cpus.is_finite() && cpus > 0.0).then_some(cpus)
 }
 
 /// Online CPUs from /sys/devices/system/cpu/online, the baseline
@@ -240,13 +502,18 @@ fn parse_cpu_max(content: &str) -> Option<f64> {
 /// or malformed.
 #[cfg(target_os = "linux")]
 fn online_cpu_count() -> Option<u32> {
-    cpu_list_count(&std::fs::read_to_string("/sys/devices/system/cpu/online").ok()?)
+    online_cpu_count_from(std::path::Path::new("/sys/devices/system/cpu/online"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn online_cpu_count_from(online_file: &std::path::Path) -> Option<u32> {
+    cpu_list_count(&std::fs::read_to_string(online_file).ok()?)
 }
 
 /// CPU count from a kernel CPU list such as /sys/devices/system/cpu/online:
 /// comma-separated single IDs or inclusive ranges (`0-15`, `0,4-7`).
 /// `None` on empty or malformed content.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn cpu_list_count(list: &str) -> Option<u32> {
     let mut count: u32 = 0;
     for part in list.trim().split(',') {
@@ -529,6 +796,73 @@ mod tests {
     }
 
     #[test]
+    fn num_thread_oversubscription_warning_checks_cpu_limit_then_available_cpus() {
+        // Binding cgroup quota (e.g. CPUQuota=200%): warns strictly above 2.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 2, Some(2.0), Some(2)),
+            None
+        );
+        let warn = num_thread_oversubscription_warning("m:v1", 8, Some(2.0), Some(2))
+            .expect("num_thread=8 above CPU limit 2 should warn");
+        assert!(warn.contains("options.num_thread=8"), "{warn}");
+        assert!(warn.contains("CPU limit (2)"), "{warn}");
+        assert!(warn.contains("--threads 8"), "{warn}");
+
+        // Sub-core quota (e.g. CPUQuota=50%): explicit num_thread=1 still exceeds 0.5.
+        let subcore_one = num_thread_oversubscription_warning("m:v1", 1, Some(0.5), Some(1))
+            .expect("num_thread=1 above 0.5 CPU limit should warn");
+        assert!(
+            subcore_one.contains("options.num_thread=1"),
+            "{subcore_one}"
+        );
+        assert!(subcore_one.contains("CPU limit (0.5)"), "{subcore_one}");
+        assert!(subcore_one.contains("--threads 1"), "{subcore_one}");
+
+        // Binding cpu_limit takes precedence over available_cpus in both directions:
+        // above available_cpus yet within cpu_limit must not warn...
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 2, Some(2.0), Some(1)),
+            None
+        );
+        // ...while within available_cpus yet above cpu_limit must warn.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, Some(1.5), Some(2)),
+            None
+        );
+        let frac = num_thread_oversubscription_warning("m:v1", 2, Some(1.5), Some(2))
+            .expect("num_thread=2 above 1.5 CPU limit should warn even when available_cpus=2");
+        assert!(frac.contains("CPU limit (1.5)"), "{frac}");
+
+        // Without a binding cgroup/affinity limit, falls back to available_cpus
+        // (never warning merely for exceeding the halved SMT default).
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 12, None, Some(16)),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 16, None, Some(16)),
+            None
+        );
+        let host = num_thread_oversubscription_warning("m:v1", 17, None, Some(16))
+            .expect("num_thread=17 above 16 available CPUs should warn");
+        assert!(host.contains("16 available CPUs"), "{host}");
+
+        // Invalid or absent limits fail closed without panicking or warning.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, None, None),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, Some(f64::NAN), None),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, Some(0.0), None),
+            None
+        );
+    }
+
+    #[test]
     fn parse_max_queue_defaults_to_ollamas_own_512_on_anything_unparseable() {
         assert_eq!(parse_max_queue(None), 512);
         assert_eq!(parse_max_queue(Some("")), 512);
@@ -660,7 +994,6 @@ mod tests {
         assert_eq!(parse_num_parallel(Some("garbage")), None);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn cpu_list_count_counts_ids_and_inclusive_ranges() {
         // (kernel CPU list, expected count)
@@ -686,7 +1019,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn parse_cpu_max_reads_quota_over_period_and_treats_max_as_unlimited() {
         assert_eq!(parse_cpu_max("200000 100000\n"), Some(2.0));
@@ -695,6 +1027,321 @@ mod tests {
         for bad in ["max 100000\n", "", "100000", "0 100000", "100000 0", "x y"] {
             assert_eq!(parse_cpu_max(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_cfs_quota_reads_fractional_cpus_and_treats_unlimited_as_none() {
+        assert_eq!(parse_cfs_quota("50000\n", "100000\n"), Some(0.5));
+        assert_eq!(parse_cfs_quota("150000\n", "100000\n"), Some(1.5));
+        assert_eq!(parse_cfs_quota("200000", "100000"), Some(2.0));
+        for (quota, period) in [
+            ("-1\n", "100000\n"),
+            ("0\n", "100000\n"),
+            ("50000\n", "0\n"),
+            ("50000\n", "-100000\n"),
+            ("max\n", "100000\n"),
+            ("", "100000\n"),
+        ] {
+            assert_eq!(
+                parse_cfs_quota(quota, period),
+                None,
+                "quota={quota:?}, period={period:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unescape_mountinfo_decodes_octal_escapes_in_one_pass() {
+        assert_eq!(
+            unescape_mountinfo(r"/tmp/a\040b\011c\134040d"),
+            "/tmp/a b\tc\\040d"
+        );
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "llmman-cpu-limit-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn escape_mountinfo_path(path: &std::path::Path) -> String {
+        let mut out = String::new();
+        for ch in path.to_string_lossy().chars() {
+            match ch {
+                '\\' => out.push_str(r"\134"),
+                ' ' => out.push_str(r"\040"),
+                '\t' => out.push_str(r"\011"),
+                '\n' => out.push_str(r"\012"),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn warning_cpu_limit_preserves_fractional_cgroup_v1_quota_from_files() {
+        let tmp = TempDirGuard::new("v1-half-core");
+        let online = tmp.path().join("online");
+        let status = tmp.path().join("status");
+        let cgroup = tmp.path().join("cgroup");
+        let mountinfo = tmp.path().join("mountinfo");
+        let v2_root = tmp.path().join("cgroup-v2");
+        let v1_root = tmp.path().join("cgroup-v1");
+        let v1_leaf = v1_root.join("docker/abc");
+        std::fs::create_dir_all(&v2_root).unwrap();
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+
+        std::fs::write(&online, "0-3\n").unwrap();
+        std::fs::write(&status, "Name:\tllmman\nCpus_allowed_list:\t0-3\n").unwrap();
+        std::fs::write(
+            &cgroup,
+            "12:memory:/docker/abc\n5:cpuset:/docker/abc\n4:cpu,cpuacct:/docker/abc\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "34 25 0:29 / {} rw,nosuid,nodev,noexec,relatime shared:15 - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&v1_root)
+            ),
+        )
+        .unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_period_us"), "100000\n").unwrap();
+
+        // container_cpu_limit keeps its existing whole-CPU v1 fallback (std
+        // floors 0.5 to 1 whole CPU), so `--cpus` is unchanged...
+        let container_limit =
+            container_cpu_limit_from(&online, &cgroup, &v2_root, &status, || Some(1));
+        assert_eq!(container_limit, Some(1.0));
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, container_limit, Some(1)),
+            None
+        );
+
+        // ...while warning_cpu_limit reads the fractional v1 quota directly so
+        // an explicit options.num_thread=1 warns against 0.5 CPUs.
+        let warn_limit =
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1));
+        assert_eq!(warn_limit, Some(0.5));
+        let warn = num_thread_oversubscription_warning("m:v1", 1, warn_limit, Some(1))
+            .expect("num_thread=1 should warn under 50% cgroup v1 quota");
+        assert!(warn.contains("options.num_thread=1"), "{warn}");
+        assert!(warn.contains("CPU limit (0.5)"), "{warn}");
+        assert!(warn.contains("--threads 1"), "{warn}");
+
+        // Even on a single-core host where host_cpu_limit() returns None
+        // (1 < 1 is false), a 50% cgroup v1 quota still binds at 0.5 < 1.0.
+        std::fs::write(&online, "0\n").unwrap();
+        std::fs::write(&status, "Cpus_allowed_list:\t0\n").unwrap();
+        let single_core_warn_limit =
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || None);
+        assert_eq!(single_core_warn_limit, Some(0.5));
+        assert!(
+            num_thread_oversubscription_warning("m:v1", 1, single_core_warn_limit, Some(1))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn warning_cpu_limit_handles_v1_ancestors_bind_mounts_namespaces_and_hybrid() {
+        let tmp = TempDirGuard::new("v1-layouts");
+        let online = tmp.path().join("online");
+        let status = tmp.path().join("status");
+        let cgroup = tmp.path().join("cgroup");
+        let mountinfo = tmp.path().join("mountinfo");
+        let v2_root = tmp.path().join("cgroup-v2");
+        let v1_root = tmp.path().join("cgroup-v1");
+        let v1_parent = v1_root.join("docker");
+        let v1_leaf = v1_parent.join("abc");
+        std::fs::create_dir_all(v2_root.join("docker/abc")).unwrap();
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+
+        std::fs::write(&online, "0-7\n").unwrap();
+        std::fs::write(&status, "Cpus_allowed_list:\t0-7\n").unwrap();
+
+        // Hybrid cgroup v1+v2 (0:: exists without cpu.max) + tighter parent v1
+        // quota (0.5) above unlimited child (-1).
+        std::fs::write(&cgroup, "0::/docker/abc\n4:cpu,cpuacct:/docker/abc\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "28 20 0:26 / {} rw - cgroup2 cgroup2 rw\n\
+                 34 25 0:29 / {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&v2_root),
+                escape_mountinfo_path(&v1_root)
+            ),
+        )
+        .unwrap();
+        std::fs::write(v1_parent.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(v1_parent.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_period_us"), "100000\n").unwrap();
+
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1)),
+            Some(0.5)
+        );
+
+        // Container bind-mounted at mount_root=/docker/abc (quota files live
+        // directly at mount_point).
+        let bind_root = tmp.path().join("bind-v1");
+        std::fs::create_dir_all(&bind_root).unwrap();
+        std::fs::write(bind_root.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(bind_root.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "45 30 0:29 /docker/abc {} ro - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&bind_root)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1)),
+            Some(0.5)
+        );
+
+        // Cgroup-namespaced container (/proc/self/cgroup reports "/" while
+        // mountinfo still carries host mount_root=/docker/abc).
+        std::fs::write(&cgroup, "4:cpu:/\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1)),
+            Some(0.5)
+        );
+
+        // Dual mounted views: job bind mount (/parent/job = 2.0) listed before
+        // the full hierarchy (/parent = 0.5, /parent/job = 2.0). Must combine
+        // both mapped views so the tighter parent ancestor quota still binds.
+        let full_root = tmp.path().join("dual-full-v1");
+        let full_parent = full_root.join("parent");
+        let full_job = full_parent.join("job");
+        let job_bind = tmp.path().join("dual-job-bind-v1");
+        std::fs::create_dir_all(&full_job).unwrap();
+        std::fs::create_dir_all(&job_bind).unwrap();
+        std::fs::write(job_bind.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(job_bind.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(&cgroup, "4:cpu,cpuacct:/parent/job\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "45 30 0:29 /parent/job {} ro - cgroup cgroup rw,cpu,cpuacct\n\
+                 34 25 0:29 / {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&job_bind),
+                escape_mountinfo_path(&full_root)
+            ),
+        )
+        .unwrap();
+        let dual_limit =
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(1));
+        assert_eq!(dual_limit, Some(0.5));
+        assert!(num_thread_oversubscription_warning("m:v1", 2, dual_limit, Some(1)).is_some());
+
+        // When no mapped view supplies a quota (-1 everywhere), host_cpu_limit
+        // fallback (e.g. affinity) is still preserved.
+        std::fs::write(job_bind.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(full_parent.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(full_job.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn warning_cpu_limit_retains_v2_affinity_and_non_binding_behavior() {
+        let tmp = TempDirGuard::new("v2-and-affinity");
+        let online = tmp.path().join("online");
+        let status = tmp.path().join("status");
+        let cgroup = tmp.path().join("cgroup");
+        let mountinfo = tmp.path().join("mountinfo");
+        let v2_root = tmp.path().join("cgroup-v2");
+        let v1_root = tmp.path().join("cgroup-v1");
+        let v2_leaf = v2_root.join("svc");
+        let v1_leaf = v1_root.join("svc");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+
+        std::fs::write(&online, "0-7\n").unwrap();
+        std::fs::write(&status, "Cpus_allowed_list:\t0-1\n").unwrap();
+        std::fs::write(&cgroup, "0::/svc\n4:cpu,cpuacct:/svc\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "34 25 0:29 / {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&v1_root)
+            ),
+        )
+        .unwrap();
+
+        // Cgroup v2 takes precedence over v1 and is still capped by affinity
+        // (v2=2.5, affinity=2 -> 2.0, matching container_cpu_limit).
+        std::fs::write(v2_leaf.join("cpu.max"), "250000 100000\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        assert_eq!(
+            container_cpu_limit_from(&online, &cgroup, &v2_root, &status, || Some(2)),
+            Some(2.0)
+        );
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
+            Some(2.0)
+        );
+
+        // Without v2 cpu.max, affinity still caps a looser cgroup v1 quota
+        // (v1=3.5, affinity=2 -> 2.0).
+        std::fs::remove_file(v2_leaf.join("cpu.max")).unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "350000\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
+            Some(2.0)
+        );
+
+        // Unlimited v1 quota (-1) falls back to host_cpu_limit for affinity.
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
+            Some(2.0)
+        );
+
+        // Non-binding v1 quota (>= online) with full affinity returns None.
+        std::fs::write(&status, "Cpus_allowed_list:\t0-7\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "800000\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || None),
+            None
+        );
+
+        // cpuset/cpuacct-only entries never masquerade as the cpu controller.
+        std::fs::write(&cgroup, "5:cpuset:/svc\n6:cpuacct:/svc\n").unwrap();
+        std::fs::write(v1_leaf.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || None),
+            None
+        );
     }
 
     #[test]
