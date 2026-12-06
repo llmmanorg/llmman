@@ -566,7 +566,12 @@ fn order_gguf_shards(
         match crate::gguf::read_info(&src) {
             Ok(info) => match info.u64("split.count") {
                 Some(count) if count > 1 => {
-                    let no = info.u64("split.no").unwrap_or(0);
+                    let Some(no) = info.u64("split.no") else {
+                        anyhow::bail!(
+                            "split GGUF {}: header declares split.count={count} without a valid split.no",
+                            name.to_string_lossy()
+                        );
+                    };
                     split.push((no, count, name, src));
                 }
                 _ => plain.push((name, src)),
@@ -1028,6 +1033,43 @@ pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
     // it. Several, and which is the model is a guess — stay plural, so
     // the caller reports nothing rather than one of them.
     layers.len()
+}
+
+/// Like [`gguf_shard_count`], but excludes raw or extracted layers whose
+/// readable GGUF headers identify only projectors and counts non-projector
+/// weight files inside extracted tar layers.
+pub fn gguf_model_shard_count(
+    store_path: &Path,
+    cache_path: &Path,
+    manifest: &crate::storage::oci::Manifest,
+) -> usize {
+    let has_non_mmproj = manifest
+        .layers
+        .iter()
+        .any(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l));
+    if !has_non_mmproj {
+        return gguf_shard_count(manifest);
+    }
+    let Some((primary, _)) = gguf_layers(manifest) else {
+        return gguf_shard_count(manifest);
+    };
+    let mut weight_count = 0usize;
+    let mut total_count = 0usize;
+    for layer in gguf_weight_layers(manifest, primary) {
+        let files = cached_layer_ggufs(store_path, cache_path, layer);
+        if files.is_empty() {
+            weight_count += 1;
+            total_count += 1;
+        } else {
+            total_count += files.len();
+            weight_count += files.iter().filter(|p| !is_projector_file(p)).count();
+        }
+    }
+    if weight_count > 0 {
+        weight_count
+    } else {
+        total_count
+    }
 }
 
 /// The model's parsed GGUF header: the blob as stored, or a tar layer
@@ -3578,6 +3620,8 @@ mod tests {
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
         let s_huge = gguf_shard(0, u32::MAX);
+        let s_no_index = gguf_bytes(&[("split.count", 2)], &[], &[]);
+        let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")], &[]);
         let corrupt = b"GGUF   truncated".as_slice();
         for (tag, files, expected_sub) in [
             (
@@ -3626,6 +3670,22 @@ mod tests {
                 "split-oversized-count",
                 vec![("huge-part.gguf", s_huge.as_slice())],
                 "declares 4294967295 shards",
+            ),
+            (
+                "split-missing-no",
+                vec![
+                    ("missing-no.gguf", s_no_index.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                ],
+                "missing-no.gguf",
+            ),
+            (
+                "split-non-int-no",
+                vec![
+                    ("bad-no-type.gguf", s_str_index.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                ],
+                "bad-no-type.gguf",
             ),
         ] {
             let (st, c, _) = raw_gguf_model(tag, &files);
@@ -3737,6 +3797,11 @@ mod tests {
             assert_eq!(
                 with_projector_caps(capabilities(&vis_store, &m), Some(&proj)),
                 ["completion", "vision"],
+                "{tag}"
+            );
+            assert_eq!(
+                gguf_model_shard_count(vis_store.root(), &case_cache, &m),
+                if tag == "raw-plus-tar" { 2 } else { 1 },
                 "{tag}"
             );
         }

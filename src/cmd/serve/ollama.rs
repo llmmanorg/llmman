@@ -70,8 +70,16 @@ struct HeaderDetails {
 }
 
 impl HeaderDetails {
-    fn read(gguf: Option<&crate::gguf::Info>, manifest: &crate::storage::oci::Manifest) -> Self {
-        Self::from_gguf(gguf, crate::modelpack::gguf_shard_count(manifest))
+    fn read(
+        gguf: Option<&crate::gguf::Info>,
+        store_path: &std::path::Path,
+        cache_path: &std::path::Path,
+        manifest: &crate::storage::oci::Manifest,
+    ) -> Self {
+        Self::from_gguf(
+            gguf,
+            crate::modelpack::gguf_model_shard_count(store_path, cache_path, manifest),
+        )
     }
 
     /// `shards` is how many files the model's GGUF is split into.
@@ -376,8 +384,8 @@ pub(super) fn listed_model_facts(
             let has_sep_projector = crate::modelpack::has_projector_layer(&manifest);
             // Sample extraction state before reading headers so a concurrent
             // extraction cannot complete in between and cache stale facts.
-            let unextracted_weight_tar = !has_sep_projector
-                && crate::modelpack::has_unextracted_weight_tar(store_path, cache_path, &manifest);
+            let unextracted_weight_tar =
+                crate::modelpack::has_unextracted_weight_tar(store_path, cache_path, &manifest);
             let gguf = crate::modelpack::gguf_info(store_path, cache_path, &manifest);
             let projector = crate::modelpack::projector_info(store_path, cache_path, &manifest);
             let template = match &gguf {
@@ -386,18 +394,18 @@ pub(super) fn listed_model_facts(
             };
             let facts = Arc::new(ModelFacts::from_headers(
                 served_format(store, &manifest),
-                HeaderDetails::read(gguf.as_ref(), &manifest),
+                HeaderDetails::read(gguf.as_ref(), store_path, cache_path, &manifest),
                 crate::modelpack::capabilities(store, &manifest),
                 gguf.as_ref(),
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a separate tar projector is unextracted, or
-            // (without a separate projector) while any weight tar is still
-            // unextracted and could supply or supersede an embedded projector.
-            let projector_pending =
+            // Not cached while a separate tar projector or any weight tar is
+            // still unextracted (a pending weight tar may carry shard-0
+            // metadata/chat template or an embedded projector).
+            let facts_pending =
                 (projector.is_none() && has_sep_projector) || unextracted_weight_tar;
-            if gguf.is_some() && !projector_pending {
+            if gguf.is_some() && !facts_pending {
                 MODEL_FACTS
                     .lock()
                     .unwrap()
@@ -752,8 +760,13 @@ pub(super) async fn handle_show(
         model_info: gguf
             .as_ref()
             .map_or_else(|| serde_json::json!({}), model_info_json),
-        details: HeaderDetails::read(gguf.as_ref(), &manifest)
-            .details(served_format(&store, &manifest)),
+        details: HeaderDetails::read(
+            gguf.as_ref(),
+            &state.0.store_path,
+            &state.0.cache_path,
+            &manifest,
+        )
+        .details(served_format(&store, &manifest)),
         capabilities,
         template,
         thinking,
@@ -2929,5 +2942,93 @@ mod tests {
         ));
         assert_eq!(cached_model_facts(store2.root()), 1);
         listed_model_facts(&store2, store2.root(), &cache2, &[]);
+
+        // Case 3: unextracted first weight tar (shard 0 with chat template) +
+        // raw later shard 1 + readable separate mmproj must not cache shard 1's
+        // provisional metadata before the weight tar extracts.
+        let s0_meta = gguf(
+            &[("split.no", 0), ("split.count", 2)],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "{{ shard0 }}"),
+            ],
+            &[],
+        );
+        let s1_meta = gguf(
+            &[("split.no", 1), ("split.count", 2)],
+            &[("general.architecture", "qwen2")],
+            &[],
+        );
+        let tmp3 = tempfile::tempdir().unwrap();
+        let store3 = OciStore::open(tmp3.path()).unwrap();
+        let cache3 = tmp3.path().join("cache");
+        let t3 = "example.invalid/sep-mmproj-pending-tar:v1";
+        tag(
+            &store3,
+            t3,
+            vec![
+                layer(
+                    &store3,
+                    tar_mt,
+                    "part0.gguf",
+                    &tar_blob(&[("part0.gguf", &s0_meta)]),
+                ),
+                layer(&store3, raw_mt, "part1.gguf", &s1_meta),
+                layer(&store3, raw_mt, "mmproj-vision.gguf", &vision),
+            ],
+        );
+        let list3 = store3.list().unwrap();
+        let before3 = listed_model_facts(&store3, store3.root(), &cache3, &list3);
+        assert_eq!(before3[0].header.family, "qwen2");
+        assert!(!before3[0].has_chat_template);
+        assert_eq!(cached_model_facts(store3.root()), 0);
+        assert!(matches!(
+            crate::modelpack::resolve_model(store3.root(), &cache3, t3).unwrap(),
+            crate::modelpack::ModelPath::Gguf(_, Some(_))
+        ));
+        let after3 = listed_model_facts(&store3, store3.root(), &cache3, &list3);
+        assert_eq!(after3[0].header.family, "llama");
+        assert!(after3[0].has_chat_template);
+        assert_eq!(cached_model_facts(store3.root()), 1);
+        listed_model_facts(&store3, store3.root(), &cache3, &[]);
+
+        // Case 4: raw model layer + raw header-detected projector (`a-vision.gguf`)
+        // counts as 1 model shard so tensor-derived parameter_size is preserved.
+        let mut model_with_tensor = Vec::new();
+        model_with_tensor.extend_from_slice(b"GGUF");
+        model_with_tensor.extend_from_slice(&3u32.to_le_bytes()); // version
+        model_with_tensor.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        model_with_tensor.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+        let arch_k = b"general.architecture";
+        model_with_tensor.extend_from_slice(&(arch_k.len() as u64).to_le_bytes());
+        model_with_tensor.extend_from_slice(arch_k);
+        model_with_tensor.extend_from_slice(&8u32.to_le_bytes()); // string
+        let arch_v = b"llama";
+        model_with_tensor.extend_from_slice(&(arch_v.len() as u64).to_le_bytes());
+        model_with_tensor.extend_from_slice(arch_v);
+        let tname = b"blk.0.attn_q.weight";
+        model_with_tensor.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        model_with_tensor.extend_from_slice(tname);
+        model_with_tensor.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+        model_with_tensor.extend_from_slice(&1000u64.to_le_bytes());
+        model_with_tensor.extend_from_slice(&1000u64.to_le_bytes()); // 1M params
+        model_with_tensor.extend_from_slice(&0u32.to_le_bytes()); // F32
+        model_with_tensor.extend_from_slice(&0u64.to_le_bytes()); // offset
+        let tmp4 = tempfile::tempdir().unwrap();
+        let store4 = OciStore::open(tmp4.path()).unwrap();
+        let cache4 = tmp4.path().join("cache");
+        tag(
+            &store4,
+            "example.invalid/raw-header-projector-params:v1",
+            vec![
+                layer(&store4, raw_mt, "a-vision.gguf", &vision),
+                layer(&store4, raw_mt, "z-model.gguf", &model_with_tensor),
+            ],
+        );
+        let list4 = store4.list().unwrap();
+        let facts4 = listed_model_facts(&store4, store4.root(), &cache4, &list4);
+        assert_eq!(facts4[0].header.family, "llama");
+        assert_eq!(facts4[0].header.parameter_size, "1.0M");
+        listed_model_facts(&store4, store4.root(), &cache4, &[]);
     }
 }
