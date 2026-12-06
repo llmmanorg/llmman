@@ -495,6 +495,7 @@ async fn the_provider_listing_reports_each_credentials_kind_and_no_secret() {
     assert_eq!(credtest["auth"], "default");
     let chatgpt = by_id("openai-chatgpt");
     assert_eq!(chatgpt["credential"]["kind"], "oauth");
+    assert_eq!(chatgpt["credential"]["stored"], true);
     assert!(chatgpt["credential"]["expires_at_ms"].as_u64().unwrap() > 0);
     assert!(chatgpt.get("key_env").is_none());
     // One with none says so by omission.
@@ -953,6 +954,7 @@ async fn a_token_service_credential_is_spent_as_a_bearer_and_listed_without_its_
         .unwrap();
     assert_eq!(credtest["credential"]["kind"], "client_credentials");
     assert_eq!(credtest["credential"]["state"], "ready");
+    assert_eq!(credtest["credential"]["stored"], true);
     assert_eq!(credtest["key_set"], true);
 }
 

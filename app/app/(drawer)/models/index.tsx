@@ -3,7 +3,7 @@
 // them. A full reference typed in the search bar is offered as a pull. On a
 // wide screen the card opens beside the list, as on the web UI.
 
-import { Stack, useFocusEffect } from "expo-router";
+import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Platform,
@@ -71,7 +71,14 @@ export default function Models() {
   const c = useTheme();
   const { client, active } = useServers();
   const { local, localError, reloadLocal, storeChanged, pull, startPull, pick } = useModelsTab();
-  const [query, setQuery] = useState("");
+  // `q` opens the search with a name filled in (Set up suggests a small model).
+  const { q } = useLocalSearchParams<{ q?: string }>();
+  const [query, setQuery] = useState(q ?? "");
+  const [seenQ, setSeenQ] = useState(q);
+  if (q !== seenQ) {
+    setSeenQ(q);
+    if (q) setQuery(q);
+  }
   const [filter, setFilter] = useState<Filter>("all");
   // Answers carry what they answer, so a stale one is never shown for a new
   // server or query, while a refresh keeps the rows it is refreshing.

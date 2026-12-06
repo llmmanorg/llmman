@@ -15,13 +15,19 @@ import {
   View,
 } from "react-native";
 
+import { FileChip } from "@/components/chat/FileChip";
+import { ActionSheet, type SheetAction } from "@/components/ActionSheet";
 import { GenerationStatus, MediaResult } from "@/components/chat/MediaView";
-import { Icon } from "@/components/Icon";
+import { SelectTextSheet } from "@/components/chat/SelectTextSheet";
+import { Icon, type IconName } from "@/components/Icon";
 import { Markdown } from "@/components/Markdown";
 import { alert } from "@/lib/alert";
 import type { Generation, Phase } from "@/lib/chatStore";
 import type { Message } from "@/lib/conversations";
+import { errorText } from "@/lib/errorText";
+import { sizeLabel } from "@/lib/files";
 import { mediaFileName } from "@/lib/media";
+import { MODIFICATIONS, type Modification } from "@/lib/modify";
 import { canSaveToPhotos, downloadMedia, saveToPhotos, shareMedia } from "@/lib/mediaFiles";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 
@@ -35,6 +41,10 @@ export const MessageView = memo(function MessageView({
   onRetry,
   onEdit,
   onFixKey,
+  reading = false,
+  onRead,
+  onShare,
+  onModify,
 }: {
   message: Message;
   /** This is the reply being written now. */
@@ -52,12 +62,20 @@ export const MessageView = memo(function MessageView({
   onEdit?: () => void;
   /** Opens the server's settings, for a reply llmman refused over the key. */
   onFixKey?: () => void;
+  reading?: boolean;
+  onRead?: () => void;
+  onShare?: () => void;
+  /** Asks for this reply again in another shape (the newest reply only). */
+  onModify?: (modification: Modification) => void;
 }) {
   const c = useTheme();
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
   const [hover, setHover] = useState(false);
   const [details, setDetails] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [modifyOpen, setModifyOpen] = useState(false);
+  const [selecting, setSelecting] = useState<string | null>(null);
   const web = Platform.OS === "web";
   const copy = async () => {
     await Clipboard.setStringAsync(message.content);
@@ -70,15 +88,45 @@ export const MessageView = memo(function MessageView({
     : {};
 
   if (message.role === "user") {
-    // A phone offers Copy and Edit on a long press.
-    const menu = () =>
-      alert("Your message", undefined, [
-        { text: "Copy", onPress: () => void copy() },
-        ...(onEdit ? [{ text: "Edit", onPress: onEdit }] : []),
-        { text: "Cancel", style: "cancel" as const },
-      ]);
+    const userActions: SheetAction[] = [
+      { label: "Copy", icon: { ios: "doc.on.doc", android: "content_copy" }, onPress: () => void copy() },
+      {
+        label: "Select text",
+        icon: { ios: "text.cursor", android: "text_fields" },
+        onPress: () => setSelecting(message.content),
+      },
+      ...(onEdit
+        ? [
+            {
+              label: "Edit",
+              icon: { ios: "square.and.pencil", android: "edit_square" } as const,
+              onPress: onEdit,
+            },
+          ]
+        : []),
+    ];
     return (
       <View style={styles.userRow} {...hoverProps}>
+        <ActionSheet
+          visible={menuOpen}
+          title="Your message"
+          actions={userActions}
+          onClose={() => setMenuOpen(false)}
+        />
+        <SelectTextSheet text={selecting} onClose={() => setSelecting(null)} />
+        {message.files?.length ? (
+          <View style={styles.userImages}>
+            {message.files.map((f, i) => (
+              <FileChip
+                key={i}
+                file={f}
+                nameColor={c.onUserBubble}
+                style={[styles.fileChip, { backgroundColor: c.userBubble }]}
+                accessibilityLabel={`Attached file ${f.name}, ${sizeLabel(f.bytes)}${f.truncated ? ", truncated" : ""}`}
+              />
+            ))}
+          </View>
+        ) : null}
         {message.images?.length ? (
           <View style={styles.userImages}>
             {message.images.map((uri, i) => (
@@ -93,8 +141,8 @@ export const MessageView = memo(function MessageView({
         ) : null}
         {message.content ? (
           <Pressable
-            onLongPress={web ? undefined : menu}
-            accessibilityLabel={`You: ${message.content}`}
+            onLongPress={web ? undefined : () => setMenuOpen(true)}
+            accessibilityLabel={`${message.voice ? "You said" : "You"}: ${message.content}`}
             accessibilityHint={web ? undefined : "Long press to copy or edit"}
             accessibilityActions={[
               { name: "copy", label: "Copy" },
@@ -113,6 +161,12 @@ export const MessageView = memo(function MessageView({
             >
               {message.content}
             </Text>
+            {message.voice ? (
+              <View style={styles.voiceMark}>
+                <Icon name={{ ios: "mic", android: "mic" }} color={c.textMuted} size={12} />
+                <Text style={{ color: c.textMuted, fontSize: font.small - 1 }}>Spoken</Text>
+              </View>
+            ) : null}
           </Pressable>
         ) : null}
         {web ? (
@@ -150,7 +204,7 @@ export const MessageView = memo(function MessageView({
           setSaved(done);
           setTimeout(() => setSaved(null), 1800);
         })
-        .catch((e) => alert("Could not save", e instanceof Error ? e.message : String(e)));
+        .catch((e) => alert("Could not save", errorText(e)));
     if (web) return downloadMedia(media, name);
     if (!canSaveToPhotos(media.kind)) return void run(() => shareMedia(media, name));
     alert(name, undefined, [
@@ -166,16 +220,54 @@ export const MessageView = memo(function MessageView({
   const status = live && phase === "loading-model" ? `Loading ${modelName || "the model"}…` : null;
   const thinking = live && phase === "thinking" && !message.reasoning;
   const shown = !live && (last || hover);
-  // An earlier reply's actions on a phone: a long press.
-  const menu =
-    !web && !live && !last
-      ? () =>
-          alert("Reply", undefined, [
-            ...(message.content ? [{ text: "Copy", onPress: () => void copy() }] : []),
-            ...(onRetry ? [{ text: "Regenerate", onPress: onRetry }] : []),
-            { text: "Cancel", style: "cancel" as const },
-          ])
-      : undefined;
+  const replyActions: SheetAction[] = [
+    ...(message.content
+      ? [
+          {
+            label: "Copy",
+            icon: { ios: "doc.on.doc", android: "content_copy" } as const,
+            onPress: () => void copy(),
+          },
+          {
+            label: "Select text",
+            icon: { ios: "text.cursor", android: "text_fields" } as const,
+            onPress: () => setSelecting(message.content),
+          },
+          ...(onRead
+            ? [
+                {
+                  label: reading ? "Stop reading" : "Read aloud",
+                  icon: { ios: "speaker.wave.2", android: "volume_up" } as const,
+                  onPress: onRead,
+                },
+              ]
+            : []),
+          ...(onShare
+            ? [
+                {
+                  label: "Share",
+                  icon: { ios: "square.and.arrow.up", android: "ios_share" } as const,
+                  onPress: onShare,
+                },
+              ]
+            : []),
+        ]
+      : []),
+    ...(onRetry
+      ? [
+          {
+            label: "Regenerate",
+            icon: { ios: "arrow.clockwise", android: "refresh" } as const,
+            onPress: onRetry,
+          },
+        ]
+      : []),
+  ];
+  const menu = !web && !live && replyActions.length ? () => setMenuOpen(true) : undefined;
+  const modifyActions: SheetAction[] = MODIFICATIONS.map((m) => ({
+    label: m.label,
+    onPress: () => onModify?.(m),
+  }));
   const timing =
     message.durationMs !== undefined && !message.error && !message.stopped
       ? `${(message.durationMs / 1000).toFixed(1)}s`
@@ -191,6 +283,19 @@ export const MessageView = memo(function MessageView({
       // The web shows earlier replies' actions on hover.
       {...hoverProps}
     >
+      <ActionSheet
+        visible={menuOpen}
+        title="Reply"
+        actions={replyActions}
+        onClose={() => setMenuOpen(false)}
+      />
+      <ActionSheet
+        visible={modifyOpen}
+        title="Modify response"
+        actions={modifyActions}
+        onClose={() => setModifyOpen(false)}
+      />
+      <SelectTextSheet text={selecting} onClose={() => setSelecting(null)} />
       {message.reasoning || thinking ? (
         <Reasoning
           text={message.reasoning ?? ""}
@@ -272,11 +377,36 @@ export const MessageView = memo(function MessageView({
               />
             )
           ) : null}
+          {message.content && onRead && shown ? (
+            <Action
+              label={reading ? "Stop reading" : "Read aloud"}
+              icon={
+                reading
+                  ? { ios: "speaker.slash", android: "volume_off" }
+                  : { ios: "speaker.wave.2", android: "volume_up" }
+              }
+              onPress={onRead}
+            />
+          ) : null}
+          {message.content && onShare && shown ? (
+            <Action
+              label="Share"
+              icon={{ ios: "square.and.arrow.up", android: "ios_share" }}
+              onPress={onShare}
+            />
+          ) : null}
           {onRetry && shown ? (
             <Action
               label="Regenerate"
               icon={{ ios: "arrow.clockwise", android: "refresh" }}
               onPress={onRetry}
+            />
+          ) : null}
+          {message.content && onModify && shown ? (
+            <Action
+              label="Modify response"
+              icon={{ ios: "slider.horizontal.3", android: "tune" }}
+              onPress={() => setModifyOpen(true)}
             />
           ) : null}
           {label && shown ? (
@@ -298,7 +428,7 @@ function Action({
   done = false,
 }: {
   label: string;
-  icon: Parameters<typeof Icon>[0]["name"];
+  icon: IconName;
   onPress: () => void;
   done?: boolean;
 }) {
@@ -456,6 +586,12 @@ const styles = StyleSheet.create({
   userImages: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: spacing.xs },
   userImage: { width: 180, height: 180, borderRadius: radius.lg },
   userImageSmall: { width: 96, height: 96, borderRadius: radius.md },
+  fileChip: {
+    maxWidth: 240,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.lg,
+  },
+  voiceMark: { flexDirection: "row", alignItems: "center", gap: 4, marginTop: 2, alignSelf: "flex-end" },
   userRow: { alignItems: "flex-end", paddingLeft: 56, gap: 2 },
   bubble: { borderRadius: 20, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm + 2 },
   assistant: { gap: spacing.sm },

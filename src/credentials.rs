@@ -143,6 +143,15 @@ pub struct Status {
     pub expires_at_ms: Option<u64>,
 }
 
+/// A [`Status`] plus whether the login store holds the credential. `kind` alone cannot
+/// say: cloud kinds (`aws_sigv4`, `adc`) are also found on the machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    pub status: Status,
+    pub stored: bool,
+}
+
 #[cfg(feature = "daemon")]
 mod stored;
 #[cfg(feature = "daemon")]

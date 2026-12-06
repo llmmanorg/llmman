@@ -85,10 +85,13 @@ export interface RequestInitLike {
   redirect?: "follow" | "manual" | "error";
   headers?: Record<string, string>;
   body?: string;
+  bytes?: Uint8Array;
   signal?: AbortSignal;
 }
 
-export type FetchLike = (url: string, init?: RequestInitLike) => Promise<ResponseLike>;
+export type FetchInit = Omit<RequestInitLike, "bytes" | "body"> & { body?: string | Uint8Array };
+
+export type FetchLike = (url: string, init?: FetchInit) => Promise<ResponseLike>;
 
 export interface ServerConnection {
   /** Base URL, `http(s)://host:port` with an optional path prefix, no trailing slash. */
@@ -204,12 +207,22 @@ export interface TagModel {
   [key: string]: unknown;
 }
 
+/** A provider's credential kind and health, never the secret. */
+export interface Credential {
+  kind: string;
+  state: "ready" | "refresh" | "expired" | (string & {});
+  expires_at_ms?: number;
+  /** In the daemon's login store, so Sign out can remove it. */
+  stored?: boolean;
+}
+
 export interface Provider {
   id: string;
   name: string;
   base_url?: string;
   wire?: string;
   key_set?: boolean;
+  credential?: Credential;
   /** Whether a request would be routed upstream (the daemon holds a usable key). */
   key_usable: boolean;
   key_optional?: boolean;
@@ -221,6 +234,10 @@ export interface Provider {
 
 export interface ProviderModel {
   id: string;
+  /** Absent means it takes chat turns. */
+  chat?: boolean;
+  flagship?: boolean;
+  released?: string;
   /** The effort levels the model takes (`reasoning_effort`), e.g. low…max; absent when unknown. */
   thinking?: string[];
   [key: string]: unknown;
@@ -381,8 +398,10 @@ export class ApiClient {
       // Called unbound: on the web expo/fetch is the browser's fetch, which
       // throws "Illegal invocation" when called as a method of the client.
       const fetchImpl = this.fetchImpl;
+      const { bytes, ...rest } = init;
       const response = fetchImpl(this.urlFor(path), {
-        ...init,
+        ...rest,
+        ...(bytes ? { body: bytes } : {}),
         headers,
         signal: relay?.controller.signal ?? outer,
       });
@@ -460,11 +479,19 @@ export class ApiClient {
 
   /** One provider's models: `GET /llmman/providers/:id`. */
   async providerModels(id: string, opts?: RequestOptions): Promise<ProviderModel[]> {
-    const body = await this.getJson<{ models?: ProviderModel[] }>(
+    return (await this.providerInfo(id, opts)).models;
+  }
+
+  /** `GET /llmman/providers/:id`, with the credential state. */
+  async providerInfo(
+    id: string,
+    opts?: RequestOptions,
+  ): Promise<Omit<Provider, "models"> & { models: ProviderModel[] }> {
+    const body = await this.getJson<Partial<Omit<Provider, "models">> & { models?: ProviderModel[] }>(
       `llmman/providers/${encodeURIComponent(id)}`,
       opts,
     );
-    return body.models || [];
+    return { id, name: id, key_usable: false, ...body, models: body.models || [] };
   }
 
   /**

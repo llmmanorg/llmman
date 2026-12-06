@@ -126,6 +126,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         media_loads: Default::default(),
         video_handover: Default::default(),
         stashed_videos: Default::default(),
+        logins: crate::logins::flows::Hub::live(),
     }
 }
 
@@ -334,6 +335,23 @@ pub(super) async fn multipart_parts(
 /// Binds `build_router(state, false)` on a free loopback port.
 pub(super) async fn serve_router(state: AppState) -> String {
     serve_router_with(state, false).await
+}
+
+/// [`serve_router`] with the peer address handlers see, as the daemon
+/// serves: every client here is 127.0.0.1.
+pub(super) async fn serve_router_connected(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state, false);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    format!("http://127.0.0.1:{}", addr.port())
 }
 
 pub(super) async fn serve_router_with(state: AppState, metrics: bool) -> String {

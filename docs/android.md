@@ -30,6 +30,15 @@ the notification's *Stop* ends it. If the daemon exits, the service restarts
 it with backoff and the UI reloads. A failure shows the daemon's log in the
 app.
 
+### What you see on first launch
+
+A new install has no provider and no model, so the first screen is **Set up**
+([webui.md](webui.md)), not a connection form: the page and the daemon share
+an origin, so there is nothing to connect to. The browser and the daemon share
+`127.0.0.1` on the phone, so a browser sign-in returns to the daemon's
+listener by itself. What you enter goes to the daemon once and is stored in the
+app's private files.
+
 Everything the web UI can do on a desktop works here: the *Models* page's
 search, and pulling any reference `llmman pull` takes (`docker.io/ai/…`,
 `hf.co/…`, …), chat
@@ -48,6 +57,24 @@ connects to `127.0.0.1:17434` gets a `401`. The Shell's token
 start: the app reads it from the daemon's data directory and opens the UI
 with it in the address's fragment. There is no setting to expose
 the API or change the bind address.
+
+### Voice, Tasks and what the WebView cannot do
+
+Dictation and Live ([webui.md](webui.md)) work here: the manifest declares
+`RECORD_AUDIO`, and when the page asks for the microphone (`getUserMedia`)
+`MainActivity` asks Android for the permission and grants the request to the
+page's own origin (`127.0.0.1:17434`), audio only. A camera request, or one
+from any other origin, is refused; the file chooser (photos, files, the camera
+through it) is unchanged. The recording goes to the embedded daemon's
+`/v1/audio/transcriptions` and is never written to storage; the phone needs a
+model that transcribes (Settings → Voice shows which is used). Spoken replies
+use the system's text-to-speech engine; a phone with none installed (some
+de-Googled builds) can pick a text-to-speech model in Settings → Voice.
+
+Tasks run here only while the page is open (the WebView has no background work
+or notifications; the foreground service keeps the daemon alive, not the page),
+and the Tasks page says so. The Expo phone app (`app/`) runs tasks in the
+background and notifies; see [app/README.md](../app/README.md).
 
 Model storage is the app's private data (`Android/data` is not used) and
 is removed with the app or by *Clear storage*. Conversations live in the

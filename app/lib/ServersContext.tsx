@@ -5,9 +5,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
-import { ApiClient } from "@/api/client";
+import type { ApiClient } from "@/api/client";
 import type { ChatSettings } from "@/lib/chatSettings";
-import { onPageKeyEntered, pageKeySource, pageUrl, setPageKey } from "@/lib/page";
+import { buildClient } from "@/lib/clientFor";
+import { onPageKeyEntered, pageUrl, setPageKey } from "@/lib/page";
 import { adoptPageServer } from "@/lib/pageServer";
 import {
   getServerKey,
@@ -86,12 +87,7 @@ export function ServersProvider({ children }: { children: ReactNode }) {
       .then((key) => {
         if (cancelled) return;
         // The page's own daemon (web): its key is the page's, asked for on llmman's 401.
-        const keySource = active.url === pageUrl() ? pageKeySource : undefined;
-        setLoaded({
-          server: active,
-          keyVersion,
-          client: new ApiClient({ url: active.url, key }, undefined, { keySource }),
-        });
+        setLoaded({ server: active, keyVersion, client: buildClient(active, key) });
       });
     return () => {
       cancelled = true;

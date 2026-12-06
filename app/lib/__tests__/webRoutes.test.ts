@@ -22,6 +22,7 @@ test("the page is named per screen, as the web UI names its views", () => {
   expect(documentTitle("/c/abc")).toBe("llmman");
   expect(documentTitle("/shell")).toBe("Shell · llmman");
   expect(documentTitle("/models")).toBe("Models · llmman");
+  expect(documentTitle("/setup")).toBe("Set up · llmman");
   expect(documentTitle("/models/hf.co%2Fx")).toBe("Models · llmman");
   expect(documentTitle("/settings")).toBe("Settings · llmman");
 });

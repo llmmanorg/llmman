@@ -22,6 +22,7 @@ import { effortLabel } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
 import { setPickerAnchor } from "@/lib/pickerAnchor";
 import { setPrefs, usePrefs } from "@/lib/prefs";
+import { setTemporary, useTemporary } from "@/lib/temporaryChat";
 import { font, SIDEBAR_MIN_WIDTH, spacing, useTheme } from "@/lib/theme";
 import { useOpenChat } from "@/lib/useOpenChat";
 
@@ -129,12 +130,24 @@ export function useMenuHeaderLeft(): HeaderButtons {
   return { unstable_headerLeftItems: () => [item] };
 }
 
-/** A chat's header buttons: the menu, and New chat but beside the sidebar, which has its own. */
+function toggleTemporary(on: boolean) {
+  if (on) {
+    setTemporary(false);
+    return;
+  }
+  setTemporary(true);
+  router.navigate("/");
+}
+
+/** Menu, temporary chat toggle, and New chat (only beside the sidebar, which has its own). */
 export function useChatHeaderButtons(): HeaderButtons {
   const menu = useMenuHeaderLeft();
   const openChat = useOpenChat();
   const { docked } = useSidebar();
-  if (docked) return menu;
+  const temporary = useTemporary();
+  if (docked) {
+    return { ...menu, headerRight: () => <TemporaryButton /> };
+  }
   if (Platform.OS === "web") {
     // Inset as the drawer's header had them.
     return {
@@ -151,13 +164,22 @@ export function useChatHeaderButtons(): HeaderButtons {
     };
   }
   if (Platform.OS !== "ios") return { ...menu, headerRight: () => <HeaderActions /> };
-  const item: NativeStackHeaderItem = {
-    type: "button",
-    label: "New chat",
-    icon: { type: "sfSymbol", name: "square.and.pencil" },
-    onPress: () => openChat(),
-  };
-  return { ...menu, unstable_headerRightItems: () => [item] };
+  const items: NativeStackHeaderItem[] = [
+    {
+      type: "button",
+      label: temporary ? "Turn off temporary chat" : "Temporary chat",
+      icon: { type: "sfSymbol", name: temporary ? "bubble.left.fill" : "bubble.left" },
+      selected: temporary,
+      onPress: () => toggleTemporary(temporary),
+    },
+    {
+      type: "button",
+      label: "New chat",
+      icon: { type: "sfSymbol", name: "square.and.pencil" },
+      onPress: () => openChat(),
+    },
+  ];
+  return { ...menu, unstable_headerRightItems: () => items };
 }
 
 /** The chat stacks' options: the page's sides are the chat's own (ChatScreen). */
@@ -176,6 +198,7 @@ export function ModelTitle({ conversation }: { conversation: string }) {
   const box = useRef<ViewInstance>(null);
   const { conv } = useConversation(conversation);
   const model = conv?.model || "";
+  const gem = conv?.gem?.name;
   // The friendly name (lib/modelName.ts), then the chat's thinking level.
   const base = models.displayName(model);
   const name = conv?.effort ? `${base} · ${effortLabel(conv.effort)}` : base;
@@ -191,7 +214,7 @@ export function ModelTitle({ conversation }: { conversation: string }) {
       ref={box}
       onPress={open}
       accessibilityRole="button"
-      accessibilityLabel={`Model: ${model ? name : "none"}`}
+      accessibilityLabel={`${gem ? `Gem ${gem}. ` : ""}Model: ${model ? name : "none"}`}
       accessibilityHint="Choose the model for this chat"
       hitSlop={8}
       style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
@@ -199,9 +222,19 @@ export function ModelTitle({ conversation }: { conversation: string }) {
         { opacity: pressed ? 0.6 : 1, backgroundColor: hovered ? c.surface : "transparent" },
       ]}
     >
-      <Text style={[styles.titleText, { color: c.text }]} numberOfLines={1}>
-        {name}
-      </Text>
+      <View style={styles.titleLines}>
+        {gem ? (
+          <View style={styles.gemLine}>
+            <Icon name={{ ios: "diamond", android: "diamond" }} color={c.accent} size={12} />
+            <Text style={[styles.gemText, { color: c.accent }]} numberOfLines={1}>
+              {gem}
+            </Text>
+          </View>
+        ) : null}
+        <Text style={[styles.titleText, gem ? styles.titleSmall : null, { color: c.text }]} numberOfLines={1}>
+          {name}
+        </Text>
+      </View>
       <Icon name={{ ios: "chevron.down", android: "expand_more" }} color={c.textMuted} size={13} />
     </Pressable>
   );
@@ -215,6 +248,7 @@ export function HeaderActions() {
   if (docked) return null;
   return (
     <View style={styles.actions}>
+      <TemporaryButton />
       <Pressable
         onPress={() => openChat()}
         accessibilityRole="button"
@@ -228,8 +262,41 @@ export function HeaderActions() {
   );
 }
 
+export function TemporaryButton() {
+  const c = useTheme();
+  const on = useTemporary();
+  return (
+    <Pressable
+      onPress={() => toggleTemporary(on)}
+      accessibilityRole="button"
+      accessibilityLabel={on ? "Turn off temporary chat" : "Temporary chat"}
+      accessibilityHint={on ? undefined : "Starts a chat that is not saved"}
+      accessibilityState={{ selected: on }}
+      hitSlop={8}
+      {...(Platform.OS === "web"
+        ? ({ title: on ? "Turn off temporary chat" : "Temporary chat" } as object)
+        : {})}
+      style={styles.icon}
+    >
+      <Icon
+        name={
+          on
+            ? { ios: "bubble.left.fill", android: "chat_bubble" }
+            : { ios: "bubble.left", android: "chat_bubble_outline" }
+        }
+        color={on ? c.accent : c.text}
+        size={21}
+      />
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
   icon: { padding: spacing.xs + 2 },
+  titleLines: { flexShrink: 1, alignItems: "center" },
+  gemLine: { flexDirection: "row", alignItems: "center", gap: 4 },
+  gemText: { fontSize: font.small, fontWeight: "600", flexShrink: 1 },
+  titleSmall: { fontSize: font.small + 1 },
   // At least 36 high: easy to hit with a mouse as with a finger.
   title: {
     flexDirection: "row",

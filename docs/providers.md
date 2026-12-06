@@ -170,6 +170,11 @@ llmman login --provider anthropic --method ?            # what a provider takes
 llmman logout --provider openai-chatgpt
 ```
 
+The same methods are available over HTTP, which the phone app and the web UI
+use (routes in [the API](api.md#signing-in-to-a-provider)). It is the command
+line's code, so the credential is stored in the same place and `llmman
+providers` shows it.
+
 `llmman login [SERVER]` (registries, Hugging Face) is unchanged;
 `--provider` is a different mode, and cannot be combined with `SERVER`,
 `--username` or `--password`. `llmman providers` shows each provider's

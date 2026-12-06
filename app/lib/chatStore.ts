@@ -25,7 +25,8 @@ import {
   type MediaKind,
   type MediaOptions,
 } from "@/lib/media";
-import { removeMedia, storeMedia } from "@/lib/mediaFiles";
+import { removeConversationMedia, removeMedia, storeMedia } from "@/lib/mediaFiles";
+import { promptWithFiles, type AttachedFile } from "@/lib/files";
 
 export type Phase = "idle" | "loading-model" | "thinking" | "streaming" | "generating";
 
@@ -117,6 +118,8 @@ export async function openConversation(id: string, fresh?: Conversation): Promis
 /** Forgets a conversation (after it was deleted). */
 export function dropConversation(id: string) {
   running.get(id)?.abort();
+  // A temporary chat's results were kept for the chat only.
+  if (states.get(id)?.conv?.temporary) void removeConversationMedia([id]);
   states.delete(id);
   emit();
 }
@@ -168,6 +171,16 @@ export async function renameConversation(id: string, title: string): Promise<voi
   await saveConversation(next);
 }
 
+/** Pins a chat to the top of the list, or unpins it. Its place in time is left as it is. */
+export async function setPinned(id: string, pinned: boolean): Promise<void> {
+  const conv = await openConversation(id);
+  if (!conv) return;
+  const { pinned: _old, ...rest } = states.get(id)!.conv!;
+  const next = pinned ? { ...rest, pinned } : rest;
+  set(id, { conv: next });
+  await saveConversation(next);
+}
+
 export function dropConversations(ids: string[]) {
   for (const id of ids) {
     running.get(id)?.abort();
@@ -190,17 +203,19 @@ export function historyFor(messages: Message[], systemPrompt?: string): ChatMess
   if (systemPrompt?.trim()) out.push({ role: "system", content: systemPrompt.trim() });
   for (const m of messages) {
     if (m.generate || m.request || m.media) continue;
+    // A user message's text files go in its text, as fenced blocks.
+    const text = m.role === "user" ? promptWithFiles(m.content, m.files) : m.content;
     if (m.role === "user" && m.images?.length) {
       // Images go as OpenAI `image_url` parts, after the text.
       out.push({
         role: "user",
         content: [
-          ...(m.content ? [{ type: "text" as const, text: m.content }] : []),
+          ...(text ? [{ type: "text" as const, text }] : []),
           ...m.images.map((url) => ({ type: "image_url" as const, image_url: { url } })),
         ],
       });
     } else if (m.role === "user" || (m.role === "assistant" && m.content)) {
-      out.push({ role: m.role, content: m.content });
+      out.push({ role: m.role, content: text });
     }
   }
   return out;
@@ -215,15 +230,23 @@ export interface TurnOptions {
   mediaKinds?: MediaKind[];
 }
 
+/** What else a message carries: text files, and whether it was spoken. */
+export interface MessageExtras {
+  files?: AttachedFile[];
+  voice?: boolean;
+}
+
 export async function send(
   client: ApiClient,
   id: string,
   text: string,
   opts: TurnOptions = {},
   images: string[] = [],
+  extras: MessageExtras = {},
 ): Promise<void> {
   const conv = states.get(id)?.conv;
-  if (!conv || running.has(id) || (!text.trim() && !images.length)) return;
+  const files = extras.files?.length ? extras.files : undefined;
+  if (!conv || running.has(id) || (!text.trim() && !images.length && !files)) return;
   // Claimed before any await, so a second tap cannot start another reply.
   const controller = new AbortController();
   running.set(id, controller);
@@ -231,11 +254,13 @@ export async function send(
     role: "user",
     content: text.trim(),
     ...(images.length ? { images } : {}),
+    ...(files ? { files } : {}),
+    ...(extras.voice ? { voice: true } : {}),
     at: Date.now(),
   };
   const next: Conversation = {
     ...conv,
-    title: conv.title || titleFrom(text) || "Image",
+    title: conv.title || titleFrom(text) || files?.[0]?.name || "Image",
     messages: [...conv.messages, user],
     updatedAt: Date.now(),
   };
@@ -289,7 +314,7 @@ export async function retry(
 export async function editFrom(
   id: string,
   index: number,
-): Promise<{ text: string; images: string[] } | null> {
+): Promise<{ text: string; images: string[]; files?: AttachedFile[] } | null> {
   const conv = states.get(id)?.conv;
   const msg = conv?.messages[index];
   if (!conv || !msg || msg.role !== "user" || running.has(id)) return null;
@@ -299,7 +324,7 @@ export async function editFrom(
   set(id, { conv: next });
   if (kept.length) await saveConversation(next).catch(() => {});
   else await deleteConversation(id).catch(() => {});
-  return { text: msg.content, images: msg.images ?? [] };
+  return { text: msg.content, images: msg.images ?? [], ...(msg.files?.length ? { files: msg.files } : {}) };
 }
 
 /** How often the screen sees new tokens; they arrive faster than is worth rendering. */
@@ -491,7 +516,7 @@ async function generateMedia(
     }
     // Stopped while the bytes came in: nothing is kept.
     if (controller.signal.aborted) throw abortLike();
-    const where = await storeMedia(id, kind, bytes, media.mime);
+    const where = await storeMedia(id, kind, bytes, media.mime, !!states.get(id)?.conv?.temporary);
     write({ media: { ...media, ...where } });
   } catch (e) {
     if (isAbort(e)) write({ stopped: true });

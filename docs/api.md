@@ -9,7 +9,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version` |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
-| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
+| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
 | Prometheus | `/metrics` (off unless `LLMMAN_METRICS` is `1`, `true`, `yes` or `on`) |
@@ -396,7 +396,9 @@ token in hand, when there is one. `credential.state`
 is `ready`; `refresh` (an OAuth access token that has lapsed and is renewed
 by the next request); or `expired` (it cannot be renewed: log in again —
 `key_set` and `key_usable` are then `false`). `expires_at_ms` is present for
-a credential that expires. `credential` is absent when the daemon has none.
+a credential that expires. `credential.stored` is `true` when the login store
+holds it, so `DELETE /llmman/providers/{id}/login` removes it. `credential`
+is absent when the daemon has none.
 `key_set` means "has a credential of any kind" and equals what it always did
 for a provider keyed only by variable or file. `auth` is how a credential is
 attached: `default` (the wire's own), `bearer`, `x-api-key`, `header` or
@@ -476,6 +478,77 @@ The scheme is `https` when the daemon terminates TLS; a phone must then
 trust its certificate. `key_required` says whether a caller must present
 an API key, and `pairing` that the daemon pairs devices. The route never
 returns a key.
+
+## Signing in to a provider
+
+`llmman login --provider` over HTTP, for a client with no terminal (the phone
+app, the web UI). The routes drive the command line's login
+code, so every method [providers.md](providers.md#logging-in) lists is
+available and `credentials.json` holds the same entry. They have the same
+API-key guard as `PUT /llmman/providers/{id}/key` and are refused (403) where
+it is: a daemon reachable beyond loopback without `LLMMAN_API_KEYS`, or a page
+on another site. Secrets are accepted only in a POST body, never in a query
+string, and no reply or log line carries one.
+
+`GET /llmman/providers/{id}/login` answers `{ "id", "loopback", "methods" }`:
+the provider's methods, its default first, then the advanced ones every
+provider takes, each `{ "name", "summary", "kind", "default", "advanced",
+"inputs", "unavailable"? }`.
+
+`kind` is how the sign-in goes: `secret` (paste a key or token, plus named
+parameters for some: Entra, client credentials, Databricks), `device` (code
+and link shown, the daemon polls), `browser` (sign in at a URL; the browser
+returns to a loopback listener of the daemon) or `local` (reads files,
+commands or services of the computer running llmman: `import-*`, `aws-*`,
+`adc`, `service-account`, `managed-identity`, `federated`, `cli`,
+`jwt-bearer`, `command`, `token-file`). An `inputs` entry is a `token`, a
+`file` path, a `command` or a named `param` (`name` is its key in `params`),
+with a `label` and whether it is `required`. `loopback` is whether the request
+came from the computer running llmman: a loopback connection with no
+`Forwarded`, `X-Forwarded-For` or `X-Real-IP` header (a same-computer proxy
+would otherwise make every client look local). A method this client cannot use
+has an `unavailable` message.
+
+`POST /llmman/providers/{id}/login` with `{"method": "...", "token": "...",
+"command": "...", "file": "...", "params": {"tenant_id": "..."}}` starts a
+login (`method` defaults to the provider's first). `secret` and `local`
+methods finish in the request with `{ "state": "done", "id", "method",
+"credential": { "kind", "state" }, "key_usable", "key_env", "env_override" }`.
+
+A slow one (`device`, `browser`) runs on a daemon worker thread and answers at
+once with `{ "state": "pending", "id", "method", "flow", "step" }`: a `device`
+step is `{ "kind": "device", "user_code": "ABCD-1234", "url", "expires_in":
+900 }`, a `browser` step `{ "kind": "browser", "url" }`.
+
+`GET /llmman/logins/{flow}` answers `{ "flow", "id", "state", "step"?,
+"error"? }` with `state` `pending`, `done`, `failed` or `cancelled`; a device
+step's `expires_in` is the time left on the code. `DELETE /llmman/logins/{flow}`
+cancels it (browser listener closed, polling stopped; an ended flow is
+reported as it ended). A finished flow is kept for 15 minutes, then `GET` is a
+404. There is **one flow per provider**: any login for a provider (or signing
+out) cancels its flow in progress, so an abandoned device code cannot finish
+over a key pasted since; at most 8 flows wait at once (429).
+
+`DELETE /llmman/providers/{id}/login` is `llmman logout --provider`: it
+cancels the provider's flow, removes the stored login and answers `{id,
+removed, credential?, key_usable, key_env, env_override, config_key}`.
+`config_key: true` means `llmman.conf` still has a key (set with `PUT
+.../key`; `DELETE .../key` removes it), `env_override` that the environment
+variable still applies.
+
+Failures are `{"error": ...}`: 400 for a bad request (a token of the wrong
+shape, a missing input, a method the provider does not take, or one that wants
+a prompt a request cannot answer; the daemon's standard input is never read),
+404 for an unknown provider or flow, 409 for a `browser` method from a client
+not on the computer running llmman (the message says to finish there or use a
+device-code or paste method), 502 when the provider's server refuses or fails,
+504 when it does not answer within 40 seconds. A flow that fails later reports
+it in `error`.
+
+`local` methods are served only to a client on the computer (409 otherwise)
+and only to the daemon's own API key, not a paired device (403). `command` runs
+a program as the daemon's user, so a daemon without `LLMMAN_API_KEYS` also
+refuses it (403).
 
 ## Pairing devices
 

@@ -87,6 +87,14 @@ impl Provider {
         crate::chains::chain_for(&self.id)?.status(&self.id)
     }
 
+    /// [`Provider::credential_status`], and whether the login store holds
+    /// a credential for this provider.
+    pub fn credential_report(&self) -> Option<crate::credentials::Report> {
+        let status = self.credential_status()?;
+        let stored = crate::credentials::Store::user().is_some_and(|s| s.get(&self.id).is_some());
+        Some(crate::credentials::Report { status, stored })
+    }
+
     /// The credential to spend, in the order environment variable, stored
     /// credential, `llmman.conf` (`api_key`, then `api_key_command` /
     /// `api_key_file`). The environment wins as it always has: it is the

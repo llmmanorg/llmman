@@ -8,6 +8,7 @@ import type { ComponentProps } from "react";
 import { View } from "react-native";
 
 type SymbolName = ComponentProps<typeof SymbolView>["name"];
+export type IconName = SymbolName;
 
 export function Icon({ name, size = 22, color }: { name: SymbolName; size?: number; color: string }) {
   return (

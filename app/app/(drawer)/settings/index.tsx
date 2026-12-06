@@ -2,26 +2,39 @@
 // the greeting, what sends a message (web), the daemon's key (web; a phone
 // keeps one per server), pairing a phone, and the conversations stored here.
 
-import { useEffect, useState } from "react";
-import { Platform, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Platform, ScrollView, StyleSheet, Switch, Text, View } from "react-native";
 
 import { hostLabel } from "@/api/serverUrl";
 import { ConnectAPhone } from "@/components/ConnectAPhone";
 import { Segments } from "@/components/models/bits";
 import { Button, Field } from "@/components/ui";
-import { alert } from "@/lib/alert";
+import { alert, confirmDelete } from "@/lib/alert";
 import { dropConversations } from "@/lib/chatStore";
 import { useDaemon } from "@/lib/DaemonContext";
 import { allConversations, deleteAllConversations, exportJson } from "@/lib/conversations";
+import { errorText } from "@/lib/errorText";
+import { chooseModel } from "@/lib/modelChoice";
+import { useModels } from "@/lib/ModelsContext";
 import { setPrefs, usePrefs, type SendWith, type ThemePref } from "@/lib/prefs";
 import { saveFile } from "@/lib/saveFile";
 import { useServers } from "@/lib/ServersContext";
 import { font, readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
+import { pickTranscriptionModel } from "@/lib/voice/models";
+import { getMicStatus, openMicSettings, type MicStatus } from "@/lib/voice/permission";
+import { Speaker } from "@/lib/voice/speaker";
+import { useSpeakEngine } from "@/lib/voice/useSpeakEngine";
+import { setVoicePrefs, useVoicePrefs, type SpeakEngineChoice } from "@/lib/voicePrefs";
 
 const THEMES = [
   { value: "system", label: "System" },
   { value: "light", label: "Light" },
   { value: "dark", label: "Dark" },
+] as const;
+
+const SPEAKERS = [
+  { value: "device", label: "Device voice" },
+  { value: "model", label: "Server model" },
 ] as const;
 
 const SEND_WITH = [
@@ -69,21 +82,19 @@ export default function Settings() {
       const date = new Date().toISOString().slice(0, 10);
       await saveFile(`llmman-chats-${date}.json`, exportJson(convs), "application/json");
     } catch (e) {
-      alert("Could not export", e instanceof Error ? e.message : String(e));
+      alert("Could not export", errorText(e));
     } finally {
       setBusy(false);
     }
   };
 
   const deleteAll = () =>
-    alert("Delete every conversation?", "All chats stored on this device, for every server, are deleted.", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete all",
-        style: "destructive",
-        onPress: async () => dropConversations(await deleteAllConversations()),
-      },
-    ]);
+    confirmDelete(
+      "Delete every conversation?",
+      "All chats stored on this device, for every server, are deleted.",
+      async () => dropConversations(await deleteAllConversations()),
+      "Delete all",
+    );
 
   return (
     <ScrollView
@@ -149,6 +160,8 @@ export default function Settings() {
         </Section>
       ) : null}
 
+      <VoiceSection />
+
       {/* Remounted per server: its codes and addresses are that server's. */}
       <ConnectAPhone key={active?.url} />
 
@@ -178,6 +191,131 @@ export default function Settings() {
   );
 }
 
+function VoiceSection() {
+  const c = useTheme();
+  const voice = useVoicePrefs();
+  const models = useModels();
+  const engine = useSpeakEngine();
+  const [language, setLanguage] = useState(voice.language);
+  const [mic, setMic] = useState<MicStatus | null>(null);
+  const sample = useRef<Speaker | null>(null);
+  useEffect(() => {
+    void getMicStatus().then(setMic);
+    return () => sample.current?.stop();
+  }, []);
+
+  const automatic = pickTranscriptionModel(models.local, models.providers, "");
+  const input = voice.inputModel
+    ? models.displayName(voice.inputModel)
+    : automatic
+      ? `Automatic (${models.displayName(automatic)})`
+      : "Automatic (no speech model on this server yet)";
+
+  const chooseInput = async () => {
+    const ref = await chooseModel({
+      filter: "transcribe",
+      current: voice.inputModel,
+      automatic: "Automatic: the first speech model the server lists",
+      title: "Speech to text model",
+    });
+    if (ref !== null) void setVoicePrefs({ inputModel: ref });
+  };
+  const chooseSpeaker = async () => {
+    const ref = await chooseModel({
+      filter: "speak",
+      current: voice.speakModel,
+      automatic: "Device voice",
+      title: "Text to speech model",
+    });
+    if (ref === null) return;
+    void setVoicePrefs(
+      ref ? { speakModel: ref, speakEngine: "model" } : { speakModel: "", speakEngine: "device" },
+    );
+  };
+  const trySpeaking = () => {
+    sample.current?.stop();
+    sample.current = new Speaker(engine());
+    sample.current.say("Hello. This is how llmman reads replies out loud.");
+  };
+
+  return (
+    <Section title="Voice">
+      <Text style={[styles.hint, { color: c.textMuted }]}>
+        Dictation (the microphone in the prompt bar) and Live use the server&apos;s own speech model, so what
+        you say goes to your server or your provider and nowhere else.
+      </Text>
+      <Text style={[styles.sub, { color: c.text }]}>Speech to text</Text>
+      <Text
+        style={[styles.hint, { color: c.textMuted }]}
+        accessibilityLabel={`Speech to text model: ${input}`}
+      >
+        {input}
+      </Text>
+      <Button title="Choose the speech to text model" kind="secondary" onPress={() => void chooseInput()} />
+
+      <Text style={[styles.sub, { color: c.text }]}>Spoken replies</Text>
+      <Segments
+        options={SPEAKERS}
+        value={voice.speakEngine}
+        onChange={(speakEngine: SpeakEngineChoice) => {
+          if (speakEngine === "model" && !voice.speakModel) void chooseSpeaker();
+          else void setVoicePrefs({ speakEngine });
+        }}
+        label="Spoken replies"
+        inset={0}
+      />
+      {voice.speakEngine === "model" ? (
+        <>
+          <Text style={[styles.hint, { color: c.textMuted }]}>
+            {voice.speakModel ? models.displayName(voice.speakModel) : "No model chosen"}
+          </Text>
+          <Button
+            title="Choose the text to speech model"
+            kind="secondary"
+            onPress={() => void chooseSpeaker()}
+          />
+        </>
+      ) : null}
+      <Button title="Try it" kind="plain" onPress={trySpeaking} />
+
+      <Field
+        label="Language"
+        value={language}
+        onChangeText={setLanguage}
+        onBlur={() => void setVoicePrefs({ language })}
+        onSubmitEditing={() => void setVoicePrefs({ language })}
+        placeholder="Automatic"
+        hint="A hint like en, fr-CA or ja, for the speech models and the device voice. Leave it empty for automatic."
+      />
+
+      <View style={styles.switchRow}>
+        <Text style={{ color: c.text, fontSize: font.body, flex: 1 }}>Speak replies in Live</Text>
+        <Switch
+          value={voice.speakInLive}
+          onValueChange={(speakInLive) => void setVoicePrefs({ speakInLive })}
+          accessibilityLabel="Speak replies in Live"
+          trackColor={{ true: c.accent }}
+        />
+      </View>
+
+      {mic && mic.state !== "granted" ? (
+        <>
+          <Text style={[styles.hint, { color: c.textMuted }]}>
+            {mic.state === "unsupported"
+              ? mic.reason
+              : mic.state === "denied"
+                ? "The microphone is off for llmman, so dictation and Live cannot hear you."
+                : "llmman asks for the microphone the first time you dictate or open Live."}
+          </Text>
+          {mic.state === "denied" && Platform.OS !== "web" ? (
+            <Button title="Open Settings" kind="secondary" onPress={openMicSettings} />
+          ) : null}
+        </>
+      ) : null}
+    </Section>
+  );
+}
+
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   const c = useTheme();
   return (
@@ -195,4 +333,6 @@ const styles = StyleSheet.create({
   section: { gap: spacing.sm },
   title: { fontSize: font.small + 1, fontWeight: "600" },
   hint: { fontSize: font.small, lineHeight: 18 },
+  sub: { fontSize: font.body - 1, fontWeight: "600", marginTop: spacing.sm },
+  switchRow: { flexDirection: "row", alignItems: "center", gap: spacing.md },
 });

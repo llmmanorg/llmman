@@ -1,0 +1,250 @@
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
+
+import { ChatScreen } from "../ChatScreen";
+import { idleDictation } from "@/test/dictation";
+import type { Dictation } from "@/lib/voice/useDictation";
+
+jest.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+}));
+
+const mockRouter = { push: jest.fn(), replace: jest.fn(), navigate: jest.fn() };
+jest.mock("expo-router", () => ({
+  get router() {
+    return mockRouter;
+  },
+  Stack: { Screen: () => null },
+}));
+let mockFocused = true;
+jest.mock("expo-router/react-navigation", () => ({ useIsFocused: () => mockFocused }));
+let mockTaskCount = 0;
+jest.mock("@/lib/tasks/store", () => ({ getTasks: () => new Array(mockTaskCount).fill({}) }));
+
+let mockDictation: Dictation;
+let mockOnText: (text: string) => void = () => {};
+jest.mock("@/lib/voice/useDictation", () => ({
+  useDictation: (onText: (text: string) => void) => {
+    mockOnText = onText;
+    return mockDictation;
+  },
+}));
+jest.mock("@/lib/voice/useReadAloud", () => ({ useReadAloud: () => ({ reading: null, toggle: jest.fn() }) }));
+
+const mockSend = jest.fn(async () => {});
+let mockConv: { id: string; server: string; model: string; messages: unknown[] };
+jest.mock("@/lib/chatStore", () => ({
+  editFrom: jest.fn(),
+  openConversation: jest.fn(async () => ({})),
+  retry: jest.fn(),
+  send: (...a: unknown[]) => (mockSend as (...x: unknown[]) => Promise<void>)(...a),
+  setMediaOptions: jest.fn(),
+  setModel: jest.fn(),
+  stop: jest.fn(),
+  useConversation: () => ({ conv: mockConv, phase: "idle" }),
+}));
+
+const mockServer = { id: "s", name: "Home", url: "http://127.0.0.1:17434" };
+let mockActive: typeof mockServer | null = mockServer;
+jest.mock("@/lib/ServersContext", () => ({
+  useServers: () => ({
+    client: {},
+    active: mockActive,
+    servers: mockActive ? [mockActive] : [],
+    activate: jest.fn(),
+  }),
+}));
+
+let mockMediaKinds: string[] = [];
+jest.mock("@/lib/ModelsContext", () => ({
+  useModels: () => ({
+    local: [],
+    providers: [],
+    loading: false,
+    error: null,
+    loadedAt: 0,
+    selected: "llama3",
+    mediaKinds: () => mockMediaKinds,
+    acceptsImages: () => true,
+    isLoaded: () => true,
+    markLoaded: jest.fn(),
+    displayName: (ref: string) => ref,
+  }),
+}));
+jest.mock("@/lib/gems", () => ({ useGems: () => ({ gems: [] }) }));
+jest.mock("@/lib/prefs", () => ({ usePrefs: () => ({ name: "", sendWith: "enter" }) }));
+jest.mock("@/lib/useKeyboardShown", () => ({ useKeyboardShown: () => false }));
+jest.mock("@/components/shell/Header", () => ({
+  ModelTitle: () => null,
+  usePageSides: () => ({ paddingLeft: 0, paddingRight: 0 }),
+  useWide: () => false,
+}));
+jest.mock("@/components/chat/MessageView", () => ({ MessageView: () => null }));
+jest.mock("@/lib/attachments", () => ({ MAX_IMAGES: 4, pickImages: jest.fn(), prepareImage: jest.fn() }));
+const mockPickFiles = jest.fn();
+jest.mock("@/lib/fileAttach", () => ({
+  pickTextFiles: (...a: unknown[]) => mockPickFiles(...a),
+  readTextFiles: jest.fn(),
+}));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockDictation = { ...idleDictation };
+  mockActive = mockServer;
+  mockFocused = true;
+  mockTaskCount = 0;
+  mockMediaKinds = [];
+  mockConv = { id: "a", server: mockServer.url, model: "llama3", messages: [] };
+});
+
+const field = () => screen.getByPlaceholderText(/Ask llmman|Describe a task/);
+const mode = (name: string) => screen.getByRole("radio", { name });
+
+describe("Chat / Task toggle", () => {
+  it("starts in Chat: the toggle says so and the bar is the usual one", async () => {
+    await render(<ChatScreen id="a" />);
+    expect(mode("Chat").props.accessibilityState).toMatchObject({ checked: true, selected: true });
+    expect(mode("Task").props.accessibilityState).toMatchObject({ checked: false, selected: false });
+    expect(screen.getByPlaceholderText("Ask llmman")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add to the message" })).toBeTruthy();
+  });
+
+  it("Chat mode still sends a message and opens no form", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.changeText(field(), "hello there");
+    await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+    expect(mockSend).toHaveBeenCalled();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  it("Task mode asks for a task, hides Live and the plus, and keeps the microphone", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(mode("Task"));
+    expect(mode("Task").props.accessibilityState).toMatchObject({ checked: true, selected: true });
+    expect(screen.getByPlaceholderText("Describe a task")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Live" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Dictate" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add to the message" }).props.accessibilityState).toMatchObject(
+      {
+        disabled: true,
+      },
+    );
+    await fireEvent.press(mode("Chat"));
+    expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
+    expect(screen.getByPlaceholderText("Ask llmman")).toBeTruthy();
+  });
+
+  it("Task mode's Send opens the New task form with the text, a title and the model, and sends nothing", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(mode("Task"));
+    await fireEvent.changeText(field(), "Summarize the top tech news and list three links");
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "Create task" }));
+    expect(mockRouter.push).toHaveBeenCalledWith({
+      pathname: "/tasks/[id]",
+      params: {
+        id: "new",
+        prompt: "Summarize the top tech news and list three links",
+        title: "Summarize the top tech news and",
+        model: "llama3",
+      },
+    });
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it("back from the form: the text stays if no task was saved, and goes if one was", async () => {
+    const { rerender } = await render(<ChatScreen id="a" />);
+    await fireEvent.press(mode("Task"));
+    await fireEvent.changeText(field(), "Water the plants");
+    await fireEvent.press(screen.getByRole("button", { name: "Create task" }));
+    mockFocused = false;
+    await rerender(<ChatScreen id="a" />);
+    mockFocused = true;
+    await rerender(<ChatScreen id="a" />);
+    expect(field().props.value).toBe("Water the plants");
+
+    await fireEvent.press(screen.getByRole("button", { name: "Create task" }));
+    mockFocused = false;
+    await rerender(<ChatScreen id="a" />);
+    mockTaskCount = 1;
+    mockFocused = true;
+    await rerender(<ChatScreen id="a" />);
+    expect(field().props.value).toBe("");
+    expect(screen.getByPlaceholderText("Describe a task")).toBeTruthy();
+  });
+
+  it("Task mode with an empty field cannot create a task", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(mode("Task"));
+    await fireEvent.changeText(field(), "   ");
+    expect(screen.queryByRole("button", { name: "Create task" })).toBeNull();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  it("dictated text lands in the field in Task mode", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(mode("Task"));
+    await act(async () => mockOnText("water the plants"));
+    expect(screen.getByPlaceholderText("Describe a task").props.value).toBe("water the plants");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeTruthy();
+  });
+
+  it("goes back to Chat for a new chat (a screen made for it), and tells the home screen", async () => {
+    const onTaskMode = jest.fn();
+    const { rerender } = await render(<ChatScreen key="a" id="a" onTaskMode={onTaskMode} />);
+    await fireEvent.press(mode("Task"));
+    expect(onTaskMode).toHaveBeenLastCalledWith(true);
+    mockConv = { ...mockConv, id: "b" };
+    await rerender(<ChatScreen key="b" id="b" onTaskMode={onTaskMode} />);
+    expect(mode("Chat").props.accessibilityState).toMatchObject({ selected: true });
+    expect(screen.getByPlaceholderText("Ask llmman")).toBeTruthy();
+    expect(onTaskMode).toHaveBeenLastCalledWith(false);
+  });
+
+  it("is hidden while recording and while transcribing", async () => {
+    mockDictation = { ...idleDictation, state: "recording", elapsedMs: 3000 };
+    const { rerender } = await render(<ChatScreen id="a" />);
+    expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+    mockDictation = { ...idleDictation, state: "transcribing" };
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+    mockDictation = { ...idleDictation };
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.getByRole("radio", { name: "Task" })).toBeTruthy();
+  });
+
+  it("a file attached in Chat stays out of a task: the note says so and only text makes it sendable", async () => {
+    mockPickFiles.mockResolvedValueOnce({
+      files: [{ name: "notes.md", text: "x", bytes: 10 }],
+      problems: [],
+    });
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(screen.getByRole("button", { name: "Add to the message" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Files" }));
+    await screen.findByText("notes.md");
+    expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+    await fireEvent.press(mode("Task"));
+    expect(screen.getByText("Attached files and images are not part of a task.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dictate" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create task" })).toBeNull();
+    await fireEvent.changeText(field(), "Check the build");
+    await fireEvent.press(screen.getByRole("button", { name: "Create task" }));
+    expect(mockRouter.push).toHaveBeenCalledWith(
+      expect.objectContaining({ params: expect.objectContaining({ prompt: "Check the build" }) }),
+    );
+  });
+
+  it("has no toggle for a media generation model, without a model, or without a server", async () => {
+    mockMediaKinds = ["image"];
+    const { rerender } = await render(<ChatScreen id="a" />);
+    expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+    mockMediaKinds = [];
+    mockConv = { ...mockConv, model: "" };
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+    mockConv = { ...mockConv, model: "llama3" };
+    mockActive = null;
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+  });
+});

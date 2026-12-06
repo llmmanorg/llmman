@@ -256,11 +256,18 @@ export async function generateVideo(
 // ---- Audio -----------------------------------------------------------------
 
 /** `POST /v1/audio/speech` (OpenAI's field is `input`); the answer is a wav. */
-export async function generateAudio(
+export async function speech(
   client: ApiClient,
-  { model, prompt, signal, ...knobs }: MediaRequest,
+  { model, input, ...extra }: { model: string; input: string } & Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<MediaPayload> {
-  const body = { model, input: prompt, response_format: "wav", ...mediaFields(knobs, ["width", "height"]) };
-  const r = await client.postJson("v1/audio/speech", body, { signal });
+  const r = await client.postJson(
+    "v1/audio/speech",
+    { model, input, response_format: "wav", ...extra },
+    { signal },
+  );
   return { bytes: await readBytes(r, signal), mime: typeOf(r, "audio/wav") };
 }
+
+export const generateAudio = (client: ApiClient, { model, prompt, signal, ...knobs }: MediaRequest) =>
+  speech(client, { model, input: prompt, ...mediaFields(knobs, ["width", "height"]) }, signal);

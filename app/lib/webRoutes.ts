@@ -18,6 +18,9 @@ export function hashRoute(hash: string): string | null {
 
 const TITLES: [prefix: string, title: string][] = [
   ["/shell", "Shell"],
+  ["/gems", "Gems"],
+  ["/tasks", "Tasks"],
+  ["/live", "Live"],
   ["/models", "Models"],
   ["/providers", "Providers"],
   ["/settings", "Settings"],
@@ -26,6 +29,7 @@ const TITLES: [prefix: string, title: string][] = [
   ["/connect", "Add a server"],
   ["/pair", "Pair this device"],
   ["/welcome", "Connect"],
+  ["/setup", "Set up"],
 ];
 
 /** The page's title for `pathname`: "Shell · llmman", as the web UI names its views; chats are "llmman". */
@@ -40,6 +44,7 @@ const SHEETS = new Set([
   "/chat-settings",
   "/generate-settings",
   "/chat-actions",
+  "/choose-model",
   "/provider-key",
   "/connect",
   "/pair",

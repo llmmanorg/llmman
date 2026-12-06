@@ -3,6 +3,10 @@ import type { ExpoConfig } from "expo/config";
 // The manatee's backdrop, shared with scripts/make-icons.mjs.
 import brand from "./assets/brand.json";
 
+// What the microphone is for, said once for both platforms' permission prompts.
+const MICROPHONE =
+  "llmman listens while you dictate or talk in Live. The audio is sent to the llmman server you chose (and to the model provider it uses, if you pick a hosted speech model) and is not kept.";
+
 const config: ExpoConfig = {
   name: "llmman",
   slug: "llmman-mobile",
@@ -28,6 +32,7 @@ const config: ExpoConfig = {
       NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
       NSLocalNetworkUsageDescription:
         "llmman connects to the computer running llmman serve on your local network.",
+      NSMicrophoneUsageDescription: MICROPHONE,
     },
   },
   android: {
@@ -38,6 +43,9 @@ const config: ExpoConfig = {
       monochromeImage: "./assets/android-icon-monochrome.png",
     },
     predictiveBackGestureEnabled: false,
+    // POST_NOTIFICATIONS for tasks; RECORD_AUDIO comes with the audio plugins below.
+    // No exact alarms: a slightly late reminder needs no special permission.
+    permissions: ["android.permission.POST_NOTIFICATIONS"],
   },
   web: {
     // One page: llmman serve answers only `/` with index.html.
@@ -62,13 +70,15 @@ const config: ExpoConfig = {
         dark: { image: "./assets/llmman-mark.png", backgroundColor: brand.darkBackground },
       },
     ],
+    // Photos and codes only, but its plugin strips RECORD_AUDIO unless told the app
+    // records, which dictation and Live need.
     [
       "expo-camera",
       {
         cameraPermission:
           "llmman uses the camera to scan the pairing code your computer shows and to take photos for a chat.",
-        microphonePermission: false,
-        recordAudioAndroid: false,
+        microphonePermission: MICROPHONE,
+        recordAudioAndroid: true,
       },
     ],
     [
@@ -77,7 +87,7 @@ const config: ExpoConfig = {
         photosPermission: "llmman attaches the photos you choose to a chat.",
         cameraPermission:
           "llmman uses the camera to scan the pairing code your computer shows and to take photos for a chat.",
-        microphonePermission: false,
+        microphonePermission: MICROPHONE,
       },
     ],
     [
@@ -96,16 +106,44 @@ const config: ExpoConfig = {
         // security config matches domains only, not IP ranges, so cleartext
         // cannot be limited to private addresses and is allowed app-wide
         // (iOS limits it to local networks, above).
-        android: { usesCleartextTraffic: true },
+        android: {
+          usesCleartextTraffic: true,
+          // R8 strips the no-argument constructor WorkManager's Room database (from
+          // expo-background-task) is created from by reflection, crashing at launch.
+          extraProguardRules: "-keep class * extends androidx.room.RoomDatabase { <init>(); }",
+        },
       },
     ],
-    // Generated video and sound play in the chat, in the foreground only;
-    // nothing records.
+    // Generated video and sound play in the chat, in the foreground only.
     ["expo-video", { supportsBackgroundPlayback: false, supportsPictureInPicture: false }],
+    // Server speech playback and the microphone permission. No background audio: Live
+    // ends when the app leaves the screen.
     [
       "expo-audio",
-      { microphonePermission: false, recordAudioAndroid: false, enableBackgroundPlayback: false },
+      { microphonePermission: MICROPHONE, recordAudioAndroid: true, enableBackgroundPlayback: false },
     ],
+    // Streams 16 kHz mono PCM, since expo-audio cannot record a WAV the server reads on
+    // Android. Everything beyond the microphone is off.
+    [
+      "@siteed/audio-studio",
+      {
+        enablePhoneStateHandling: false,
+        enableNotifications: false,
+        enableBackgroundAudio: false,
+        enableDeviceDetection: false,
+        iosConfig: { microphoneUsageDescription: MICROPHONE },
+      },
+    ],
+    // Local notifications for tasks (due, run done); nothing is pushed from a server.
+    [
+      "expo-notifications",
+      { icon: "./assets/android-icon-monochrome.png", color: "#1F7A72", defaultChannel: "tasks" },
+    ],
+    // Runs due tasks in the background (WorkManager, BGTaskScheduler); adds iOS's
+    // `processing` background mode.
+    "expo-background-task",
+    // Launcher shortcuts that open llmman://new, llmman://live and llmman://tasks.
+    "./plugins/withAndroidShortcuts",
     // Font or display size changes must not recreate the activity.
     "./plugins/withActivityConfigChanges",
   ],

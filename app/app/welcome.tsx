@@ -1,4 +1,4 @@
-// First run: connect to the computer running llmman serve.
+// First run with no daemon of the app's own (iOS, plain Android): connect to a computer running llmman serve.
 
 import { router } from "expo-router";
 import { ScrollView, StyleSheet, Text } from "react-native";
@@ -19,8 +19,9 @@ export default function Welcome() {
             Connect to llmman
           </Text>
           <Text style={[styles.lead, { color: c.textMuted }]}>
-            This app is a remote for a computer running llmman serve. Enter the address it listens on and, if
-            it has one, its API key (LLMMAN_API_KEYS).
+            llmman runs on a computer (llmman serve) or on an Android phone with the llmman app. This app is a
+            remote for it: enter the address it listens on and, if it has one, its API key (LLMMAN_API_KEYS).
+            Once connected, you pick a provider and sign in there.
           </Text>
           <ConnectForm onConnected={() => router.replace("/")} />
         </ScrollView>

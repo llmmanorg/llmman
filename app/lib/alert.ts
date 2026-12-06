@@ -21,3 +21,10 @@ export function alert(title: string, message?: string, buttons?: AlertButton[]):
     chosen?.onPress?.();
   });
 }
+
+export function confirmDelete(title: string, message: string, onConfirm: () => unknown, label = "Delete") {
+  alert(title, message, [
+    { text: "Cancel", style: "cancel" },
+    { text: label, style: "destructive", onPress: () => void onConfirm() },
+  ]);
+}

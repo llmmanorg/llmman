@@ -1,14 +1,17 @@
 // The app's shell: conversations in a drawer on phones and a persistent
 // sidebar on wide screens, with chat as home.
 
-import { Redirect } from "expo-router";
+import { Redirect, router } from "expo-router";
+import { useEffect } from "react";
 import { Drawer } from "expo-router/drawer";
 import { ActivityIndicator, StyleSheet, useWindowDimensions, View } from "react-native";
 
 import { DrawerContent } from "@/components/shell/DrawerContent";
 import { MenuButton, useSidebar } from "@/components/shell/Header";
 import { usePageHeader } from "@/components/shell/PageHeader";
+import { settle } from "@/lib/firstRun";
 import { useServers } from "@/lib/ServersContext";
+import { useSetupGate } from "@/lib/useSetupGate";
 import { spacing, useTheme } from "@/lib/theme";
 
 export default function DrawerLayout() {
@@ -16,9 +19,17 @@ export default function DrawerLayout() {
   const { docked } = useSidebar();
   const { width } = useWindowDimensions();
   const { ready, active } = useServers();
+  const gate = useSetupGate();
+  const toSetup = !!active && gate === "setup";
+  useEffect(() => {
+    if (!toSetup || !active) return;
+    // Set up is offered once per launch, not at every return to the shell.
+    settle(active.url, "home");
+    router.replace("/setup");
+  }, [toSetup, active]);
   // The terminal is as wide as the page; its title is at the page's edge.
   const page = usePageHeader(Number.MAX_SAFE_INTEGER);
-  if (!ready) {
+  if (!ready || (active && (gate === "checking" || gate === "setup"))) {
     return (
       <View
         style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: c.background }}
@@ -59,6 +70,8 @@ export default function DrawerLayout() {
     >
       <Drawer.Screen name="(home)" options={{ title: "New chat", headerShown: false }} />
       <Drawer.Screen name="c" options={{ title: "Chat", headerShown: false }} />
+      <Drawer.Screen name="gems" options={{ title: "Gems", headerShown: false }} />
+      <Drawer.Screen name="tasks" options={{ title: "Tasks", headerShown: false }} />
       <Drawer.Screen name="models" options={{ title: "Models", headerShown: false }} />
       <Drawer.Screen name="providers" options={{ title: "Providers", headerShown: false }} />
       <Drawer.Screen name="shell" options={{ title: "Shell", ...page }} />
