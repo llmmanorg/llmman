@@ -76,13 +76,13 @@ use backend::{
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
-    available_cpus, backend_ctx_size, container_cpu_limit, effective_num_parallel,
+    backend_ctx_size, container_cpu_limit, effective_num_parallel,
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
     gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, looks_like_oom,
     max_loaded_models_from_env, max_queue_from_env, metrics_enabled_from_env,
     next_ctx_size_after_oom, num_parallel_from_env, num_thread_oversubscription_warning,
-    sched_spread_from_env, supports_context_shift, threads_for_cpus, threads_from_env_or_host,
-    tls_from_env, warning_cpu_limit, whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
+    sched_spread_from_env, supports_context_shift, threads_from_env_or_host, tls_from_env,
+    whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -334,19 +334,10 @@ struct Inner {
     // See threads_from_env_or_host's doc comment. Resolved once at
     // startup and passed to every llama-server spawn.
     threads: Option<u32>,
-    // See available_cpus's doc comment: `std::thread::available_parallelism`
-    // snapshotted once at startup so per-request `options.num_thread`
-    // oversubscription warnings compare against the same baseline.
-    available_cpus: Option<u32>,
     // See container_cpu_limit's doc comment: the backend container's
     // `--cpus`. Snapshotted with `threads` so a later cgroup change
     // cannot leave the two disagreeing.
     cpu_limit: Option<f64>,
-    // See warning_cpu_limit's doc comment: effective CPU limit snapshotted
-    // once at startup for per-request `options.num_thread` warnings
-    // (preserves fractional cgroup v1 quotas without altering `--cpus` or
-    // default `--threads`).
-    warning_cpu_limit: Option<f64>,
     // On unless `--no-hardened`/`LLMMAN_NO_HARDENED`: passed to every
     // container spawn (see `container::hardened_args`); nothing under
     // `bin`/`path`.
@@ -2766,12 +2757,9 @@ async fn resolve_target(
     }
     if matches!(&model_path, ModelPath::Gguf(..)) && !ds4 && !speech {
         if let Some(requested) = opts.threads {
-            if let Some(warning) = num_thread_oversubscription_warning(
-                model_ref,
-                requested,
-                state.0.warning_cpu_limit,
-                state.0.available_cpus,
-            ) {
+            if let Some(warning) =
+                num_thread_oversubscription_warning(model_ref, requested, state.0.cpu_limit)
+            {
                 eprintln!("{warning}");
             }
         }
@@ -5698,9 +5686,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // Resolved once and logged, so a surprising thread count or
     // container limit is explainable from the startup output.
     let cpu_limit = container_cpu_limit();
-    let warning_cpu_limit = warning_cpu_limit();
-    let available_cpus = available_cpus();
-    let threads = threads_for_cpus(available_cpus);
+    let threads = threads_from_env_or_host();
     if let Some(n) = threads {
         eprintln!("[llmman] llama-server gets --threads {n} (half the available CPUs above 8, else all of them)");
     } else if std::env::var_os("LLAMA_ARG_THREADS").is_some() {
@@ -5835,9 +5821,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         split_mode: sched_spread_from_env(),
         num_parallel: num_parallel_from_env(),
         threads,
-        available_cpus,
         cpu_limit,
-        warning_cpu_limit,
         hardened,
         max_queue: max_queue_from_env(),
         max_loaded_models: max_loaded_models_from_env(),
