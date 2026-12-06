@@ -373,6 +373,11 @@ pub(super) fn listed_model_facts(
             let Ok(manifest) = store.read_manifest(&img.digest) else {
                 return Arc::default();
             };
+            let has_sep_projector = crate::modelpack::has_projector_layer(&manifest);
+            // Sample extraction state before reading headers so a concurrent
+            // extraction cannot complete in between and cache stale facts.
+            let unextracted_weight_tar = !has_sep_projector
+                && crate::modelpack::has_unextracted_weight_tar(store_path, cache_path, &manifest);
             let gguf = crate::modelpack::gguf_info(store_path, cache_path, &manifest);
             let projector = crate::modelpack::projector_info(store_path, cache_path, &manifest);
             let template = match &gguf {
@@ -387,9 +392,11 @@ pub(super) fn listed_model_facts(
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer projector is unextracted.
+            // Not cached while a separate tar projector is unextracted, or
+            // (without a separate projector) while any weight tar is still
+            // unextracted and could supply or supersede an embedded projector.
             let projector_pending =
-                projector.is_none() && crate::modelpack::has_projector_layer(&manifest);
+                (projector.is_none() && has_sep_projector) || unextracted_weight_tar;
             if gguf.is_some() && !projector_pending {
                 MODEL_FACTS
                     .lock()
@@ -2778,5 +2785,149 @@ mod tests {
         let json = model_info_json(&info);
         assert_eq!(json["at.ceiling"].as_array().map(Vec::len), Some(1024));
         assert_eq!(json["past.ceiling"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn listed_model_facts_refreshes_after_embedded_projector_tar_extracts() {
+        let gguf = |u32s: &[(&str, u32)], strs: &[(&str, &str)], bools: &[(&str, bool)]| {
+            let p = crate::gguf::write_test_gguf_with_bools(u32s, strs, bools);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let tar_blob = |entries: &[(&str, &[u8])]| {
+            let mut buf = Vec::new();
+            let mut b = tar::Builder::new(&mut buf);
+            for (name, data) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, name, *data).unwrap();
+            }
+            b.finish().unwrap();
+            drop(b);
+            buf
+        };
+        let layer = |store: &OciStore, media: &str, name: &str, data: &[u8]| {
+            let mut l = store.write_blob(media, data).unwrap();
+            l.annotations =
+                Some([(crate::hf::oci::ANNOTATION_FILEPATH.into(), name.into())].into());
+            l
+        };
+        let tag = |store: &OciStore, name: &str, layers| {
+            let config = store
+                .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+                .unwrap();
+            let d = store
+                .write_manifest(&crate::storage::oci::Manifest {
+                    schema_version: 2,
+                    media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                    artifact_type: None,
+                    config,
+                    layers,
+                    annotations: None,
+                })
+                .unwrap();
+            store.tag(d, name).unwrap();
+        };
+        let has_cap =
+            |facts: &[Arc<ModelFacts>], cap: &str| facts[0].capabilities.iter().any(|c| c == cap);
+
+        let vision = gguf(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let audio = gguf(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_audio_encoder", true)],
+        );
+        let raw_mt = crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW;
+        let tar_mt = "application/vnd.cncf.model.weight.v1.tar";
+
+        // Case 1: raw shard 0 + unextracted tar carrying shard 1 + vision projector.
+        let s0 = gguf(&[("split.no", 0), ("split.count", 2)], &[], &[]);
+        let s1 = gguf(&[("split.no", 1), ("split.count", 2)], &[], &[]);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OciStore::open(tmp.path()).unwrap();
+        let cache = tmp.path().join("cache");
+        let t1 = "example.invalid/raw-plus-tar-facts:v1";
+        tag(
+            &store,
+            t1,
+            vec![
+                layer(&store, raw_mt, "part0.gguf", &s0),
+                layer(
+                    &store,
+                    tar_mt,
+                    "part1.gguf",
+                    &tar_blob(&[("part1.gguf", &s1), ("vision.gguf", &vision)]),
+                ),
+            ],
+        );
+        let list = store.list().unwrap();
+        assert!(!has_cap(
+            &listed_model_facts(&store, store.root(), &cache, &list),
+            crate::modelpack::CAPABILITY_VISION
+        ));
+        assert_eq!(cached_model_facts(store.root()), 0);
+        assert!(matches!(
+            crate::modelpack::resolve_model(store.root(), &cache, t1).unwrap(),
+            crate::modelpack::ModelPath::Gguf(_, Some(_))
+        ));
+        assert!(has_cap(
+            &listed_model_facts(&store, store.root(), &cache, &list),
+            crate::modelpack::CAPABILITY_VISION
+        ));
+        assert_eq!(cached_model_facts(store.root()), 1);
+        listed_model_facts(&store, store.root(), &cache, &[]);
+
+        // Case 2: tar B (audio) pre-extracted while earlier tar A (vision) is not;
+        // must not cache B's provisional capabilities before A extracts.
+        let s3 = |no| gguf(&[("split.no", no), ("split.count", 3)], &[], &[]);
+        let tmp2 = tempfile::tempdir().unwrap();
+        let store2 = OciStore::open(tmp2.path()).unwrap();
+        let cache2 = tmp2.path().join("cache");
+        let tar_a = layer(
+            &store2,
+            tar_mt,
+            "part1.gguf",
+            &tar_blob(&[("part1.gguf", &s3(1)), ("vision-a.gguf", &vision)]),
+        );
+        let tar_b = layer(
+            &store2,
+            tar_mt,
+            "part2.gguf",
+            &tar_blob(&[("part2.gguf", &s3(2)), ("audio-b.gguf", &audio)]),
+        );
+        tag(&store2, "example.invalid/only-b:v1", vec![tar_b.clone()]);
+        let _ =
+            crate::modelpack::resolve_model(store2.root(), &cache2, "example.invalid/only-b:v1");
+        store2.remove("example.invalid/only-b:v1").unwrap();
+
+        let t2 = "example.invalid/provisional-b-before-a:v1";
+        tag(
+            &store2,
+            t2,
+            vec![layer(&store2, raw_mt, "part0.gguf", &s3(0)), tar_a, tar_b],
+        );
+        let list2 = store2.list().unwrap();
+        assert!(has_cap(
+            &listed_model_facts(&store2, store2.root(), &cache2, &list2),
+            crate::modelpack::CAPABILITY_AUDIO
+        ));
+        assert_eq!(cached_model_facts(store2.root()), 0);
+        assert!(matches!(
+            crate::modelpack::resolve_model(store2.root(), &cache2, t2).unwrap(),
+            crate::modelpack::ModelPath::Gguf(_, Some(_))
+        ));
+        assert!(has_cap(
+            &listed_model_facts(&store2, store2.root(), &cache2, &list2),
+            crate::modelpack::CAPABILITY_VISION
+        ));
+        assert_eq!(cached_model_facts(store2.root()), 1);
+        listed_model_facts(&store2, store2.root(), &cache2, &[]);
     }
 }
