@@ -373,6 +373,11 @@ pub(super) fn listed_model_facts(
             let Ok(manifest) = store.read_manifest(&img.digest) else {
                 return Arc::default();
             };
+            let has_sep_projector = crate::modelpack::has_projector_layer(&manifest);
+            // Sample extraction state before reading headers so a concurrent
+            // extraction cannot complete in between and cache stale facts.
+            let unextracted_weight_tar = !has_sep_projector
+                && crate::modelpack::has_unextracted_weight_tar(store_path, cache_path, &manifest);
             let gguf = crate::modelpack::gguf_info(store_path, cache_path, &manifest);
             let projector = crate::modelpack::projector_info(store_path, cache_path, &manifest);
             let template = match &gguf {
@@ -387,13 +392,11 @@ pub(super) fn listed_model_facts(
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer projector (separate or embedded in an
-            // unextracted weight tar) is unextracted.
-            let projector_pending = projector.is_none()
-                && (crate::modelpack::has_projector_layer(&manifest)
-                    || crate::modelpack::has_unextracted_weight_tar(
-                        store_path, cache_path, &manifest,
-                    ));
+            // Not cached while a separate tar projector is unextracted, or
+            // (without a separate projector) while any weight tar is still
+            // unextracted and could supply or supersede an embedded projector.
+            let projector_pending =
+                (projector.is_none() && has_sep_projector) || unextracted_weight_tar;
             if gguf.is_some() && !projector_pending {
                 MODEL_FACTS
                     .lock()
@@ -2883,5 +2886,130 @@ mod tests {
 
         // Evict the temp store entry from the process-wide cache.
         listed_model_facts(&store, store.root(), &cache, &[]);
+
+        // Case 2: two weight tars A and B where only B (audio-only projector)
+        // is already extracted while earlier tar A (vision projector) is not;
+        // must not cache B's provisional capabilities before A extracts.
+        let mut audio_mmproj = Vec::new();
+        audio_mmproj.extend_from_slice(b"GGUF");
+        audio_mmproj.extend_from_slice(&3u32.to_le_bytes());
+        audio_mmproj.extend_from_slice(&0u64.to_le_bytes());
+        audio_mmproj.extend_from_slice(&1u64.to_le_bytes());
+        let akey = b"clip.has_audio_encoder";
+        audio_mmproj.extend_from_slice(&(akey.len() as u64).to_le_bytes());
+        audio_mmproj.extend_from_slice(akey);
+        audio_mmproj.extend_from_slice(&7u32.to_le_bytes());
+        audio_mmproj.push(1u8);
+
+        let build_tar = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut builder = tar::Builder::new(&mut buf);
+            for (name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, *data).unwrap();
+            }
+            builder.finish().unwrap();
+            drop(builder);
+            buf
+        };
+
+        let s3_0 = gguf_shard(0, 3);
+        let s3_1 = gguf_shard(1, 3);
+        let s3_2 = gguf_shard(2, 3);
+        let tar_a_bytes = build_tar(&[
+            ("part1.gguf", s3_1.as_slice()),
+            ("mmproj-a-vision.gguf", vision_mmproj.as_slice()),
+        ]);
+        let tar_b_bytes = build_tar(&[
+            ("part2.gguf", s3_2.as_slice()),
+            ("mmproj-b-audio.gguf", audio_mmproj.as_slice()),
+        ]);
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let store2 = OciStore::open(tmp2.path()).unwrap();
+        let cache2 = tmp2.path().join("cache");
+        let cfg2 = store2
+            .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+            .unwrap();
+        let mut raw0 = store2
+            .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &s3_0)
+            .unwrap();
+        raw0.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "part0.gguf".into(),
+        )]));
+        let mut tar_a = store2
+            .write_blob("application/vnd.cncf.model.weight.v1.tar", &tar_a_bytes)
+            .unwrap();
+        tar_a.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "part1.gguf".into(),
+        )]));
+        let mut tar_b = store2
+            .write_blob("application/vnd.cncf.model.weight.v1.tar", &tar_b_bytes)
+            .unwrap();
+        tar_b.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "part2.gguf".into(),
+        )]));
+
+        // Pre-extract ONLY tar B by resolving a single-layer dummy manifest for B.
+        let dummy_b = crate::storage::oci::Manifest {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            artifact_type: None,
+            config: cfg2.clone(),
+            layers: vec![tar_b.clone()],
+            annotations: None,
+        };
+        let desc_b = store2.write_manifest(&dummy_b).unwrap();
+        store2.tag(desc_b, "example.invalid/only-b:v1").unwrap();
+        let _ =
+            crate::modelpack::resolve_model(store2.root(), &cache2, "example.invalid/only-b:v1");
+        store2.remove("example.invalid/only-b:v1").unwrap();
+
+        let manifest2 = crate::storage::oci::Manifest {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            artifact_type: None,
+            config: cfg2,
+            layers: vec![raw0, tar_a, tar_b],
+            annotations: None,
+        };
+        let desc2 = store2.write_manifest(&manifest2).unwrap();
+        store2
+            .tag(desc2, "example.invalid/provisional-b-before-a:v1")
+            .unwrap();
+
+        let list2 = store2.list().unwrap();
+        // Before tar A extracts, projector_info provisionally sees B (audio),
+        // but MODEL_FACTS must NOT cache it while earlier tar A is unextracted.
+        let prov = listed_model_facts(&store2, store2.root(), &cache2, &list2);
+        assert!(prov[0]
+            .capabilities
+            .iter()
+            .any(|c| c == crate::modelpack::CAPABILITY_AUDIO));
+        assert_eq!(cached_model_facts(store2.root()), 0);
+
+        let crate::modelpack::ModelPath::Gguf(_, Some(_)) = crate::modelpack::resolve_model(
+            store2.root(),
+            &cache2,
+            "example.invalid/provisional-b-before-a:v1",
+        )
+        .unwrap() else {
+            panic!("expected Gguf with tar A's vision projector");
+        };
+
+        // Once tar A extracts, listings select A's vision projector and cache it.
+        let final_facts = listed_model_facts(&store2, store2.root(), &cache2, &list2);
+        assert!(final_facts[0]
+            .capabilities
+            .iter()
+            .any(|c| c == crate::modelpack::CAPABILITY_VISION));
+        assert_eq!(cached_model_facts(store2.root()), 1);
+        listed_model_facts(&store2, store2.root(), &cache2, &[]);
     }
 }
