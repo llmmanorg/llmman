@@ -182,6 +182,33 @@ pub struct ImageSummary {
 // OciStore
 // ---------------------------------------------------------------------------
 
+/// What [`OciStore::find_name_or_id`] resolved an argument to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Named {
+    /// The name to act on: the one given, or the tag holding an ID's manifest.
+    pub name: String,
+    /// The manifest digest an ID named, as stored (`sha256:…`).
+    pub digest: Option<String>,
+}
+
+impl Named {
+    /// `name` pinned to the manifest an ID named (`name@sha256:…`): a
+    /// lookup by it finds that content or nothing, even once the tag is
+    /// pointed at other content, as `docker` acts on an ID's image and not
+    /// on whatever its tag holds later. A name that already carries a
+    /// digest, or an opaque one (a URI or an absolute path, the guard
+    /// [`split_ref_digest`] uses), is returned as it is.
+    pub fn pinned(&self) -> String {
+        let opaque = self.name.starts_with('/') || self.name.contains("://");
+        match &self.digest {
+            Some(digest) if !opaque && split_ref_digest(&self.name).1.is_none() => {
+                format!("{}@{digest}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+}
+
 pub struct OciStore {
     root: PathBuf,
 }
@@ -460,6 +487,18 @@ impl OciStore {
     /// doc comment on the direct pointer path and its fallback
     /// (`matching_index` over every stored reference).
     pub fn find(&self, reference: &str) -> anyhow::Result<Descriptor> {
+        if let Some(desc) = self.find_direct(reference)? {
+            return Ok(desc);
+        }
+        let refs = self.list_refs();
+        matching_index(&refs, reference)
+            .map(|i| refs[i].clone())
+            .ok_or_else(|| NotFound(reference.to_string()).into())
+    }
+
+    /// `find`'s direct path: the pointer at `reference`'s own current or
+    /// legacy path, if it holds `reference`. `None` sends `find` to its scan.
+    fn find_direct(&self, reference: &str) -> anyhow::Result<Option<Descriptor>> {
         let path = self.ref_path(reference);
         for current in [true, false] {
             // A corrupt current pointer is a broken store, not a typo. The
@@ -476,14 +515,11 @@ impl OciStore {
                 stored_ref_name(&desc).is_some_and(|stored| same_ref_name(stored, reference));
             match split_ref_digest(reference).1 {
                 Some(digest) if !desc.digest.eq_ignore_ascii_case(digest) => {}
-                Some(_) | None if same_name => return Ok(desc),
+                Some(_) | None if same_name => return Ok(Some(desc)),
                 _ => {}
             }
         }
-        let refs = self.list_refs();
-        matching_index(&refs, reference)
-            .map(|i| refs[i].clone())
-            .ok_or_else(|| NotFound(reference.to_string()).into())
+        Ok(None)
     }
 
     /// The real total size of an image: the sum of its layer sizes, not
@@ -578,6 +614,95 @@ impl OciStore {
         };
         anyhow::ensure!(self.remove_ref(name)?, "image not found: {reference}");
         Ok(name.to_owned())
+    }
+
+    /// What an argument spelled as an ID (see [`parse_id`]) names: `name`,
+    /// its resolution as a name if it has one, when the store holds that as
+    /// [`find`](Self::find) would find it; failing that, the one stored
+    /// reference whose manifest digest begins with `id`, with that digest;
+    /// failing both, `None`. A name wins wherever its pointer sits in the
+    /// walk.
+    ///
+    /// At most one walk of the store: the name's own pointer is read
+    /// directly, and only when that misses do `find`'s fallback match and
+    /// the digest prefix share one [`list_refs`](Self::list_refs). An
+    /// unreadable pointer at the name's path counts as held, for the
+    /// command's own lookup to report rather than this one to bypass.
+    ///
+    /// Prefixes of more than one manifest, or a manifest held by more
+    /// than one tag, are refused with the candidates listed: an ID names
+    /// content, and which tag to act on is not the store's to guess
+    /// (`remove` refuses a digest held by several tags the same way).
+    ///
+    /// With `complete`, a walk that cannot read every pointer is an error
+    /// rather than a lossy [`list_refs`](Self::list_refs): an unreadable
+    /// pointer can hide a second tag of the manifest, or a second manifest
+    /// with the prefix, and a removal must not act on the one left visible.
+    pub fn find_name_or_id(
+        &self,
+        name: Option<&str>,
+        id: &str,
+        complete: bool,
+    ) -> anyhow::Result<Option<Named>> {
+        let held = |name: &str| Named {
+            name: name.to_owned(),
+            digest: None,
+        };
+        if let Some(name) = name {
+            if !matches!(self.find_direct(name), Ok(None)) {
+                return Ok(Some(held(name)));
+            }
+        }
+        let refs = if complete {
+            let mut refs = self.list_refs_strict().with_context(|| {
+                format!("cannot tell what ID {id} names: the store cannot be read in full; name the model instead")
+            })?;
+            dedup_refs(&mut refs);
+            refs
+        } else {
+            self.list_refs()
+        };
+        if let Some(name) = name.filter(|n| matching_index(&refs, n).is_some()) {
+            return Ok(Some(held(name)));
+        }
+        let mut matches: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for desc in &refs {
+            let Some(name) = stored_ref_name(desc) else {
+                continue;
+            };
+            let digest = desc.digest.to_ascii_lowercase();
+            if digest
+                .strip_prefix("sha256:")
+                .is_some_and(|hex| hex.starts_with(id))
+            {
+                matches.entry(digest).or_default().push(name.to_owned());
+            }
+        }
+        if matches.len() > 1 {
+            let models: Vec<String> = matches
+                .iter()
+                .map(|(digest, names)| format!("{digest} ({})", names.join(", ")))
+                .collect();
+            return Err(anyhow!(
+                "ID {id} matches more than one model: {}; give more of the ID",
+                models.join("; ")
+            ));
+        }
+        let Some((digest, mut names)) = matches.into_iter().next() else {
+            return Ok(None);
+        };
+        names.sort();
+        names.dedup();
+        match names.as_slice() {
+            [name] => Ok(Some(Named {
+                name: name.clone(),
+                digest: Some(digest),
+            })),
+            _ => Err(anyhow!(
+                "ID {id} is held by more than one tag: {}; name the tag",
+                names.join(", ")
+            )),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -828,6 +953,16 @@ fn ref_matches_precise(desc: &Descriptor, reference: &str) -> bool {
         return true;
     }
     false
+}
+
+/// The lowercase hex of `raw` when it is spelled as an image ID: 4 to 64
+/// hex digits, optionally after `sha256:` — the `ID` column of `llmman ls`
+/// (a digest's first 12) or a whole manifest digest. Four is git's
+/// shortest abbreviation; fewer would match too much to name one model.
+pub fn parse_id(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    ((4..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 /// Splits `<name>[:tag]@<digest>` into the part before `@` and the digest.
@@ -1459,6 +1594,190 @@ mod tests {
         assert!(store.remove("docker.io/ai/m@sha256:aaaa").is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_id_takes_4_to_64_hex_digits_with_an_optional_algorithm() {
+        assert_eq!(parse_id("0123456789ab").as_deref(), Some("0123456789ab"));
+        assert_eq!(parse_id("ABCD").as_deref(), Some("abcd"));
+        assert_eq!(parse_id("sha256:abcd").as_deref(), Some("abcd"));
+        let full = "a".repeat(64);
+        assert_eq!(parse_id(&full).as_deref(), Some(full.as_str()));
+        for not_an_id in ["abc", "sha256:abc", "gemma4", "ai/abcd", "abcd:v1", ""] {
+            assert_eq!(parse_id(not_an_id), None, "{not_an_id}");
+        }
+        assert_eq!(parse_id(&"a".repeat(65)), None);
+    }
+
+    /// An ID prefix names the one stored reference of the one manifest it
+    /// starts; several manifests, or several tags of one, are refused with
+    /// the candidates named, and no match is `None`. A held name wins over
+    /// the ID, and an absent one leaves it to the ID.
+    #[test]
+    fn find_name_or_id_prefers_a_held_name_then_one_stored_reference() {
+        let dir = temp_store_dir("find-by-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:aaaa1111"), "docker.io/ai/one:latest")
+            .unwrap();
+        store
+            .tag(desc("sha256:aaaa2222"), "docker.io/ai/two:latest")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v8")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v9")
+            .unwrap();
+
+        assert_eq!(
+            store
+                .find_name_or_id(None, "aaaa1", false)
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
+        );
+        assert_eq!(
+            store
+                .find_name_or_id(None, "aaaa2222", false)
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/two:latest@sha256:aaaa2222".into())
+        );
+        assert_eq!(store.find_name_or_id(None, "cccc", false).unwrap(), None);
+
+        let msg = store
+            .find_name_or_id(None, "aaaa", false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("sha256:aaaa1111 (docker.io/ai/one:latest)")
+                && msg.contains("sha256:aaaa2222 (docker.io/ai/two:latest)"),
+            "{msg}"
+        );
+        let msg = store
+            .find_name_or_id(None, "bbbb", false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("docker.io/ai/m:v8, docker.io/ai/m:v9"),
+            "{msg}"
+        );
+
+        assert_eq!(
+            store
+                .find_name_or_id(Some("docker.io/ai/aaaa1111"), "aaaa1111", false)
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/one:latest@sha256:aaaa1111".into())
+        );
+        store.tag(desc("sha256:cccc"), "docker.io/ai/bbbb").unwrap();
+        assert_eq!(
+            store
+                .find_name_or_id(Some("docker.io/ai/bbbb"), "bbbb", false)
+                .unwrap()
+                .map(|n| n.pinned()),
+            Some("docker.io/ai/bbbb".into()),
+            "the held name wins over an ID held by two tags"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reference pinned to an ID's digest acts on that content or on
+    /// nothing: once its tag holds other content, `find` and `remove`
+    /// refuse rather than act on the replacement.
+    #[test]
+    fn a_pinned_id_does_not_follow_its_tag_to_new_content() {
+        let dir = temp_store_dir("pinned-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:aaaa1111"), "docker.io/ai/m:latest")
+            .unwrap();
+        let pinned = store
+            .find_name_or_id(Some("docker.io/ai/aaaa"), "aaaa", false)
+            .unwrap()
+            .unwrap()
+            .pinned();
+        assert_eq!(pinned, "docker.io/ai/m:latest@sha256:aaaa1111");
+        assert_eq!(store.find(&pinned).unwrap().digest, "sha256:aaaa1111");
+
+        store
+            .tag(desc("sha256:bbbb2222"), "docker.io/ai/m:latest")
+            .unwrap();
+        assert!(store.find(&pinned).is_err());
+        assert!(store.remove(&pinned).is_err());
+        assert_eq!(
+            store.find("docker.io/ai/m:latest").unwrap().digest,
+            "sha256:bbbb2222",
+            "the replacement is left alone"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pointer that cannot be read can hide a second tag of an ID. The
+    /// lossy walk then sees one tag and names it; the complete walk `rm`
+    /// uses refuses instead of acting on the tag left visible.
+    #[test]
+    fn a_complete_lookup_refuses_an_id_an_unreadable_pointer_may_share() {
+        let dir = temp_store_dir("complete-id");
+        let store = OciStore::open(&dir).unwrap();
+        let desc = |digest: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            d
+        };
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v8")
+            .unwrap();
+        store
+            .tag(desc("sha256:bbbb1111"), "docker.io/ai/m:v9")
+            .unwrap();
+        fs::write(store.ref_path("docker.io/ai/m:v9"), b"not json").unwrap();
+
+        assert_eq!(
+            store
+                .find_name_or_id(None, "bbbb", false)
+                .unwrap()
+                .map(|n| n.name),
+            Some("docker.io/ai/m:v8".into())
+        );
+        let msg = format!(
+            "{:#}",
+            store.find_name_or_id(None, "bbbb", true).unwrap_err()
+        );
+        assert!(msg.contains("cannot be read in full"), "{msg}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only a plain registry name is pinned: one that carries a digest
+    /// already, or an opaque one, stays as it is.
+    #[test]
+    fn pinned_leaves_digest_and_opaque_names_alone() {
+        let named = |name: &str, digest: Option<&str>| Named {
+            name: name.into(),
+            digest: digest.map(Into::into),
+        };
+        assert_eq!(
+            named("docker.io/ai/m:v9", Some("sha256:aaaa")).pinned(),
+            "docker.io/ai/m:v9@sha256:aaaa"
+        );
+        assert_eq!(
+            named("docker.io/ai/m:v9", None).pinned(),
+            "docker.io/ai/m:v9"
+        );
+        for name in ["docker.io/ai/m@sha256:aaaa", "s3://bucket/m", "/models/m"] {
+            assert_eq!(named(name, Some("sha256:aaaa")).pinned(), name);
+        }
     }
 
     /// Same branch through `find`: stored under a tag, looked up by digest.

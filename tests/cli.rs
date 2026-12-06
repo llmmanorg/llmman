@@ -635,6 +635,44 @@ fn run_uses_the_model_name_as_typed_with_an_ollama_at_llmman_host() {
     );
 }
 
+/// An Ollama at LLMMAN_HOST gets the model name as typed even when it is
+/// spelled like an ID that llmman's own store finds ambiguous: the store has
+/// no say in what the name means there.
+#[test]
+fn run_leaves_an_id_shaped_name_to_an_ollama_at_llmman_host() {
+    use llmman::storage::{oci::Descriptor, OciStore};
+    let home = tempfile::tempdir().unwrap();
+    let store = OciStore::open(home.path().join("store")).unwrap();
+    for (digest, name) in [
+        ("sha256:abcd1111", "docker.io/ai/one:latest"),
+        ("sha256:abcd2222", "docker.io/ai/two:latest"),
+    ] {
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            digest: digest.into(),
+            size: 0,
+            annotations: None,
+        };
+        store.tag(desc, name).unwrap();
+    }
+    let (addr, seen) = fake_ollama();
+    let out = llmman_at(&addr, home.path())
+        .args(["run", "abcd", "say hi"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn llmman");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("POST /api/chat ") && r.contains("\"abcd\"")),
+        "{seen:?}"
+    );
+}
+
 /// Commands that resolve a reference themselves name what it resolved to.
 #[test]
 fn local_commands_resolve_a_model_reference_by_one_rule() {
@@ -1351,6 +1389,99 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .unwrap()
         .iter()
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
+}
+
+/// The ID `ls` shows names a stored model to the commands that act on one:
+/// a name the store holds comes first, and an ID held by several tags is
+/// refused with them named.
+#[test]
+fn stored_models_are_named_by_the_id_ls_shows() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(
+            src.path(),
+            "docker.io/test/by-id:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let run = |args: &[&str]| {
+        let out = llmman()
+            .args(args)
+            .env("LLMMAN_MODELS", &store_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .expect("spawn llmman");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stdout, stderr)
+    };
+
+    let (ok, stdout, stderr) = run(&["ls", "--no-pager", "--format", "{{.ID}}"]);
+    assert!(ok, "{stderr}");
+    let id = stdout.trim().to_string();
+    assert_eq!(id.len(), 12, "{stdout}");
+
+    // A model directory served under the ID's spelling is a name, and a
+    // name wins over an ID: `rm` refuses it and the stored model stays.
+    let mounted = tempfile::tempdir().unwrap();
+    let out = llmman()
+        .args(["rm", &id])
+        .env(
+            "LLMMAN_MODEL_DIRS",
+            format!("{id}={}", mounted.path().display()),
+        )
+        .env("LLMMAN_MODELS", &store_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("spawn llmman");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("LLMMAN_MODEL_DIRS"), "{stderr}");
+
+    let (ok, _, stderr) = run(&["show", &id]);
+    assert!(ok, "show {id}: {stderr}");
+    let (ok, _, stderr) = run(&["cp", &id, "docker.io/test/copy:v1"]);
+    assert!(ok, "cp {id}: {stderr}");
+
+    let (ok, _, stderr) = run(&["rm", &id]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("held by more than one tag")
+            && stderr.contains("docker.io/test/by-id:latest")
+            && stderr.contains("docker.io/test/copy:v1"),
+        "{stderr}"
+    );
+
+    // A model named like the ID is what the ID names.
+    let (ok, _, stderr) = run(&["cp", "docker.io/test/copy:v1", &id]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run(&["rm", &id]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("Removed docker.io/ai/{id}").as_str())
+    );
+
+    let (ok, _, stderr) = run(&["rm", "docker.io/test/copy:v1"]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run(&["rm", &id[..6]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some("Removed docker.io/test/by-id:latest")
+    );
+
+    let (ok, _, stderr) = run(&["rm", &id]);
+    assert!(!ok);
+    assert!(stderr.contains(&format!("docker.io/ai/{id}")), "{stderr}");
 }
 
 #[test]

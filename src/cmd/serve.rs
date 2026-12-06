@@ -489,6 +489,13 @@ impl RunningModel {
         }
     }
 
+    /// Whether a request pinned to a manifest `digest` (a `name@sha256:…`
+    /// reference, which is what an ID resolves to) asks for other content
+    /// than this model was loaded from: its tag was pointed elsewhere since.
+    fn needs_content(&self, digest: Option<&str>) -> bool {
+        digest.is_some_and(|digest| !self.digest.eq_ignore_ascii_case(digest))
+    }
+
     fn processor(&self) -> String {
         match &self.process {
             ModelProcess::Local(engine, _, _) => format!("{} (local)", engine.label()),
@@ -1339,21 +1346,25 @@ async fn unload_everywhere(
 /// claim always has an owner, from this moment until the caller's own
 /// `begin_activity`/`refresh_activity` takes over.
 async fn check_running(state: &AppState, model_ref: &str) -> Option<(u16, ActivityGuard)> {
-    check_running_for(state, model_ref, None).await
+    check_running_for(state, model_ref, None, None).await
 }
 
-/// [`check_running`] for a request with a `num_ctx`: a model loaded with
-/// another window, or being retired, is not reused (see
-/// [`retire_for_context`]).
+/// [`check_running`] for a request with a `num_ctx` or a pinned `digest`: a
+/// model loaded with another window or from other content, or being
+/// retired, is not reused (see [`retire_for_context`]).
 async fn check_running_for(
     state: &AppState,
     model_ref: &str,
     ctx: Option<u32>,
+    digest: Option<&str>,
 ) -> Option<(u16, ActivityGuard)> {
     let mut mgr = state.0.manager.lock().await;
     if let Some(m) = mgr.running.get_mut(model_ref) {
         if m.process.is_alive() {
-            if m.needs_context(ctx) || m.retiring.load(std::sync::atomic::Ordering::SeqCst) {
+            if m.needs_context(ctx)
+                || m.needs_content(digest)
+                || m.retiring.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return None;
             }
             m.in_flight += 1;
@@ -1500,8 +1511,9 @@ impl Drop for RetireMark {
 }
 
 /// Unloads `model_ref` if it is loaded with a window other than `ctx` (a
-/// request's `num_ctx`), once the requests it is serving finish, as Ollama's
-/// scheduler does. While waiting the model is marked and takes no new
+/// request's `num_ctx`), or from content other than `digest` (a request
+/// pinned to a manifest, see [`RunningModel::needs_content`]), once the
+/// requests it is serving finish, as Ollama's scheduler does. While waiting the model is marked and takes no new
 /// requests, which wait for the load behind the caller's lock; otherwise
 /// steady traffic could keep it busy forever. The wait is unbounded but
 /// cancel-safe: the lock, queue slot and mark are all RAII.
@@ -1516,13 +1528,17 @@ async fn retire_for_context(
     state: &AppState,
     model_ref: &str,
     ctx: Option<u32>,
+    digest: Option<&str>,
 ) -> Option<PendingLoadGuard> {
-    let want = ctx?;
+    if ctx.is_none() && digest.is_none() {
+        return None;
+    }
     let mut mark = None;
     loop {
         let mut mgr = state.0.manager.lock().await;
         let model = mgr.running.get(model_ref)?;
-        if !model.needs_context(ctx) {
+        let other_content = model.needs_content(digest);
+        if !other_content && !model.needs_context(ctx) {
             return None;
         }
         if model.in_flight > 0 {
@@ -1539,13 +1555,21 @@ async fn retire_for_context(
         };
         metrics::record_model_unload(model_ref, UnloadReason::Reloaded);
         drop(mgr);
-        eprintln!(
-            "[llmman] {model_ref} is loaded with a context of {}; unloading it to load it with {}",
-            retired
-                .context_window
-                .map_or_else(|| "an unknown size".to_string(), |n| n.to_string()),
-            effective_ctx(want, retired.trained_ctx),
-        );
+        match (other_content, digest, ctx) {
+            (true, Some(digest), _) => eprintln!(
+                "[llmman] {model_ref} is loaded from {}, which its tag no longer holds; \
+                 unloading it to load {digest}",
+                retired.digest,
+            ),
+            (_, _, Some(want)) => eprintln!(
+                "[llmman] {model_ref} is loaded with a context of {}; unloading it to load it with {}",
+                retired
+                    .context_window
+                    .map_or_else(|| "an unknown size".to_string(), |n| n.to_string()),
+                effective_ctx(want, retired.trained_ctx),
+            ),
+            _ => {}
+        }
         retired.process.stop_and_wait().await;
         return Some(reserved);
     }
@@ -2466,6 +2490,17 @@ async fn resolve_target(
         None => load_identity(&state.0.store_path, model_ref).map_err(AppError::bad_request)?,
     };
     let requested = model_ref;
+    // The manifest a `name@sha256:…` request is pinned to (an ID resolves
+    // to one): a model loaded from other content under the same tag, since
+    // repointed, is not reused for it but reloaded. A mounted directory
+    // has no digest to pin.
+    let pinned = match mounted {
+        Some(_) => None,
+        None => crate::storage::split_ref_digest(requested)
+            .1
+            .map(str::to_ascii_lowercase),
+    };
+    let pinned = pinned.as_deref();
     let model_ref = match mounted {
         Some(m) => m.name.clone(),
         None => {
@@ -2484,7 +2519,7 @@ async fn resolve_target(
     // reusable runner (server/sched.go): only a request that actually
     // needs scheduling work (waiting on a concurrent load, or starting
     // a fresh one) below counts against the cap.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, pinned).await {
         // Already loaded, so no pull and no re-check: a policy tightened
         // since the load takes effect on the next load, not mid-flight.
         return Ok((model_ref.to_string(), Target::Local(port), guard));
@@ -2518,7 +2553,7 @@ async fn resolve_target(
 
     // Someone else may have finished loading this model while we
     // waited for the lock above.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, pinned).await {
         return Ok((model_ref.to_string(), Target::Local(port), guard));
     }
 
@@ -2556,7 +2591,7 @@ async fn resolve_target(
     let model_ref = model_ref.as_str();
 
     // Re-check in case that stored form differs from the key above.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, pinned).await {
         return Ok((model_ref.to_string(), Target::Local(port), guard));
     }
 
@@ -2716,7 +2751,8 @@ async fn resolve_target(
     // A model loaded with another window goes first, and its slot is this
     // load's, as is one an unloaded image model freed. See
     // enforce_max_loaded_models: held for the rest of this function.
-    let mut pending_load_guard = match retire_for_context(state, model_ref, load_ctx).await {
+    let mut pending_load_guard = match retire_for_context(state, model_ref, load_ctx, pinned).await
+    {
         Some(reserved) => reserved,
         None => match media_slot {
             Some(reserved) => reserved,

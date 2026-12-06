@@ -4167,10 +4167,17 @@ async fn a_load_by_digest_waits_on_the_tag_spellings_lock_and_takes_its_process(
         "a load by digest must wait on the lock the tag spelling holds"
     );
 
-    state.0.manager.lock().await.running.insert(
-        "docker.io/ai/m-digest:v9".into(),
-        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 0),
-    );
+    // The tag spelling's load, of the content the tag holds: a process from
+    // other content is not handed to a request pinned to this digest.
+    let mut started = running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 0);
+    started.digest = "sha256:d16e".into();
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("docker.io/ai/m-digest:v9".into(), started);
     drop(loading);
 
     let (model_ref, target, _guard) = load
@@ -7217,10 +7224,12 @@ async fn a_model_at_another_window_is_not_reused_for_a_request_that_names_one() 
         .running
         .insert(key.clone(), loaded_with(Some(40960), Some(40960)));
 
-    assert!(check_running_for(&state, &key, Some(4096)).await.is_none());
+    assert!(check_running_for(&state, &key, Some(4096), None)
+        .await
+        .is_none());
     assert_eq!(in_flight(&state, &key).await, 0);
     for ctx in [None, Some(40960), Some(1 << 20)] {
-        let (_, guard) = check_running_for(&state, &key, ctx).await.unwrap();
+        let (_, guard) = check_running_for(&state, &key, ctx, None).await.unwrap();
         assert_eq!(in_flight(&state, &key).await, 1);
         drop(guard);
         for _ in 0..100 {
@@ -7249,17 +7258,17 @@ async fn retiring_a_model_for_its_window_unloads_only_a_mismatch() {
     }
     for ctx in [None, Some(40960), Some(1 << 20)] {
         assert!(
-            retire_for_context(&state, &key, ctx).await.is_none(),
+            retire_for_context(&state, &key, ctx, None).await.is_none(),
             "{ctx:?}"
         );
     }
     let never = "docker.io/ai/never-loaded:latest";
-    assert!(retire_for_context(&state, never, Some(4096))
+    assert!(retire_for_context(&state, never, Some(4096), None)
         .await
         .is_none());
     assert_eq!(state.0.manager.lock().await.pending_loads, 0);
 
-    let reserved = retire_for_context(&state, &key, Some(4096)).await;
+    let reserved = retire_for_context(&state, &key, Some(4096), None).await;
     let mgr = state.0.manager.lock().await;
     assert!(reserved.is_some() && mgr.pending_loads == 1);
     assert!(!mgr.running.contains_key(&key));
@@ -7267,6 +7276,57 @@ async fn retiring_a_model_for_its_window_unloads_only_a_mismatch() {
         mgr.running.contains_key(&other),
         "another model is untouched"
     );
+}
+
+/// A request pinned to a manifest digest (what an ID resolves to) is not
+/// served by a model its tag loaded from other content before being
+/// repointed: the lookup passes it over and the retirement unloads it for
+/// the requested content. Without a digest, or with the loaded one, the
+/// model is reused and kept.
+#[tokio::test]
+async fn a_model_loaded_from_other_content_is_retired_for_a_pinned_request() {
+    let state = test_state();
+    let key = running_key(&state, "qwen3:0.6b");
+    let mut loaded = loaded_with(Some(40960), Some(40960));
+    loaded.digest = "sha256:aaaa".into();
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(key.clone(), loaded);
+    let in_flight = |state: &AppState, key: &str| {
+        let (state, key) = (state.clone(), key.to_string());
+        async move { state.0.manager.lock().await.running[&key].in_flight }
+    };
+
+    assert!(check_running_for(&state, &key, None, Some("sha256:bbbb"))
+        .await
+        .is_none());
+    assert_eq!(in_flight(&state, &key).await, 0);
+    for digest in [None, Some("sha256:aaaa"), Some("sha256:AAAA")] {
+        let (_, guard) = check_running_for(&state, &key, None, digest).await.unwrap();
+        drop(guard);
+        for _ in 0..100 {
+            if in_flight(&state, &key).await == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(in_flight(&state, &key).await, 0, "{digest:?}");
+        assert!(
+            retire_for_context(&state, &key, None, digest)
+                .await
+                .is_none(),
+            "{digest:?}"
+        );
+    }
+
+    let reserved = retire_for_context(&state, &key, None, Some("sha256:bbbb")).await;
+    let mgr = state.0.manager.lock().await;
+    assert!(reserved.is_some() && mgr.pending_loads == 1);
+    assert!(!mgr.running.contains_key(&key));
 }
 
 /// With room for one model, another model's load waits for the slot a
@@ -7285,7 +7345,9 @@ async fn the_slot_a_retired_model_frees_is_kept_for_its_replacement() {
         .running
         .insert(key.clone(), loaded_with(Some(40960), Some(40960)));
 
-    let reserved = retire_for_context(&state, &key, Some(4096)).await.unwrap();
+    let reserved = retire_for_context(&state, &key, Some(4096), None)
+        .await
+        .unwrap();
     let competitor = {
         let state = state.clone();
         tokio::spawn(async move { enforce_max_loaded_models(&state, 1).await })
@@ -7318,7 +7380,7 @@ async fn a_model_waiting_to_be_retired_takes_no_new_requests() {
         .insert(key.clone(), busy);
     let retire = || {
         let (state, key) = (state.clone(), key.clone());
-        tokio::spawn(async move { retire_for_context(&state, &key, Some(4096)).await })
+        tokio::spawn(async move { retire_for_context(&state, &key, Some(4096), None).await })
     };
     let retiring = || async {
         for _ in 0..200 {
@@ -7338,7 +7400,7 @@ async fn a_model_waiting_to_be_retired_takes_no_new_requests() {
     assert!(!waiting.is_finished(), "and waits for the request");
     for ctx in [None, Some(40960), Some(4096)] {
         assert!(
-            check_running_for(&state, &key, ctx).await.is_none(),
+            check_running_for(&state, &key, ctx, None).await.is_none(),
             "{ctx:?}"
         );
     }
@@ -7346,7 +7408,7 @@ async fn a_model_waiting_to_be_retired_takes_no_new_requests() {
 
     waiting.abort();
     let _ = waiting.await;
-    let (_, guard) = check_running_for(&state, &key, None).await.unwrap();
+    let (_, guard) = check_running_for(&state, &key, None, None).await.unwrap();
     drop(guard);
 
     let waiting = retire();
@@ -7375,7 +7437,7 @@ async fn retiring_leaves_the_same_content_under_another_name_alone() {
         .running
         .insert(by_digest.clone(), model);
 
-    let retired = retire_for_context(&state, "docker.io/ai/m:v1", Some(4096)).await;
+    let retired = retire_for_context(&state, "docker.io/ai/m:v1", Some(4096), None).await;
     assert!(retired.is_none());
     assert!(state
         .0

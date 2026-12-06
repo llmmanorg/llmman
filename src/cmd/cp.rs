@@ -4,7 +4,7 @@ use crate::storage::OciStore;
 
 #[derive(Args, Debug)]
 pub struct CpArgs {
-    /// Existing local reference to copy
+    /// Existing local reference to copy, or its ID as `llmman ls` shows it
     #[arg(value_name = "SOURCE")]
     pub source: String,
 
@@ -21,22 +21,27 @@ pub struct CpArgs {
 /// to match ollama's naming for anyone coming from there, not because the
 /// underlying operation differs at all.
 pub fn run(args: &CpArgs) -> anyhow::Result<()> {
-    let mounted = crate::cmd::serve::mounted::MountedModels::lenient_from_env();
-    if let Some(msg) = mounted.refusal(&args.source, "copied") {
-        anyhow::bail!("{msg}");
-    }
-    if let Some(msg) = mounted.refusal(&args.destination, "replaced by a copy") {
-        anyhow::bail!("{msg}");
-    }
-    // Both resolved before touching the store: SOURCE to match how it's
-    // stored, DESTINATION to be stored the way run/rm/show look it up (a bare
-    // `mine:v1` becomes `docker.io/ai/mine:v1`).
-    let source = crate::shortnames::resolve(&args.source)?;
+    // Both resolved before writing to the store: SOURCE to match how it's
+    // stored (or the model its ID names), DESTINATION to be stored the way
+    // run/rm/show look it up (a bare `mine:v1` becomes `docker.io/ai/mine:v1`).
+    let source = crate::cmd::local_model(&args.source)?;
     let destination = crate::shortnames::resolve(&args.destination)?;
+    let mounted = crate::cmd::serve::mounted::MountedModels::lenient_from_env();
+    if let Some(msg) = mounted.refusal(&source.name, "copied") {
+        anyhow::bail!("{msg}");
+    }
+    if let Some(msg) = mounted.refusal(&destination, "replaced by a copy") {
+        anyhow::bail!("{msg}");
+    }
 
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;
-    copy(&store, &crate::default_cache()?, &source, &destination)?;
+    copy(
+        &store,
+        &crate::default_cache()?,
+        &source.pinned(),
+        &destination,
+    )?;
     println!("copied '{}' to '{}'", args.source, args.destination);
     Ok(())
 }
