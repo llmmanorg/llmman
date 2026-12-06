@@ -82,7 +82,7 @@ use config::{
     max_loaded_models_from_env, max_queue_from_env, metrics_enabled_from_env,
     next_ctx_size_after_oom, num_parallel_from_env, num_thread_oversubscription_warning,
     sched_spread_from_env, supports_context_shift, threads_for_cpus, threads_from_env_or_host,
-    tls_from_env, whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
+    tls_from_env, warning_cpu_limit, whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -342,6 +342,11 @@ struct Inner {
     // `--cpus`. Snapshotted with `threads` so a later cgroup change
     // cannot leave the two disagreeing.
     cpu_limit: Option<f64>,
+    // See warning_cpu_limit's doc comment: effective CPU limit snapshotted
+    // once at startup for per-request `options.num_thread` warnings
+    // (preserves fractional cgroup v1 quotas without altering `--cpus` or
+    // default `--threads`).
+    warning_cpu_limit: Option<f64>,
     // On unless `--no-hardened`/`LLMMAN_NO_HARDENED`: passed to every
     // container spawn (see `container::hardened_args`); nothing under
     // `bin`/`path`.
@@ -2764,7 +2769,7 @@ async fn resolve_target(
             if let Some(warning) = num_thread_oversubscription_warning(
                 model_ref,
                 requested,
-                state.0.cpu_limit,
+                state.0.warning_cpu_limit,
                 state.0.available_cpus,
             ) {
                 eprintln!("{warning}");
@@ -5693,6 +5698,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // Resolved once and logged, so a surprising thread count or
     // container limit is explainable from the startup output.
     let cpu_limit = container_cpu_limit();
+    let warning_cpu_limit = warning_cpu_limit();
     let available_cpus = available_cpus();
     let threads = threads_for_cpus(available_cpus);
     if let Some(n) = threads {
@@ -5831,6 +5837,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         threads,
         available_cpus,
         cpu_limit,
+        warning_cpu_limit,
         hardened,
         max_queue: max_queue_from_env(),
         max_loaded_models: max_loaded_models_from_env(),
