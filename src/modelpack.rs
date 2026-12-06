@@ -700,14 +700,7 @@ fn resolve_gguf(
     let Some((primary, mmproj)) = gguf_layers(manifest) else {
         return Ok(None);
     };
-    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .collect();
-    if weight_layers.is_empty() {
-        weight_layers.push(primary);
-    }
+    let weight_layers = gguf_weight_layers(manifest, primary);
 
     let mut shards: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
     let mut embedded_mmproj: Option<PathBuf> = None;
@@ -849,11 +842,6 @@ fn find_ggufs(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_file() && is_gguf_fs_path(e.path()))
         .map(walkdir::DirEntry::into_path)
         .collect()
-}
-
-/// The first `.gguf` (or `.gguf_v2`) file under `dir`, in name order.
-fn find_gguf(dir: &Path) -> Option<PathBuf> {
-    find_ggufs(dir).into_iter().next()
 }
 
 /// True if the file at `path` starts with the GGUF magic.
@@ -1065,21 +1053,19 @@ pub fn has_unextracted_weight_tar(
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> bool {
-    manifest
-        .layers
-        .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .any(|l| {
-            let Ok(hex) = digest_hex(&l.digest) else {
-                return false;
-            };
-            if raw_blob_path(store_path, l).is_ok_and(|p| blob_is_gguf(&p)) {
-                return false;
-            }
-            let layer_dir = cache_path.join(hex);
-            cached_direct_gguf(&layer_dir).is_none()
-                && layers::extracted_files(&layer_dir).is_none()
-        })
+    let Some((primary, _)) = gguf_layers(manifest) else {
+        return false;
+    };
+    gguf_weight_layers(manifest, primary).into_iter().any(|l| {
+        let Ok(hex) = digest_hex(&l.digest) else {
+            return false;
+        };
+        if raw_blob_path(store_path, l).is_ok_and(|p| blob_is_gguf(&p)) {
+            return false;
+        }
+        let layer_dir = cache_path.join(hex);
+        cached_direct_gguf(&layer_dir).is_none() && layers::extracted_files(&layer_dir).is_none()
+    })
 }
 
 /// Whether the manifest holds a speech-LM audio encoder layer, extracted or not.
@@ -1187,16 +1173,14 @@ pub fn projector_info(
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<crate::gguf::Info> {
-    let (_, projector) = gguf_layers(manifest)?;
+    let (primary, projector) = gguf_layers(manifest)?;
     let path = match projector {
         Some(projector) => raw_blob_path(store_path, projector)
             .ok()
             .filter(|p| blob_is_gguf(p))
             .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))?,
-        None => manifest
-            .layers
-            .iter()
-            .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+        None => gguf_weight_layers(manifest, primary)
+            .into_iter()
             .find_map(|l| {
                 let layer_dir = cache_path.join(digest_hex(&l.digest).ok()?);
                 let (mmprojs, weights): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -1317,10 +1301,38 @@ fn cached_direct_gguf(layer_dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && is_gguf_fs_path(p))
 }
 
-/// The GGUF a tar layer was already extracted to, if any.
+/// The GGUF a tar layer was already extracted to, if any. Prefers a
+/// non-mmproj file when a bundled tar holds both model weights and an
+/// embedded projector, falling back to the first GGUF when the layer holds
+/// only a projector (matching [`extract_gguf_layer_files`]).
 fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
     let layer_dir = cache_path.join(layer_hex);
-    cached_direct_gguf(&layer_dir).or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
+    cached_direct_gguf(&layer_dir).or_else(|| {
+        let files = find_ggufs(&layers::extracted_files(&layer_dir)?);
+        files
+            .iter()
+            .find(|p| !is_mmproj_path(p))
+            .or_else(|| files.first())
+            .cloned()
+    })
+}
+
+/// Primary weight layers that [`resolve_gguf`] extracts: non-mmproj GGUF
+/// layers, falling back to `primary` when every GGUF layer is mmproj-named
+/// (such as a single bundled tar annotated `mmproj-*.gguf`).
+fn gguf_weight_layers<'a>(
+    manifest: &'a crate::storage::oci::Manifest,
+    primary: &'a crate::storage::oci::Descriptor,
+) -> Vec<&'a crate::storage::oci::Descriptor> {
+    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
+        .layers
+        .iter()
+        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+        .collect();
+    if weight_layers.is_empty() {
+        weight_layers.push(primary);
+    }
+    weight_layers
 }
 
 /// The manifest's primary GGUF layer and its companion mmproj layer, if
@@ -4019,6 +4031,129 @@ mod tests {
             .expect("expected projector_info after extracting second weight tar");
         assert_eq!(
             with_projector_caps(capabilities(&vis_store, &mixed_manifest), Some(&mixed_proj)),
+            ["completion", "vision"]
+        );
+
+        // 16. Bundled tar with `mmproj-vision.gguf` sorting ahead of `model.gguf`:
+        // `cached_gguf`, `gguf_info`, and `chat_template` read the model weights
+        // rather than the projector, while `projector_info` still reads the projector.
+        let gguf_with_kv = |pairs: &[(&str, &str)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&(pairs.len() as u64).to_le_bytes());
+            for (k, v) in pairs {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                buf.extend_from_slice(v.as_bytes());
+            }
+            buf
+        };
+        let model_with_tmpl = gguf_with_kv(&[
+            ("general.architecture", "llama"),
+            ("tokenizer.chat_template", "{{ messages }}"),
+        ]);
+        let bundled_layer = tar_layer(
+            &vis_store,
+            "weight",
+            "tar",
+            &[
+                ("mmproj-vision.gguf", &vision_mmproj),
+                ("model.gguf", &model_with_tmpl),
+            ],
+        );
+        let (_, mut bundled_manifest) = manifest_with(vec![]);
+        bundled_manifest.layers = vec![bundled_layer];
+        let desc_bundled = vis_store.write_manifest(&bundled_manifest).unwrap();
+        vis_store
+            .tag(desc_bundled, "example.invalid/bundled-model-facts:v1")
+            .unwrap();
+        let ModelPath::Gguf(_, Some(_)) = resolve_model(
+            vis_store.root(),
+            &vis_cache,
+            "example.invalid/bundled-model-facts:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with embedded projector");
+        };
+        assert_eq!(
+            gguf_info(vis_store.root(), &vis_cache, &bundled_manifest)
+                .and_then(|i| i.architecture().map(str::to_string))
+                .as_deref(),
+            Some("llama")
+        );
+        assert_eq!(
+            chat_template(&vis_store, vis_store.root(), &vis_cache, &bundled_manifest).as_deref(),
+            Some("{{ messages }}")
+        );
+        let bundled_proj = projector_info(vis_store.root(), &vis_cache, &bundled_manifest)
+            .expect("expected projector_info for bundled tar");
+        assert_eq!(
+            with_projector_caps(
+                capabilities(&vis_store, &bundled_manifest),
+                Some(&bundled_proj)
+            ),
+            ["completion", "vision"]
+        );
+
+        // 17. Single bundled tar annotated `mmproj-vision.gguf` falls back as
+        // primary in `resolve_gguf`; `has_unextracted_weight_tar`, `gguf_info`,
+        // and `projector_info` all follow the same fallback primary layer.
+        let mut fallback_layer = tar_layer(
+            &vis_store,
+            "weight",
+            "tar",
+            &[
+                ("mmproj-vision.gguf", &vision_mmproj),
+                ("z-model.gguf", &model_with_tmpl),
+            ],
+        );
+        fallback_layer.annotations = Some(std::collections::HashMap::from([(
+            crate::hf::oci::ANNOTATION_FILEPATH.into(),
+            "mmproj-vision.gguf".into(),
+        )]));
+        let (_, mut fallback_manifest) = manifest_with(vec![]);
+        fallback_manifest.layers = vec![fallback_layer];
+        let desc_fallback = vis_store.write_manifest(&fallback_manifest).unwrap();
+        vis_store
+            .tag(desc_fallback, "example.invalid/fallback-mmproj-tar:v1")
+            .unwrap();
+        assert!(has_unextracted_weight_tar(
+            vis_store.root(),
+            &vis_cache,
+            &fallback_manifest
+        ));
+        let ModelPath::Gguf(fb_model, Some(fb_proj)) = resolve_model(
+            vis_store.root(),
+            &vis_cache,
+            "example.invalid/fallback-mmproj-tar:v1",
+        )
+        .unwrap() else {
+            panic!("expected ModelPath::Gguf with embedded projector on fallback primary");
+        };
+        assert_eq!(fb_model.file_name().unwrap(), "z-model.gguf");
+        assert_eq!(fb_proj.file_name().unwrap(), "mmproj-vision.gguf");
+        assert!(!has_unextracted_weight_tar(
+            vis_store.root(),
+            &vis_cache,
+            &fallback_manifest
+        ));
+        assert_eq!(
+            gguf_info(vis_store.root(), &vis_cache, &fallback_manifest)
+                .and_then(|i| i.architecture().map(str::to_string))
+                .as_deref(),
+            Some("llama")
+        );
+        let fb_proj_info = projector_info(vis_store.root(), &vis_cache, &fallback_manifest)
+            .expect("expected projector_info on fallback primary tar");
+        assert_eq!(
+            with_projector_caps(
+                capabilities(&vis_store, &fallback_manifest),
+                Some(&fb_proj_info)
+            ),
             ["completion", "vision"]
         );
     }
