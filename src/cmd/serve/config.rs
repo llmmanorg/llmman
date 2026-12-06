@@ -161,17 +161,13 @@ pub(super) fn threads_for_cpus(available: Option<u32>) -> Option<u32> {
 /// Warning logged when a request's Ollama `options.num_thread` exceeds the
 /// daemon's effective CPU limit (`cpu_limit` from a binding cgroup quota or
 /// affinity mask when present, else `available_cpus` from
-/// `std::thread::available_parallelism`). Never warns for `requested <= 1`,
-/// since `--threads 1` is the minimum valid count even under a sub-core quota.
+/// `std::thread::available_parallelism`).
 pub(super) fn num_thread_oversubscription_warning(
     model_ref: &str,
     requested: u32,
     cpu_limit: Option<f64>,
     available_cpus: Option<u32>,
 ) -> Option<String> {
-    if requested <= 1 {
-        return None;
-    }
     if let Some(limit) = cpu_limit.filter(|l| l.is_finite() && *l > 0.0) {
         if f64::from(requested) > limit {
             return Some(format!(
@@ -582,21 +578,29 @@ mod tests {
         assert!(warn.contains("CPU limit (2)"), "{warn}");
         assert!(warn.contains("--threads 8"), "{warn}");
 
-        // Fractional and sub-core quotas: 1 thread is always allowed, 2 warns.
-        assert_eq!(
-            num_thread_oversubscription_warning("m:v1", 1, Some(0.5), Some(1)),
-            None
+        // Sub-core quota (e.g. CPUQuota=50%): explicit num_thread=1 still exceeds 0.5.
+        let subcore_one = num_thread_oversubscription_warning("m:v1", 1, Some(0.5), Some(1))
+            .expect("num_thread=1 above 0.5 CPU limit should warn");
+        assert!(
+            subcore_one.contains("options.num_thread=1"),
+            "{subcore_one}"
         );
-        let subcore = num_thread_oversubscription_warning("m:v1", 2, Some(0.5), Some(1))
-            .expect("num_thread=2 above 0.5 CPU limit should warn");
-        assert!(subcore.contains("CPU limit (0.5)"), "{subcore}");
+        assert!(subcore_one.contains("CPU limit (0.5)"), "{subcore_one}");
+        assert!(subcore_one.contains("--threads 1"), "{subcore_one}");
 
+        // Binding cpu_limit takes precedence over available_cpus in both directions:
+        // above available_cpus yet within cpu_limit must not warn...
         assert_eq!(
-            num_thread_oversubscription_warning("m:v1", 1, Some(1.5), Some(1)),
+            num_thread_oversubscription_warning("m:v1", 2, Some(2.0), Some(1)),
             None
         );
-        let frac = num_thread_oversubscription_warning("m:v1", 2, Some(1.5), Some(1))
-            .expect("num_thread=2 above 1.5 CPU limit should warn");
+        // ...while within available_cpus yet above cpu_limit must warn.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, Some(1.5), Some(2)),
+            None
+        );
+        let frac = num_thread_oversubscription_warning("m:v1", 2, Some(1.5), Some(2))
+            .expect("num_thread=2 above 1.5 CPU limit should warn even when available_cpus=2");
         assert!(frac.contains("CPU limit (1.5)"), "{frac}");
 
         // Without a binding cgroup/affinity limit, falls back to available_cpus
