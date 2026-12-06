@@ -350,11 +350,14 @@ fn cgroup_v1_cpu_quota_from(
         let Some(subpath) = strip_cgroup_mount_root(rel, mount_root) else {
             continue;
         };
-        if !mount_point.is_dir() {
+        let Some(leaf) = join_cgroup_subpath(mount_point, subpath) else {
+            continue;
+        };
+        if !leaf.is_dir() {
             continue;
         }
         saw_matched_view = true;
-        if let Some(q) = cgroup_v1_chain_quota(mount_point, subpath) {
+        if let Some(q) = cgroup_v1_chain_quota(mount_point, &leaf) {
             min_quota = Some(min_quota.map_or(q, |cur| cur.min(q)));
         }
     }
@@ -364,14 +367,16 @@ fn cgroup_v1_cpu_quota_from(
 
     mounts
         .iter()
-        .filter(|(_, mp)| mp.is_dir())
-        .filter_map(|(_, mp)| cgroup_v1_chain_quota(mp, rel))
+        .filter_map(|(_, mp)| {
+            let leaf = join_cgroup_subpath(mp, rel)?;
+            leaf.is_dir().then_some((mp.as_path(), leaf))
+        })
+        .filter_map(|(mp, leaf)| cgroup_v1_chain_quota(mp, &leaf))
         .reduce(f64::min)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_v1_chain_quota(mount_point: &std::path::Path, subpath: &str) -> Option<f64> {
-    let leaf = join_cgroup_subpath(mount_point, subpath)?;
+fn cgroup_v1_chain_quota(mount_point: &std::path::Path, leaf: &std::path::Path) -> Option<f64> {
     leaf.ancestors()
         .take_while(|d| d.starts_with(mount_point))
         .filter_map(|d| {
@@ -1268,6 +1273,43 @@ mod tests {
         assert_eq!(
             warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(2)),
             Some(2.0)
+        );
+
+        // Unrelated cgroup v1 mount rooted at /other (0.5 CPUs) when this
+        // process lives at /daemon: /other/daemon does not exist under that
+        // mount, so the fallback must skip it and defer to host_limit instead
+        // of falsely warning on num_thread=1.
+        let other_mount = tmp.path().join("other-v1");
+        std::fs::create_dir_all(&other_mount).unwrap();
+        std::fs::write(other_mount.join("cpu.cfs_quota_us"), "50000\n").unwrap();
+        std::fs::write(other_mount.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(&cgroup, "4:cpu,cpuacct:/daemon\n").unwrap();
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "46 30 0:29 /other {} ro - cgroup cgroup rw,cpu,cpuacct\n",
+                escape_mountinfo_path(&other_mount)
+            ),
+        )
+        .unwrap();
+        let unmapped_limit =
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(4));
+        assert_eq!(unmapped_limit, Some(4.0));
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, unmapped_limit, Some(4)),
+            None
+        );
+
+        // Inside a cgroup namespace where /sub DOES exist under the mount point,
+        // the fallback still walks /sub up to the mount point.
+        let ns_sub = other_mount.join("sub");
+        std::fs::create_dir_all(&ns_sub).unwrap();
+        std::fs::write(ns_sub.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(ns_sub.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(&cgroup, "4:cpu,cpuacct:/sub\n").unwrap();
+        assert_eq!(
+            warning_cpu_limit_from(&online, &cgroup, &v2_root, &mountinfo, &status, || Some(4)),
+            Some(0.5)
         );
     }
 
