@@ -215,18 +215,6 @@ impl Info {
             gen_audio: flag("clip.has_gen_audio_encoder"),
         }
     }
-
-    /// Whether this GGUF header describes a multimodal projector (`--mmproj`):
-    /// llama.cpp sets `general.architecture = "clip"` and/or `clip.*` keys
-    /// (`clip.projector_type`, `clip.has_*_encoder`).
-    pub fn is_projector(&self) -> bool {
-        let caps = self.projector_caps();
-        self.architecture() == Some("clip")
-            || self.metadata.contains_key("clip.projector_type")
-            || caps.vision
-            || caps.audio
-            || caps.gen_audio
-    }
 }
 
 /// See [`Info::projector_caps`].
@@ -695,16 +683,6 @@ pub(crate) fn write_test_gguf_with_strings(
     extra_u32: &[(&str, u32)],
     extra_str: &[(&str, &str)],
 ) -> std::path::PathBuf {
-    write_test_gguf_with_bools(extra_u32, extra_str, &[])
-}
-
-/// [`write_test_gguf_with_strings`] plus `BOOL` keys.
-#[cfg(test)]
-pub(crate) fn write_test_gguf_with_bools(
-    extra_u32: &[(&str, u32)],
-    extra_str: &[(&str, &str)],
-    extra_bool: &[(&str, bool)],
-) -> std::path::PathBuf {
     use std::io::Write;
 
     fn write_string(buf: &mut Vec<u8>, s: &str) {
@@ -716,7 +694,7 @@ pub(crate) fn write_test_gguf_with_bools(
     buf.extend_from_slice(b"GGUF");
     buf.extend_from_slice(&3u32.to_le_bytes()); // version
     buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
-    let kv_count = 2 + extra_u32.len() + extra_str.len() + extra_bool.len();
+    let kv_count = 2 + extra_u32.len() + extra_str.len();
     buf.extend_from_slice(&(kv_count as u64).to_le_bytes()); // metadata_kv_count
 
     // general.architecture = "llama"
@@ -739,12 +717,6 @@ pub(crate) fn write_test_gguf_with_bools(
         write_string(&mut buf, key);
         buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
         write_string(&mut buf, value);
-    }
-
-    for (key, value) in extra_bool {
-        write_string(&mut buf, key);
-        buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
-        buf.push(u8::from(*value));
     }
 
     // one tensor: "blk.0.weight", 2 dims [4, 8], type Q4_K (12)
@@ -923,23 +895,6 @@ mod tests {
             Value::String("true".into()),
         );
         assert_eq!(odd.projector_caps(), ProjectorCaps::default());
-    }
-
-    #[test]
-    fn is_projector_reads_clip_architecture_and_keys() {
-        let read = |strings: &[(&str, &str)], bools: &[(&str, bool)]| {
-            let path = write_test_gguf_with_bools(&[], strings, bools);
-            let info = read_info(&path).unwrap();
-            std::fs::remove_file(&path).ok();
-            info
-        };
-        assert!(!read(&[], &[]).is_projector());
-        assert!(!read(&[], &[("clip.has_vision_encoder", false)]).is_projector());
-        assert!(read(&[("general.architecture", "clip")], &[]).is_projector());
-        assert!(read(&[("clip.projector_type", "mlp")], &[]).is_projector());
-        assert!(read(&[], &[("clip.has_vision_encoder", true)]).is_projector());
-        assert!(read(&[], &[("clip.has_audio_encoder", true)]).is_projector());
-        assert!(read(&[], &[("clip.has_gen_audio_encoder", true)]).is_projector());
     }
 
     /// Regression test: two tensors whose declared dimensions each

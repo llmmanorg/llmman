@@ -182,6 +182,23 @@ pub(crate) fn strip_gguf_ext(path: &str) -> Option<&str> {
     Some(&path[..path.len() - ext.len() - 1])
 }
 
+/// Splits a GGUF stem ending in `-<index>-of-<total>` (ASCII
+/// case-insensitive on `-of-`) into `(prefix, index, total)` where
+/// `index` and `total` are non-empty ASCII digit runs.
+pub(crate) fn split_gguf_stem(stem: &str) -> Option<(&str, &str, &str)> {
+    let stem_lower = stem.to_ascii_lowercase();
+    let (head, total_lower) = stem_lower.rsplit_once("-of-")?;
+    if total_lower.is_empty() || !total_lower.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total = &stem[head.len() + "-of-".len()..];
+    let (prefix, index) = stem[..head.len()].rsplit_once('-')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, index, total))
+}
+
 /// True when `path` has a non-empty filename stem and a `.gguf` or `.gguf_v2`
 /// extension (ASCII case-insensitive).
 pub(crate) fn is_gguf_filename(path: &str) -> bool {
@@ -419,7 +436,8 @@ fn is_mmproj_name(name: &str) -> bool {
 
 /// Extracts a single GGUF layer into its underlying local file(s). Raw blobs
 /// and whole-GGUF blobs return one `(fallback_name, path)` entry; extracted tar
-/// archives return every GGUF file unpacked from the archive.
+/// archives return every primary GGUF file unpacked from the archive (falling
+/// back to mmproj files only when the archive holds nothing else).
 fn extract_gguf_layer_files(
     store_path: &Path,
     cache_path: &Path,
@@ -451,7 +469,11 @@ fn extract_gguf_layer_files(
     // Warm cache: either a whole GGUF copied directly into `<cache>/<layer_hex>/`
     // or a previously unpacked tar tree at `<cache>/<layer_hex>/unpacked/files/`.
     let layer_dir = cache_path.join(layer_hex);
-    if let Some(direct) = cached_direct_gguf(&layer_dir) {
+    if let Some(direct) = std::fs::read_dir(&layer_dir).ok().and_then(|rd| {
+        rd.flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_file() && is_gguf_fs_path(p))
+    }) {
         let name = direct
             .file_name()
             .map(std::ffi::OsStr::to_owned)
@@ -481,8 +503,14 @@ fn extract_gguf_layer_files(
     };
 
     let ggufs = find_ggufs(&dir);
-    anyhow::ensure!(!ggufs.is_empty(), "no .gguf in tar layer {}", layer.digest);
-    Ok(ggufs
+    let weights: Vec<PathBuf> = ggufs
+        .iter()
+        .filter(|p| !is_mmproj_path(p))
+        .cloned()
+        .collect();
+    let chosen = if weights.is_empty() { ggufs } else { weights };
+    anyhow::ensure!(!chosen.is_empty(), "no .gguf in tar layer {}", layer.digest);
+    Ok(chosen
         .into_iter()
         .filter_map(|p| Some((p.file_name()?.to_owned(), p)))
         .collect())
@@ -495,69 +523,29 @@ fn extract_gguf_layer(
     cache_path: &Path,
     layer: &crate::storage::oci::Descriptor,
 ) -> anyhow::Result<PathBuf> {
-    let files = extract_gguf_layer_files(store_path, cache_path, layer)?;
-    Ok(partition_gguf_files(files, |(_, p)| p)
-        .0
+    Ok(extract_gguf_layer_files(store_path, cache_path, layer)?
         .into_iter()
         .next()
         .unwrap()
         .1)
 }
 
-/// True if `path` has a readable GGUF header identifying a multimodal projector.
-fn is_projector_file(path: &Path) -> bool {
-    crate::gguf::read_info(path).is_ok_and(|info| info.is_projector())
-}
-
-/// Splits GGUF files into `(weights, first_projector)` by inspecting each
-/// file's GGUF header. If every file is a projector (e.g. a standalone
-/// projector layer), all of them are returned as the primary set with `None`.
-fn partition_gguf_files<T>(
-    files: Vec<T>,
-    path_of: impl Fn(&T) -> &Path,
-) -> (Vec<T>, Option<PathBuf>) {
-    let (projectors, weights): (Vec<T>, Vec<T>) = files
-        .into_iter()
-        .partition(|f| is_projector_file(path_of(f)));
-    if weights.is_empty() {
-        (projectors, None)
-    } else {
-        let mmproj = projectors.first().map(|f| path_of(f).to_path_buf());
-        (weights, mmproj)
-    }
-}
-
-/// Parses a `-<index>-of-<count>.gguf` (or `.gguf_v2`) suffix from a filename,
-/// case-insensitively, returning 1-based `(index, count)`.
-fn parse_split_suffix(name: &str) -> Option<(u64, u64)> {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(name)
-        .to_lowercase();
-    let stem = strip_gguf_ext(&base)?;
-    let (rest, total_str) = stem.rsplit_once("-of-")?;
-    let (_, index_str) = rest.rsplit_once('-')?;
-    if index_str.is_empty()
-        || total_str.is_empty()
-        || !index_str.bytes().all(|b| b.is_ascii_digit())
-        || !total_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    Some((index_str.parse().ok()?, total_str.parse().ok()?))
-}
-
 /// Validates and orders candidate GGUF shards for staging. When any shard
-/// declares `split.count > 1`, every shard must parse cleanly, agree on
-/// `split.count`, match any `-<index>-of-<count>` filename suffix against its
-/// header `split.no`/`split.count`, and cover every slot `0..split.count`
+/// declares `split.count > 1`, every shard must parse cleanly, declare an
+/// integer `split.no`, agree on `split.count`, match any `-<index>-of-<count>`
+/// filename suffix against its header, and cover every slot `0..split.count`
 /// without gaps or duplicates. Confirmed non-split extras (such as
 /// `imatrix.gguf`) are dropped; unreadable or mismatched shards fail naming
 /// the file.
 fn order_gguf_shards(
     shards: Vec<(std::ffi::OsString, PathBuf)>,
 ) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+    let split_suffix = |name: &str| -> Option<(u64, u64)> {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let (_, idx, total) = split_gguf_stem(strip_gguf_ext(base)?)?;
+        Some((idx.parse().ok()?, total.parse().ok()?))
+    };
+
     let mut split: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
     let mut plain: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
     let mut unreadable: Vec<(std::ffi::OsString, PathBuf, anyhow::Error)> = Vec::new();
@@ -582,7 +570,7 @@ fn order_gguf_shards(
 
     for (name, _) in &plain {
         let name_str = name.to_string_lossy();
-        if let Some((idx, total)) = parse_split_suffix(&name_str) {
+        if let Some((idx, total)) = split_suffix(&name_str) {
             anyhow::ensure!(
                 total <= 1,
                 "split GGUF {name_str}: filename indicates shard {idx} of {total}, \
@@ -617,7 +605,7 @@ fn order_gguf_shards(
                 count == expected,
                 "split GGUF {name_str}: header declares split.count={count}, expected {expected}"
             );
-            if let Some((file_idx, file_count)) = parse_split_suffix(&name_str) {
+            if let Some((file_idx, file_count)) = split_suffix(&name_str) {
                 anyhow::ensure!(
                     no.checked_add(1) == Some(file_idx) && file_count == count,
                     "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
@@ -650,11 +638,10 @@ pub(crate) const SPLIT_DIR_SUFFIX: &str = ".split";
 ///   multi-shard tar layer) hardlink every shard into `<cache>/<manifest hex>.split/`
 ///   in `split.no` order as `model-00001-of-MMMMM.gguf` ..
 ///   `model-MMMMM-of-MMMMM.gguf` (ignoring original prefix, case, and digit
-///   width), along with any companion projector (whether in a separate layer or
-///   detected from a bundled GGUF header). When shards declare `split.count > 1`,
+///   width), along with any companion mmproj. When shards declare `split.count > 1`,
 ///   non-split GGUF files (such as `imatrix.gguf`) are left out, while corrupt,
-///   incomplete, or filename-mismatched split sets fail. Files are hardlinked or
-///   copied, never symlinked: containers mount only this directory.
+///   incomplete, or filename-mismatched split sets fail. Files are hardlinked or copied,
+///   never symlinked: containers mount only this directory.
 fn resolve_gguf(
     store_path: &Path,
     cache_path: &Path,
@@ -664,22 +651,31 @@ fn resolve_gguf(
     let Some((primary, mmproj)) = gguf_layers(manifest) else {
         return Ok(None);
     };
-    let mut layer_files: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-    for layer in gguf_weight_layers(manifest, primary) {
-        layer_files.extend(extract_gguf_layer_files(store_path, cache_path, layer)?);
+    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
+        .layers
+        .iter()
+        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+        .collect();
+    if weight_layers.is_empty() {
+        weight_layers.push(primary);
     }
-    let (shards, embedded_mmproj) = partition_gguf_files(layer_files, |(_, p)| p);
-    let ordered = order_gguf_shards(shards)?;
-    let mmproj_src = match mmproj {
-        Some(l) => Some(
-            extract_gguf_layer(store_path, cache_path, l)
-                .context("extracting companion mmproj file")?,
-        ),
-        None => embedded_mmproj,
+
+    let mut shards: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for layer in weight_layers {
+        shards.extend(extract_gguf_layer_files(store_path, cache_path, layer)?);
+    }
+
+    let single = |primary_path: PathBuf| -> anyhow::Result<Option<(PathBuf, Option<PathBuf>)>> {
+        let mmproj_path = mmproj
+            .map(|l| extract_gguf_layer(store_path, cache_path, l))
+            .transpose()
+            .context("extracting companion mmproj file")?;
+        Ok(Some((primary_path, mmproj_path)))
     };
 
+    let ordered = order_gguf_shards(shards)?;
     if ordered.len() < 2 {
-        return Ok(Some((ordered.into_iter().next().unwrap().1, mmproj_src)));
+        return single(ordered.into_iter().next().unwrap().1);
     }
 
     let dir = cache_path.join(format!(
@@ -701,22 +697,17 @@ fn resolve_gguf(
         place_file(std::ffi::OsStr::new(&name), src)?;
     }
     let first = dir.join(format!("model-00001-of-{total:05}.gguf"));
-    let mmproj_path = mmproj_src
-        .map(|src| -> anyhow::Result<PathBuf> {
-            let preferred = mmproj
-                .and_then(layer_filepath)
+    let mmproj_path = mmproj
+        .map(|l| -> anyhow::Result<PathBuf> {
+            let src = extract_gguf_layer(store_path, cache_path, l)?;
+            let name = layer_filepath(l)
                 .and_then(|p| Path::new(p).file_name())
-                .or_else(|| src.file_name());
-            let name = preferred
-                .filter(|n| {
-                    let s = n.to_string_lossy();
-                    is_gguf_filename(&s)
-                        && !(s.starts_with("model-") && parse_split_suffix(&s).is_some())
-                })
+                .filter(|n| is_mmproj_name(&n.to_string_lossy()))
                 .unwrap_or_else(|| std::ffi::OsStr::new("mmproj.gguf"));
             place_file(name, &src)
         })
-        .transpose()?;
+        .transpose()
+        .context("extracting companion mmproj file")?;
     Ok(Some((first, mmproj_path)))
 }
 
@@ -729,6 +720,11 @@ fn find_ggufs(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_file() && is_gguf_fs_path(e.path()))
         .map(walkdir::DirEntry::into_path)
         .collect()
+}
+
+/// The first `.gguf` (or `.gguf_v2`) file under `dir`, in name order.
+fn find_gguf(dir: &Path) -> Option<PathBuf> {
+    find_ggufs(dir).into_iter().next()
 }
 
 /// True if the file at `path` starts with the GGUF magic.
@@ -906,15 +902,7 @@ pub fn with_projector_caps(
     let Some(projector) = projector.map(crate::gguf::Info::projector_caps) else {
         return caps;
     };
-    if projector.vision {
-        if !caps.iter().any(|c| c == CAPABILITY_VISION) {
-            let at = caps
-                .iter()
-                .position(|c| c == CAPABILITY_COMPLETION)
-                .map_or(caps.len(), |i| i + 1);
-            caps.insert(at, CAPABILITY_VISION.to_string());
-        }
-    } else {
+    if !projector.vision {
         caps.retain(|c| c != CAPABILITY_VISION);
     }
     if projector.audio && !caps.iter().any(|c| c == CAPABILITY_AUDIO) {
@@ -931,28 +919,6 @@ pub fn with_projector_caps(
 /// Whether the manifest holds a companion mmproj layer, extracted or not.
 pub fn has_projector_layer(manifest: &crate::storage::oci::Manifest) -> bool {
     gguf_layers(manifest).is_some_and(|(_, mmproj)| mmproj.is_some())
-}
-
-/// Whether the manifest still has an unextracted tar weight layer that may
-/// carry an embedded companion mmproj once unpacked. Read-only: never extracts.
-pub fn has_unextracted_weight_tar(
-    store_path: &Path,
-    cache_path: &Path,
-    manifest: &crate::storage::oci::Manifest,
-) -> bool {
-    let Some((primary, _)) = gguf_layers(manifest) else {
-        return false;
-    };
-    gguf_weight_layers(manifest, primary).into_iter().any(|l| {
-        let Ok(hex) = digest_hex(&l.digest) else {
-            return false;
-        };
-        if raw_blob_path(store_path, l).is_ok_and(|p| blob_is_gguf(&p)) {
-            return false;
-        }
-        let layer_dir = cache_path.join(hex);
-        cached_direct_gguf(&layer_dir).is_none() && layers::extracted_files(&layer_dir).is_none()
-    })
 }
 
 /// Whether the manifest holds a speech-LM audio encoder layer, extracted or not.
@@ -1035,43 +1001,6 @@ pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
     layers.len()
 }
 
-/// Like [`gguf_shard_count`], but excludes raw or extracted layers whose
-/// readable GGUF headers identify only projectors and counts non-projector
-/// weight files inside extracted tar layers.
-pub fn gguf_model_shard_count(
-    store_path: &Path,
-    cache_path: &Path,
-    manifest: &crate::storage::oci::Manifest,
-) -> usize {
-    let has_non_mmproj = manifest
-        .layers
-        .iter()
-        .any(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l));
-    if !has_non_mmproj {
-        return gguf_shard_count(manifest);
-    }
-    let Some((primary, _)) = gguf_layers(manifest) else {
-        return gguf_shard_count(manifest);
-    };
-    let mut weight_count = 0usize;
-    let mut total_count = 0usize;
-    for layer in gguf_weight_layers(manifest, primary) {
-        let files = cached_layer_ggufs(store_path, cache_path, layer);
-        if files.is_empty() {
-            weight_count += 1;
-            total_count += 1;
-        } else {
-            total_count += files.len();
-            weight_count += files.iter().filter(|p| !is_projector_file(p)).count();
-        }
-    }
-    if weight_count > 0 {
-        weight_count
-    } else {
-        total_count
-    }
-}
-
 /// The model's parsed GGUF header: the blob as stored, or a tar layer
 /// already extracted. Like [`chat_template`] it extracts nothing itself,
 /// so a read-only caller never copies a checkout into the cache. `None`
@@ -1082,10 +1011,10 @@ pub fn gguf_info(
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<crate::gguf::Info> {
     let (primary, _) = gguf_layers(manifest)?;
-    let path = cached_weight_ggufs(store_path, cache_path, manifest, primary)
-        .0
-        .into_iter()
-        .next()?;
+    let path = raw_blob_path(store_path, primary)
+        .ok()
+        .filter(|p| blob_is_gguf(p))
+        .or_else(|| cached_gguf(cache_path, digest_hex(&primary.digest).ok()?))?;
     crate::gguf::read_info(&path).ok()
 }
 
@@ -1097,13 +1026,12 @@ pub fn projector_info(
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<crate::gguf::Info> {
-    let (primary, projector) = gguf_layers(manifest)?;
-    let path = match projector {
-        Some(projector) => cached_layer_ggufs(store_path, cache_path, projector)
-            .into_iter()
-            .next()?,
-        None => cached_weight_ggufs(store_path, cache_path, manifest, primary).1?,
-    };
+    let (_, projector) = gguf_layers(manifest)?;
+    let projector = projector?;
+    let path = raw_blob_path(store_path, projector)
+        .ok()
+        .filter(|p| blob_is_gguf(p))
+        .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))?;
     crate::gguf::read_info(&path).ok()
 }
 
@@ -1202,87 +1130,15 @@ pub fn read_layer_text(
 /// The most [`read_layer_text`] reads out of a compressed layer.
 const MAX_COMPRESSED_TEXT: u64 = 64 << 20;
 
-/// A whole GGUF cached directly under `<cache>/<layer_hex>/`.
-fn cached_direct_gguf(layer_dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(layer_dir)
+/// The GGUF a tar layer was already extracted to, if any.
+fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
+    let layer_dir = cache_path.join(layer_hex);
+    std::fs::read_dir(&layer_dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.is_file() && is_gguf_fs_path(p))
-}
-
-/// All already-available GGUF files for a layer (raw blob, direct cached file,
-/// or already-extracted tar files). Read-only: never extracts.
-fn cached_layer_ggufs(
-    store_path: &Path,
-    cache_path: &Path,
-    layer: &crate::storage::oci::Descriptor,
-) -> Vec<PathBuf> {
-    if let Ok(p) = raw_blob_path(store_path, layer) {
-        if blob_is_gguf(&p) {
-            return vec![p];
-        }
-    }
-    let Ok(hex) = digest_hex(&layer.digest) else {
-        return Vec::new();
-    };
-    let layer_dir = cache_path.join(hex);
-    if let Some(p) = cached_direct_gguf(&layer_dir) {
-        return vec![p];
-    }
-    layers::extracted_files(&layer_dir)
-        .map(|dir| find_ggufs(&dir))
-        .unwrap_or_default()
-}
-
-/// Already-available GGUF files across a manifest's weight layers, partitioned
-/// into `(weights, first_projector)`. Read-only: never extracts.
-fn cached_weight_ggufs(
-    store_path: &Path,
-    cache_path: &Path,
-    manifest: &crate::storage::oci::Manifest,
-    primary: &crate::storage::oci::Descriptor,
-) -> (Vec<PathBuf>, Option<PathBuf>) {
-    let files: Vec<PathBuf> = gguf_weight_layers(manifest, primary)
-        .into_iter()
-        .flat_map(|l| cached_layer_ggufs(store_path, cache_path, l))
-        .collect();
-    partition_gguf_files(files, PathBuf::as_path)
-}
-
-/// The GGUF a tar layer was already extracted to, if any. Prefers a non-projector
-/// GGUF when a bundled tar holds both weights and a projector, falling back to
-/// the first GGUF when the layer holds only a projector.
-#[cfg(test)]
-fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
-    let layer_dir = cache_path.join(layer_hex);
-    cached_direct_gguf(&layer_dir).or_else(|| {
-        partition_gguf_files(
-            find_ggufs(&layers::extracted_files(&layer_dir)?),
-            PathBuf::as_path,
-        )
-        .0
-        .into_iter()
-        .next()
-    })
-}
-
-/// Primary weight layers that [`resolve_gguf`] extracts: non-mmproj GGUF
-/// layers, falling back to `primary` when every GGUF layer is mmproj-named
-/// (such as a single bundled tar annotated `mmproj-*.gguf`).
-fn gguf_weight_layers<'a>(
-    manifest: &'a crate::storage::oci::Manifest,
-    primary: &'a crate::storage::oci::Descriptor,
-) -> Vec<&'a crate::storage::oci::Descriptor> {
-    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .collect();
-    if weight_layers.is_empty() {
-        weight_layers.push(primary);
-    }
-    weight_layers
+        .find(|p| is_gguf_fs_path(p))
+        .or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
 }
 
 /// The manifest's primary GGUF layer and its companion mmproj layer, if
@@ -3516,113 +3372,21 @@ mod tests {
         assert!(!tar_im_dir.join("model-00001-of-00003.gguf").exists());
         assert!(!tar_im_dir.join("model-00003-of-00003.gguf").exists());
 
-        let gguf_bytes =
-            |u32s: &[(&str, u32)], strs: &[(&str, &str)], bools: &[(&str, bool)]| -> Vec<u8> {
-                let p = crate::gguf::write_test_gguf_with_bools(u32s, strs, bools);
-                let bytes = std::fs::read(&p).unwrap();
-                let _ = std::fs::remove_file(&p);
-                bytes
-            };
-        let vision_proj = gguf_bytes(
-            &[],
-            &[("general.architecture", "clip")],
-            &[("clip.has_vision_encoder", true)],
-        );
-        let model_with_tmpl =
-            gguf_bytes(&[], &[("tokenizer.chat_template", "{{ messages }}")], &[]);
-
-        // 4. Companion projectors are detected from the GGUF header (even
-        // without "mmproj" in the filename) in multi-shard tar, single-file
-        // tar, and raw layers; a separate manifest mmproj layer still wins.
-        let tar_with_proj = tar_layer(
-            &im_store,
-            "weight",
-            "tar",
-            &[
-                ("sub/b-part2.gguf_v2", &s1),
-                ("sub/a-part1.gguf_v2", &s0),
-                ("vision-encoder.gguf_v2", &vision_proj),
-            ],
-        );
-        let (_, mut m_proj) = manifest_with(vec![]);
-        m_proj.layers = vec![tar_with_proj.clone()];
-        let desc_proj = im_store.write_manifest(&m_proj).unwrap();
-        let tar_proj_dir = im_cache.join(format!(
-            "{}{SPLIT_DIR_SUFFIX}",
-            digest_hex(&desc_proj.digest).unwrap()
-        ));
-        im_store
-            .tag(desc_proj, "example.invalid/tar-with-proj:v1")
-            .unwrap();
-        for _ in 0..2 {
-            let ModelPath::Gguf(first_p, Some(proj_p)) = resolve_model(
-                im_store.root(),
-                &im_cache,
-                "example.invalid/tar-with-proj:v1",
-            )
-            .unwrap() else {
-                panic!("expected ModelPath::Gguf with embedded tar projector");
-            };
-            assert_eq!(first_p, tar_proj_dir.join("model-00001-of-00002.gguf"));
-            assert_eq!(proj_p, tar_proj_dir.join("vision-encoder.gguf_v2"));
-            assert_eq!(std::fs::read(&proj_p).unwrap(), vision_proj);
-            assert!(!tar_proj_dir.join("model-00001-of-00003.gguf").exists());
-        }
-
-        // Separate manifest mmproj layer wins over an embedded tar projector.
-        let sep_proj_layer = raw_layer(
-            &im_store,
-            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
-            "mmproj-separate.gguf_v2",
-            &vision_proj,
-        );
-        let (_, mut m_sep) = manifest_with(vec![]);
-        m_sep.layers = vec![tar_with_proj, sep_proj_layer];
-        let desc_sep = im_store.write_manifest(&m_sep).unwrap();
-        let sep_dir = im_cache.join(format!(
-            "{}{SPLIT_DIR_SUFFIX}",
-            digest_hex(&desc_sep.digest).unwrap()
-        ));
-        im_store
-            .tag(desc_sep, "example.invalid/tar-with-separate-mmproj:v1")
-            .unwrap();
-        let ModelPath::Gguf(_, Some(sep_mmproj)) = resolve_model(
-            im_store.root(),
-            &im_cache,
-            "example.invalid/tar-with-separate-mmproj:v1",
-        )
-        .unwrap() else {
-            panic!("expected ModelPath::Gguf with separate mmproj override");
+        // 4. Strict split validation: filename/header mismatches, missing or
+        // non-integer split.no, corrupt shards, oversized split.count, and
+        // incomplete split sets fail naming the offending file.
+        let gguf_bytes = |u32s: &[(&str, u32)], strs: &[(&str, &str)]| -> Vec<u8> {
+            let p = crate::gguf::write_test_gguf_with_strings(u32s, strs);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
         };
-        assert_eq!(sep_mmproj, sep_dir.join("mmproj-separate.gguf_v2"));
-
-        // Raw layers without "mmproj" in the projector filename still resolve.
-        let (raw_proj_store, raw_proj_cache, _) = raw_gguf_model(
-            "raw-header-proj",
-            &[
-                ("a-vision.gguf", &vision_proj),
-                ("z-model.gguf", &model_with_tmpl),
-            ],
-        );
-        let ModelPath::Gguf(rp_model, Some(rp_proj)) = resolve_model(
-            raw_proj_store.root(),
-            &raw_proj_cache,
-            "example.invalid/raw-header-proj:v1",
-        )
-        .unwrap() else {
-            panic!("expected raw header-detected projector");
-        };
-        assert_eq!(std::fs::read(&rp_model).unwrap(), model_with_tmpl);
-        assert_eq!(std::fs::read(&rp_proj).unwrap(), vision_proj);
-
-        // 5. Strict split validation: filename/header mismatches, corrupt
-        // shards, and incomplete split sets fail naming the offending file.
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
         let s_huge = gguf_shard(0, u32::MAX);
-        let s_no_index = gguf_bytes(&[("split.count", 2)], &[], &[]);
-        let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")], &[]);
-        let corrupt = b"GGUF   truncated".as_slice();
+        let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
+        let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
+        let corrupt = b"GGUF    truncated".as_slice();
         for (tag, files, expected_sub) in [
             (
                 "split-idx-mismatch",
@@ -3694,116 +3458,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected {tag} to fail"));
             let msg = format!("{err:#}");
             assert!(msg.contains(expected_sub), "{tag}: {msg}");
-        }
-
-        // 6. Bundled tar metadata: projector sorting before weights does not
-        // shadow `gguf_info`/`chat_template`, `projector_info` discovers the
-        // embedded projector only after extraction (including for raw + tar and
-        // fallback mmproj-named single tars), and `has_unextracted_weight_tar`
-        // tracks extraction state.
-        let vis_tmp = tempfile::tempdir().unwrap();
-        let vis_store = OciStore::open(vis_tmp.path()).unwrap();
-        let vis_cache = vis_tmp.path().join("cache");
-        for (tag, layers) in [
-            (
-                "bundled-tar",
-                vec![tar_layer(
-                    &vis_store,
-                    "weight",
-                    "tar",
-                    &[
-                        ("a-vision.gguf", &vision_proj),
-                        ("z-model.gguf", &model_with_tmpl),
-                    ],
-                )],
-            ),
-            (
-                "fallback-mmproj-tar",
-                vec![{
-                    let mut l = tar_layer(
-                        &vis_store,
-                        "weight",
-                        "tar",
-                        &[
-                            ("a-vision.gguf", &vision_proj),
-                            ("z-model.gguf", &model_with_tmpl),
-                        ],
-                    );
-                    l.annotations = Some(std::collections::HashMap::from([(
-                        crate::hf::oci::ANNOTATION_FILEPATH.into(),
-                        "mmproj-vision.gguf".into(),
-                    )]));
-                    l
-                }],
-            ),
-            (
-                "raw-plus-tar",
-                vec![
-                    raw_layer(
-                        &vis_store,
-                        crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
-                        "part0.gguf",
-                        &s0,
-                    ),
-                    tar_layer(
-                        &vis_store,
-                        "weight",
-                        "tar",
-                        &[("part1.gguf", &s1), ("a-vision.gguf", &vision_proj)],
-                    ),
-                ],
-            ),
-        ] {
-            let (_, mut m) = manifest_with(vec![]);
-            m.layers = layers;
-            let d = vis_store.write_manifest(&m).unwrap();
-            let full_tag = format!("example.invalid/{tag}:v1");
-            vis_store.tag(d, &full_tag).unwrap();
-            let case_cache = vis_cache.join(tag);
-            assert!(
-                has_unextracted_weight_tar(vis_store.root(), &case_cache, &m),
-                "{tag}"
-            );
-            assert!(
-                projector_info(vis_store.root(), &case_cache, &m).is_none(),
-                "{tag}"
-            );
-
-            let ModelPath::Gguf(_, Some(_)) =
-                resolve_model(vis_store.root(), &case_cache, &full_tag).unwrap()
-            else {
-                panic!("{tag}: expected ModelPath::Gguf with embedded projector");
-            };
-            assert!(
-                !has_unextracted_weight_tar(vis_store.root(), &case_cache, &m),
-                "{tag}"
-            );
-            assert_eq!(
-                gguf_info(vis_store.root(), &case_cache, &m)
-                    .and_then(|i| i.architecture().map(str::to_string))
-                    .as_deref(),
-                Some("llama"),
-                "{tag}"
-            );
-            if tag != "raw-plus-tar" {
-                assert_eq!(
-                    chat_template(&vis_store, vis_store.root(), &case_cache, &m).as_deref(),
-                    Some("{{ messages }}"),
-                    "{tag}"
-                );
-            }
-            let proj = projector_info(vis_store.root(), &case_cache, &m)
-                .unwrap_or_else(|| panic!("{tag}: expected projector_info"));
-            assert_eq!(
-                with_projector_caps(capabilities(&vis_store, &m), Some(&proj)),
-                ["completion", "vision"],
-                "{tag}"
-            );
-            assert_eq!(
-                gguf_model_shard_count(vis_store.root(), &case_cache, &m),
-                if tag == "raw-plus-tar" { 2 } else { 1 },
-                "{tag}"
-            );
         }
     }
 
