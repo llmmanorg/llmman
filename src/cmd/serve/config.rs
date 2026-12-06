@@ -135,19 +135,60 @@ fn parse_num_parallel(value: Option<&str>) -> Option<u32> {
     (n != 0).then_some(n)
 }
 
+/// Available CPUs for this daemon from `std::thread::available_parallelism`,
+/// which on Linux already reflects a cgroup quota or a narrowed affinity mask.
+pub(super) fn available_cpus() -> Option<u32> {
+    let available = std::thread::available_parallelism().ok()?.get();
+    Some(u32::try_from(available).unwrap_or(u32::MAX))
+}
+
 /// `--threads <n>` for every `llama-server` this daemon spawns:
-/// [`default_threads`] of `std::thread::available_parallelism`, which
-/// already reflects a cgroup quota or a narrowed affinity mask.
-/// `LLAMA_ARG_THREADS` set wins: `None` here, llama-server reads it
-/// itself (in a container, via `LLAMA_CPP_ENV_PASSTHROUGH_VARS`).
+/// [`default_threads`] of [`available_cpus`], which already reflects a cgroup
+/// quota or a narrowed affinity mask. `LLAMA_ARG_THREADS` set wins: `None`
+/// here, llama-server reads it itself (in a container, via
+/// `LLAMA_CPP_ENV_PASSTHROUGH_VARS`).
 pub(super) fn threads_from_env_or_host() -> Option<u32> {
+    threads_for_cpus(available_cpus())
+}
+
+pub(super) fn threads_for_cpus(available: Option<u32>) -> Option<u32> {
     if std::env::var_os("LLAMA_ARG_THREADS").is_some() {
         return None;
     }
-    let available = std::thread::available_parallelism().ok()?.get();
-    Some(default_threads(
-        u32::try_from(available).unwrap_or(u32::MAX),
-    ))
+    Some(default_threads(available?))
+}
+
+/// Warning logged when a request's Ollama `options.num_thread` exceeds the
+/// daemon's effective CPU limit (`cpu_limit` from a binding cgroup quota or
+/// affinity mask when present, else `available_cpus` from
+/// `std::thread::available_parallelism`). Never warns for `requested <= 1`,
+/// since `--threads 1` is the minimum valid count even under a sub-core quota.
+pub(super) fn num_thread_oversubscription_warning(
+    model_ref: &str,
+    requested: u32,
+    cpu_limit: Option<f64>,
+    available_cpus: Option<u32>,
+) -> Option<String> {
+    if requested <= 1 {
+        return None;
+    }
+    if let Some(limit) = cpu_limit.filter(|l| l.is_finite() && *l > 0.0) {
+        if f64::from(requested) > limit {
+            return Some(format!(
+                "[llmman] warning: {model_ref}: options.num_thread={requested} exceeds the \
+                 daemon's CPU limit ({limit}); passing --threads {requested} to llama-server unchanged"
+            ));
+        }
+        return None;
+    }
+    let avail = available_cpus?;
+    if requested > avail {
+        return Some(format!(
+            "[llmman] warning: {model_ref}: options.num_thread={requested} exceeds the \
+             {avail} available CPUs; passing --threads {requested} to llama-server unchanged"
+        ));
+    }
+    None
 }
 
 /// Above this many available CPUs, [`default_threads`] uses half.
@@ -526,6 +567,65 @@ mod tests {
         assert_eq!(default_threads(9), 4);
         assert_eq!(default_threads(16), 8);
         assert_eq!(default_threads(128), 64);
+    }
+
+    #[test]
+    fn num_thread_oversubscription_warning_checks_cpu_limit_then_available_cpus() {
+        // Binding cgroup quota (e.g. CPUQuota=200%): warns strictly above 2.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 2, Some(2.0), Some(2)),
+            None
+        );
+        let warn = num_thread_oversubscription_warning("m:v1", 8, Some(2.0), Some(2))
+            .expect("num_thread=8 above CPU limit 2 should warn");
+        assert!(warn.contains("options.num_thread=8"), "{warn}");
+        assert!(warn.contains("CPU limit (2)"), "{warn}");
+        assert!(warn.contains("--threads 8"), "{warn}");
+
+        // Fractional and sub-core quotas: 1 thread is always allowed, 2 warns.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, Some(0.5), Some(1)),
+            None
+        );
+        let subcore = num_thread_oversubscription_warning("m:v1", 2, Some(0.5), Some(1))
+            .expect("num_thread=2 above 0.5 CPU limit should warn");
+        assert!(subcore.contains("CPU limit (0.5)"), "{subcore}");
+
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 1, Some(1.5), Some(1)),
+            None
+        );
+        let frac = num_thread_oversubscription_warning("m:v1", 2, Some(1.5), Some(1))
+            .expect("num_thread=2 above 1.5 CPU limit should warn");
+        assert!(frac.contains("CPU limit (1.5)"), "{frac}");
+
+        // Without a binding cgroup/affinity limit, falls back to available_cpus
+        // (never warning merely for exceeding the halved SMT default).
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 12, None, Some(16)),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 16, None, Some(16)),
+            None
+        );
+        let host = num_thread_oversubscription_warning("m:v1", 17, None, Some(16))
+            .expect("num_thread=17 above 16 available CPUs should warn");
+        assert!(host.contains("16 available CPUs"), "{host}");
+
+        // Invalid or absent limits fail closed without panicking or warning.
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, None, None),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, Some(f64::NAN), None),
+            None
+        );
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 8, Some(0.0), None),
+            None
+        );
     }
 
     #[test]

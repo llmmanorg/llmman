@@ -93,6 +93,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         split_mode: None,
         num_parallel: None,
         threads: None,
+        available_cpus: None,
         cpu_limit: None,
         hardened: true,
         // usize::MAX, not 0 — 0 now means "admit almost nothing"
