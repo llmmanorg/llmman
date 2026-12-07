@@ -81,8 +81,9 @@ use config::{
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
     gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, looks_like_oom,
     max_loaded_models_from_env, max_queue_from_env, metrics_enabled_from_env,
-    next_ctx_size_after_oom, num_parallel_from_env, sched_spread_from_env, supports_context_shift,
-    threads_from_env_or_host, tls_from_env, whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
+    next_ctx_size_after_oom, num_parallel_from_env, num_thread_oversubscription_warning,
+    sched_spread_from_env, supports_context_shift, threads_from_env_or_host, tls_from_env,
+    whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -2281,7 +2282,8 @@ async fn resolve_remote_target(
 /// Precedence for the thread count a local llama-server ends up with:
 /// request option > `LLAMA_ARG_THREADS` > the derived `state.threads`
 /// (see [`threads_from_env_or_host`]) > llama-server's own
-/// autodetection. The request option is forwarded as `--threads`, and
+/// autodetection. The request option is forwarded as `--threads` (logging a
+/// warning if it exceeds the daemon's CPU limit), and
 /// llama.cpp applies env before CLI, so that flag wins over
 /// `LLAMA_ARG_THREADS`; when the option is absent, `state.threads` is
 /// already `None` whenever `LLAMA_ARG_THREADS` is set, so no
@@ -2755,6 +2757,15 @@ async fn resolve_target(
         eprintln!(
             "[llmman] {model_ref}: no explicit ctx-size to scale, ignoring LLMMAN_NUM_PARALLEL for this load"
         );
+    }
+    if matches!(&model_path, ModelPath::Gguf(..)) && !ds4 && !speech {
+        if let Some(requested) = opts.threads {
+            if let Some(warning) =
+                num_thread_oversubscription_warning(model_ref, requested, state.0.cpu_limit)
+            {
+                eprintln!("{warning}");
+            }
+        }
     }
     let mut shrink_attempts = 0u32;
     let mut evicted_others = false;

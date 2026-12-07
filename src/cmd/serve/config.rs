@@ -198,6 +198,23 @@ pub(super) fn container_cpu_limit() -> Option<f64> {
     None
 }
 
+/// Daemon warning when a request's `options.num_thread` exceeds the
+/// daemon's effective CPU limit (`Inner.cpu_limit`). The requested thread
+/// count is still forwarded as `--threads` unchanged.
+pub(super) fn num_thread_oversubscription_warning(
+    model_ref: &str,
+    requested: u32,
+    cpu_limit: Option<f64>,
+) -> Option<String> {
+    let limit = cpu_limit.filter(|l| l.is_finite() && *l > 0.0)?;
+    (f64::from(requested) > limit).then(|| {
+        format!(
+            "[llmman] warning: {model_ref}: options.num_thread={requested} exceeds this daemon's \
+             CPU limit ({limit}); passing --threads {requested} to llama-server unchanged"
+        )
+    })
+}
+
 /// CPUs in this process's affinity mask, from `Cpus_allowed_list` in
 /// /proc/self/status.
 #[cfg(target_os = "linux")]
@@ -897,5 +914,29 @@ mod tests {
             let text = crate::exit_status::describe_code(code);
             assert!(!looks_like_oom(&text), "{text:?} reads as OOM");
         }
+    }
+
+    #[test]
+    fn num_thread_oversubscription_warning_checks_cpu_limit() {
+        assert_eq!(num_thread_oversubscription_warning("m:v1", 8, None), None);
+        assert_eq!(
+            num_thread_oversubscription_warning("m:v1", 2, Some(2.0)),
+            None
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                num_thread_oversubscription_warning("m:v1", 4, Some(bad)),
+                None
+            );
+        }
+        let whole = num_thread_oversubscription_warning("m:v1", 4, Some(2.0)).unwrap();
+        assert!(whole.contains("options.num_thread=4"), "{whole}");
+        assert!(whole.contains("CPU limit (2)"), "{whole}");
+        assert!(whole.contains("--threads 4"), "{whole}");
+
+        let frac = num_thread_oversubscription_warning("m:v1", 1, Some(0.5)).unwrap();
+        assert!(frac.contains("options.num_thread=1"), "{frac}");
+        assert!(frac.contains("CPU limit (0.5)"), "{frac}");
+        assert!(frac.contains("--threads 1"), "{frac}");
     }
 }

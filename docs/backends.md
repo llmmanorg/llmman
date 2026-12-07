@@ -287,7 +287,9 @@ affinity mask), the container gets `--cpus <n>`. `llama-server` always gets
 `--threads <n>`: half the CPUs the daemon can use above 8, else all of them
 (a quota alone would leave it autodetecting a thread per host core and
 throttling). No limit, no `--cpus`. An explicit `LLAMA_ARG_THREADS` still
-wins. vLLM containers get the same `--cpus`.
+wins. A per-request Ollama `options.num_thread` is forwarded as `--threads`
+unchanged and logs a daemon warning when it exceeds the daemon's CPU limit.
+vLLM containers get the same `--cpus`.
 
 Each of those images is also published with llmman in it, as
 `docker.io/ai/llmman:<tag>` (`latest` is `server`) and `<tag>-<llmman
