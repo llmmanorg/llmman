@@ -1,4 +1,4 @@
-// A model chooser outside a chat (Gem, task, voice settings); the list depends on what is chosen (chat, transcribe, speak).
+// A model chooser outside a chat (task, voice settings); the list depends on what is chosen (chat, transcribe, speak).
 
 import { router, Stack } from "expo-router";
 import { useEffect, useMemo, useState } from "react";

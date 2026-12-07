@@ -18,7 +18,6 @@ export function hashRoute(hash: string): string | null {
 
 const TITLES: [prefix: string, title: string][] = [
   ["/shell", "Shell"],
-  ["/gems", "Gems"],
   ["/tasks", "Tasks"],
   ["/live", "Live"],
   ["/models", "Models"],

@@ -1,11 +1,9 @@
-// What a new chat shows: greeting, prompt cards and the Gems row.
+// What a new chat shows: greeting, prompt cards.
 
-import { router } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { Icon, type IconName } from "@/components/Icon";
-import type { Gem } from "@/lib/gems";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 
 export interface Suggestion {
@@ -45,16 +43,12 @@ export function HomeEmpty({
   subtitle,
   cards,
   onCard,
-  gems,
-  onGem,
   onAddProvider,
 }: {
   title: string;
   subtitle: string;
   cards: { label: string; prompt: string; icon?: IconName }[];
   onCard: (prompt: string) => void;
-  gems?: Gem[];
-  onGem?: (gem: Gem) => void;
   /** With no model to chat with: opens Set up. */
   onAddProvider?: () => void;
 }) {
@@ -126,54 +120,11 @@ export function HomeEmpty({
           ))}
         </ScrollView>
       )}
-      {!compact && gems?.length ? (
-        <View style={styles.gems}>
-          <View style={styles.gemsHead}>
-            <Text
-              style={{ color: c.textMuted, fontSize: font.small, fontWeight: "600" }}
-              accessibilityRole="header"
-            >
-              Gems
-            </Text>
-            <Pressable
-              onPress={() => router.navigate("/gems")}
-              accessibilityRole="button"
-              accessibilityLabel="Manage Gems"
-              hitSlop={8}
-            >
-              <Text style={{ color: c.accent, fontSize: font.small, fontWeight: "600" }}>Manage</Text>
-            </Pressable>
-          </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.gemChips}
-            keyboardShouldPersistTaps="handled"
-          >
-            {gems.map((g) => (
-              <Pressable
-                key={g.id}
-                onPress={() => onGem?.(g)}
-                accessibilityRole="button"
-                accessibilityLabel={`${g.name}, Gem`}
-                accessibilityHint={g.description}
-                style={({ pressed }) => [
-                  styles.gem,
-                  { borderColor: c.border, backgroundColor: pressed ? c.surface : c.background },
-                ]}
-              >
-                <Icon name={{ ios: "diamond", android: "diamond" }} color={c.accent} size={16} />
-                <Text style={{ color: c.text, fontSize: font.small + 1 }}>{g.name}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-        </View>
-      ) : null}
     </ScrollView>
   );
 }
 
-/** Below this height (points) the cards and Gems row make way for the greeting. */
+/** Below this height (points) the cards make way for the greeting. */
 const COMPACT_BELOW = 440;
 
 const styles = StyleSheet.create({
@@ -203,22 +154,5 @@ const styles = StyleSheet.create({
     borderRadius: radius.lg,
     borderWidth: StyleSheet.hairlineWidth,
     justifyContent: "space-between",
-  },
-  gems: { gap: spacing.sm },
-  gemsHead: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: spacing.lg,
-  },
-  gemChips: { gap: spacing.sm, paddingHorizontal: spacing.lg },
-  gem: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.xs + 2,
-    paddingHorizontal: spacing.md,
-    height: 40,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
 });

@@ -2,7 +2,6 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import { __resetChatStore } from "@/lib/chatStore";
 import { loadConversation, listConversations } from "@/lib/conversations";
-import { loadGems, saveGems, addGem, EMPTY_STORE } from "@/lib/gems";
 import { runDueTasks, runTaskNow } from "@/lib/tasks/runner";
 import { createTask, getTasks, loadTasks, updateTasks } from "@/lib/tasks/store";
 import { fixture, response } from "@/test/fakeFetch";
@@ -51,7 +50,6 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   __resetChatStore();
   await AsyncStorage.setItem("llmman.servers", JSON.stringify([{ id: "s1", url: URL, addedAt: 1 }]));
-  await loadGems();
   await loadTasks();
   Object.values(mockNotify).forEach((f) => f.mockClear());
   mockReply = (url) =>
@@ -87,24 +85,16 @@ it("does not run what is not due", async () => {
   expect(await listConversations(URL)).toEqual([]);
 });
 
-it("applies the Gem's instructions as the system prompt", async () => {
-  const { store, gem } = addGem(
-    EMPTY_STORE,
-    { name: "Poet", description: "", instructions: "Rhyme always." },
-    "gem1",
-  );
-  await saveGems(store);
+it("sends the task's prompt alone, with no system prompt", async () => {
   let sent: { messages: { role: string; content: string }[] } | undefined;
   mockReply = (url, init) => {
     if (url.endsWith("/api/version")) return response('{"version":"1"}');
     sent = JSON.parse(init.body as string);
     return response(fixture("chat-smollm.sse"), { contentType: "text/event-stream" });
   };
-  await updateTasks(() => [dueTask({ gemId: gem.id })]);
+  await updateTasks(() => [dueTask()]);
   await runDueTasks();
-  expect(sent!.messages[0]).toEqual({ role: "system", content: "Rhyme always." });
-  const conv = (await loadConversation((await listConversations(URL))[0]!.id))!;
-  expect(conv.gem).toEqual({ id: "gem1", name: "Poet" });
+  expect(sent!.messages).toEqual([{ role: "user", content: "Summarize today" }]);
 });
 
 describe("a server that cannot be reached", () => {

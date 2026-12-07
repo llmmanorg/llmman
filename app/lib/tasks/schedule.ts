@@ -13,7 +13,6 @@ export interface Task {
   id: string;
   title: string;
   prompt: string;
-  gemId?: string;
   /** A model ref, local or hosted, as the model picker has them. */
   model: string;
   /** URL of the server the task runs on. */

@@ -58,7 +58,6 @@ export function updateTask(id: string, fn: (task: Task) => Task): Promise<Task[]
 export interface TaskDraft {
   title: string;
   prompt: string;
-  gemId?: string;
   model: string;
   server: string;
   schedule: Schedule;
@@ -69,7 +68,6 @@ function draftFields(draft: TaskDraft) {
   return {
     title: draft.title.trim(),
     prompt: draft.prompt.trim(),
-    ...(draft.gemId ? { gemId: draft.gemId } : {}),
     model: draft.model,
     server: draft.server,
     schedule: draft.schedule,
@@ -82,8 +80,7 @@ export function createTask(draft: TaskDraft, now = Date.now(), id = newId()): Ta
 }
 
 export function editedTask(task: Task, draft: TaskDraft, now = Date.now()): Task {
-  const { gemId: _gem, ...rest } = task;
-  return armed({ ...rest, ...draftFields(draft) }, now);
+  return armed({ ...task, ...draftFields(draft) }, now);
 }
 
 export const useTasks = (): Task[] => useStore(store);

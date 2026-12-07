@@ -155,12 +155,6 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
         onPress={() => go(() => openChat())}
       />
       <Row
-        icon={{ ios: "diamond", android: "diamond" }}
-        label="Gems"
-        selected={section === "gems"}
-        onPress={() => go(() => router.navigate("/gems"))}
-      />
-      <Row
         icon={{ ios: "clock", android: "schedule" }}
         label="Tasks"
         selected={section === "tasks"}

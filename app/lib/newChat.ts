@@ -1,21 +1,17 @@
-// Tells the home screen (always a new chat) what kind to start: a Gem, a link, the temporary toggle.
-// Not route params, so "New chat" can take back a Gem the home screen was set up with.
-
-import { router } from "expo-router";
+// Tells the home screen (always a new chat) what kind to start: a link prompt, the temporary toggle.
+// Not route params, so "New chat" can take back what the home screen was set up with.
 
 import { createStore, useStore } from "@/lib/store";
-import { endTemporary } from "@/lib/temporaryChat";
 
 export interface NewChatRequest {
   id: number;
-  gem?: string;
   prompt?: string;
   send?: boolean;
 }
 
 const requests = createStore<NewChatRequest>({ id: 0 });
 let consumed = 0;
-/** A plain New chat must replace a Gem, temporary chat or prompt on home. */
+/** A plain New chat must replace a temporary chat or prompt on home. */
 let homeCustom = false;
 
 export function requestNewChat(request: Omit<NewChatRequest, "id"> = {}): void {
@@ -39,9 +35,3 @@ export function setHomeCustom(custom: boolean): void {
 }
 
 export const useNewChatRequest = (): NewChatRequest => useStore(requests);
-
-export function startGemChat(gem: string): void {
-  endTemporary();
-  requestNewChat({ gem });
-  router.navigate("/");
-}
