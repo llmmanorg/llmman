@@ -162,6 +162,37 @@ pub const ROLE_AUDIO_ENCODER: &str = "audio_encoder";
 /// [`ANNOTATION_ROLE`] of the optional DFlash2 draft GGUF; the worker speculates with it when present.
 pub const ROLE_SPECULATIVE_DRAFT: &str = "speculative_draft";
 
+/// [`ANNOTATION_ROLE`] of a multimodal projector (`--mmproj`) GGUF; not a diffusion role.
+pub const ROLE_PROJECTOR: &str = "projector";
+
+/// Classifies an unroled GGUF weight layer whose blob header identifies it as a
+/// multimodal projector by recording [`ROLE_PROJECTOR`] on its descriptor once
+/// when written to the store.
+fn classify_projector_layer(layout_dir: &Path, layer: &mut Descriptor) {
+    if layer.media_type != MEDIA_TYPE_MODEL_WEIGHT_RAW
+        || layer.annotation(ANNOTATION_ROLE).is_some()
+    {
+        return;
+    }
+    if let Some(fp) = layer
+        .annotation(ANNOTATION_FILEPATH)
+        .or_else(|| layer.annotation(ANNOTATION_TITLE))
+    {
+        if !crate::modelpack::is_gguf_filename(fp) {
+            return;
+        }
+    }
+    let Ok(path) = digest_to_path(layout_dir, &layer.digest) else {
+        return;
+    };
+    if crate::gguf::read_info(&path).is_ok_and(|info| info.is_projector()) {
+        layer
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(ANNOTATION_ROLE.to_string(), ROLE_PROJECTOR.to_string());
+    }
+}
+
 /// Manifest annotation carrying the same source revision as the config's
 /// `descriptor.revision`, so `llmman show` surfaces it without reading
 /// the config blob.
@@ -180,8 +211,11 @@ pub fn build_cncf_manifest(
     model_repo: &str,
     filepath_annotation: &str,
     commit: &str,
-    layers: Vec<Descriptor>,
+    mut layers: Vec<Descriptor>,
 ) -> Result<Descriptor> {
+    for layer in &mut layers {
+        classify_projector_layer(layout_dir, layer);
+    }
     let model = Model {
         descriptor: ModelDescriptor {
             licenses: meta.licenses.clone(),
@@ -789,6 +823,65 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains_key(ANNOTATION_REVISION));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_cncf_manifest_records_projector_role_without_overwriting_existing_roles() {
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+
+        let proj_path = crate::gguf::write_test_gguf_with_bools(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let proj_bytes = std::fs::read(&proj_path).unwrap();
+        std::fs::remove_file(&proj_path).ok();
+        let model_path = crate::gguf::write_test_gguf_with(&[]);
+        let model_bytes = std::fs::read(&model_path).unwrap();
+        std::fs::remove_file(&model_path).ok();
+
+        let mut projector = write_blob(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &proj_bytes).unwrap();
+        projector.annotations = Some(BTreeMap::from([(
+            ANNOTATION_FILEPATH.to_string(),
+            "a-vision.gguf".to_string(),
+        )]));
+        let mut sidecar = projector.clone();
+        sidecar
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(ANNOTATION_ROLE.to_string(), "vision_encoder".to_string());
+        let mut weights = write_blob(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &model_bytes).unwrap();
+        weights.annotations = Some(BTreeMap::from([(
+            ANNOTATION_FILEPATH.to_string(),
+            "z-model.gguf".to_string(),
+        )]));
+
+        let desc = build_cncf_manifest(
+            &dir,
+            &ModelMeta {
+                format: "gguf".to_string(),
+                ..Default::default()
+            },
+            "owner/repo",
+            "",
+            "",
+            vec![projector, sidecar, weights],
+        )
+        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_slice(&read_blob(&dir, &desc.digest).unwrap()).unwrap();
+        assert_eq!(
+            manifest.layers[0].annotation(ANNOTATION_ROLE),
+            Some(ROLE_PROJECTOR)
+        );
+        assert_eq!(
+            manifest.layers[1].annotation(ANNOTATION_ROLE),
+            Some("vision_encoder")
+        );
+        assert_eq!(manifest.layers[2].annotation(ANNOTATION_ROLE), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

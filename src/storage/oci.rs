@@ -739,12 +739,18 @@ impl OciStore {
                 self.write_blob(media_type, &tar_data)?
             };
             rel_paths.push(rel.clone());
-            desc.annotations = Some({
-                let mut m = std::collections::HashMap::new();
-                m.insert("org.cncf.model.filepath".into(), rel.clone());
-                m.insert("org.opencontainers.image.title".into(), rel);
-                m
-            });
+            let mut annotations = std::collections::HashMap::new();
+            annotations.insert("org.cncf.model.filepath".into(), rel.clone());
+            annotations.insert("org.opencontainers.image.title".into(), rel.clone());
+            if crate::modelpack::is_gguf_filename(&rel)
+                && crate::gguf::read_info(&canonical_entry).is_ok_and(|info| info.is_projector())
+            {
+                annotations.insert(
+                    crate::hf::oci::ANNOTATION_ROLE.into(),
+                    crate::hf::oci::ROLE_PROJECTOR.into(),
+                );
+            }
+            desc.annotations = Some(annotations);
             layers.push(desc);
         }
 
@@ -1792,6 +1798,46 @@ mod tests {
             store.find("example.invalid/tar:v1").unwrap().digest,
             desc.digest
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_records_projector_role_for_raw_and_tar_layers() {
+        let dir = temp_store_dir("build-projector-role");
+        let store = OciStore::open(&dir).unwrap();
+        let context = dir.join("context");
+        fs::create_dir_all(&context).unwrap();
+
+        let proj = crate::gguf::write_test_gguf_with_bools(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let model = crate::gguf::write_test_gguf_with(&[]);
+        fs::copy(&proj, context.join("a-vision.gguf")).unwrap();
+        fs::copy(&model, context.join("z-model.gguf")).unwrap();
+        fs::remove_file(&proj).ok();
+        fs::remove_file(&model).ok();
+
+        for (raw, tag) in [
+            (false, "example.invalid/tar-vl:v1"),
+            (true, "example.invalid/raw-vl:v1"),
+        ] {
+            let desc = store
+                .build(&context, tag, &std::collections::HashMap::new(), raw)
+                .unwrap();
+            let manifest = store.read_manifest(&desc.digest).unwrap();
+            assert_eq!(manifest.layers.len(), 2);
+            let role = |idx: usize| {
+                manifest.layers[idx]
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(crate::hf::oci::ANNOTATION_ROLE))
+                    .map(String::as_str)
+            };
+            assert_eq!(role(0), Some(crate::hf::oci::ROLE_PROJECTOR));
+            assert_eq!(role(1), None);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
