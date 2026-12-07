@@ -256,6 +256,17 @@ fn go_arch(arch: &str) -> Option<&'static str> {
     })
 }
 
+/// True when the build host is Linux on the target's architecture, e.g.
+/// x86_64-unknown-linux-gnu building x86_64-unknown-linux-musl. Go's host
+/// defaults (GOOS, GOARCH and the host `cc`) already fit there, as they did
+/// before the cross setup existed, so no cross compiler is required. A build
+/// script runs on the host, so `std::env::consts` describes the host, in the
+/// same vocabulary as `CARGO_CFG_TARGET_ARCH`.
+fn same_arch_linux_host() -> bool {
+    env::consts::OS == "linux"
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok(env::consts::ARCH)
+}
+
 /// Point `go build` at a cross C compiler for a Linux target other than the
 /// host (CI builds riscv64gc-unknown-linux-gnu from x86_64 this way, as no
 /// hosted riscv64 runner exists). Go picks GOARCH from the host otherwise,
@@ -465,7 +476,10 @@ fn main() {
     // and point CGO at the NDK clang. See configure_go_for_android.
     if target_os == "android" {
         configure_go_for_android(&mut cmd, &out_dir);
-    } else if target_os == "linux" && env::var("HOST").ok() != env::var("TARGET").ok() {
+    } else if target_os == "linux"
+        && env::var("HOST").ok() != env::var("TARGET").ok()
+        && !same_arch_linux_host()
+    {
         configure_go_for_linux_cross(&mut cmd);
     }
 
