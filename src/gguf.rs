@@ -215,6 +215,26 @@ impl Info {
             gen_audio: flag("clip.has_gen_audio_encoder"),
         }
     }
+
+    /// Whether this GGUF header describes a multimodal projector (`--mmproj`):
+    /// llama.cpp sets `general.architecture = "clip"` and/or `clip.*` keys
+    /// (`clip.projector_type`, `clip.has_*_encoder`) or `general.type = "mmproj"`.
+    /// A GGUF with text blocks (`{architecture}.block_count > 0`) is a model, not a projector,
+    /// unless it says so in `general.type`.
+    pub fn is_projector(&self) -> bool {
+        if matches!(self.str("general.type"), Some("mmproj" | "projector")) {
+            return true;
+        }
+        if self.block_count().is_some_and(|n| n > 0) {
+            return false;
+        }
+        let caps = self.projector_caps();
+        self.architecture() == Some("clip")
+            || self.metadata.contains_key("clip.projector_type")
+            || caps.vision
+            || caps.audio
+            || caps.gen_audio
+    }
 }
 
 /// See [`Info::projector_caps`].
@@ -425,18 +445,42 @@ pub fn read_info_full(path: &Path) -> anyhow::Result<Info> {
     read_info_up_to(path, u64::MAX)
 }
 
+/// Reads a GGUF header from an in-memory byte slice, identically to [`read_info`].
+pub fn read_info_bytes(bytes: &[u8]) -> anyhow::Result<Info> {
+    read_info_from_reader(
+        std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        "<bytes>",
+        MAX_ARRAY_ELEMENTS as u64,
+    )
+}
+
 fn read_info_up_to(path: &Path, max_array_elements: u64) -> anyhow::Result<Info> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file.metadata()?.len();
+    read_info_from_reader(
+        file,
+        file_len,
+        &path.display().to_string(),
+        max_array_elements,
+    )
+}
+
+fn read_info_from_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    label: &str,
+    max_array_elements: u64,
+) -> anyhow::Result<Info> {
     let mut r = Reader {
-        inner: BufReader::new(file),
+        inner: BufReader::new(reader),
         max_array_elements,
     };
 
     let mut magic = [0u8; 4];
     r.inner.read_exact(&mut magic).context("read GGUF magic")?;
     if &magic != b"GGUF" {
-        bail!("not a GGUF file: {}", path.display());
+        bail!("not a GGUF file: {label}");
     }
     let version = r.u32().context("read GGUF version")?;
     if version < 2 {
@@ -683,6 +727,16 @@ pub(crate) fn write_test_gguf_with_strings(
     extra_u32: &[(&str, u32)],
     extra_str: &[(&str, &str)],
 ) -> std::path::PathBuf {
+    write_test_gguf_with_bools(extra_u32, extra_str, &[])
+}
+
+/// [`write_test_gguf_with_strings`] plus `BOOL` keys.
+#[cfg(test)]
+pub(crate) fn write_test_gguf_with_bools(
+    extra_u32: &[(&str, u32)],
+    extra_str: &[(&str, &str)],
+    extra_bool: &[(&str, bool)],
+) -> std::path::PathBuf {
     use std::io::Write;
 
     fn write_string(buf: &mut Vec<u8>, s: &str) {
@@ -694,7 +748,7 @@ pub(crate) fn write_test_gguf_with_strings(
     buf.extend_from_slice(b"GGUF");
     buf.extend_from_slice(&3u32.to_le_bytes()); // version
     buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
-    let kv_count = 2 + extra_u32.len() + extra_str.len();
+    let kv_count = 2 + extra_u32.len() + extra_str.len() + extra_bool.len();
     buf.extend_from_slice(&(kv_count as u64).to_le_bytes()); // metadata_kv_count
 
     // general.architecture = "llama"
@@ -717,6 +771,12 @@ pub(crate) fn write_test_gguf_with_strings(
         write_string(&mut buf, key);
         buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
         write_string(&mut buf, value);
+    }
+
+    for (key, value) in extra_bool {
+        write_string(&mut buf, key);
+        buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        buf.push(u8::from(*value));
     }
 
     // one tensor: "blk.0.weight", 2 dims [4, 8], type Q4_K (12)
@@ -895,6 +955,43 @@ mod tests {
             Value::String("true".into()),
         );
         assert_eq!(odd.projector_caps(), ProjectorCaps::default());
+    }
+
+    #[test]
+    fn is_projector_reads_clip_architecture_and_keys() {
+        let check = |u32s: &[(&str, u32)],
+                     strings: &[(&str, &str)],
+                     bools: &[(&str, bool)],
+                     expected: bool| {
+            let path = write_test_gguf_with_bools(u32s, strings, bools);
+            let bytes = std::fs::read(&path).unwrap();
+            let info = read_info(&path).unwrap();
+            let from_bytes = read_info_bytes(&bytes).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!(info.is_projector(), expected);
+            assert_eq!(from_bytes.is_projector(), expected);
+        };
+        check(&[], &[], &[], false);
+        check(&[], &[], &[("clip.has_vision_encoder", false)], false);
+        check(&[], &[("general.architecture", "clip")], &[], true);
+        check(&[], &[("clip.projector_type", "mlp")], &[], true);
+        check(&[], &[], &[("clip.has_vision_encoder", true)], true);
+        check(&[], &[], &[("clip.has_audio_encoder", true)], true);
+        check(&[], &[], &[("clip.has_gen_audio_encoder", true)], true);
+        check(&[], &[("general.type", "mmproj")], &[], true);
+        // Text blocks make it a model, not a projector
+        check(
+            &[("llama.block_count", 32)],
+            &[],
+            &[("clip.has_vision_encoder", true)],
+            false,
+        );
+        check(
+            &[("clip.block_count", 12)],
+            &[("general.architecture", "clip")],
+            &[],
+            false,
+        );
     }
 
     /// Regression test: two tensors whose declared dimensions each

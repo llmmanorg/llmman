@@ -731,20 +731,28 @@ impl OciStore {
                 classify_model_layer(&rel)
             };
 
-            let mut desc = if raw {
-                self.write_blob_file(media_type, &canonical_entry)?
+            let (mut desc, tar_entry) = if raw {
+                (self.write_blob_file(media_type, &canonical_entry)?, None)
             } else {
                 // Build a minimal tar with a single entry
-                let tar_data = make_single_file_tar(&canonical_entry, &rel)?;
-                self.write_blob(media_type, &tar_data)?
+                let file_data = fs::read(&canonical_entry)
+                    .with_context(|| format!("read {}", canonical_entry.display()))?;
+                let tar_data = make_single_file_tar(&file_data, &rel)?;
+                (self.write_blob(media_type, &tar_data)?, Some(file_data))
             };
             rel_paths.push(rel.clone());
-            desc.annotations = Some({
-                let mut m = std::collections::HashMap::new();
-                m.insert("org.cncf.model.filepath".into(), rel.clone());
-                m.insert("org.opencontainers.image.title".into(), rel);
-                m
-            });
+            let mut annotations = std::collections::HashMap::new();
+            annotations.insert("org.cncf.model.filepath".into(), rel.clone());
+            annotations.insert("org.opencontainers.image.title".into(), rel.clone());
+            if crate::modelpack::is_gguf_filename(&rel)
+                && self.stored_gguf_is_projector(&desc, tar_entry.as_deref())
+            {
+                annotations.insert(
+                    crate::hf::oci::ANNOTATION_ROLE.into(),
+                    crate::hf::oci::ROLE_PROJECTOR.into(),
+                );
+            }
+            desc.annotations = Some(annotations);
             layers.push(desc);
         }
 
@@ -794,6 +802,21 @@ impl OciStore {
         let manifest_desc = self.write_manifest(&manifest)?;
         self.tag(manifest_desc.clone(), reference)?;
         Ok(manifest_desc)
+    }
+
+    /// Classifies a GGUF layer from the exact bytes stored in the layer
+    /// (`tar_entry` for single-file tar layers, or the content-addressed blob
+    /// at `desc.digest` for raw layers) without re-reading the source path.
+    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
+        match tar_entry {
+            Some(bytes) => {
+                crate::gguf::read_info_bytes(bytes).is_ok_and(|info| info.is_projector())
+            }
+            None => self
+                .blob_path(&desc.digest)
+                .and_then(|p| crate::gguf::read_info(&p))
+                .is_ok_and(|info| info.is_projector()),
+        }
     }
 }
 
@@ -1254,9 +1277,8 @@ fn parse_source_date_epoch(
     Ok(Some(secs))
 }
 
-/// Build an in-memory uncompressed tar archive containing a single file.
-fn make_single_file_tar(path: &Path, name: &str) -> anyhow::Result<Vec<u8>> {
-    let file_data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+/// Build an in-memory uncompressed tar archive containing a single file's bytes.
+fn make_single_file_tar(file_data: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     {
         let mut archive = tar::Builder::new(&mut buf);
@@ -1265,7 +1287,7 @@ fn make_single_file_tar(path: &Path, name: &str) -> anyhow::Result<Vec<u8>> {
         header.set_size(file_data.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        archive.append(&header, file_data.as_slice())?;
+        archive.append(&header, file_data)?;
         archive.finish()?;
     }
     Ok(buf)
@@ -1792,6 +1814,97 @@ mod tests {
             store.find("example.invalid/tar:v1").unwrap().digest,
             desc.digest
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_records_projector_role_for_raw_and_tar_layers() {
+        let dir = temp_store_dir("build-projector-role");
+        let store = OciStore::open(&dir).unwrap();
+        let context = dir.join("context");
+        fs::create_dir_all(&context).unwrap();
+
+        let proj = crate::gguf::write_test_gguf_with_bools(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let model = crate::gguf::write_test_gguf_with(&[]);
+        fs::copy(&proj, context.join("a-vision.gguf")).unwrap();
+        fs::copy(&model, context.join("z-model.gguf")).unwrap();
+        fs::remove_file(&proj).ok();
+        fs::remove_file(&model).ok();
+
+        for (raw, tag) in [
+            (false, "example.invalid/tar-vl:v1"),
+            (true, "example.invalid/raw-vl:v1"),
+        ] {
+            let desc = store
+                .build(&context, tag, &std::collections::HashMap::new(), raw)
+                .unwrap();
+            let manifest = store.read_manifest(&desc.digest).unwrap();
+            assert_eq!(manifest.layers.len(), 2);
+            let role = |idx: usize| {
+                manifest.layers[idx]
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(crate::hf::oci::ANNOTATION_ROLE))
+                    .map(String::as_str)
+            };
+            assert_eq!(role(0), Some(crate::hf::oci::ROLE_PROJECTOR));
+            assert_eq!(role(1), None);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stored_gguf_is_projector_classifies_stored_snapshot_after_source_mutation() {
+        let dir = temp_store_dir("stored-projector-snapshot");
+        let store = OciStore::open(&dir).unwrap();
+        let src = dir.join("model.gguf");
+
+        let proj_path = crate::gguf::write_test_gguf_with_bools(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let model_path = crate::gguf::write_test_gguf_with(&[]);
+        let proj_bytes = fs::read(&proj_path).unwrap();
+        let model_bytes = fs::read(&model_path).unwrap();
+        fs::remove_file(&proj_path).ok();
+        fs::remove_file(&model_path).ok();
+
+        // Store a text model (raw + tar), then overwrite the source path with a projector.
+        fs::write(&src, &model_bytes).unwrap();
+        let raw_model_desc = store
+            .write_blob_file(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &src)
+            .unwrap();
+        let tar_model_entry = fs::read(&src).unwrap();
+        let tar_model_desc = store
+            .write_blob(
+                WEIGHT_TAR_MEDIA_TYPE,
+                &make_single_file_tar(&tar_model_entry, "model.gguf").unwrap(),
+            )
+            .unwrap();
+        fs::write(&src, &proj_bytes).unwrap();
+        assert!(!store.stored_gguf_is_projector(&raw_model_desc, None));
+        assert!(!store.stored_gguf_is_projector(&tar_model_desc, Some(&tar_model_entry)));
+
+        // Store a projector (raw + tar), then overwrite the source path with a text model.
+        let raw_proj_desc = store
+            .write_blob_file(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &src)
+            .unwrap();
+        let tar_proj_entry = fs::read(&src).unwrap();
+        let tar_proj_desc = store
+            .write_blob(
+                WEIGHT_TAR_MEDIA_TYPE,
+                &make_single_file_tar(&tar_proj_entry, "model.gguf").unwrap(),
+            )
+            .unwrap();
+        fs::write(&src, &model_bytes).unwrap();
+        assert!(store.stored_gguf_is_projector(&raw_proj_desc, None));
+        assert!(store.stored_gguf_is_projector(&tar_proj_desc, Some(&tar_proj_entry)));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -153,12 +153,25 @@ fn is_speculative_draft_layer(l: &crate::storage::oci::Descriptor) -> bool {
     layer_role(l) == Some(crate::hf::oci::ROLE_SPECULATIVE_DRAFT)
 }
 
-/// [`layer_role`] of a diffusion sidecar; `None` for the model's own layers, the audio encoder
-/// and the speculative draft.
+/// Whether the layer is a multimodal projector (`ROLE_PROJECTOR`); not a diffusion sidecar.
+fn is_projector_role_layer(l: &crate::storage::oci::Descriptor) -> bool {
+    layer_role(l) == Some(crate::hf::oci::ROLE_PROJECTOR)
+}
+
+/// [`layer_role`] of a diffusion sidecar; `None` for the model's own layers, the audio encoder,
+/// the speculative draft, and multimodal projectors.
 fn diffusion_role(l: &crate::storage::oci::Descriptor) -> Option<&str> {
     layer_role(l).filter(|r| {
-        *r != crate::hf::oci::ROLE_AUDIO_ENCODER && *r != crate::hf::oci::ROLE_SPECULATIVE_DRAFT
+        *r != crate::hf::oci::ROLE_AUDIO_ENCODER
+            && *r != crate::hf::oci::ROLE_SPECULATIVE_DRAFT
+            && *r != crate::hf::oci::ROLE_PROJECTOR
     })
+}
+
+/// Whether the layer is a primary weight or companion projector GGUF (excluding
+/// diffusion sidecars, audio encoders, and speculative drafts).
+fn is_model_or_projector_gguf(l: &crate::storage::oci::Descriptor) -> bool {
+    is_gguf_layer(l) && (layer_role(l).is_none() || is_projector_role_layer(l))
 }
 
 /// True when `ext` names a GGUF file extension (`.gguf` or `.gguf_v2`,
@@ -408,12 +421,12 @@ fn openvino_ir_layer_indices(
     matched
 }
 
-/// True if a (already-confirmed-GGUF) layer looks like a multimodal
-/// projector rather than the main model — matched by filename containing
-/// "mmproj", the de facto convention GGUF repos use, since there's no
-/// media-type or metadata distinction to key off instead.
+/// True if a (already-confirmed-GGUF) layer is a multimodal projector —
+/// either classified at store-write time via
+/// [`ROLE_PROJECTOR`](crate::hf::oci::ROLE_PROJECTOR) or, for manifests stored
+/// before that role existed, by filename containing `"mmproj"`.
 fn is_mmproj_layer(l: &crate::storage::oci::Descriptor) -> bool {
-    layer_filepath(l).is_some_and(is_mmproj_name)
+    is_projector_role_layer(l) || layer_filepath(l).is_some_and(is_mmproj_name)
 }
 
 /// Whether a GGUF file name, in any case, is a companion projector's.
@@ -1007,7 +1020,7 @@ pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
     let layers: Vec<_> = manifest
         .layers
         .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none())
+        .filter(|l| is_model_or_projector_gguf(l))
         .collect();
     let weights = layers.iter().filter(|l| !is_mmproj_layer(l)).count();
     if weights > 0 {
@@ -1173,7 +1186,7 @@ fn gguf_layers(
     let layers: Vec<&crate::storage::oci::Descriptor> = manifest
         .layers
         .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none())
+        .filter(|l| is_model_or_projector_gguf(l))
         .collect();
     let primary = *layers
         .iter()
@@ -2241,6 +2254,118 @@ mod tests {
         assert_eq!(capabilities(&store, &m), vec!["audio"]);
         let (_, plain) = manifest_with(vec![descriptor("sha256:a", "model.gguf")]);
         assert!(!has_audio_encoder_layer(&plain));
+    }
+
+    #[test]
+    fn a_projector_role_layer_pairs_a_model_without_making_a_diffusion_model() {
+        let mut proj = descriptor("sha256:a", "a-vision.gguf");
+        proj.annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                crate::hf::oci::ANNOTATION_ROLE.to_string(),
+                crate::hf::oci::ROLE_PROJECTOR.to_string(),
+            );
+        let (store, m) = manifest_with(vec![proj.clone(), descriptor("sha256:b", "z-model.gguf")]);
+        assert_eq!(manifest_format(&m), Some(ModelFormat::Gguf));
+        assert!(has_projector_layer(&m));
+        let (primary, mmproj) = gguf_layers(&m).unwrap();
+        assert_eq!(primary.digest, "sha256:b");
+        assert_eq!(mmproj.unwrap().digest, "sha256:a");
+        assert_eq!(gguf_shard_count(&m), 1);
+        assert_eq!(capabilities(&store, &m), vec!["completion", "vision"]);
+
+        // A lone projector-role layer still falls back to primary with no companion.
+        let (solo_store, solo) = manifest_with(vec![proj]);
+        assert_eq!(manifest_format(&solo), Some(ModelFormat::Gguf));
+        assert!(!has_projector_layer(&solo));
+        let (solo_primary, solo_mmproj) = gguf_layers(&solo).unwrap();
+        assert_eq!(solo_primary.digest, "sha256:a");
+        assert!(solo_mmproj.is_none());
+        assert_eq!(gguf_shard_count(&solo), 1);
+        assert_eq!(capabilities(&solo_store, &solo), vec!["completion"]);
+    }
+
+    #[test]
+    fn built_non_mmproj_projector_resolves_and_reports_headers_across_raw_and_tar() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let cache = dir.path().join("cache");
+        let context = dir.path().join("context");
+        std::fs::create_dir_all(&context).unwrap();
+
+        let proj = crate::gguf::write_test_gguf_with_bools(
+            &[],
+            &[("general.architecture", "clip")],
+            &[("clip.has_vision_encoder", true)],
+        );
+        let model = crate::gguf::write_test_gguf_with(&[]);
+        std::fs::copy(&proj, context.join("a-vision.gguf")).unwrap();
+        std::fs::copy(&model, context.join("z-model.gguf")).unwrap();
+        std::fs::remove_file(&proj).ok();
+        std::fs::remove_file(&model).ok();
+
+        for (raw, tag) in [
+            (true, "example.invalid/raw-vl:v1"),
+            (false, "example.invalid/tar-vl:v1"),
+        ] {
+            let desc = store
+                .build(&context, tag, &std::collections::HashMap::new(), raw)
+                .unwrap();
+            let manifest = store.read_manifest(&desc.digest).unwrap();
+            assert_eq!(manifest_format(&manifest), Some(ModelFormat::Gguf));
+            assert_eq!(gguf_shard_count(&manifest), 1);
+            assert!(has_projector_layer(&manifest));
+            assert_eq!(
+                capabilities(&store, &manifest),
+                vec!["completion", "vision"]
+            );
+            if raw {
+                assert_eq!(
+                    gguf_info(store.root(), &cache, &manifest)
+                        .and_then(|i| i.architecture().map(str::to_string)),
+                    Some("llama".to_string())
+                );
+                assert_eq!(
+                    projector_info(store.root(), &cache, &manifest)
+                        .and_then(|i| i.architecture().map(str::to_string)),
+                    Some("clip".to_string())
+                );
+            } else {
+                // Before extraction, neither header is read and the projector is not substituted.
+                assert!(gguf_info(store.root(), &cache, &manifest).is_none());
+                assert!(projector_info(store.root(), &cache, &manifest).is_none());
+            }
+
+            let resolved = resolve_model(store.root(), &cache, tag).unwrap();
+            match resolved {
+                ModelPath::Gguf(primary, Some(mmproj)) => {
+                    assert_eq!(
+                        crate::gguf::read_info(&primary).unwrap().architecture(),
+                        Some("llama")
+                    );
+                    assert_eq!(
+                        crate::gguf::read_info(&mmproj).unwrap().architecture(),
+                        Some("clip")
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected GGUF with companion projector for raw={raw}, got {}",
+                        other.format()
+                    )
+                }
+            }
+            assert_eq!(
+                gguf_info(store.root(), &cache, &manifest)
+                    .and_then(|i| i.architecture().map(str::to_string)),
+                Some("llama".to_string())
+            );
+            assert_eq!(
+                projector_info(store.root(), &cache, &manifest)
+                    .and_then(|i| i.architecture().map(str::to_string)),
+                Some("clip".to_string())
+            );
+        }
     }
 
     #[test]
