@@ -1990,6 +1990,11 @@ mod tests {
                     ],
                     "m-00001-of-00002.gguf",
                 ),
+                (
+                    "corrupt-split-suffix",
+                    vec![("m-00001-of-00002.gguf", b"GGUF truncated".as_slice())],
+                    "m-00001-of-00002.gguf",
+                ),
             ] {
                 let bad_ctx = dir.path().join(format!("bad-{case}-{raw}"));
                 fs::create_dir_all(&bad_ctx).unwrap();
@@ -2009,6 +2014,21 @@ mod tests {
                     "failed build must not tag {bad_tag}"
                 );
             }
+
+            // Unreadable file without a split suffix keeps the existing fallback.
+            let plain_ctx = dir.path().join(format!("plain-corrupt-{raw}"));
+            fs::create_dir_all(&plain_ctx).unwrap();
+            fs::write(plain_ctx.join("plain.gguf"), b"GGUF truncated").unwrap();
+            let plain_tag = format!("example.invalid/plain-corrupt-{raw}:v1");
+            store
+                .build(
+                    &plain_ctx,
+                    &plain_tag,
+                    &std::collections::HashMap::new(),
+                    raw,
+                )
+                .unwrap();
+            assert!(store.find(&plain_tag).is_ok());
         }
     }
 

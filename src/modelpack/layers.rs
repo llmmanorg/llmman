@@ -134,7 +134,7 @@ pub(super) fn unpack_tar(reader: impl Read, dest: &Path) -> anyhow::Result<()> {
 
 /// The path of a tar entry relative to the model root, `None` for the root
 /// itself. An error, not a skip, if it could land anywhere else.
-fn entry_name(raw: &str) -> anyhow::Result<Option<String>> {
+pub(super) fn entry_name(raw: &str) -> anyhow::Result<Option<String>> {
     if raw.starts_with('/') {
         bail!("tar entry {raw:?} has an absolute path");
     }

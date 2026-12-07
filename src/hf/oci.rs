@@ -188,8 +188,11 @@ fn inspect_gguf_layer(
             return None;
         }
     }
-    let info =
-        digest_to_path(layout_dir, &layer.digest).and_then(|path| crate::gguf::read_info(&path));
+    let path = match digest_to_path(layout_dir, &layer.digest) {
+        Ok(path) if path.exists() => path,
+        _ => return None,
+    };
+    let info = crate::gguf::read_info(&path);
     if explicit_name.is_none() && info.is_err() {
         return None;
     }
@@ -994,11 +997,52 @@ mod tests {
                 ],
                 "bad-part2.gguf",
             ),
+            (
+                vec![layer("m-00001-of-00002.gguf", b"GGUF truncated")],
+                "m-00001-of-00002.gguf",
+            ),
         ] {
             let err = build_cncf_manifest(dir, &meta, "owner/repo", "", "", layers).unwrap_err();
             let msg = format!("{err:#}");
             assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
         }
+
+        // Unreadable file without a split suffix preserves compatibility, and a
+        // streaming transfer layout (no local weight blobs on disk) still builds.
+        build_cncf_manifest(
+            dir,
+            &meta,
+            "owner/repo",
+            "plain.gguf",
+            "",
+            vec![layer("plain.gguf", b"not really a gguf")],
+        )
+        .unwrap();
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        ensure_layout(empty_dir.path()).unwrap();
+        let remote_layer = |name: &str, hex: &str| Descriptor {
+            media_type: MEDIA_TYPE_MODEL_WEIGHT_RAW.to_string(),
+            digest: format!("sha256:{hex}"),
+            size: 16,
+            annotations: Some(BTreeMap::from([(
+                ANNOTATION_FILEPATH.to_string(),
+                name.to_string(),
+            )])),
+            ..Default::default()
+        };
+        build_cncf_manifest(
+            empty_dir.path(),
+            &meta,
+            "owner/repo",
+            "",
+            "",
+            vec![
+                remote_layer("m-00001-of-00002.gguf", &"a".repeat(64)),
+                remote_layer("m-00002-of-00002.gguf", &"b".repeat(64)),
+            ],
+        )
+        .unwrap();
     }
 
     fn tempfile() -> PathBuf {

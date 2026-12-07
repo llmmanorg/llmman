@@ -643,6 +643,17 @@ fn validate_and_order_gguf_shards<T: Ord>(
         }
     }
 
+    for (name, _, err) in &unreadable {
+        if let Some((_, total)) = split_suffix(name)? {
+            if total > 1 {
+                return Err(shard_err(
+                    name,
+                    format_args!("corrupt or unreadable shard: {err:#}"),
+                ));
+            }
+        }
+    }
+
     if split.is_empty() {
         let mut all: Vec<(std::ffi::OsString, T)> = plain
             .into_iter()
@@ -801,36 +812,43 @@ fn inspect_tar_gguf_shards(
         std::fs::File::open(blob_path).with_context(|| format!("open {}", blob_path.display()))?;
     let blob_len = file.metadata()?.len();
     let mut archive = tar::Archive::new(file);
-    let mut entries: Vec<(std::ffi::OsString, u64, u64)> = Vec::new();
+    // Keyed by normalized full path (`layers::entry_name`) so later entries at
+    // the same path (e.g. `tar --append` updates) overwrite earlier ones,
+    // matching `layers::unpack_tar`.
+    let mut entries: std::collections::BTreeMap<String, (std::ffi::OsString, u64, u64)> =
+        std::collections::BTreeMap::new();
     for entry in archive.entries().context("read tar archive")? {
         let entry = entry.context("read tar entry")?;
         let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_contiguous()) {
+        if kind.is_pax_global_extensions() || kind.is_symlink() || kind.is_hard_link() {
             continue;
         }
-        let path_bytes = entry.path_bytes();
-        let Ok(raw) = std::str::from_utf8(path_bytes.as_ref()) else {
+        let raw = String::from_utf8(entry.path_bytes().into_owned())
+            .map_err(|e| anyhow!("tar entry name {:?} is not UTF-8", e.into_bytes()))?;
+        let is_dir = kind.is_dir() || (kind.is_file() && raw.ends_with('/'));
+        if is_dir || !(kind.is_file() || kind.is_contiguous()) {
+            continue;
+        }
+        let Some(norm_path) = layers::entry_name(&raw)? else {
             continue;
         };
-        if raw.ends_with('/') {
-            continue;
-        }
-        let base = raw.rsplit('/').next().unwrap_or(raw);
+        let base = norm_path.rsplit('/').next().unwrap_or(&norm_path);
         if !is_gguf_filename(base) {
             continue;
         }
-        entries.push((
-            std::ffi::OsString::from(base),
-            entry.raw_file_position(),
-            entry.size(),
-        ));
+        let base_os = std::ffi::OsString::from(base);
+        entries.insert(
+            norm_path,
+            (base_os, entry.raw_file_position(), entry.size()),
+        );
     }
-    let weights: Vec<_> = entries
+    let all: Vec<(std::ffi::OsString, u64, u64)> = entries.into_values().collect();
+    let weights: Vec<_> = all
         .iter()
         .filter(|(name, _, _)| !is_mmproj_name(&name.to_string_lossy()))
         .cloned()
         .collect();
-    let chosen = if weights.is_empty() { entries } else { weights };
+    let chosen = if weights.is_empty() { all } else { weights };
     let mut file = archive.into_inner();
     let mut out = Vec::with_capacity(chosen.len());
     for (name, offset, size) in chosen {
@@ -3448,16 +3466,26 @@ mod tests {
         (store, cache, dir)
     }
 
+    fn test_split_shard_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
+        let p = crate::gguf::write_test_gguf_with(&[
+            ("split.no", split_no),
+            ("split.count", split_count),
+        ]);
+        let bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        bytes
+    }
+
     #[test]
     fn a_split_gguf_is_laid_out_under_canonical_shard_names() {
-        let (shard1, shard2) = (b"GGUFshard-one".as_slice(), b"GGUFshard-two".as_slice());
+        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
         let (store, cache, dir) = raw_gguf_model(
             "split",
             &[
-                ("Q4-00002-of-00002.gguf", shard2),
+                ("Q4-00002-of-00002.gguf", &shard2),
                 ("mmproj-F16.gguf", b"GGUFproj"),
                 ("LICENSE", b"MIT"),
-                ("Q4-00001-of-00002.gguf", shard1),
+                ("Q4-00001-of-00002.gguf", &shard1),
             ],
         );
         let ModelPath::Gguf(first, Some(mmproj)) =
@@ -3490,11 +3518,12 @@ mod tests {
     fn a_split_gguf_hardlinks_the_blobs_instead_of_copying_or_symlinking() {
         use sha2::Digest as _;
         use std::os::unix::fs::MetadataExt;
+        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
         let (store, cache, dir) = raw_gguf_model(
             "links",
             &[
-                ("m-00001-of-00002.gguf", b"GGUFone"),
-                ("m-00002-of-00002.gguf", b"GGUFtwo"),
+                ("m-00001-of-00002.gguf", &shard1),
+                ("m-00002-of-00002.gguf", &shard2),
             ],
         );
         let ModelPath::Gguf(first, None) =
@@ -3505,7 +3534,7 @@ mod tests {
         let blob = store
             .root()
             .join("blobs/sha256")
-            .join(hex::encode(sha2::Sha256::digest(b"GGUFone")));
+            .join(hex::encode(sha2::Sha256::digest(&shard1)));
         assert_eq!(first, dir.join("model-00001-of-00002.gguf"));
         assert!(!first.symlink_metadata().unwrap().is_symlink());
         assert_eq!(
@@ -3516,9 +3545,10 @@ mod tests {
 
     #[test]
     fn a_split_gguf_leaves_the_full_tree_directory_alone() {
+        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
         let names = ["main/m-00001-of-00002.gguf", "main/m-00002-of-00002.gguf"];
         let (store, cache, dir) =
-            raw_gguf_model("tree", &[(names[0], b"GGUFone"), (names[1], b"GGUFtwo")]);
+            raw_gguf_model("tree", &[(names[0], &shard1), (names[1], &shard2)]);
         let tree = resolve_model_tree(store.root(), &cache, "example.invalid/tree:v1").unwrap();
         resolve_model(store.root(), &cache, "example.invalid/tree:v1").unwrap();
         assert_ne!(tree.root, dir);
@@ -3888,6 +3918,16 @@ mod tests {
                 ],
                 "zero-count.gguf",
             ),
+            (
+                "split-lone-corrupt-suffix",
+                vec![("m-00001-of-00002.gguf", corrupt)],
+                "m-00001-of-00002.gguf",
+            ),
+            (
+                "split-corrupt-overflow-suffix",
+                vec![("m-18446744073709551616-of-2.gguf", corrupt)],
+                "m-18446744073709551616-of-2.gguf",
+            ),
         ] {
             let (st, c, _) = raw_gguf_model(tag, &files);
             let err = resolve_model(st.root(), &c, &format!("example.invalid/{tag}:v1"))
@@ -3989,11 +4029,107 @@ mod tests {
         )];
         let err = validate_stored_gguf_splits(store.root(), &bad_tar).unwrap_err();
         assert!(
-            format!("{err:#}").contains("m-00002-of-00002.gguf"),
+            format!("{err:#}").contains("m-00001-of-00002.gguf"),
             "{err:#}"
         );
 
-        // 3. Compressed tar layers defer to load time (avoiding double decompression at pull).
+        // 3. Unreadable file with multi-shard filename suffix fails (raw & tar),
+        // while an unreadable file without a split suffix preserves fallback.
+        let (_, mut lone_corrupt_raw) = manifest_with(vec![]);
+        lone_corrupt_raw.layers = vec![raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "m-00001-of-00002.gguf",
+            b"GGUF truncated",
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &lone_corrupt_raw).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("m-00001-of-00002.gguf"),
+            "{err:#}"
+        );
+
+        let (_, mut plain_corrupt_raw) = manifest_with(vec![]);
+        plain_corrupt_raw.layers = vec![raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "plain.gguf",
+            b"GGUF truncated",
+        )];
+        validate_stored_gguf_splits(store.root(), &plain_corrupt_raw).unwrap();
+
+        // 4. Appended/updated tar archives use last-entry-wins per normalized full path,
+        // matching `layers::unpack_tar` (including `./` prefixes); distinct paths still
+        // collide on duplicate `split.no`.
+        let raw_tar_blob = |entries: &[(&str, &[u8])]| -> crate::storage::oci::Descriptor {
+            let mut out = Vec::new();
+            for (name, body) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                let name_bytes = name.as_bytes();
+                header.as_old_mut().name[..name_bytes.len()].copy_from_slice(name_bytes);
+                header.set_cksum();
+                out.extend_from_slice(header.as_bytes());
+                out.extend_from_slice(body);
+                let rem = body.len() % 512;
+                if rem != 0 {
+                    out.resize(out.len() + (512 - rem), 0);
+                }
+            }
+            out.resize(out.len() + 1024, 0);
+            let mut layer = store
+                .write_blob("application/vnd.cncf.model.weight.v1.tar", &out)
+                .unwrap();
+            layer.annotations = Some(
+                [(
+                    "org.cncf.model.filepath".to_string(),
+                    "sub/p0.gguf".to_string(),
+                )]
+                .into(),
+            );
+            layer
+        };
+        let (_, mut appended_ok_tar) = manifest_with(vec![]);
+        appended_ok_tar.layers = vec![raw_tar_blob(&[
+            ("sub/p0.gguf", b"GGUF old corrupt"),
+            ("./sub/p0.gguf", &s0),
+            ("sub/p1.gguf", &s1),
+        ])];
+        validate_stored_gguf_splits(store.root(), &appended_ok_tar).unwrap();
+        let app_desc = store.write_manifest(&appended_ok_tar).unwrap();
+        store
+            .tag(app_desc, "example.invalid/tar-appended-ok:v1")
+            .unwrap();
+        let cache = store.root().join("cache");
+        assert!(matches!(
+            resolve_model(store.root(), &cache, "example.invalid/tar-appended-ok:v1").unwrap(),
+            ModelPath::Gguf(_, None)
+        ));
+
+        let (_, mut appended_bad_tar) = manifest_with(vec![]);
+        appended_bad_tar.layers = vec![raw_tar_blob(&[
+            ("sub/p0.gguf", &s0),
+            ("./sub/p0.gguf", b"GGUF replacement corrupt"),
+            ("sub/p1.gguf", &s1),
+        ])];
+        let err = validate_stored_gguf_splits(store.root(), &appended_bad_tar).unwrap_err();
+        assert!(format!("{err:#}").contains("p0.gguf"), "{err:#}");
+
+        let (_, mut distinct_dup_tar) = manifest_with(vec![]);
+        distinct_dup_tar.layers = vec![tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[("a/p0.gguf", &s0), ("b/p0.gguf", &s0), ("a/p1.gguf", &s1)],
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &distinct_dup_tar).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate split.no=0"),
+            "{err:#}"
+        );
+
+        // 5. Compressed tar layers defer to load time (avoiding double decompression at pull).
         let (_, mut gz_tar) = manifest_with(vec![]);
         gz_tar.layers = vec![tar_layer(
             &store,
@@ -4004,7 +4140,6 @@ mod tests {
         validate_stored_gguf_splits(store.root(), &gz_tar).unwrap();
         let gz_desc = store.write_manifest(&gz_tar).unwrap();
         store.tag(gz_desc, "example.invalid/gz-bad:v1").unwrap();
-        let cache = store.root().join("cache");
         let load_err = resolve_model(store.root(), &cache, "example.invalid/gz-bad:v1")
             .err()
             .expect("compressed bad split must still fail at load");
