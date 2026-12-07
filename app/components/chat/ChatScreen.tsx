@@ -44,12 +44,10 @@ import {
 import { errorText } from "@/lib/errorText";
 import { pickTextFiles, readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILES, type AttachedFile } from "@/lib/files";
-import { useGems } from "@/lib/gems";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
 import type { Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
-import { startGemChat } from "@/lib/newChat";
 import { usePrefs } from "@/lib/prefs";
 import { useServers } from "@/lib/ServersContext";
 import { shareText } from "@/lib/shareText";
@@ -111,7 +109,6 @@ export function ChatScreen({
   const server = active ? { name: active.name, url: active.url } : undefined;
   const models = useModels();
   const prefs = usePrefs();
-  const { gems } = useGems();
   const { conv, phase, generation } = useConversation(id);
   const focused = useIsFocused();
   const readAloud = useReadAloud();
@@ -387,7 +384,7 @@ export function ChatScreen({
                     ? MEDIA_GREETING[media.kind]
                     : hello(prefs.name)
               }
-              subtitle={!model ? "" : generating ? "" : conv?.gem ? conv.gem.name : "Where should we start?"}
+              subtitle={!model ? "" : generating ? "" : "Where should we start?"}
               cards={
                 !model
                   ? []
@@ -399,8 +396,6 @@ export function ChatScreen({
                 setDraft(prompt);
                 composer.current?.focus();
               }}
-              gems={model && !generating && !conv?.gem ? gems : undefined}
-              onGem={(gem) => startGemChat(gem.id)}
               onAddProvider={!model ? () => router.push("/setup") : undefined}
             />
           </View>

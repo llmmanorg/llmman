@@ -70,7 +70,6 @@ export default function DrawerLayout() {
     >
       <Drawer.Screen name="(home)" options={{ title: "New chat", headerShown: false }} />
       <Drawer.Screen name="c" options={{ title: "Chat", headerShown: false }} />
-      <Drawer.Screen name="gems" options={{ title: "Gems", headerShown: false }} />
       <Drawer.Screen name="tasks" options={{ title: "Tasks", headerShown: false }} />
       <Drawer.Screen name="models" options={{ title: "Models", headerShown: false }} />
       <Drawer.Screen name="providers" options={{ title: "Providers", headerShown: false }} />

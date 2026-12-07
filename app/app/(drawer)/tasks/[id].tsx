@@ -7,7 +7,6 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 
 import { Segments } from "@/components/models/bits";
 import { Button, Field } from "@/components/ui";
-import { useGems } from "@/lib/gems";
 import { chooseModel } from "@/lib/modelChoice";
 import { useModels } from "@/lib/ModelsContext";
 import { useServers } from "@/lib/ServersContext";
@@ -42,13 +41,11 @@ export default function TaskEditor() {
   const existing: Task | undefined = id === "new" ? undefined : tasks.find((t) => t.id === id);
   const models = useModels();
   const { active } = useServers();
-  const { gems } = useGems();
 
   const [title, setTitle] = useState(
     existing?.title ?? (given(params.title) || suggestTitle(given(params.prompt))),
   );
   const [prompt, setPrompt] = useState(existing?.prompt ?? given(params.prompt));
-  const [gemId, setGemId] = useState(existing?.gemId ?? "");
   const [model, setModel] = useState(existing?.model ?? (given(params.model) || models.selected));
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
   const [when, setWhen] = useState<ScheduleFields>(() =>
@@ -76,7 +73,6 @@ export default function TaskEditor() {
     const draft = {
       title,
       prompt,
-      gemId: gemId || undefined,
       model,
       server,
       schedule: built.schedule,
@@ -113,15 +109,6 @@ export default function TaskEditor() {
           autoCapitalize="sentences"
           style={styles.prompt}
           placeholder="What should it ask the model each time?"
-        />
-
-        <Text style={[styles.label, { color: c.textMuted }]}>Gem</Text>
-        <Segments
-          options={[{ value: "", label: "None" }, ...gems.map((g) => ({ value: g.id, label: g.name }))]}
-          value={gemId}
-          onChange={setGemId}
-          label="Gem"
-          inset={0}
         />
 
         <Text style={[styles.label, { color: c.textMuted }]}>Model</Text>

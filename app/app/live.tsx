@@ -97,7 +97,6 @@ function Call({ id, fromLink }: { id: string; fromLink: boolean }) {
       <Stack.Screen options={{ headerShown: false, gestureEnabled: false }} />
       <View style={styles.top}>
         <Text style={{ color: c.textMuted, fontSize: font.small + 1 }} numberOfLines={1}>
-          {conv?.gem ? `${conv.gem.name} · ` : ""}
           {modelName}
         </Text>
       </View>

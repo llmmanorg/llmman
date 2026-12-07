@@ -14,8 +14,6 @@ import {
   useConversation,
 } from "@/lib/chatStore";
 import { newConversation } from "@/lib/conversations";
-import { ensureGems, findGem, gemSettings, getGems, modelFor } from "@/lib/gems";
-import { isAvailable } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
 import { consumeRequest, isPendingRequest, setHomeCustom, useNewChatRequest } from "@/lib/newChat";
 import { useServers } from "@/lib/ServersContext";
@@ -25,8 +23,7 @@ import { useTheme } from "@/lib/theme";
 export default function Home() {
   const c = useTheme();
   const { active } = useServers();
-  const models = useModels();
-  const { selected } = models;
+  const { selected } = useModels();
   const request = useNewChatRequest();
   const temporary = useTemporary();
   const [id, setId] = useState<string | null>(null);
@@ -34,7 +31,7 @@ export default function Home() {
   const { conv } = useConversation(id ?? undefined);
   const focused = useIsFocused();
   const [launch, setLaunch] = useState<{ prompt?: string; send?: boolean }>({});
-  // "New chat" only takes back a home chat that is customised (Gem, link prompt, temporary, Task mode).
+  // "New chat" only takes back a home chat that is customised (link prompt, temporary, Task mode).
   const custom = useRef({ chat: false, task: false });
   const taskMode = useCallback((task: boolean) => {
     custom.current.task = task;
@@ -50,19 +47,18 @@ export default function Home() {
     let cancelled = false;
     const isRequest = isPendingRequest(request);
     void (async () => {
-      const gem = isRequest && request.gem ? findGem(await ensureGems(), request.gem) : undefined;
-      const settings = gem ? gemSettings(gem, active.chatDefaults) : active.chatDefaults;
-      const model = modelFor(gem, (ref) => isAvailable(ref, models.local, models.providers), selected);
-      const fresh = newConversation(active.url, model, settings, {
-        ...(gem ? { gem: { id: gem.id, name: gem.name } } : {}),
-        ...(temporary ? { temporary: true } : {}),
-      });
+      const fresh = newConversation(
+        active.url,
+        selected,
+        active.chatDefaults,
+        temporary ? { temporary: true } : {},
+      );
       await openConversation(fresh.id, fresh);
       if (cancelled) return;
       consumeRequest(request);
       adoptTemporary(temporary ? fresh.id : null);
       const prompt = isRequest ? request.prompt : undefined;
-      custom.current = { chat: !!gem || temporary || !!prompt, task: false };
+      custom.current = { chat: temporary || !!prompt, task: false };
       setHomeCustom(custom.current.chat);
       setLaunch(prompt ? { prompt, send: request.send } : {});
       setId(fresh.id);
@@ -74,15 +70,11 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.url, defaults, round, request.id, temporary]);
 
-  // Until it has a message, the new chat uses the last chosen model, or its Gem's when the server offers it.
-  const gemModel = conv?.gem ? findGem(getGems(), conv.gem.id)?.model : undefined;
+  // Until it has a message, the new chat uses the last chosen model.
   useEffect(() => {
-    if (id && selected && !conv?.messages.length) {
-      const own = gemModel && isAvailable(gemModel, models.local, models.providers) ? gemModel : selected;
-      setModel(id, own);
-    }
+    if (id && selected && !conv?.messages.length) setModel(id, selected);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, selected, gemModel]);
+  }, [id, selected]);
 
   // Not while another screen (Live) is over home: the move waits until it closes.
   useEffect(() => {

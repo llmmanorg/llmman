@@ -7,7 +7,6 @@ import { getConversationState, openConversation, send } from "@/lib/chatStore";
 import { clientFor } from "@/lib/clientFor";
 import { newConversation } from "@/lib/conversations";
 import { errorText } from "@/lib/errorText";
-import { ensureGems, findGem, gemSettings } from "@/lib/gems";
 import { loadServers } from "@/lib/servers";
 import { cancelTaskNotification, notifyResult, scheduleTaskNotification } from "@/lib/tasks/notify";
 import {
@@ -44,12 +43,9 @@ async function execute(task: Task, at: number): Promise<Executed> {
         return { status: "unreachable", error: "server not reachable", preview: "" };
       return failed(explain(e, server).title);
     }
-    const gem = findGem(await ensureGems(), task.gemId);
-    const settings = gem ? gemSettings(gem, server.chatDefaults) : server.chatDefaults;
-    const conv = newConversation(server.url, task.model, settings, {
+    const conv = newConversation(server.url, task.model, server.chatDefaults, {
       title: runTitle(task, at),
       task: task.id,
-      ...(gem ? { gem: { id: gem.id, name: gem.name } } : {}),
     });
     await openConversation(conv.id, conv);
     await send(client, conv.id, task.prompt, { loaded: false, server });

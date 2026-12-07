@@ -24,11 +24,11 @@ start another chat or open another page.
   loaded) and every hosted provider the daemon holds a usable key for
   (`/llmman/providers`; see [providers.md](providers.md)). Replies stream
   over `/v1/chat/completions`; a model's reasoning, when it emits any,
-  is shown collapsed above the answer. The home screen is a new chat
-  with a row of Gems. **+** offers Camera,
-  Photos, Files and, with a media model, _Create image or video_. The field
-  grows to about five lines, then scrolls; empty it shows a microphone and
-  **Live**, with text Send, while a reply is written Stop. A **Chat** / **Task**
+  is shown collapsed above the answer. The home screen is a new chat. **+**
+  offers Camera, Photos, Files and, with a media model, _Create image or
+  video_. The field grows to about five lines, then scrolls; empty it shows a
+  microphone and **Live**, with text Send, while a reply is written Stop. A
+  **Chat** / **Task**
   toggle above the bar (default Chat, not kept; hidden while recording and with
   a media generation model) sets what Send does: in Task mode ("Describe a
   task") Live and **+** are off (no attachments in a task), dictation works,
@@ -93,16 +93,9 @@ start another chat or open another page.
     the screen awake, and stops when the app leaves the screen.
   - Settings → Voice also has the language hint (`en`, `fr-CA`), whether Live
     speaks, and _Try it_.
-- **Gems** (`/gems`) - saved assistants: a name, a line about them,
-  instructions (the chat's system prompt) and optionally a preferred model,
-  used only when the server offers it. Brainstormer, Writing editor, Coding
-  partner, Learning coach and Career guide are built in: edit (the original can
-  be restored) or duplicate them; your own can be created, edited and deleted.
-  _Chat_ starts a conversation with the Gem's instructions and the header
-  shows its name. Gems are kept in this browser or phone, not per server.
-- **Tasks** (`/tasks`) - a prompt (and optionally a Gem) that runs later with
-  any model: once at a date and time, daily at a time, or weekly on chosen
-  days. Each run is a normal chat titled "<task> · <date>". The page shows each
+- **Tasks** (`/tasks`) - a prompt that runs later with any
+  model: once at a date and time, daily at a time, or weekly on chosen days.
+  Each run is a normal chat titled "<task> · <date>". The page shows each
   task's last run, status (OK, failed with the error, or _server not
   reachable_, retried with a growing wait, task kept) and next run, and has
   _Run now_. The time is the device's wall clock and keeps its hour through
@@ -181,7 +174,7 @@ start another chat or open another page.
 
 Every page is a path, so it can be reloaded or linked to. The phone apps
 also open `llmman://new?prompt=…` (a new chat with that prompt in the bar;
-`&send=1` sends it, `&gem=<id>` starts with a Gem), `llmman://live`,
+`&send=1` sends it), `llmman://live`,
 `llmman://tasks` and `llmman://tasks/new?prompt=…` (the New task form, title
 from the prompt's first words), usable from an iOS Shortcut ("Open URL") or an
 Android launcher shortcut (long press the icon); old `#/models`

@@ -18,7 +18,6 @@ jest.mock("@/lib/ModelsContext", () => ({
 jest.mock("@/lib/ServersContext", () => ({
   useServers: () => ({ active: { url: "http://127.0.0.1:17434", name: "" } }),
 }));
-jest.mock("@/lib/gems", () => ({ useGems: () => ({ gems: [] }) }));
 jest.mock("@/lib/modelChoice", () => ({ chooseModel: jest.fn() }));
 jest.mock("@/lib/tasks/notify", () => ({ requestNotificationAccess: jest.fn(async () => true) }));
 const mockUpdate = jest.fn(async () => []);

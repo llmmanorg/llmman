@@ -61,8 +61,6 @@ export interface Conversation {
   media?: MediaOptions;
   /** Kept at the top of the chat list. */
   pinned?: boolean;
-  /** The Gem the chat was started with: its name is in the header. */
-  gem?: { id: string; name: string };
   /** Never written to storage; gone when the chat is left. */
   temporary?: boolean;
   /** A task's run: the chat holds its result. */
@@ -78,7 +76,7 @@ export function newConversation(
   server: string,
   model: string,
   settings?: ChatSettings,
-  extra: Partial<Pick<Conversation, "gem" | "temporary" | "task" | "title">> = {},
+  extra: Partial<Pick<Conversation, "temporary" | "task" | "title">> = {},
 ): Conversation {
   const now = Date.now();
   return {

@@ -70,7 +70,6 @@ jest.mock("@/lib/ModelsContext", () => ({
     displayName: (ref: string) => ref,
   }),
 }));
-jest.mock("@/lib/gems", () => ({ useGems: () => ({ gems: [] }) }));
 jest.mock("@/lib/prefs", () => ({ usePrefs: () => ({ name: "", sendWith: "enter" }) }));
 jest.mock("@/lib/useKeyboardShown", () => ({ useKeyboardShown: () => false }));
 jest.mock("@/components/shell/Header", () => ({

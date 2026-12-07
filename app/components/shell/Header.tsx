@@ -198,7 +198,6 @@ export function ModelTitle({ conversation }: { conversation: string }) {
   const box = useRef<ViewInstance>(null);
   const { conv } = useConversation(conversation);
   const model = conv?.model || "";
-  const gem = conv?.gem?.name;
   // The friendly name (lib/modelName.ts), then the chat's thinking level.
   const base = models.displayName(model);
   const name = conv?.effort ? `${base} · ${effortLabel(conv.effort)}` : base;
@@ -214,7 +213,7 @@ export function ModelTitle({ conversation }: { conversation: string }) {
       ref={box}
       onPress={open}
       accessibilityRole="button"
-      accessibilityLabel={`${gem ? `Gem ${gem}. ` : ""}Model: ${model ? name : "none"}`}
+      accessibilityLabel={`Model: ${model ? name : "none"}`}
       accessibilityHint="Choose the model for this chat"
       hitSlop={8}
       style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
@@ -222,19 +221,9 @@ export function ModelTitle({ conversation }: { conversation: string }) {
         { opacity: pressed ? 0.6 : 1, backgroundColor: hovered ? c.surface : "transparent" },
       ]}
     >
-      <View style={styles.titleLines}>
-        {gem ? (
-          <View style={styles.gemLine}>
-            <Icon name={{ ios: "diamond", android: "diamond" }} color={c.accent} size={12} />
-            <Text style={[styles.gemText, { color: c.accent }]} numberOfLines={1}>
-              {gem}
-            </Text>
-          </View>
-        ) : null}
-        <Text style={[styles.titleText, gem ? styles.titleSmall : null, { color: c.text }]} numberOfLines={1}>
-          {name}
-        </Text>
-      </View>
+      <Text style={[styles.titleText, { color: c.text }]} numberOfLines={1}>
+        {name}
+      </Text>
       <Icon name={{ ios: "chevron.down", android: "expand_more" }} color={c.textMuted} size={13} />
     </Pressable>
   );
@@ -293,10 +282,6 @@ export function TemporaryButton() {
 
 const styles = StyleSheet.create({
   icon: { padding: spacing.xs + 2 },
-  titleLines: { flexShrink: 1, alignItems: "center" },
-  gemLine: { flexDirection: "row", alignItems: "center", gap: 4 },
-  gemText: { fontSize: font.small, fontWeight: "600", flexShrink: 1 },
-  titleSmall: { fontSize: font.small + 1 },
   // At least 36 high: easy to hit with a mouse as with a finger.
   title: {
     flexDirection: "row",

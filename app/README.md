@@ -54,7 +54,7 @@ The app stores and logs no key and clears the field on success.
 `signOutProvider` also removes a key the older `PUT
 /llmman/providers/:id/key` put in `llmman.conf`.
 
-## Voice, Gems, Tasks
+## Voice and Tasks
 
 Features: [docs/webui.md](../docs/webui.md). Where things are:
 
@@ -66,13 +66,12 @@ Features: [docs/webui.md](../docs/webui.md). Where things are:
 - `lib/tasks/`: `schedule.ts` (next run, DST, catch-up, what a run leaves: pure
   and tested), `store.ts`, `runner.ts`, `notify.ts` / `.web.ts`, `background.ts`
   / `.web.ts`, `useTaskLifecycle.ts`
-- `lib/gems.ts`, `lib/files.ts`, `lib/chatSearch.ts`, `lib/temporaryChat.ts`,
-  `lib/newChat.ts`: Gems, attached text files, chat search, the temporary chat,
-  new chats from links
+- `lib/files.ts`, `lib/chatSearch.ts`, `lib/temporaryChat.ts`, `lib/newChat.ts`:
+  attached text files, chat search, the temporary chat, new chats from links
 - `api/audio.ts`: `/v1/audio/transcriptions` (multipart, built by hand) and
   `/v1/audio/speech`
-- `app/live.tsx`, `app/(drawer)/gems`, `app/(drawer)/tasks`,
-  `app/choose-model.tsx`, `app/new.tsx`: the new screens
+- `app/live.tsx`, `app/(drawer)/tasks`, `app/choose-model.tsx`,
+  `app/new.tsx`: the new screens
 
 **Prompt bar.** `components/chat/Composer.tsx` is one rounded row about 56 dp
 high ([docs/webui.md](../docs/webui.md)). The field is one line at rest and
