@@ -277,11 +277,19 @@ fn same_arch_linux_host() -> bool {
         && env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok(host_endian)
 }
 
-/// Same-arch Linux target (see `same_arch_linux_host`): no cross compiler,
-/// but still pin GOOS and GOARCH to the Cargo target, so a GOOS or GOARCH
-/// inherited from the environment cannot build the shim for something else.
+/// Same-arch Linux target (see `same_arch_linux_host`): no cross compiler is
+/// required, but a `CC_<triple>` set for the target (e.g. musl-gcc) is still
+/// handed to Go, as the cross path does; without one Go keeps the host `cc`
+/// (or a plain `CC` from the environment). GOOS and GOARCH are pinned to the
+/// Cargo target, so values inherited from the environment cannot build the
+/// shim for something else.
 fn configure_go_for_same_arch_linux(cmd: &mut Command) {
+    let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    println!("cargo:rerun-if-env-changed=CC");
+    if let Some(cc) = target_env_var("CC", &triple) {
+        cmd.env("CC", cc);
+    }
     cmd.env("GOOS", "linux");
     if let Some(goarch) = go_arch(&arch) {
         cmd.env("GOARCH", goarch);
