@@ -585,20 +585,9 @@ fn gguf_quant_label(path: &str) -> Option<String> {
         return None;
     }
     let stem = crate::modelpack::strip_gguf_ext(base)?;
-    let stem_lower = stem.to_ascii_lowercase();
-    let stem = match stem_lower.rsplit_once("-of-") {
-        Some((head, total)) if !total.is_empty() && total.bytes().all(|b| b.is_ascii_digit()) => {
-            match stem[..head.len()].rsplit_once('-') {
-                Some((prefix, index))
-                    if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    prefix
-                }
-                _ => stem,
-            }
-        }
-        _ => stem,
-    };
+    let stem = crate::modelpack::split_gguf_stem(stem)
+        .map(|(prefix, _, _)| prefix)
+        .unwrap_or(stem);
     let label = stem.rsplit(['-', '.']).next()?;
     (!label.is_empty()).then(|| label.to_owned())
 }

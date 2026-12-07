@@ -182,6 +182,23 @@ pub(crate) fn strip_gguf_ext(path: &str) -> Option<&str> {
     Some(&path[..path.len() - ext.len() - 1])
 }
 
+/// Splits a GGUF stem ending in `-<index>-of-<total>` (ASCII
+/// case-insensitive on `-of-`) into `(prefix, index, total)` where
+/// `index` and `total` are non-empty ASCII digit runs.
+pub(crate) fn split_gguf_stem(stem: &str) -> Option<(&str, &str, &str)> {
+    let stem_lower = stem.to_ascii_lowercase();
+    let (head, total_lower) = stem_lower.rsplit_once("-of-")?;
+    if total_lower.is_empty() || !total_lower.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total = &stem[head.len() + "-of-".len()..];
+    let (prefix, index) = stem[..head.len()].rsplit_once('-')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, index, total))
+}
+
 /// True when `path` has a non-empty filename stem and a `.gguf` or `.gguf_v2`
 /// extension (ASCII case-insensitive).
 pub(crate) fn is_gguf_filename(path: &str) -> bool {
@@ -513,11 +530,121 @@ fn extract_gguf_layer(
         .1)
 }
 
-/// The 0-based `split.no` index from a GGUF shard's header when `split.count > 1`.
-fn gguf_split_no(path: &Path) -> Option<u64> {
-    let info = crate::gguf::read_info(path).ok()?;
-    info.u64("split.count").filter(|&c| c > 1)?;
-    Some(info.u64("split.no").unwrap_or(0))
+/// Validates and orders candidate GGUF shards for staging. When any shard
+/// declares `split.count > 1`, every shard must parse cleanly, declare an
+/// integer `split.no`, agree on `split.count`, match any `-<index>-of-<count>`
+/// filename suffix against its header, and cover every slot `0..split.count`
+/// without gaps or duplicates. Confirmed non-split extras (such as
+/// `imatrix.gguf`) are dropped; unreadable or mismatched shards fail naming
+/// the file.
+fn order_gguf_shards(
+    shards: Vec<(std::ffi::OsString, PathBuf)>,
+) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+    let split_suffix = |name: &str| -> anyhow::Result<Option<(u64, u64)>> {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
+            return Ok(None);
+        };
+        let idx: u64 = idx.parse().map_err(|_| {
+            anyhow::anyhow!("split GGUF {name}: invalid shard index {idx} in filename suffix")
+        })?;
+        let total: u64 = total.parse().map_err(|_| {
+            anyhow::anyhow!("split GGUF {name}: invalid shard count {total} in filename suffix")
+        })?;
+        Ok(Some((idx, total)))
+    };
+
+    let mut split: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut plain: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut unreadable: Vec<(std::ffi::OsString, PathBuf, anyhow::Error)> = Vec::new();
+
+    for (name, src) in shards {
+        match crate::gguf::read_info(&src) {
+            Ok(info) => match info.metadata.get("split.count") {
+                None => plain.push((name, src)),
+                Some(val) => match val.as_u64() {
+                    Some(count) if count > 1 => {
+                        let Some(no) = info.u64("split.no") else {
+                            anyhow::bail!(
+                                "split GGUF {}: header declares split.count={count} without a valid split.no",
+                                name.to_string_lossy()
+                            );
+                        };
+                        split.push((no, count, name, src));
+                    }
+                    Some(1) => plain.push((name, src)),
+                    Some(count) => anyhow::bail!(
+                        "split GGUF {}: header declares invalid split.count={count}",
+                        name.to_string_lossy()
+                    ),
+                    None => anyhow::bail!(
+                        "split GGUF {}: header declares invalid non-integer split.count",
+                        name.to_string_lossy()
+                    ),
+                },
+            },
+            Err(err) => unreadable.push((name, src, err)),
+        }
+    }
+
+    for (name, _) in &plain {
+        let name_str = name.to_string_lossy();
+        if let Some((idx, total)) = split_suffix(&name_str)? {
+            anyhow::ensure!(
+                total <= 1,
+                "split GGUF {name_str}: filename indicates shard {idx} of {total}, \
+                 but header has no split.count > 1"
+            );
+        }
+    }
+
+    if split.is_empty() {
+        let mut all: Vec<(std::ffi::OsString, PathBuf)> = plain
+            .into_iter()
+            .chain(unreadable.into_iter().map(|(n, p, _)| (n, p)))
+            .collect();
+        all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        return Ok(all);
+    }
+
+    if let Some((name, _, err)) = unreadable.into_iter().next() {
+        anyhow::bail!(
+            "corrupt or unreadable GGUF shard {}: {err:#}",
+            name.to_string_lossy()
+        );
+    }
+
+    let expected = split[0].1;
+    let mut slots: std::collections::BTreeMap<u64, (std::ffi::OsString, PathBuf)> =
+        std::collections::BTreeMap::new();
+    for (no, count, name, src) in split {
+        {
+            let name_str = name.to_string_lossy();
+            anyhow::ensure!(
+                count == expected,
+                "split GGUF {name_str}: header declares split.count={count}, expected {expected}"
+            );
+            if let Some((file_idx, file_count)) = split_suffix(&name_str)? {
+                anyhow::ensure!(
+                    no.checked_add(1) == Some(file_idx) && file_count == count,
+                    "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
+                     but header declares split.no={no} of {count}"
+                );
+            }
+            anyhow::ensure!(
+                no < expected && !slots.contains_key(&no),
+                "split GGUF {name_str}: out-of-range or duplicate split.no={no} for {expected} shards"
+            );
+        }
+        slots.insert(no, (name, src));
+    }
+
+    let found = slots.len() as u64;
+    anyhow::ensure!(
+        found == expected,
+        "split GGUF declares {expected} shards, found {found}"
+    );
+    Ok(slots.into_values().collect())
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -531,8 +658,8 @@ pub(crate) const SPLIT_DIR_SUFFIX: &str = ".split";
 ///   in `split.no` order as `model-00001-of-MMMMM.gguf` ..
 ///   `model-MMMMM-of-MMMMM.gguf` (ignoring original prefix, case, and digit
 ///   width), along with any companion mmproj. When shards declare `split.count > 1`,
-///   unrelated non-split GGUF files (such as `imatrix.gguf`) are left out so
-///   the staged total matches `split.count`. Files are hardlinked or copied,
+///   non-split GGUF files (such as `imatrix.gguf`) are left out, while corrupt,
+///   incomplete, or filename-mismatched split sets fail. Files are hardlinked or copied,
 ///   never symlinked: containers mount only this directory.
 fn resolve_gguf(
     store_path: &Path,
@@ -565,23 +692,9 @@ fn resolve_gguf(
         Ok(Some((primary_path, mmproj_path)))
     };
 
-    if shards.len() < 2 {
-        return single(shards.into_iter().next().unwrap().1);
-    }
-
-    let (mut split_shards, mut plain): (Vec<_>, Vec<_>) = shards
-        .into_iter()
-        .map(|(name, src)| (gguf_split_no(&src), name, src))
-        .partition(|(no, _, _)| no.is_some());
-    let ordered = if !split_shards.is_empty() {
-        split_shards.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
-        split_shards
-    } else {
-        plain.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-        plain
-    };
+    let ordered = order_gguf_shards(shards)?;
     if ordered.len() < 2 {
-        return single(ordered.into_iter().next().unwrap().2);
+        return single(ordered.into_iter().next().unwrap().1);
     }
 
     let dir = cache_path.join(format!(
@@ -598,7 +711,7 @@ fn resolve_gguf(
     };
 
     let total = ordered.len();
-    for (idx, (_, _, src)) in ordered.iter().enumerate() {
+    for (idx, (_, src)) in ordered.iter().enumerate() {
         let name = format!("model-{:05}-of-{total:05}.gguf", idx + 1);
         place_file(std::ffi::OsStr::new(&name), src)?;
     }
@@ -3277,6 +3390,138 @@ mod tests {
         );
         assert!(!tar_im_dir.join("model-00001-of-00003.gguf").exists());
         assert!(!tar_im_dir.join("model-00003-of-00003.gguf").exists());
+
+        // 4. Strict split validation: filename/header mismatches, missing or
+        // non-integer split.no, corrupt shards, oversized split.count, and
+        // incomplete split sets fail naming the offending file.
+        let gguf_bytes = |u32s: &[(&str, u32)], strs: &[(&str, &str)]| -> Vec<u8> {
+            let p = crate::gguf::write_test_gguf_with_strings(u32s, strs);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let s3_0 = gguf_shard(0, 3);
+        let s3_2 = gguf_shard(2, 3);
+        let s_huge = gguf_shard(0, u32::MAX);
+        let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
+        let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
+        let s_str_count = gguf_bytes(&[("split.no", 2)], &[("split.count", "3")]);
+        let s_zero_count = gguf_bytes(&[("split.no", 0), ("split.count", 0)], &[]);
+        let corrupt = b"GGUF    truncated".as_slice();
+        for (tag, files, expected_sub) in [
+            (
+                "split-idx-mismatch",
+                vec![
+                    ("model-00002-of-00002.gguf", s0.as_slice()),
+                    ("model-00001-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-00002-of-00002.gguf",
+            ),
+            (
+                "split-count-mismatch",
+                vec![
+                    ("model-00001-of-00003.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-00001-of-00003.gguf",
+            ),
+            (
+                "split-plain-suffix",
+                vec![
+                    ("model-00001-of-00002.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", imatrix.as_slice()),
+                ],
+                "model-00002-of-00002.gguf",
+            ),
+            (
+                "split-corrupt-shard",
+                vec![("part0.gguf", s0.as_slice()), ("bad-part1.gguf", corrupt)],
+                "bad-part1.gguf",
+            ),
+            (
+                "split-missing-slot",
+                vec![
+                    ("part0.gguf", s3_0.as_slice()),
+                    ("part2.gguf", s3_2.as_slice()),
+                ],
+                "declares 3 shards",
+            ),
+            (
+                "split-lone-shard",
+                vec![("only-part.gguf", s0.as_slice())],
+                "declares 2 shards",
+            ),
+            (
+                "split-oversized-count",
+                vec![("huge-part.gguf", s_huge.as_slice())],
+                "declares 4294967295 shards",
+            ),
+            (
+                "split-missing-no",
+                vec![
+                    ("missing-no.gguf", s_no_index.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                ],
+                "missing-no.gguf",
+            ),
+            (
+                "split-non-int-no",
+                vec![
+                    ("bad-no-type.gguf", s_str_index.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                ],
+                "bad-no-type.gguf",
+            ),
+            (
+                "split-overflow-idx",
+                vec![
+                    ("model-18446744073709551616-of-2.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-18446744073709551616-of-2.gguf",
+            ),
+            (
+                "split-overflow-count",
+                vec![
+                    ("model-1-of-18446744073709551616.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-1-of-18446744073709551616.gguf",
+            ),
+            (
+                "plain-overflow-suffix",
+                vec![
+                    ("model-00001-of-00002.gguf", s0.as_slice()),
+                    ("model-18446744073709551616-of-2.gguf", imatrix.as_slice()),
+                ],
+                "model-18446744073709551616-of-2.gguf",
+            ),
+            (
+                "split-non-int-count",
+                vec![
+                    ("part0.gguf", s0.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                    ("bad-count-type.gguf", s_str_count.as_slice()),
+                ],
+                "bad-count-type.gguf",
+            ),
+            (
+                "split-zero-count",
+                vec![
+                    ("part0.gguf", s0.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                    ("zero-count.gguf", s_zero_count.as_slice()),
+                ],
+                "zero-count.gguf",
+            ),
+        ] {
+            let (st, c, _) = raw_gguf_model(tag, &files);
+            let err = resolve_model(st.root(), &c, &format!("example.invalid/{tag}:v1"))
+                .err()
+                .unwrap_or_else(|| panic!("expected {tag} to fail"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_sub), "{tag}: {msg}");
+        }
     }
 
     #[test]
