@@ -828,8 +828,9 @@ mod tests {
 
     #[test]
     fn build_cncf_manifest_records_projector_role_without_overwriting_existing_roles() {
-        let dir = tempfile();
-        ensure_layout(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ensure_layout(dir).unwrap();
 
         let proj_path = crate::gguf::write_test_gguf_with_bools(
             &[],
@@ -842,7 +843,7 @@ mod tests {
         let model_bytes = std::fs::read(&model_path).unwrap();
         std::fs::remove_file(&model_path).ok();
 
-        let mut projector = write_blob(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &proj_bytes).unwrap();
+        let mut projector = write_blob(dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &proj_bytes).unwrap();
         projector.annotations = Some(BTreeMap::from([(
             ANNOTATION_FILEPATH.to_string(),
             "a-vision.gguf".to_string(),
@@ -853,14 +854,14 @@ mod tests {
             .as_mut()
             .unwrap()
             .insert(ANNOTATION_ROLE.to_string(), "vision_encoder".to_string());
-        let mut weights = write_blob(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &model_bytes).unwrap();
+        let mut weights = write_blob(dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &model_bytes).unwrap();
         weights.annotations = Some(BTreeMap::from([(
             ANNOTATION_FILEPATH.to_string(),
             "z-model.gguf".to_string(),
         )]));
 
         let desc = build_cncf_manifest(
-            &dir,
+            dir,
             &ModelMeta {
                 format: "gguf".to_string(),
                 ..Default::default()
@@ -872,7 +873,7 @@ mod tests {
         )
         .unwrap();
         let manifest: Manifest =
-            serde_json::from_slice(&read_blob(&dir, &desc.digest).unwrap()).unwrap();
+            serde_json::from_slice(&read_blob(dir, &desc.digest).unwrap()).unwrap();
         assert_eq!(
             manifest.layers[0].annotation(ANNOTATION_ROLE),
             Some(ROLE_PROJECTOR)
@@ -882,7 +883,6 @@ mod tests {
             Some("vision_encoder")
         );
         assert_eq!(manifest.layers[2].annotation(ANNOTATION_ROLE), None);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn tempfile() -> PathBuf {
