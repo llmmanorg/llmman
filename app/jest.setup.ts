@@ -20,6 +20,8 @@ jest.mock("expo/fetch", () => ({
   }),
 }));
 
+jest.mock("expo-symbols", () => ({ SymbolView: () => null }));
+
 jest.mock("react-native-keyboard-controller", () => require("react-native-keyboard-controller/jest"));
 
 // Players and the photo library have no JS fallback; the chat's media views

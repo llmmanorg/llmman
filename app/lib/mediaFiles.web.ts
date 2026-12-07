@@ -11,6 +11,7 @@ export async function storeMedia(
   _kind: MediaKind,
   bytes: Uint8Array,
   mime: string,
+  _temporary = false,
 ): Promise<Pick<GeneratedMedia, "path" | "blob">> {
   return { blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }) };
 }

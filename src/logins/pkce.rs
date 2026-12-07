@@ -8,6 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
@@ -86,12 +87,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 ///
 /// Only requests addressed to this machine are served — a `Host` of
 /// `localhost` or a loopback address — so a web page cannot use a name it
-/// controls to reach the listener through a rebinding.
+/// controls to reach the listener through a rebinding. Setting `cancel`
+/// ends the wait.
 pub fn wait_for_callback(
     listener: &TcpListener,
     path: &str,
     state: &str,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<String> {
     listener
         .set_nonblocking(true)
@@ -105,6 +108,9 @@ pub fn wait_for_callback(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if is_cancelled(cancel) {
+                    return Err(super::cancelled_error());
+                }
                 if Instant::now() >= deadline {
                     anyhow::bail!("timed out waiting for the browser to come back");
                 }
@@ -113,6 +119,10 @@ pub fn wait_for_callback(
             Err(e) => return Err(e).context("accept the callback"),
         }
     }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 const DONE_PAGE: &str = "<!doctype html><title>llmman</title><p>Signed in. You can close this tab and return to the terminal.</p>";
@@ -217,6 +227,7 @@ pub fn wait_for_fragment(
     token_path: &str,
     state: &str,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<FragmentToken> {
     listener
         .set_nonblocking(true)
@@ -230,6 +241,9 @@ pub fn wait_for_fragment(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if is_cancelled(cancel) {
+                    return Err(super::cancelled_error());
+                }
                 if Instant::now() >= deadline {
                     anyhow::bail!("timed out waiting for the browser to come back");
                 }
@@ -406,7 +420,8 @@ mod tests {
             // A callback with the wrong state is answered 400 and reported.
             get(port, "/cb?state=wrong&code=x", &format!("localhost:{port}"))
         });
-        let err = wait_for_callback(&listener, "/cb", "s", Duration::from_secs(10)).unwrap_err();
+        let err =
+            wait_for_callback(&listener, "/cb", "s", Duration::from_secs(10), None).unwrap_err();
         assert!(err.to_string().contains("state"), "{err}");
         assert!(browser.join().unwrap().starts_with("HTTP/1.1 400"));
 
@@ -417,7 +432,7 @@ mod tests {
                 &format!("127.0.0.1:{port}"),
             )
         });
-        let code = wait_for_callback(&listener, "/cb", "s", Duration::from_secs(10)).unwrap();
+        let code = wait_for_callback(&listener, "/cb", "s", Duration::from_secs(10), None).unwrap();
         assert_eq!(code, "the-code");
         let page = browser.join().unwrap();
         assert!(
@@ -461,15 +476,15 @@ mod tests {
                 r#"{"access_token":"x","expires_in":"1","state":"wrong"}"#,
             )
         });
-        let err =
-            wait_for_fragment(&listener, "/cb", "/tok", "s", Duration::from_secs(10)).unwrap_err();
+        let err = wait_for_fragment(&listener, "/cb", "/tok", "s", Duration::from_secs(10), None)
+            .unwrap_err();
         assert!(err.to_string().contains("state"), "{err}");
         assert!(browser.join().unwrap().starts_with("HTTP/1.1 400"));
 
         let body = r#"{"access_token":"the-token","expires_in":"900","state":"s"}"#;
         let browser = std::thread::spawn(move || post(port, "/tok", &local, body));
-        let got =
-            wait_for_fragment(&listener, "/cb", "/tok", "s", Duration::from_secs(10)).unwrap();
+        let got = wait_for_fragment(&listener, "/cb", "/tok", "s", Duration::from_secs(10), None)
+            .unwrap();
         assert_eq!(
             got,
             FragmentToken {
@@ -481,9 +496,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_wait_stops_and_closes_the_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = AtomicBool::new(true);
+        let err = wait_for_callback(
+            &listener,
+            "/cb",
+            "s",
+            Duration::from_secs(30),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        let err = wait_for_fragment(
+            &listener,
+            "/cb",
+            "/tok",
+            "s",
+            Duration::from_secs(30),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        drop(listener);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
     fn it_times_out_when_the_browser_never_comes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let err = wait_for_callback(&listener, "/cb", "s", Duration::from_millis(150)).unwrap_err();
+        let err =
+            wait_for_callback(&listener, "/cb", "s", Duration::from_millis(150), None).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

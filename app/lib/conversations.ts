@@ -4,6 +4,7 @@
 // (lib/chatStorage.ts and .web.ts).
 
 import type { ChatSettings } from "@/lib/chatSettings";
+import type { AttachedFile } from "@/lib/files";
 import { importWebUiChats as importFromWebUi, storage } from "@/lib/chatStorage";
 import { newId } from "@/lib/id";
 import type { GeneratedMedia, MediaOptions } from "@/lib/media";
@@ -14,6 +15,10 @@ export interface Message {
   content: string;
   /** Images attached to a user message, as `data:` URLs (sent as OpenAI `image_url` parts). */
   images?: string[];
+  /** Text files attached to a user message; their text goes to the model with it. */
+  files?: AttachedFile[];
+  /** A user message that was spoken (Live), transcribed on the server. */
+  voice?: boolean;
   /** The model's reasoning, kept apart from the answer and shown collapsed. */
   reasoning?: string;
   /** How long the model reasoned before it answered. */
@@ -54,6 +59,14 @@ export interface Conversation {
   settings?: ChatSettings;
   /** The options of media generation runs, with a media generation model. */
   media?: MediaOptions;
+  /** Kept at the top of the chat list. */
+  pinned?: boolean;
+  /** The Gem the chat was started with: its name is in the header. */
+  gem?: { id: string; name: string };
+  /** Never written to storage; gone when the chat is left. */
+  temporary?: boolean;
+  /** A task's run: the chat holds its result. */
+  task?: string;
   createdAt: number;
   updatedAt: number;
   messages: Message[];
@@ -61,7 +74,12 @@ export interface Conversation {
 
 export type ConversationSummary = Omit<Conversation, "messages"> & { preview: string };
 
-export function newConversation(server: string, model: string, settings?: ChatSettings): Conversation {
+export function newConversation(
+  server: string,
+  model: string,
+  settings?: ChatSettings,
+  extra: Partial<Pick<Conversation, "gem" | "temporary" | "task" | "title">> = {},
+): Conversation {
   const now = Date.now();
   return {
     id: newId(),
@@ -69,6 +87,7 @@ export function newConversation(server: string, model: string, settings?: ChatSe
     title: "",
     model,
     ...(settings && Object.keys(settings).length ? { settings: { ...settings } } : {}),
+    ...extra,
     createdAt: now,
     updatedAt: now,
     messages: [],
@@ -146,9 +165,9 @@ export async function loadConversation(id: string): Promise<Conversation | null>
   }
 }
 
-/** Saves a conversation that has messages; an empty one is not kept. */
+/** Saves a conversation that has messages; an empty or temporary one is not kept. */
 export async function saveConversation(conv: Conversation): Promise<void> {
-  if (!conv.messages.length) return;
+  if (!conv.messages.length || conv.temporary) return;
   await storage.setChat(conv);
   const summary = summarize(conv);
   await updateIndex((index) => [summary, ...index.filter((s) => s.id !== conv.id)]);

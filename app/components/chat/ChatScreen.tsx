@@ -1,21 +1,15 @@
-// A conversation: messages, the floating composer, Stop, and the header's
-// model dropdown. The home screen shows a fresh one; `onSent` lets it move
-// to the conversation's own route after the first message.
+// A conversation; the home screen shows a fresh one, and Task mode turns the text into a new task.
 
 import * as Haptics from "expo-haptics";
 import { router, Stack } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
 import { useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   FlatList,
-  Image,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
   type NativeSyntheticEvent,
   type TextInputInstance,
@@ -26,35 +20,45 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { hostLabel } from "@/api/serverUrl";
+import { AttachSheet } from "@/components/chat/AttachSheet";
+import { Composer } from "@/components/chat/Composer";
+import { HomeEmpty, hello, SUGGESTIONS } from "@/components/chat/HomeEmpty";
 import { KindToggle } from "@/components/chat/KindToggle";
+import type { PromptMode } from "@/components/chat/ModeToggle";
 import { MessageView } from "@/components/chat/MessageView";
 import { Icon } from "@/components/Icon";
 import { ModelTitle, usePageSides, useWide } from "@/components/shell/Header";
+import { alert } from "@/lib/alert";
+import { MAX_IMAGES, pickImages, prepareImage } from "@/lib/attachments";
+import { exportName } from "@/lib/chatExport";
 import {
   editFrom,
   openConversation,
   retry,
   send,
   setMediaOptions,
+  setModel,
   stop,
   useConversation,
 } from "@/lib/chatStore";
-import { alert } from "@/lib/alert";
-import { MAX_IMAGES, pickImages, prepareImage } from "@/lib/attachments";
+import { errorText } from "@/lib/errorText";
+import { pickTextFiles, readTextFiles } from "@/lib/fileAttach";
+import { MAX_FILES, type AttachedFile } from "@/lib/files";
+import { useGems } from "@/lib/gems";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
+import type { Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
-import { greeting, usePrefs } from "@/lib/prefs";
+import { startGemChat } from "@/lib/newChat";
+import { usePrefs } from "@/lib/prefs";
 import { useServers } from "@/lib/ServersContext";
+import { shareText } from "@/lib/shareText";
+import { suggestTitle } from "@/lib/tasks/form";
+import { getTasks } from "@/lib/tasks/store";
+import { setTemporary } from "@/lib/temporaryChat";
+import { font, radius, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
 import { useKeyboardShown } from "@/lib/useKeyboardShown";
-import { font, radius, readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
-
-const SUGGESTIONS = [
-  "Explain a concept simply",
-  "Write a short poem about the sea",
-  "Summarize a paragraph",
-  "Help me debug some code",
-];
+import { useReadAloud } from "@/lib/voice/useReadAloud";
 
 /** With a media generation model: prompts that show what it does. */
 const MEDIA_SUGGESTIONS: Record<MediaKind, string[]> = {
@@ -81,7 +85,18 @@ const MEDIA_GREETING: Record<MediaKind, string> = {
   audio: "What should it sound like?",
 };
 
-export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) {
+export function ChatScreen({
+  id,
+  initialDraft,
+  autoSend,
+  onTaskMode,
+}: {
+  id: string;
+  initialDraft?: string;
+  autoSend?: boolean;
+  /** Home uses this so "New chat" does not ignore a bar left in Task mode. */
+  onTaskMode?: (task: boolean) => void;
+}) {
   const c = useTheme();
   const sizeKey = useTextSizeKey();
   const insets = useSafeAreaInsets();
@@ -90,16 +105,16 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   const keyboardShown = useKeyboardShown();
   // Each part keeps to the safe area at the sides, with its own gap at least.
   const sides = usePageSides(spacing.md);
-  const emptySides = usePageSides(spacing.xl);
+  const emptySides = usePageSides(spacing.sm);
   const listSides = usePageSides(spacing.lg);
-  // The web's textarea does not grow by itself: it follows its content's height.
-  const [inputHeight, setInputHeight] = useState(0);
   const { client: activeClient, active, servers, activate } = useServers();
   const server = active ? { name: active.name, url: active.url } : undefined;
   const models = useModels();
   const prefs = usePrefs();
+  const { gems } = useGems();
   const { conv, phase, generation } = useConversation(id);
   const focused = useIsFocused();
+  const readAloud = useReadAloud();
   // A chat goes only to the server it was had with. Opened from a link
   // while another server is active, it switches to its own (when it is the
   // screen in front: a chat left open behind must not undo a switch made
@@ -110,10 +125,14 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   useEffect(() => {
     if (known && focused && conv) void activate(conv.server);
   }, [known, focused, conv, activate]);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialDraft ?? "");
   const [images, setImages] = useState<string[]>([]);
+  const [files, setFiles] = useState<AttachedFile[]>([]);
   const [attaching, setAttaching] = useState(false);
+  const [sheet, setSheet] = useState(false);
   const [missing, setMissing] = useState(false);
+  // Not kept: a new chat starts in Chat (the home screen remounts this per chat).
+  const [picked, setPicked] = useState<PromptMode>("chat");
   const composer = useRef<TextInputInstance>(null);
   const wide = useWide();
 
@@ -128,35 +147,74 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
   }, [id]);
 
   const busy = phase !== "idle";
-  // The greeting follows the time of day while the page stays open.
-  const [hour, setHour] = useState(() => new Date().getHours());
-  useEffect(() => {
-    const timer = setInterval(() => setHour(new Date().getHours()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
   const model = conv?.model || "";
   // A media generation model turns the composer into a prompt for it.
   const mediaKinds = models.mediaKinds(model);
   const generating = mediaKinds.length > 0;
   const media = optionsFor(conv?.media, mediaKinds);
   const canAttach = !generating && models.acceptsImages(model);
-  const canSend =
-    !!client && !!model && (!!draft.trim() || images.length > 0) && !busy && (canAttach || !images.length);
+  const hasMessage = !!draft.trim() || images.length > 0 || files.length > 0;
 
-  const submit = (text = draft, withImages = images) => {
-    if (!client || !model || (!text.trim() && !withImages.length) || busy || !conv) return;
-    if (withImages.length && !canAttach) return;
-    setDraft("");
-    setImages([]);
-    if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    const loaded = models.isLoaded(model);
-    void send(client, conv.id, text, { loaded, server, mediaKinds }, withImages).then(() =>
-      models.markLoaded(model),
-    );
-    onSent?.();
+  // Tasks use the chat's model on the active server; media generation and other-server chats have none.
+  const taskable = !!active && !!model && !generating && !elsewhere;
+  const mode: PromptMode = taskable ? picked : "chat";
+  const task = mode === "task";
+  const canSend = task
+    ? !!draft.trim()
+    : !!client &&
+      !!model &&
+      hasMessage &&
+      !busy &&
+      (canAttach || !images.length) &&
+      (!generating || !files.length);
+  useEffect(() => {
+    onTaskMode?.(task);
+  }, [task, onTaskMode]);
+
+  // Back from the form with a task saved: the text is a task now, not a draft.
+  const tasksBefore = useRef<number | null>(null);
+  useEffect(() => {
+    if (!focused || tasksBefore.current === null) return;
+    if (getTasks().length > tasksBefore.current) setDraft("");
+    tasksBefore.current = null;
+  }, [focused]);
+
+  // Task mode: the text goes to the New task form; nothing is sent until it is saved there.
+  const startTask = () => {
+    const prompt = draft.trim();
+    if (!taskable || !prompt) return;
+    tasksBefore.current = getTasks().length;
+    router.push({
+      pathname: "/tasks/[id]",
+      params: { id: "new", prompt, title: suggestTitle(prompt), model },
+    });
   };
 
   const turn = () => ({ loaded: models.isLoaded(model), server, mediaKinds });
+
+  const submit = (text = draft, withImages = images, withFiles = files) => {
+    if (task) return startTask();
+    if (!client || !model || (!text.trim() && !withImages.length && !withFiles.length) || busy || !conv)
+      return;
+    if (withImages.length && !canAttach) return;
+    setDraft("");
+    setImages([]);
+    setFiles([]);
+    if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    void send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
+      models.markLoaded(model),
+    );
+  };
+
+  // A link's prompt (llmman://new?prompt=…&send=1) is sent once the chat can take it.
+  const autoSent = useRef(false);
+  useEffect(() => {
+    if (!autoSend || autoSent.current || !initialDraft || !client || !model || !conv) return;
+    autoSent.current = true;
+    submit(initialDraft, [], []);
+    // Once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSend, client, model, conv]);
 
   const edit = async (index: number) => {
     if (!conv) return;
@@ -164,6 +222,7 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
     if (!back) return;
     setDraft(back.text);
     setImages(back.images);
+    setFiles(back.files ?? []);
     composer.current?.focus();
   };
 
@@ -177,53 +236,63 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
     !models.loading &&
     !isAvailable(model, models.local, models.providers);
 
-  const addImages = async (load: () => Promise<string[]>) => {
+  const attach = async (what: string, run: () => Promise<void>) => {
     setAttaching(true);
     try {
-      const added = await load();
-      setImages((list) => [...list, ...added].slice(0, MAX_IMAGES));
+      await run();
     } catch (e) {
-      alert("Could not attach the image", e instanceof Error ? e.message : String(e));
+      alert(`Could not attach the ${what}`, errorText(e));
     } finally {
       setAttaching(false);
     }
   };
 
-  const attach = () => {
-    const room = MAX_IMAGES - images.length;
-    if (Platform.OS === "web") {
-      void addImages(() => pickImages("library", room));
-      return;
-    }
-    alert("Attach images", undefined, [
-      { text: "Photo library", onPress: () => void addImages(() => pickImages("library", room)) },
-      { text: "Camera", onPress: () => void addImages(() => pickImages("camera", 1)) },
-      { text: "Cancel", style: "cancel" },
-    ]);
-  };
+  const addImages = (load: () => Promise<string[]>) =>
+    attach("image", async () => {
+      const added = await load();
+      setImages((list) => [...list, ...added].slice(0, MAX_IMAGES));
+    });
 
-  // The web also takes a pasted or dropped image, as long as this chat is on screen.
+  const addFiles = (load: (have: AttachedFile[]) => Promise<{ files: AttachedFile[]; problems: string[] }>) =>
+    attach("file", async () => {
+      const { files: added, problems } = await load(files);
+      if (added.length) setFiles((list) => [...list, ...added].slice(0, MAX_FILES));
+      if (problems.length) alert("Some files were not attached", problems.join("\n"));
+    });
+
+  // The web also takes a pasted or dropped image or text file, as long as this chat is on screen.
   useEffect(() => {
-    if (Platform.OS !== "web" || !focused || !canAttach) return;
-    const take = (files: FileList | null | undefined) => {
-      const list = [...(files ?? [])].filter((f) => f.type.startsWith("image/"));
-      if (!list.length) return false;
-      void addImages(() =>
-        Promise.all(
-          list.slice(0, MAX_IMAGES).map(async (f) => {
-            const url = URL.createObjectURL(f);
-            try {
-              return await prepareImage(url, f.type);
-            } finally {
-              URL.revokeObjectURL(url);
-            }
-          }),
-        ),
-      );
+    if (Platform.OS !== "web" || !focused || generating) return;
+    const take = (list: FileList | null | undefined) => {
+      const all = [...(list ?? [])];
+      const pictures = canAttach ? all.filter((f) => f.type.startsWith("image/")) : [];
+      const others = all.filter((f) => !f.type.startsWith("image/"));
+      if (!pictures.length && !others.length) return false;
+      if (pictures.length)
+        void addImages(() =>
+          Promise.all(
+            pictures.slice(0, MAX_IMAGES).map(async (f) => {
+              const url = URL.createObjectURL(f);
+              try {
+                return await prepareImage(url, f.type);
+              } finally {
+                URL.revokeObjectURL(url);
+              }
+            }),
+          ),
+        );
+      if (others.length)
+        void addFiles((have) =>
+          readTextFiles(
+            others.map((f) => ({ name: f.name, size: f.size, mimeType: f.type, text: () => f.text() })),
+            have,
+          ),
+        );
       return true;
     };
     const onPaste = (e: ClipboardEvent) => {
-      if (take(e.clipboardData?.files)) e.preventDefault();
+      // Pasted text stays text; only files are taken.
+      if (e.clipboardData?.files.length && take(e.clipboardData.files)) e.preventDefault();
     };
     const onDragOver = (e: DragEvent) => e.preventDefault();
     const onDrop = (e: DragEvent) => {
@@ -238,7 +307,9 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("drop", onDrop);
     };
-  }, [focused, canAttach]);
+    // The handlers read the lists as they are when a file arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focused, canAttach, generating, files]);
 
   // On the web, Enter sends (Shift+Enter is a newline), or Cmd/Ctrl+Enter
   // does when Settings says so, as in the web UI.
@@ -266,68 +337,12 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
     );
   }
 
-  const input = (
-    <TextInput
-      ref={composer}
-      // A desktop page is for typing: the composer has the focus from the start.
-      autoFocus={Platform.OS === "web" && wide}
-      value={draft}
-      onChangeText={setDraft}
-      onKeyPress={onKeyPress}
-      {...(Platform.OS === "web"
-        ? {
-            numberOfLines: 1,
-            onContentSizeChange: (e: { nativeEvent: { contentSize: { height: number } } }) =>
-              setInputHeight(e.nativeEvent.contentSize.height),
-          }
-        : {})}
-      placeholder={!model ? "Choose a model first" : generating ? PLACEHOLDERS[media.kind] : "Ask anything"}
-      placeholderTextColor={c.textMuted}
-      multiline
-      // Android's full-screen keyboard in landscape would hide the chat.
-      disableFullscreenUI
-      // VoiceOver and TalkBack read the placeholder as the field's name; a
-      // label too would be read twice ("Message, Ask anything").
-      accessibilityLabel={Platform.OS === "web" ? (generating ? "Prompt" : "Message") : undefined}
-      style={[
-        styles.input,
-        generating && styles.inputWide,
-        { color: c.text },
-        Platform.OS === "web" && inputHeight ? { height: Math.min(160, Math.max(40, inputHeight)) } : null,
-      ]}
-    />
-  );
-
-  const sendButton = busy ? (
-    <Pressable
-      onPress={() => conv && stop(conv.id)}
-      accessibilityRole="button"
-      accessibilityLabel="Stop"
-      style={[styles.send, { backgroundColor: c.text }]}
-    >
-      <Icon name={{ ios: "stop.fill", android: "stop" }} color={c.background} size={14} />
-    </Pressable>
-  ) : (
-    <Pressable
-      onPress={() => submit()}
-      disabled={!canSend}
-      accessibilityRole="button"
-      accessibilityLabel={generating ? "Generate" : "Send"}
-      accessibilityState={{ disabled: !canSend }}
-      style={[styles.send, { backgroundColor: canSend ? c.accent : c.surfaceAlt }]}
-    >
-      <Icon
-        name={{ ios: "arrow.up", android: "arrow_upward" }}
-        color={canSend ? c.onAccent : c.textMuted}
-        size={18}
-      />
-    </Pressable>
-  );
-
   const messages = conv?.messages ?? [];
   const lastIndex = messages.length - 1;
   // Newest first: the list is inverted so it stays pinned to the bottom.
   const reversed = [...messages].reverse();
+  const createModel = models.local.find((m) => m.kinds.includes("image") || m.kinds.includes("video"));
+  const live = !!client && !!model && !generating && !elsewhere;
 
   return (
     <View
@@ -340,53 +355,72 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
       {/* The keyboard offset is where this screen starts on screen, measured:
         the header height is short of the drawn header in Android landscape. */}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding" keyboardVerticalOffset={top}>
+        {conv?.temporary ? (
+          <View
+            style={[styles.temporary, sides, { backgroundColor: c.surface }]}
+            accessibilityLiveRegion="polite"
+            accessibilityRole="alert"
+          >
+            <Icon name={{ ios: "bubble.left.fill", android: "chat_bubble" }} color={c.accent} size={16} />
+            <Text style={{ color: c.text, fontSize: font.small + 1, flexShrink: 1 }}>
+              Temporary chat: not saved, gone when you leave.
+            </Text>
+            <Pressable
+              onPress={() => setTemporary(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Turn off temporary chat"
+              hitSlop={8}
+              style={[styles.goneButton, { borderColor: c.border }]}
+            >
+              <Text style={{ color: c.text, fontSize: font.small, fontWeight: "600" }}>Turn off</Text>
+            </Pressable>
+          </View>
+        ) : null}
         {messages.length === 0 ? (
           // Not the inverted list's empty view: Android inverts that on both axes.
           <View style={[styles.empty, emptySides]}>
-            <Image
-              source={require("@/assets/llmman-mark.png")}
-              style={styles.mark}
-              resizeMode="contain"
-              accessibilityIgnoresInvertColors
-              accessible={false}
+            <HomeEmpty
+              title={
+                !model
+                  ? "Choose a model to start"
+                  : generating
+                    ? MEDIA_GREETING[media.kind]
+                    : hello(prefs.name)
+              }
+              subtitle={!model ? "" : generating ? "" : conv?.gem ? conv.gem.name : "Where should we start?"}
+              cards={
+                !model
+                  ? []
+                  : generating
+                    ? MEDIA_SUGGESTIONS[media.kind].map((label) => ({ label, prompt: label }))
+                    : SUGGESTIONS
+              }
+              onCard={(prompt) => {
+                setDraft(prompt);
+                composer.current?.focus();
+              }}
+              gems={model && !generating && !conv?.gem ? gems : undefined}
+              onGem={(gem) => startGemChat(gem.id)}
+              onAddProvider={!model ? () => router.push("/setup") : undefined}
             />
-            <Text style={[styles.greeting, { color: c.text }]} accessibilityRole="header">
-              {!model
-                ? "Choose a model to start"
-                : generating
-                  ? MEDIA_GREETING[media.kind]
-                  : // "Good afternoon, Ricky", by the time of day, as the web UI greets.
-                    greeting(prefs.name, hour)}
-            </Text>
-            {model ? (
-              <View style={styles.chips}>
-                {(generating ? MEDIA_SUGGESTIONS[media.kind] : SUGGESTIONS).map((s) => (
-                  <Pressable
-                    key={s}
-                    onPress={() => submit(s)}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [
-                      styles.chip,
-                      { borderColor: c.border, backgroundColor: pressed ? c.surface : c.background },
-                    ]}
-                  >
-                    <Text style={{ color: c.text, fontSize: font.small + 1 }}>{s}</Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
           </View>
         ) : (
           <FlatList
             inverted
             data={reversed}
             keyExtractor={(_, i) => String(messages.length - 1 - i)}
-            contentContainerStyle={[styles.list, listSides, readable]}
+            contentContainerStyle={[
+              styles.list,
+              listSides,
+              { maxWidth: 720, width: "100%", alignSelf: "center" },
+            ]}
             keyboardDismissMode="interactive"
             keyboardShouldPersistTaps="handled"
             renderItem={({ item, index }) => {
               const k = messages.length - 1 - index;
               const isLast = k === lastIndex;
+              const key = `${id}:${k}`;
+              const reply = item.role === "assistant" && !!item.content;
               return (
                 <MessageView
                   message={item}
@@ -404,6 +438,24 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
                   onFixKey={
                     active
                       ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
+                      : undefined
+                  }
+                  reading={readAloud.reading === key}
+                  onRead={reply ? () => readAloud.toggle(key, item.content) : undefined}
+                  onShare={
+                    reply
+                      ? () =>
+                          void shareText(item.content, exportName(conv?.title || "reply")).catch((e) =>
+                            alert("Could not share", errorText(e)),
+                          )
+                      : undefined
+                  }
+                  onModify={
+                    reply && isLast && !busy && client && !generating
+                      ? (m: Modification) =>
+                          void send(client, conv!.id, m.instruction, turn()).then(() =>
+                            models.markLoaded(model),
+                          )
                       : undefined
                   }
                 />
@@ -441,37 +493,48 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
             paddingBottom: keyboardShown ? spacing.sm : Math.max(insets.bottom, spacing.md),
           }}
         >
-          <View style={[styles.pill, { backgroundColor: c.surface, borderColor: c.border }]}>
-            {images.length ? (
-              <ScrollView
-                horizontal
-                contentContainerStyle={styles.thumbs}
-                keyboardShouldPersistTaps="handled"
-              >
-                {images.map((uri, i) => (
-                  <View key={i}>
-                    <Image
-                      source={{ uri }}
-                      style={styles.thumb}
-                      accessibilityLabel={`Attached image ${i + 1}`}
-                    />
-                    <Pressable
-                      onPress={() => setImages((list) => list.filter((_, k) => k !== i))}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove image ${i + 1}`}
-                      hitSlop={8}
-                      style={[styles.unattach, { backgroundColor: c.text }]}
-                    >
-                      <Icon name={{ ios: "xmark", android: "close" }} color={c.background} size={10} />
-                    </Pressable>
-                  </View>
-                ))}
-              </ScrollView>
-            ) : null}
-            {generating ? (
-              <>
-                {input}
-                <View style={styles.toolRow}>
+          <Composer
+            draft={draft}
+            setDraft={setDraft}
+            ref={composer}
+            inputLabel={task ? "Task" : generating ? "Prompt" : "Message"}
+            inputProps={{
+              // A desktop page is for typing: the composer has the focus from the start.
+              autoFocus: Platform.OS === "web" && wide,
+              onKeyPress,
+            }}
+            placeholder={
+              !model
+                ? "Choose a model first"
+                : generating
+                  ? PLACEHOLDERS[media.kind]
+                  : task
+                    ? "Describe a task"
+                    : "Ask llmman"
+            }
+            images={images}
+            onRemoveImage={(i) => setImages((list) => list.filter((_, k) => k !== i))}
+            files={files}
+            onRemoveFile={(i) => setFiles((list) => list.filter((_, k) => k !== i))}
+            onPlus={() => setSheet(true)}
+            plusDisabled={!model || task}
+            attaching={attaching}
+            busy={busy}
+            onStop={() => conv && stop(conv.id)}
+            canSend={canSend}
+            onSend={() => submit()}
+            sendLabel={task ? "Create task" : generating ? "Generate" : "Send"}
+            onLive={live ? () => router.push({ pathname: "/live", params: { conversation: id } }) : undefined}
+            mode={taskable ? mode : undefined}
+            onMode={taskable ? setPicked : undefined}
+            note={
+              task && (images.length || files.length)
+                ? "Attached files and images are not part of a task."
+                : undefined
+            }
+            mediaTools={
+              generating ? (
+                <>
                   <Pressable
                     onPress={() =>
                       conv &&
@@ -489,40 +552,36 @@ export function ChatScreen({ id, onSent }: { id: string; onSent?: () => void }) 
                     value={media.kind}
                     onChange={(kind) => conv && setMediaOptions(conv.id, { ...media, kind })}
                   />
-                  <View style={{ flex: 1 }} />
-                  {sendButton}
-                </View>
-              </>
-            ) : (
-              <View style={styles.pillRow}>
-                <Pressable
-                  onPress={attach}
-                  disabled={!canAttach || attaching || images.length >= MAX_IMAGES}
-                  accessibilityRole="button"
-                  accessibilityLabel="Attach images"
-                  accessibilityHint={canAttach ? undefined : "This model does not take images"}
-                  accessibilityState={{ disabled: !canAttach || attaching }}
-                  style={[styles.plus, { opacity: canAttach ? 1 : 0.35 }]}
-                >
-                  {attaching ? (
-                    <ActivityIndicator size="small" />
-                  ) : (
-                    <Icon name={{ ios: "plus", android: "add" }} color={c.text} size={20} />
-                  )}
-                </Pressable>
-                {input}
-                {sendButton}
-              </View>
-            )}
-          </View>
+                </>
+              ) : undefined
+            }
+          />
         </View>
       </KeyboardAvoidingView>
+      <AttachSheet
+        visible={sheet}
+        onClose={() => setSheet(false)}
+        canAttachImages={canAttach && images.length < MAX_IMAGES}
+        canCreate={!!createModel}
+        createLabel={createModel ? models.displayName(createModel.id) : undefined}
+        onCamera={() => void addImages(() => pickImages("camera", 1))}
+        onPhotos={() => void addImages(() => pickImages("library", MAX_IMAGES - images.length))}
+        onFiles={() => void addFiles((have) => pickTextFiles(have))}
+        onCreate={() => conv && createModel && setModel(conv.id, createModel.id)}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
+  temporary: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+    paddingVertical: spacing.xs + 2,
+  },
   gone: {
     flexDirection: "row",
     alignItems: "center",
@@ -539,80 +598,6 @@ const styles = StyleSheet.create({
   },
   list: { paddingHorizontal: spacing.lg, paddingVertical: spacing.lg, gap: spacing.xl, flexGrow: 1 },
   // No vertical padding (emptySides at the sides): in landscape with the keyboard up it must shrink to nothing.
-  empty: {
-    flex: 1,
-    justifyContent: "center",
-    alignItems: "center",
-    gap: spacing.lg,
-    overflow: "hidden",
-  },
-  mark: { width: 72, height: 52 },
-  greeting: { fontSize: 22, fontWeight: "600", textAlign: "center" },
-  chips: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "center",
-    gap: spacing.sm,
-    maxWidth: 520,
-  },
-  chip: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing.md + 2,
-    paddingVertical: spacing.sm,
-  },
-  pill: {
-    width: "100%",
-    maxWidth: readable.maxWidth,
-    alignSelf: "center",
-    borderRadius: 26,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingLeft: 6,
-    paddingRight: 6,
-    paddingVertical: 6,
-    gap: spacing.xs,
-  },
-  pillRow: { flexDirection: "row", alignItems: "flex-end", gap: spacing.xs },
-  toolRow: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
-  plus: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 2,
-  },
-  thumbs: { gap: spacing.sm, padding: spacing.xs },
-  thumb: { width: 56, height: 56, borderRadius: radius.md },
-  unattach: {
-    position: "absolute",
-    top: -4,
-    right: -4,
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  input: {
-    flex: 1,
-    minHeight: 40,
-    maxHeight: 160,
-    paddingTop: 10,
-    paddingBottom: 10,
-    fontSize: font.body,
-    lineHeight: font.body + 5,
-    // The pill is the focus frame; no browser outline inside it.
-    outlineWidth: 0,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : {}),
-  },
-  inputWide: { flex: 0, paddingHorizontal: spacing.sm + 2 },
-  send: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 2,
-  },
+  empty: { flex: 1, overflow: "hidden" },
+  plus: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center" },
 });

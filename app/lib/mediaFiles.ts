@@ -13,6 +13,8 @@ import { newId } from "@/lib/id";
 import { extensionFor, type GeneratedMedia, type MediaKind } from "@/lib/media";
 
 const ROOT = "media";
+/** A temporary chat's results go to the cache, which the system clears, not to the saved ones. */
+const CACHED = "cache:";
 
 /** Keeps the bytes of a result for conversation `conv`; returns where they are. */
 export async function storeMedia(
@@ -20,16 +22,20 @@ export async function storeMedia(
   kind: MediaKind,
   bytes: Uint8Array,
   _mime: string,
+  temporary = false,
 ): Promise<Pick<GeneratedMedia, "path" | "blob">> {
   const path = `${ROOT}/${conv}/${newId()}.${extensionFor(kind)}`;
-  const file = new File(Paths.document, path);
+  const file = new File(temporary ? Paths.cache : Paths.document, path);
   file.create({ intermediates: true, overwrite: true });
   file.write(bytes);
-  return { path };
+  return { path: temporary ? CACHED + path : path };
 }
 
 function fileOf(media: GeneratedMedia): File | null {
-  return media.path ? new File(Paths.document, media.path) : null;
+  if (!media.path) return null;
+  return media.path.startsWith(CACHED)
+    ? new File(Paths.cache, media.path.slice(CACHED.length))
+    : new File(Paths.document, media.path);
 }
 
 /** A URI the image, video or audio player can load, or null when the file is gone. */
@@ -50,14 +56,16 @@ export async function removeMedia(media: GeneratedMedia | undefined): Promise<vo
   }
 }
 
-/** Deletes the media of deleted conversations. */
+/** Deletes the media of deleted conversations, and of temporary ones that ended. */
 export async function removeConversationMedia(ids: string[]): Promise<void> {
   for (const id of ids) {
-    try {
-      const dir = new Directory(Paths.document, ROOT, id);
-      if (dir.exists) dir.delete();
-    } catch {
-      // nothing there
+    for (const base of [Paths.document, Paths.cache]) {
+      try {
+        const dir = new Directory(base, ROOT, id);
+        if (dir.exists) dir.delete();
+      } catch {
+        // nothing there
+      }
     }
   }
 }

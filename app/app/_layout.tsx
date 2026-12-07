@@ -10,10 +10,13 @@ import { useEffect, useMemo } from "react";
 import { DialogHost } from "@/components/DialogHost";
 import { WebChrome } from "@/components/shell/WebChrome";
 import { DaemonProvider } from "@/lib/DaemonContext";
+import { loadGems } from "@/lib/gems";
 import { ModelsProvider } from "@/lib/ModelsContext";
 import { loadPrefs } from "@/lib/prefs";
-import { ServersProvider } from "@/lib/ServersContext";
+import { ServersProvider, useServers } from "@/lib/ServersContext";
+import { useTaskLifecycle } from "@/lib/tasks/useTaskLifecycle";
 import { dark, SIDEBAR_MIN_WIDTH, useTheme } from "@/lib/theme";
+import { loadVoicePrefs } from "@/lib/voicePrefs";
 
 // keyboard-controller 1.22 passes dependency arrays to Reanimated 4 hooks:
 // a development-only warning. Drop this when the library is updated.
@@ -21,10 +24,18 @@ LogBox.ignoreLogs(["[Reanimated] Dependencies should only be used on the web"]);
 
 export const unstable_settings = { anchor: "(drawer)" };
 
+function TaskLifecycle() {
+  const { ready } = useServers();
+  useTaskLifecycle(ready);
+  return null;
+}
+
 export default function RootLayout() {
   const c = useTheme();
   useEffect(() => {
     void loadPrefs();
+    void loadGems();
+    void loadVoicePrefs();
   }, []);
   // Wide screens show the model menu as a popover over the chat (model-picker.tsx).
   const wide = useWindowDimensions().width >= SIDEBAR_MIN_WIDTH;
@@ -55,6 +66,7 @@ export default function RootLayout() {
               <ModelsProvider>
                 <ThemeProvider value={navTheme}>
                   <StatusBar style="auto" />
+                  <TaskLifecycle />
                   {Platform.OS === "web" ? <DialogHost /> : null}
                   {Platform.OS === "web" ? <WebChrome /> : null}
                   <Stack
@@ -77,6 +89,7 @@ export default function RootLayout() {
                       options={{ title: "Pair this device", presentation: "modal" }}
                     />
                     <Stack.Screen name="welcome" options={{ headerShown: false, gestureEnabled: false }} />
+                    <Stack.Screen name="setup" options={{ headerShown: false, gestureEnabled: false }} />
                     <Stack.Screen
                       name="server/[id]"
                       options={{ title: "Server", headerBackTitle: "Servers" }}
@@ -94,6 +107,11 @@ export default function RootLayout() {
                           : { title: "Model", presentation: "modal" }
                       }
                     />
+                    <Stack.Screen
+                      name="live"
+                      options={{ headerShown: false, presentation: "fullScreenModal", gestureEnabled: false }}
+                    />
+                    <Stack.Screen name="choose-model" options={{ title: "Model", presentation: "modal" }} />
                     <Stack.Screen
                       name="chat-settings"
                       options={{ title: "Chat settings", presentation: "modal" }}

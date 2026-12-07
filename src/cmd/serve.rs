@@ -43,6 +43,7 @@ mod config;
 mod connect;
 mod gemini;
 mod hybrid;
+mod login;
 mod managed;
 mod media;
 pub(crate) mod mounted;
@@ -373,6 +374,8 @@ struct Inner {
     video_handover: tokio::sync::RwLock<()>,
     // Finished videos of workers unloaded for another — see `media`.
     stashed_videos: std::sync::Mutex<std::collections::VecDeque<media::StashedVideo>>,
+    // Sign-ins in progress for `/llmman/providers/:id/login`, see `login`.
+    logins: crate::logins::flows::Hub,
 }
 
 impl Inner {
@@ -3874,7 +3877,7 @@ struct ProviderSummary {
     /// What the daemon would spend and whether it works; absent when it
     /// holds none. No secret, ever.
     #[serde(skip_serializing_if = "Option::is_none")]
-    credential: Option<crate::credentials::Status>,
+    credential: Option<crate::credentials::Report>,
     /// How a credential is attached: `default` (the wire's own), `bearer`,
     /// `x-api-key`, `header` or `query`.
     auth: &'static str,
@@ -3892,7 +3895,7 @@ impl ProviderSummary {
             key_set: p.has_credential(),
             key_usable: daemon_key_usable(state, p),
             key_optional: p.key_optional,
-            credential: p.credential_status(),
+            credential: p.credential_report(),
             auth: p.auth.scheme.as_str(),
             models: p.models.len(),
         }
@@ -3931,7 +3934,7 @@ struct ProviderResponse {
     key_optional: bool,
     /// See [`ProviderSummary::credential`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    credential: Option<crate::credentials::Status>,
+    credential: Option<crate::credentials::Report>,
     /// See [`ProviderSummary::auth`].
     auth: &'static str,
     models: Vec<ProviderModelResponse>,
@@ -4020,7 +4023,7 @@ impl ProviderResponse {
             key_set: p.has_credential(),
             key_usable: daemon_key_usable(state, p),
             key_optional: p.key_optional,
-            credential: p.credential_status(),
+            credential: p.credential_report(),
             auth: p.auth.scheme.as_str(),
             models: p
                 .models
@@ -5222,6 +5225,16 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
             "/llmman/providers/:id/key",
             put(handle_set_provider_key).delete(handle_delete_provider_key),
         )
+        .route(
+            "/llmman/providers/:id/login",
+            get(login::handle_methods)
+                .post(login::handle_start)
+                .delete(login::handle_logout),
+        )
+        .route(
+            "/llmman/logins/:flow",
+            get(login::handle_flow).delete(login::handle_cancel),
+        )
         .route("/llmman/node", get(aggregation::handle_node))
         .route("/llmman/connect", get(connect::handle_connect))
         .route("/llmman/pair", post(pair::handle_redeem))
@@ -5833,6 +5846,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         media_loads: Default::default(),
         video_handover: Default::default(),
         stashed_videos: Default::default(),
+        logins: crate::logins::flows::Hub::live(),
     }));
 
     // Managed routes have their own mandatory auth and bypass prompt logging

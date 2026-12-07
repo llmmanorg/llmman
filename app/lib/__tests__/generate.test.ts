@@ -10,6 +10,7 @@ import { ApiClient, type ResponseLike } from "@/api/client";
 import { fakeFetch, fixture, response } from "@/test/fakeFetch";
 import {
   __resetChatStore,
+  dropConversation,
   getConversationState as state,
   historyFor,
   openConversation,
@@ -20,7 +21,7 @@ import {
   subscribe,
 } from "../chatStore";
 import { exportJson, loadConversation, newConversation, type Message } from "../conversations";
-import { removeMedia, storeMedia } from "../mediaFiles";
+import { removeConversationMedia, removeMedia, storeMedia } from "../mediaFiles";
 
 jest.mock("expo-crypto", () => {
   let n = 0;
@@ -118,8 +119,19 @@ it("generates an image: marks the prompt, reports steps, stores the result with 
       path: `media/${id}/x.image`,
     },
   });
-  expect(storeMedia).toHaveBeenCalledWith(id, "image", expect.any(Uint8Array), "image/png");
+  expect(storeMedia).toHaveBeenCalledWith(id, "image", expect.any(Uint8Array), "image/png", false);
   expect(await loadConversation(id)).toEqual(conv);
+});
+
+it("keeps a temporary chat's result out of saved storage and removes it with the chat", async () => {
+  const conv = newConversation(URL, "sd", undefined, { temporary: true });
+  await openConversation(conv.id, conv);
+  await send(new ApiClient({ url: URL }, fakeFetch(() => imageStream()).fetch), conv.id, "A fox", {
+    mediaKinds: ["image"],
+  });
+  expect(storeMedia).toHaveBeenCalledWith(conv.id, "image", expect.any(Uint8Array), "image/png", true);
+  dropConversation(conv.id);
+  expect(removeConversationMedia).toHaveBeenCalledWith([conv.id]);
 });
 
 it("sends a later chat turn without the generation in its history", async () => {
@@ -144,9 +156,8 @@ it("shows a failure as the reply's error", async () => {
   expect(storeMedia).not.toHaveBeenCalled();
 });
 
-it("drops a stopped image, keeping the prompt", async () => {
-  const id = await fresh();
-  const fetch = jest.fn(
+const hangingFetch = () =>
+  jest.fn(
     (_url: string, init?: { signal?: AbortSignal }) =>
       new Promise<ResponseLike>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => {
@@ -156,6 +167,10 @@ it("drops a stopped image, keeping the prompt", async () => {
         });
       }),
   );
+
+it("drops a stopped image, keeping the prompt", async () => {
+  const id = await fresh();
+  const fetch = hangingFetch();
   const done = send(new ApiClient({ url: URL }, fetch), id, "a fox", { mediaKinds: ["image"] });
   await until(() => state(id).phase === "generating");
   stop(id);
@@ -165,16 +180,7 @@ it("drops a stopped image, keeping the prompt", async () => {
 
 it("keeps a stopped video as a note: the daemon finishes it anyway", async () => {
   const id = await fresh("ltx");
-  const fetch = jest.fn(
-    (_url: string, init?: { signal?: AbortSignal }) =>
-      new Promise<ResponseLike>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          const e = new Error("aborted");
-          e.name = "AbortError";
-          reject(e);
-        });
-      }),
-  );
+  const fetch = hangingFetch();
   const done = send(new ApiClient({ url: URL }, fetch), id, "waves", { mediaKinds: ["video"] });
   await until(() => state(id).phase === "generating");
   stop(id);

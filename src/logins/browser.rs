@@ -11,7 +11,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use super::cloud::param;
-use super::device::{self, Poll};
+use super::device::Poll;
 use super::pkce::{self, Pkce};
 use super::{
     clean, failed, now_ms, token_reply, Ctx, Endpoints, Http, NetError, Options, Tokens,
@@ -98,16 +98,16 @@ fn loopback_code(
         .map_or(fixed_port, |a| a.port());
     let redirect = format!("http://{host}:{actual}{path}");
     let url = authorize(&redirect, &pkce, &state)?;
-    println!();
-    println!("Open this page to sign in to {what}:\n{url}");
-    (ctx.open)(url.as_str());
+    super::show_page(ctx, what, url.as_str());
     let code = match &listener {
         Some(listener) => {
-            println!("Waiting for the browser to return to this computer…");
-            pkce::wait_for_callback(listener, path, &state, BROWSER_TIMEOUT)?
+            ctx.say("Waiting for the browser to return to this computer…");
+            pkce::wait_for_callback(listener, path, &state, BROWSER_TIMEOUT, ctx.hooks.cancel)?
         }
         None => {
-            println!("Port {fixed_port} is busy, so the browser cannot return here.");
+            ctx.say(&format!(
+                "Port {fixed_port} is busy, so the browser cannot return here."
+            ));
             let pasted = (ctx.input)(
                 "After signing in, paste the URL the browser ends up at: ",
                 false,
@@ -226,16 +226,15 @@ pub(super) fn digitalocean(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
             ("state", &state),
         ],
     )?;
-    println!();
-    println!("Open this page to sign in to DigitalOcean:\n{url}");
-    (ctx.open)(url.as_str());
-    println!("Waiting for the browser to return to this computer…");
+    super::show_page(ctx, "DigitalOcean", url.as_str());
+    ctx.say("Waiting for the browser to return to this computer…");
     let token = pkce::wait_for_fragment(
         &listener,
         DO_CALLBACK,
         DO_TOKEN_PATH,
         &state,
         BROWSER_TIMEOUT,
+        ctx.hooks.cancel,
     )?;
     let expires_ms = if token.expires_in > 0 {
         now_ms() + token.expires_in * 1000
@@ -707,12 +706,11 @@ pub(super) fn minimax(ctx: &Ctx<'_>, provider: &str) -> anyhow::Result<Credentia
         .get("expired_in")
         .and_then(Value::as_u64)
         .map_or(now_ms() + 300_000, |e| minimax_deadline(e, now_ms()));
-    super::show_code(ctx, verification.as_str(), user_code);
-
     let timeout = Duration::from_millis(deadline.saturating_sub(now_ms()));
-    let (access, refresh, expires_ms) = device::run(&*ctx.clock, interval, timeout, || match ctx
-        .http
-        .post_form(
+    super::show_code(ctx, verification.as_str(), user_code, timeout);
+
+    let (access, refresh, expires_ms) = super::poll_device(ctx, interval, timeout, || {
+        match ctx.http.post_form(
             &format!("{base}/oauth2/token"),
             &[
                 ("grant_type", MINIMAX_GRANT),
@@ -722,17 +720,18 @@ pub(super) fn minimax(ctx: &Ctx<'_>, provider: &str) -> anyhow::Result<Credentia
             ],
             &[],
         ) {
-        Ok(r) => match minimax_reply(&r, now_ms()) {
-            Minimax::Done {
-                access,
-                refresh: Some(refresh),
-                expires_ms,
-            } => Poll::Done((access, refresh, expires_ms)),
-            Minimax::Done { .. } => Poll::Failed("MiniMax returned no refresh token".into()),
-            Minimax::Pending => Poll::Pending,
-            Minimax::Error(why) => Poll::Failed(why),
-        },
-        Err(e) => Poll::Failed(e.to_string()),
+            Ok(r) => match minimax_reply(&r, now_ms()) {
+                Minimax::Done {
+                    access,
+                    refresh: Some(refresh),
+                    expires_ms,
+                } => Poll::Done((access, refresh, expires_ms)),
+                Minimax::Done { .. } => Poll::Failed("MiniMax returned no refresh token".into()),
+                Minimax::Pending => Poll::Pending,
+                Minimax::Error(why) => Poll::Failed(why),
+            },
+            Err(e) => Poll::Failed(e.to_string()),
+        }
     })?;
     Ok(Credential::OAuth(OAuth {
         flow: FLOW_MINIMAX.into(),

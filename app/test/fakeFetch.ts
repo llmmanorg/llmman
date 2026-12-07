@@ -46,14 +46,17 @@ export function response(
   };
 }
 
+export const json = (body: unknown, status = 200) => response(JSON.stringify(body), { status });
+
 /** A fetch answering every call with `reply(url, init)`, recording the calls. */
 export function fakeFetch(
   reply: (url: string, init: RequestInitLike) => ResponseLike | Promise<ResponseLike>,
 ) {
   const calls: Recorded[] = [];
   const fetch: FetchLike = async (url, init = {}) => {
-    calls.push({ url, init });
-    return reply(url, init);
+    const seen = init as RequestInitLike;
+    calls.push({ url, init: seen });
+    return reply(url, seen);
   };
   return { fetch, calls };
 }

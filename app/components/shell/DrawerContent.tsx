@@ -4,17 +4,19 @@
 import type { DrawerContentComponentProps } from "expo-router/drawer";
 import { router, usePathname } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Image, Platform, Pressable, SectionList, StyleSheet, Text, View } from "react-native";
+import { Image, Platform, Pressable, SectionList, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { Icon } from "@/components/Icon";
+import { Icon, type IconName } from "@/components/Icon";
 import { onDrawerToggleRequest, useSidebar } from "@/components/shell/Header";
+import { searchConversations, type ChatHit } from "@/lib/chatSearch";
 import { groupChats } from "@/lib/chatGroups";
 import { useDaemon } from "@/lib/DaemonContext";
 import { listConversations, onConversationsChanged, type ConversationSummary } from "@/lib/conversations";
 import { useModels } from "@/lib/ModelsContext";
 import { serverName, shortVersion } from "@/lib/serverName";
 import { useServers } from "@/lib/ServersContext";
+import { endTemporary } from "@/lib/temporaryChat";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 import { useOpenChat } from "@/lib/useOpenChat";
 
@@ -42,6 +44,30 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
   }, [reload]);
   const sections = useMemo(() => groupChats(chats), [chats]);
 
+  // Search: the title and every message's text, on this server's chats.
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<ChatHit[] | null>(null);
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || !active) return;
+    const token = { cancelled: false };
+    const timer = setTimeout(() => {
+      void searchConversations(active.url, q, token).then((found) => !token.cancelled && setHits(found));
+    }, 200);
+    return () => {
+      token.cancelled = true;
+      clearTimeout(timer);
+    };
+    // A change to the chats (a new message) is searched again too.
+  }, [query, active, chats]);
+  // Results of an earlier query are not shown once it is cleared.
+  const results = query.trim() ? hits : null;
+  const searchSections = useMemo(
+    () => (results?.length ? [{ title: "Results", data: results.map((h) => h.chat) }] : null),
+    [results],
+  );
+  const snippetOf = (id: string) => results?.find((h) => h.chat.id === id)?.snippet;
+
   const route = state.routes[state.index];
   // The chat shown, from its path: the route's own params are its stack's.
   const pathname = usePathname();
@@ -67,16 +93,23 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
     };
   }, [docked, navigation]);
   const go = (fn: () => void) => {
+    // Leaving a temporary chat for anywhere else ends it.
+    endTemporary();
     fn();
     close();
   };
 
-  // Rename or delete: a small sheet, the same on every platform. It is told
+  // Rename, pin, share or delete: a small sheet, the same on every platform. It is told
   // whether the chat is the one on screen, which a delete then leaves.
   const openActions = (chat: ConversationSummary) =>
     router.push({
       pathname: "/chat-actions",
-      params: { id: chat.id, title: chat.title || "New chat", ...(chat.id === current ? { open: "1" } : {}) },
+      params: {
+        id: chat.id,
+        title: chat.title || "New chat",
+        ...(chat.id === current ? { open: "1" } : {}),
+        ...(chat.pinned ? { pinned: "1" } : {}),
+      },
     });
 
   // The 15 s /api/version poll, as llmman's web UI drives its dot; the
@@ -121,9 +154,46 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
         selected={section === "(home)"}
         onPress={() => go(() => openChat())}
       />
+      <Row
+        icon={{ ios: "diamond", android: "diamond" }}
+        label="Gems"
+        selected={section === "gems"}
+        onPress={() => go(() => router.navigate("/gems"))}
+      />
+      <Row
+        icon={{ ios: "clock", android: "schedule" }}
+        label="Tasks"
+        selected={section === "tasks"}
+        onPress={() => go(() => router.navigate("/tasks"))}
+      />
+      <View style={[styles.search, { backgroundColor: c.surface }]}>
+        <Icon name={{ ios: "magnifyingglass", android: "search" }} color={c.textMuted} size={18} />
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="Search chats"
+          placeholderTextColor={c.textMuted}
+          accessibilityLabel="Search chats"
+          returnKeyType="search"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={[styles.searchInput, { color: c.text }]}
+        />
+        {query ? (
+          <Pressable
+            onPress={() => setQuery("")}
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+            hitSlop={8}
+          >
+            <Icon name={{ ios: "xmark.circle.fill", android: "cancel" }} color={c.textMuted} size={18} />
+          </Pressable>
+        ) : null}
+      </View>
       <SectionList
         style={styles.list}
-        sections={sections}
+        keyboardShouldPersistTaps="handled"
+        sections={query.trim() ? (searchSections ?? []) : sections}
         keyExtractor={(s) => s.id}
         stickySectionHeadersEnabled={false}
         renderSectionHeader={({ section: s }) => (
@@ -140,23 +210,33 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
             accessibilityRole="button"
             accessibilityLabel={item.title || "New chat"}
             accessibilityState={{ selected: current === item.id }}
-            accessibilityHint="Long press to rename or delete"
-            accessibilityActions={[{ name: "actions", label: "Rename or delete" }]}
+            accessibilityHint="Long press to rename, pin or delete"
+            accessibilityActions={[{ name: "actions", label: "Rename, pin or delete" }]}
             onAccessibilityAction={(e) => e.nativeEvent.actionName === "actions" && openActions(item)}
             style={({ pressed }) => [
               styles.chat,
               { backgroundColor: current === item.id ? c.surfaceAlt : pressed ? c.surface : "transparent" },
             ]}
           >
-            <Text style={{ color: c.text, fontSize: font.body - 1, flex: 1 }} numberOfLines={1}>
-              {item.title || "New chat"}
-            </Text>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: c.text, fontSize: font.body - 1 }} numberOfLines={1}>
+                {item.title || "New chat"}
+              </Text>
+              {query.trim() && snippetOf(item.id) ? (
+                <Text style={{ color: c.textMuted, fontSize: font.small }} numberOfLines={1}>
+                  {snippetOf(item.id)}
+                </Text>
+              ) : null}
+            </View>
+            {item.pinned && !query.trim() ? (
+              <Icon name={{ ios: "pin.fill", android: "push_pin" }} color={c.textMuted} size={14} />
+            ) : null}
             {/* The web has no long press to speak of: a ⋯ on the row under the pointer. */}
             {Platform.OS === "web" && (hovered === item.id || current === item.id) ? (
               <Pressable
                 onPress={() => openActions(item)}
                 accessibilityRole="button"
-                accessibilityLabel={`Rename or delete ${item.title || "New chat"}`}
+                accessibilityLabel={`Rename, pin or delete ${item.title || "New chat"}`}
                 hitSlop={6}
               >
                 <Icon name={{ ios: "ellipsis", android: "more_horiz" }} color={c.textMuted} size={18} />
@@ -165,7 +245,9 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
           </Pressable>
         )}
         ListEmptyComponent={
-          <Text style={[styles.none, { color: c.textMuted }]}>Your chats will show up here.</Text>
+          <Text style={[styles.none, { color: c.textMuted }]}>
+            {query.trim() ? (results ? "No chats match." : "Searching…") : "Your chats will show up here."}
+          </Text>
         }
       />
       <View style={[styles.footer, { borderTopColor: c.border }]}>
@@ -234,7 +316,7 @@ function Row({
   muted = false,
   hint,
 }: {
-  icon: Parameters<typeof Icon>[0]["name"];
+  icon: IconName;
   label: string;
   selected: boolean;
   onPress: () => void;
@@ -286,6 +368,23 @@ const styles = StyleSheet.create({
     minHeight: 44,
   },
   list: { flex: 1, marginTop: spacing.sm },
+  search: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+    marginHorizontal: spacing.sm,
+    paddingHorizontal: spacing.md,
+    height: 40,
+    borderRadius: radius.pill,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: font.body - 1,
+    paddingVertical: 0,
+    outlineWidth: 0,
+    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : {}),
+  },
   group: {
     fontSize: font.small - 1,
     fontWeight: "600",

@@ -19,14 +19,14 @@ use std::sync::{Arc, Mutex};
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     path: String,
     headers: HashMap<String, String>,
     body: String,
 }
 
 impl Seen {
-    fn form(&self) -> HashMap<String, String> {
+    pub(crate) fn form(&self) -> HashMap<String, String> {
         reqwest::Url::parse(&format!("http://x/?{}", self.body))
             .unwrap()
             .query_pairs()
@@ -34,13 +34,13 @@ impl Seen {
             .collect()
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap()
     }
 }
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     script: Mutex<HashMap<String, VecDeque<(u16, Value)>>>,
     seen: Mutex<Vec<Seen>>,
     delay: Mutex<HashMap<String, Duration>>,
@@ -48,14 +48,14 @@ struct Fake {
 
 impl Fake {
     /// `path` answers these in order, then the last one for good.
-    fn on(&self, path: &str, replies: Vec<(u16, Value)>) {
+    pub(crate) fn on(&self, path: &str, replies: Vec<(u16, Value)>) {
         self.script
             .lock()
             .unwrap()
             .insert(path.to_string(), replies.into());
     }
 
-    fn hits(&self, path: &str) -> Vec<Seen> {
+    pub(crate) fn hits(&self, path: &str) -> Vec<Seen> {
         self.seen
             .lock()
             .unwrap()
@@ -107,9 +107,9 @@ async fn respond(State(fake): State<Arc<Fake>>, req: Request) -> (StatusCode, Js
     (StatusCode::from_u16(status).unwrap(), Json(body))
 }
 
-struct Server {
-    origin: String,
-    fake: Arc<Fake>,
+pub(crate) struct Server {
+    pub(crate) origin: String,
+    pub(crate) fake: Arc<Fake>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -125,7 +125,7 @@ impl Drop for Server {
     }
 }
 
-fn server() -> Server {
+pub(crate) fn server() -> Server {
     let fake = Arc::new(Fake::default());
     let app = axum::Router::new()
         .fallback(respond)
@@ -206,6 +206,7 @@ impl Rig {
             clock: Box::new(self.clock.clone()),
             input,
             open: &move |url| opened.borrow_mut().push(url.to_string()),
+            hooks: Hooks::default(),
         };
         login_with(&ctx, provider, opts)
     }
@@ -862,6 +863,7 @@ fn openrouter_login_returns_through_the_loopback_and_stores_the_key() {
                 let _ = s.read_to_string(&mut out);
             });
         },
+        hooks: Hooks::default(),
     };
     login_with(&ctx, "openrouter", &Options::default()).unwrap();
 
@@ -916,6 +918,7 @@ fn openrouter_login_reports_an_exchange_without_a_key() {
                 let _ = s.read_to_string(&mut String::new());
             });
         },
+        hooks: Hooks::default(),
     };
     let err = login_with(&ctx, "openrouter", &Options::default()).unwrap_err();
     assert!(err.to_string().contains("no API key"), "{err}");
@@ -1851,6 +1854,7 @@ fn browser_ctx<'a>(
         clock: Box::new(rig.clock.clone()),
         input,
         open,
+        hooks: Hooks::default(),
     }
 }
 

@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -69,6 +70,16 @@ class MainActivity : ComponentActivity() {
 
     private val requestNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    /** The page's microphone request waiting for the runtime permission (main thread only). */
+    private var pendingAudio: PermissionRequest? = null
+
+    private val requestRecordAudio =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val request = pendingAudio ?: return@registerForActivityResult
+            pendingAudio = null
+            if (granted) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) else request.deny()
+        }
 
     private class PendingSave(val name: String, val mimeType: String, val bytes: ByteArray)
 
@@ -237,6 +248,31 @@ class MainActivity : ComponentActivity() {
                 return true
             }
 
+            // getUserMedia for Dictation and Live: audio only, our own origin, once the permission is granted.
+            override fun onPermissionRequest(request: PermissionRequest) {
+                runOnUiThread {
+                    val audioOnly = request.resources.isNotEmpty() &&
+                        request.resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    if (!isOurOrigin(request.origin) || !audioOnly) {
+                        request.deny()
+                        return@runOnUiThread
+                    }
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    } else {
+                        pendingAudio?.deny()
+                        pendingAudio = request
+                        requestRecordAudio.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (pendingAudio == request) pendingAudio = null
+            }
+
             override fun onConsoleMessage(message: ConsoleMessage): Boolean {
                 Log.d(Daemon.TAG, "webui: ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
                 return true
@@ -389,6 +425,14 @@ class MainActivity : ComponentActivity() {
 
     /** Exposed to the page as `LlmmanAndroid`. Only our own origin ever loads. */
     inner class Bridge {
+        /** Opens a provider's sign-in page in the phone's browser; web addresses only. */
+        @JavascriptInterface
+        fun openUrl(url: String) {
+            val uri = Uri.parse(url)
+            if (uri.scheme != "https" && uri.scheme != "http") return
+            runOnUiThread { openExternally(uri) }
+        }
+
         @JavascriptInterface
         fun saveBlob(name: String, mimeType: String, base64: String) {
             val bytes = try {

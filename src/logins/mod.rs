@@ -10,15 +10,18 @@
 
 pub mod browser;
 pub mod cloud;
+pub mod describe;
 pub mod device;
+pub mod flows;
 pub mod import;
 pub mod pkce;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -985,6 +988,28 @@ pub struct Options {
     pub params: Vec<(String, String)>,
 }
 
+/// What a login in progress needs the user to do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Enter `user_code` at `url`; the login polls for at most `expires_in`.
+    Device {
+        user_code: String,
+        url: String,
+        expires_in: Duration,
+    },
+    /// Sign in at `url`; the browser returns to a listener of this process.
+    Browser { url: String },
+}
+
+/// How a login reports to, and is stopped by, its driver; the default is the terminal.
+#[derive(Default)]
+pub struct Hooks<'a> {
+    /// Told the next [`Step`] instead of the terminal being printed to.
+    pub announce: Option<&'a dyn Fn(&Step)>,
+    /// Set to abandon the login; nothing is stored once it is set.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// Everything a login touches, so a test can supply its own.
 pub struct Ctx<'a> {
     pub store: Store,
@@ -995,6 +1020,42 @@ pub struct Ctx<'a> {
     pub input: &'a dyn Fn(&str, bool) -> anyhow::Result<String>,
     /// Opens a page in the user's browser, if there is one to open it in.
     pub open: &'a dyn Fn(&str),
+    pub hooks: Hooks<'a>,
+}
+
+impl Ctx<'_> {
+    /// Whether the login was abandoned.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.hooks.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// A line for the terminal; silent when a [`Hooks::announce`] hook is set.
+    fn say(&self, line: &str) {
+        if self.hooks.announce.is_none() {
+            println!("{line}");
+        }
+    }
+}
+
+/// The error of a login that was abandoned.
+pub(crate) fn cancelled_error() -> anyhow::Error {
+    anyhow!("the login was cancelled")
+}
+
+/// [`device::run`] on the context's clock, stopping when the login is cancelled.
+fn poll_device<T>(
+    ctx: &Ctx<'_>,
+    interval: Duration,
+    expires_in: Duration,
+    mut poll: impl FnMut() -> Poll<T>,
+) -> anyhow::Result<T> {
+    device::run(&*ctx.clock, interval, expires_in, || {
+        if ctx.cancelled() {
+            Poll::Failed("the login was cancelled".into())
+        } else {
+            poll()
+        }
+    })
 }
 
 /// `llmman login --provider <provider>`.
@@ -1011,6 +1072,7 @@ pub fn login(provider: &str, opts: &Options) -> anyhow::Result<()> {
                 let _ = crate::oauth::open_browser(url);
             }
         },
+        hooks: Hooks::default(),
     };
     login_with(&ctx, provider, opts)?;
     note_precedence(provider);
@@ -1125,6 +1187,9 @@ pub fn login_with(ctx: &Ctx<'_>, provider: &str, opts: &Options) -> anyhow::Resu
         "token-file" => (token_file(opts)?, "key file"),
         _ => bail!("login method {method:?} is not available for {provider:?}"),
     };
+    if ctx.cancelled() {
+        return Err(cancelled_error());
+    }
     ctx.store.put(provider, credential)?;
     println!(
         "Stored the {what} for {provider} in {}",
@@ -1299,12 +1364,35 @@ fn import(cli: CliLogin, opts: &Options) -> anyhow::Result<Credential> {
 
 /// Prints what the user has to do and opens the browser when it is safe
 /// to: the page's host is checked by the caller.
-fn show_code(ctx: &Ctx<'_>, url: &str, code: &str) {
-    println!();
-    println!("To sign in, open {url}");
-    println!("and enter the code: {}", clean(code));
-    println!("(Never share this code; device codes are a common phishing target.)");
-    println!("Waiting for approval…");
+fn show_code(ctx: &Ctx<'_>, url: &str, code: &str, expires_in: Duration) {
+    match ctx.hooks.announce {
+        Some(announce) => announce(&Step::Device {
+            user_code: clean(code),
+            url: url.to_string(),
+            expires_in,
+        }),
+        None => {
+            println!();
+            println!("To sign in, open {url}");
+            println!("and enter the code: {}", clean(code));
+            println!("(Never share this code; device codes are a common phishing target.)");
+            println!("Waiting for approval…");
+        }
+    }
+    (ctx.open)(url);
+}
+
+/// Tells the user to sign in at `url` (`what`'s page) and opens it where that is safe.
+fn show_page(ctx: &Ctx<'_>, what: &str, url: &str) {
+    match ctx.hooks.announce {
+        Some(announce) => announce(&Step::Browser {
+            url: url.to_string(),
+        }),
+        None => {
+            println!();
+            println!("Open this page to sign in to {what}:\n{url}");
+        }
+    }
     (ctx.open)(url);
 }
 
@@ -1365,9 +1453,14 @@ fn chatgpt_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
         bail!("ChatGPT's device code reply was missing the code");
     };
     let interval = secs(body.get("interval"), DEFAULT_INTERVAL);
-    show_code(ctx, &format!("{base}/codex/device"), user_code);
+    show_code(
+        ctx,
+        &format!("{base}/codex/device"),
+        user_code,
+        CHATGPT_DEVICE_TIMEOUT,
+    );
 
-    let approved = device::run(&*ctx.clock, interval, CHATGPT_DEVICE_TIMEOUT, || {
+    let approved = poll_device(ctx, interval, CHATGPT_DEVICE_TIMEOUT, || {
         match ctx.http.post_json(
             &format!("{base}/api/accounts/deviceauth/token"),
             &json!({ "device_auth_id": device_auth_id, "user_code": user_code }),
@@ -1468,9 +1561,9 @@ fn copilot_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
         .ok_or_else(|| anyhow!("GitHub returned an unexpected verification URL"))?;
     let interval = secs(body.get("interval"), DEFAULT_INTERVAL);
     let expires_in = secs(body.get("expires_in"), Duration::from_secs(900));
-    show_code(ctx, &shown, user_code);
+    show_code(ctx, &shown, user_code, expires_in);
 
-    let token = device::run(&*ctx.clock, interval, expires_in, || {
+    let token = poll_device(ctx, interval, expires_in, || {
         match ctx.http.post_form(
             &format!("{github}/login/oauth/access_token"),
             &[
@@ -1563,9 +1656,9 @@ fn xai_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
     anyhow::ensure!(trusted, "xAI returned an unexpected verification URL");
     let interval = secs(body.get("interval"), DEFAULT_INTERVAL);
     let expires_in = secs(body.get("expires_in"), Duration::from_secs(300));
-    show_code(ctx, url, user_code);
+    show_code(ctx, url, user_code, expires_in);
 
-    let tokens = device::run(&*ctx.clock, interval, expires_in, || {
+    let tokens = poll_device(ctx, interval, expires_in, || {
         match ctx.http.post_form(
             &format!("{base}/token"),
             &[
@@ -1615,13 +1708,17 @@ fn openrouter_oauth(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
         .append_pair("callback_url", callback.as_str())
         .append_pair("code_challenge", &pkce.challenge)
         .append_pair("code_challenge_method", "S256");
-    println!();
-    println!("Open this page to sign in to OpenRouter:\n{url}");
-    (ctx.open)(url.as_str());
+    show_page(ctx, "OpenRouter", url.as_str());
     let code = match &listener {
         Some(listener) => {
-            println!("Waiting for the browser to return to this computer…");
-            pkce::wait_for_callback(listener, OPENROUTER_CALLBACK_PATH, &state, BROWSER_TIMEOUT)?
+            ctx.say("Waiting for the browser to return to this computer…");
+            pkce::wait_for_callback(
+                listener,
+                OPENROUTER_CALLBACK_PATH,
+                &state,
+                BROWSER_TIMEOUT,
+                ctx.hooks.cancel,
+            )?
         }
         None => {
             println!("Port {OPENROUTER_CALLBACK_PORT} is busy, so the browser cannot return here.");
