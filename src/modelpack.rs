@@ -540,10 +540,18 @@ fn extract_gguf_layer(
 fn order_gguf_shards(
     shards: Vec<(std::ffi::OsString, PathBuf)>,
 ) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
-    let split_suffix = |name: &str| -> Option<(u64, u64)> {
+    let split_suffix = |name: &str| -> anyhow::Result<Option<(u64, u64)>> {
         let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        let (_, idx, total) = split_gguf_stem(strip_gguf_ext(base)?)?;
-        Some((idx.parse().ok()?, total.parse().ok()?))
+        let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
+            return Ok(None);
+        };
+        let idx: u64 = idx.parse().map_err(|_| {
+            anyhow::anyhow!("split GGUF {name}: invalid shard index {idx} in filename suffix")
+        })?;
+        let total: u64 = total.parse().map_err(|_| {
+            anyhow::anyhow!("split GGUF {name}: invalid shard count {total} in filename suffix")
+        })?;
+        Ok(Some((idx, total)))
     };
 
     let mut split: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
@@ -552,17 +560,28 @@ fn order_gguf_shards(
 
     for (name, src) in shards {
         match crate::gguf::read_info(&src) {
-            Ok(info) => match info.u64("split.count") {
-                Some(count) if count > 1 => {
-                    let Some(no) = info.u64("split.no") else {
-                        anyhow::bail!(
-                            "split GGUF {}: header declares split.count={count} without a valid split.no",
-                            name.to_string_lossy()
-                        );
-                    };
-                    split.push((no, count, name, src));
-                }
-                _ => plain.push((name, src)),
+            Ok(info) => match info.metadata.get("split.count") {
+                None => plain.push((name, src)),
+                Some(val) => match val.as_u64() {
+                    Some(count) if count > 1 => {
+                        let Some(no) = info.u64("split.no") else {
+                            anyhow::bail!(
+                                "split GGUF {}: header declares split.count={count} without a valid split.no",
+                                name.to_string_lossy()
+                            );
+                        };
+                        split.push((no, count, name, src));
+                    }
+                    Some(1) => plain.push((name, src)),
+                    Some(count) => anyhow::bail!(
+                        "split GGUF {}: header declares invalid split.count={count}",
+                        name.to_string_lossy()
+                    ),
+                    None => anyhow::bail!(
+                        "split GGUF {}: header declares invalid non-integer split.count",
+                        name.to_string_lossy()
+                    ),
+                },
             },
             Err(err) => unreadable.push((name, src, err)),
         }
@@ -570,7 +589,7 @@ fn order_gguf_shards(
 
     for (name, _) in &plain {
         let name_str = name.to_string_lossy();
-        if let Some((idx, total)) = split_suffix(&name_str) {
+        if let Some((idx, total)) = split_suffix(&name_str)? {
             anyhow::ensure!(
                 total <= 1,
                 "split GGUF {name_str}: filename indicates shard {idx} of {total}, \
@@ -605,7 +624,7 @@ fn order_gguf_shards(
                 count == expected,
                 "split GGUF {name_str}: header declares split.count={count}, expected {expected}"
             );
-            if let Some((file_idx, file_count)) = split_suffix(&name_str) {
+            if let Some((file_idx, file_count)) = split_suffix(&name_str)? {
                 anyhow::ensure!(
                     no.checked_add(1) == Some(file_idx) && file_count == count,
                     "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
@@ -3386,6 +3405,8 @@ mod tests {
         let s_huge = gguf_shard(0, u32::MAX);
         let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
         let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
+        let s_str_count = gguf_bytes(&[("split.no", 2)], &[("split.count", "3")]);
+        let s_zero_count = gguf_bytes(&[("split.no", 0), ("split.count", 0)], &[]);
         let corrupt = b"GGUF    truncated".as_slice();
         for (tag, files, expected_sub) in [
             (
@@ -3450,6 +3471,48 @@ mod tests {
                     ("part1.gguf", s1.as_slice()),
                 ],
                 "bad-no-type.gguf",
+            ),
+            (
+                "split-overflow-idx",
+                vec![
+                    ("model-18446744073709551616-of-2.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-18446744073709551616-of-2.gguf",
+            ),
+            (
+                "split-overflow-count",
+                vec![
+                    ("model-1-of-18446744073709551616.gguf", s0.as_slice()),
+                    ("model-00002-of-00002.gguf", s1.as_slice()),
+                ],
+                "model-1-of-18446744073709551616.gguf",
+            ),
+            (
+                "plain-overflow-suffix",
+                vec![
+                    ("model-00001-of-00002.gguf", s0.as_slice()),
+                    ("model-18446744073709551616-of-2.gguf", imatrix.as_slice()),
+                ],
+                "model-18446744073709551616-of-2.gguf",
+            ),
+            (
+                "split-non-int-count",
+                vec![
+                    ("part0.gguf", s0.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                    ("bad-count-type.gguf", s_str_count.as_slice()),
+                ],
+                "bad-count-type.gguf",
+            ),
+            (
+                "split-zero-count",
+                vec![
+                    ("part0.gguf", s0.as_slice()),
+                    ("part1.gguf", s1.as_slice()),
+                    ("zero-count.gguf", s_zero_count.as_slice()),
+                ],
+                "zero-count.gguf",
             ),
         ] {
             let (st, c, _) = raw_gguf_model(tag, &files);
