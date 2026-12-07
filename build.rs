@@ -256,15 +256,36 @@ fn go_arch(arch: &str) -> Option<&'static str> {
     })
 }
 
-/// True when the build host is Linux on the target's architecture, e.g.
-/// x86_64-unknown-linux-gnu building x86_64-unknown-linux-musl. Go's host
-/// defaults (GOOS, GOARCH and the host `cc`) already fit there, as they did
+/// True when the build host is Linux on the target's architecture and
+/// endianness, e.g. x86_64-unknown-linux-gnu building
+/// x86_64-unknown-linux-musl. The host `cc` already fits there, as it did
 /// before the cross setup existed, so no cross compiler is required. A build
-/// script runs on the host, so `std::env::consts` describes the host, in the
-/// same vocabulary as `CARGO_CFG_TARGET_ARCH`.
+/// script runs on the host, so `std::env::consts` and `cfg!` describe the
+/// host, in the same vocabulary as `CARGO_CFG_TARGET_*`. `arm` keeps the
+/// cross path: the name does not tell gnueabi from gnueabihf, and a host
+/// `cc` for one float ABI does not build for the other.
 fn same_arch_linux_host() -> bool {
+    let host_endian = if cfg!(target_endian = "little") {
+        "little"
+    } else {
+        "big"
+    };
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     env::consts::OS == "linux"
-        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok(env::consts::ARCH)
+        && arch == env::consts::ARCH
+        && arch != "arm"
+        && env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok(host_endian)
+}
+
+/// Same-arch Linux target (see `same_arch_linux_host`): no cross compiler,
+/// but still pin GOOS and GOARCH to the Cargo target, so a GOOS or GOARCH
+/// inherited from the environment cannot build the shim for something else.
+fn configure_go_for_same_arch_linux(cmd: &mut Command) {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    cmd.env("GOOS", "linux");
+    if let Some(goarch) = go_arch(&arch) {
+        cmd.env("GOARCH", goarch);
+    }
 }
 
 /// Point `go build` at a cross C compiler for a Linux target other than the
@@ -476,11 +497,12 @@ fn main() {
     // and point CGO at the NDK clang. See configure_go_for_android.
     if target_os == "android" {
         configure_go_for_android(&mut cmd, &out_dir);
-    } else if target_os == "linux"
-        && env::var("HOST").ok() != env::var("TARGET").ok()
-        && !same_arch_linux_host()
-    {
-        configure_go_for_linux_cross(&mut cmd);
+    } else if target_os == "linux" && env::var("HOST").ok() != env::var("TARGET").ok() {
+        if same_arch_linux_host() {
+            configure_go_for_same_arch_linux(&mut cmd);
+        } else {
+            configure_go_for_linux_cross(&mut cmd);
+        }
     }
 
     // The package pattern must come last: Go stops parsing flags at it, and
