@@ -1001,14 +1001,22 @@ async fn pull_unexplained(
             // ...and confirmed afterwards against what actually
             // landed, so a tag repointed mid-pull can't slip
             // past the check that just passed.
-            let stored = OciStore::open(store_path)?.find(&normalized)?;
-            match guard.confirm(&stored.digest) {
+            let store = OciStore::open(store_path)?;
+            let stored = store.find(&normalized)?;
+            let notices = match guard.confirm(&stored.digest) {
                 // Relayed to the client rather than logged here:
                 // this runs in the daemon, whose stderr is a log
                 // file nobody is watching. See verify::Verdict.
-                Ok(notices) => Ok(notices),
-                Err(e) => Err(reject_stored(store_path, &normalized, e)),
+                Ok(notices) => notices,
+                Err(e) => return Err(reject_stored(store_path, &normalized, e)),
+            };
+            if let Err(e) = store
+                .read_manifest(&stored.digest)
+                .and_then(|m| crate::modelpack::validate_stored_gguf_splits(store_path, &m))
+            {
+                return Err(reject_stored(store_path, &normalized, e));
             }
+            Ok(notices)
         }
     }
 }

@@ -165,32 +165,44 @@ pub const ROLE_SPECULATIVE_DRAFT: &str = "speculative_draft";
 /// [`ANNOTATION_ROLE`] of a multimodal projector (`--mmproj`) GGUF; not a diffusion role.
 pub const ROLE_PROJECTOR: &str = "projector";
 
-/// Classifies an unroled GGUF weight layer whose blob header identifies it as a
-/// multimodal projector by recording [`ROLE_PROJECTOR`] on its descriptor once
-/// when written to the store.
-fn classify_projector_layer(layout_dir: &Path, layer: &mut Descriptor) {
+/// Inspects an unroled raw GGUF weight layer once: records [`ROLE_PROJECTOR`]
+/// when its header identifies a multimodal projector, and returns its shard
+/// entry `(name, info, is_mmproj)` for split validation.
+fn inspect_gguf_layer(
+    layout_dir: &Path,
+    single_layer_filepath: Option<&str>,
+    layer: &mut Descriptor,
+) -> Option<(std::ffi::OsString, Result<crate::gguf::Info>, bool)> {
     if layer.media_type != MEDIA_TYPE_MODEL_WEIGHT_RAW
         || layer.annotation(ANNOTATION_ROLE).is_some()
     {
-        return;
+        return None;
     }
-    if let Some(fp) = layer
+    let explicit_name = layer
         .annotation(ANNOTATION_FILEPATH)
         .or_else(|| layer.annotation(ANNOTATION_TITLE))
-    {
-        if !crate::modelpack::is_gguf_filename(fp) {
-            return;
+        .or(single_layer_filepath)
+        .map(str::to_owned);
+    if let Some(name) = explicit_name.as_deref() {
+        if !crate::modelpack::is_gguf_filename(name) {
+            return None;
         }
     }
-    let Ok(path) = digest_to_path(layout_dir, &layer.digest) else {
-        return;
-    };
-    if crate::gguf::read_info(&path).is_ok_and(|info| info.is_projector()) {
+    let info =
+        digest_to_path(layout_dir, &layer.digest).and_then(|path| crate::gguf::read_info(&path));
+    if explicit_name.is_none() && info.is_err() {
+        return None;
+    }
+    let is_projector = info.as_ref().is_ok_and(crate::gguf::Info::is_projector);
+    if is_projector {
         layer
             .annotations
             .get_or_insert_with(BTreeMap::new)
             .insert(ANNOTATION_ROLE.to_string(), ROLE_PROJECTOR.to_string());
     }
+    let display = explicit_name.as_deref().unwrap_or(&layer.digest);
+    let is_mmproj = is_projector || crate::modelpack::is_mmproj_name(display);
+    Some((std::ffi::OsString::from(display), info, is_mmproj))
 }
 
 /// Manifest annotation carrying the same source revision as the config's
@@ -213,9 +225,15 @@ pub fn build_cncf_manifest(
     commit: &str,
     mut layers: Vec<Descriptor>,
 ) -> Result<Descriptor> {
+    let single_layer_filepath =
+        (layers.len() == 1 && !filepath_annotation.is_empty()).then_some(filepath_annotation);
+    let mut gguf_shards = Vec::new();
     for layer in &mut layers {
-        classify_projector_layer(layout_dir, layer);
+        if let Some(shard) = inspect_gguf_layer(layout_dir, single_layer_filepath, layer) {
+            gguf_shards.push(shard);
+        }
     }
+    crate::modelpack::validate_gguf_shards(gguf_shards)?;
     let model = Model {
         descriptor: ModelDescriptor {
             licenses: meta.licenses.clone(),
@@ -883,6 +901,104 @@ mod tests {
             Some("vision_encoder")
         );
         assert_eq!(manifest.layers[2].annotation(ANNOTATION_ROLE), None);
+    }
+
+    #[test]
+    fn build_cncf_manifest_validates_split_gguf_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ensure_layout(dir).unwrap();
+
+        let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
+            let p = crate::gguf::write_test_gguf_with(&[
+                ("split.no", split_no),
+                ("split.count", split_count),
+            ]);
+            let bytes = std::fs::read(&p).unwrap();
+            std::fs::remove_file(&p).ok();
+            bytes
+        };
+        let layer = |name: &str, bytes: &[u8]| {
+            let mut d = write_blob(dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, bytes).unwrap();
+            d.annotations = Some(BTreeMap::from([(
+                ANNOTATION_FILEPATH.to_string(),
+                name.to_string(),
+            )]));
+            d
+        };
+
+        let s0 = gguf_shard(0, 2);
+        let s1 = gguf_shard(1, 2);
+        let s_over_cap = gguf_shard(0, crate::modelpack::MAX_SPLIT_SHARDS as u32 + 1);
+        let imatrix = {
+            let p = crate::gguf::write_test_gguf_with(&[("imatrix.chunk_count", 4)]);
+            let bytes = std::fs::read(&p).unwrap();
+            std::fs::remove_file(&p).ok();
+            bytes
+        };
+        let proj = {
+            let p = crate::gguf::write_test_gguf_with_bools(
+                &[],
+                &[("general.architecture", "clip")],
+                &[("clip.has_vision_encoder", true)],
+            );
+            let bytes = std::fs::read(&p).unwrap();
+            std::fs::remove_file(&p).ok();
+            bytes
+        };
+        let meta = ModelMeta {
+            format: "gguf".to_string(),
+            ..Default::default()
+        };
+
+        // Valid 2-shard split + header-detected projector + imatrix succeeds.
+        let desc = build_cncf_manifest(
+            dir,
+            &meta,
+            "owner/repo",
+            "",
+            "",
+            vec![
+                layer("a-vision.gguf", &proj),
+                layer("imatrix.gguf", &imatrix),
+                layer("m-00002-of-00002.gguf", &s1),
+                layer("m-00001-of-00002.gguf", &s0),
+            ],
+        )
+        .unwrap();
+        let manifest: Manifest =
+            serde_json::from_slice(&read_blob(dir, &desc.digest).unwrap()).unwrap();
+        assert_eq!(
+            manifest.layers[0].annotation(ANNOTATION_ROLE),
+            Some(ROLE_PROJECTOR)
+        );
+
+        // Incomplete split, over-cap split.count, filename mismatch, and corrupt shard all fail.
+        for (layers, expected) in [
+            (vec![layer("only-part.gguf", &s0)], "declares 2 shards"),
+            (
+                vec![layer("six-digit.gguf", &s_over_cap)],
+                "exceeding maximum 99999",
+            ),
+            (
+                vec![
+                    layer("m-00002-of-00002.gguf", &s0),
+                    layer("m-00001-of-00002.gguf", &s1),
+                ],
+                "m-00002-of-00002.gguf",
+            ),
+            (
+                vec![
+                    layer("m-00001-of-00002.gguf", &s0),
+                    layer("bad-part2.gguf", b"GGUF truncated"),
+                ],
+                "bad-part2.gguf",
+            ),
+        ] {
+            let err = build_cncf_manifest(dir, &meta, "owner/repo", "", "", layers).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
+        }
     }
 
     fn tempfile() -> PathBuf {

@@ -718,6 +718,8 @@ impl OciStore {
 
         let mut layers: Vec<Descriptor> = Vec::new();
         let mut rel_paths: Vec<String> = Vec::new();
+        let mut gguf_shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, bool)> =
+            Vec::new();
 
         // One layer per file in deterministic path order (uncompressed tar,
         // or the file itself with raw; filename preserved via annotations).
@@ -744,13 +746,17 @@ impl OciStore {
             let mut annotations = std::collections::HashMap::new();
             annotations.insert("org.cncf.model.filepath".into(), rel.clone());
             annotations.insert("org.opencontainers.image.title".into(), rel.clone());
-            if crate::modelpack::is_gguf_filename(&rel)
-                && self.stored_gguf_is_projector(&desc, tar_entry.as_deref())
-            {
-                annotations.insert(
-                    crate::hf::oci::ANNOTATION_ROLE.into(),
-                    crate::hf::oci::ROLE_PROJECTOR.into(),
-                );
+            if crate::modelpack::is_gguf_filename(&rel) {
+                let info = self.read_stored_gguf_info(&desc, tar_entry.as_deref());
+                let is_projector = info.as_ref().is_ok_and(crate::gguf::Info::is_projector);
+                if is_projector {
+                    annotations.insert(
+                        crate::hf::oci::ANNOTATION_ROLE.into(),
+                        crate::hf::oci::ROLE_PROJECTOR.into(),
+                    );
+                }
+                let is_mmproj = is_projector || crate::modelpack::is_mmproj_name(&rel);
+                gguf_shards.push((std::ffi::OsString::from(&rel), info, is_mmproj));
             }
             desc.annotations = Some(annotations);
             layers.push(desc);
@@ -759,6 +765,8 @@ impl OciStore {
         if layers.is_empty() {
             return Err(anyhow!("no files found in {}", src_dir.display()));
         }
+
+        crate::modelpack::validate_gguf_shards(gguf_shards)?;
 
         let format = crate::modelpack::weight_format(rel_paths.iter().map(String::as_str));
 
@@ -804,19 +812,27 @@ impl OciStore {
         Ok(manifest_desc)
     }
 
-    /// Classifies a GGUF layer from the exact bytes stored in the layer
+    /// Reads a GGUF layer's header from the exact bytes stored in the layer
     /// (`tar_entry` for single-file tar layers, or the content-addressed blob
     /// at `desc.digest` for raw layers) without re-reading the source path.
-    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
+    fn read_stored_gguf_info(
+        &self,
+        desc: &Descriptor,
+        tar_entry: Option<&[u8]>,
+    ) -> anyhow::Result<crate::gguf::Info> {
         match tar_entry {
-            Some(bytes) => {
-                crate::gguf::read_info_bytes(bytes).is_ok_and(|info| info.is_projector())
-            }
+            Some(bytes) => crate::gguf::read_info_bytes(bytes),
             None => self
                 .blob_path(&desc.digest)
-                .and_then(|p| crate::gguf::read_info(&p))
-                .is_ok_and(|info| info.is_projector()),
+                .and_then(|p| crate::gguf::read_info(&p)),
         }
+    }
+
+    /// Classifies a GGUF layer from the exact bytes stored in the layer.
+    #[cfg(test)]
+    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
+        self.read_stored_gguf_info(desc, tar_entry)
+            .is_ok_and(|info| info.is_projector())
     }
 }
 
@@ -1906,6 +1922,94 @@ mod tests {
         assert!(store.stored_gguf_is_projector(&tar_proj_desc, Some(&tar_proj_entry)));
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_rejects_invalid_split_gguf_and_accepts_valid_split_with_projector() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+
+        let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
+            let p = crate::gguf::write_test_gguf_with(&[
+                ("split.no", split_no),
+                ("split.count", split_count),
+            ]);
+            let bytes = fs::read(&p).unwrap();
+            fs::remove_file(&p).ok();
+            bytes
+        };
+        let s0 = gguf_shard(0, 2);
+        let s1 = gguf_shard(1, 2);
+        let s_over_cap = gguf_shard(0, crate::modelpack::MAX_SPLIT_SHARDS as u32 + 1);
+        let imatrix = {
+            let p = crate::gguf::write_test_gguf_with(&[("imatrix.chunk_count", 4)]);
+            let bytes = fs::read(&p).unwrap();
+            fs::remove_file(&p).ok();
+            bytes
+        };
+        let proj = {
+            let p = crate::gguf::write_test_gguf_with_bools(
+                &[],
+                &[("general.architecture", "clip")],
+                &[("clip.has_vision_encoder", true)],
+            );
+            let bytes = fs::read(&p).unwrap();
+            fs::remove_file(&p).ok();
+            bytes
+        };
+
+        for raw in [false, true] {
+            let ok_ctx = dir.path().join(format!("ok-{raw}"));
+            fs::create_dir_all(&ok_ctx).unwrap();
+            fs::write(ok_ctx.join("a-vision.gguf"), &proj).unwrap();
+            fs::write(ok_ctx.join("imatrix.gguf"), &imatrix).unwrap();
+            fs::write(ok_ctx.join("m-00001-of-00002.gguf"), &s0).unwrap();
+            fs::write(ok_ctx.join("m-00002-of-00002.gguf"), &s1).unwrap();
+            let ok_tag = format!("example.invalid/split-ok-{raw}:v1");
+            store
+                .build(&ok_ctx, &ok_tag, &std::collections::HashMap::new(), raw)
+                .unwrap();
+            assert!(store.find(&ok_tag).is_ok());
+
+            for (case, files, expected) in [
+                (
+                    "incomplete",
+                    vec![("only-part.gguf", s0.as_slice())],
+                    "declares 2 shards",
+                ),
+                (
+                    "over-cap",
+                    vec![("six-digit.gguf", s_over_cap.as_slice())],
+                    "exceeding maximum 99999",
+                ),
+                (
+                    "mismatch",
+                    vec![
+                        ("m-00002-of-00002.gguf", s0.as_slice()),
+                        ("m-00001-of-00002.gguf", s1.as_slice()),
+                    ],
+                    "m-00001-of-00002.gguf",
+                ),
+            ] {
+                let bad_ctx = dir.path().join(format!("bad-{case}-{raw}"));
+                fs::create_dir_all(&bad_ctx).unwrap();
+                for (name, bytes) in files {
+                    fs::write(bad_ctx.join(name), bytes).unwrap();
+                }
+                let bad_tag = format!("example.invalid/split-bad-{case}-{raw}:v1");
+                let err = store
+                    .build(&bad_ctx, &bad_tag, &std::collections::HashMap::new(), raw)
+                    .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expected),
+                    "raw={raw} case={case}: {err:#}"
+                );
+                assert!(
+                    store.find(&bad_tag).is_err(),
+                    "failed build must not tag {bad_tag}"
+                );
+            }
+        }
     }
 
     #[test]

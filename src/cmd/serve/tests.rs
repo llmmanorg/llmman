@@ -4442,6 +4442,51 @@ async fn blob_upload_refuses_a_body_that_does_not_match_and_keeps_nothing() {
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    let cache_path = dir.path().join("cache");
+    let mut inner = test_inner(store_path.clone());
+    inner.cache_path = cache_path;
+    let state = AppState(Arc::new(inner));
+
+    let p = crate::gguf::write_test_gguf_with(&[("split.no", 0), ("split.count", 2)]);
+    let bytes = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).ok();
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+
+    let up = handle_blob_upload(
+        State(state.clone()),
+        UrlPath(digest.clone()),
+        Body::from(bytes),
+    )
+    .await
+    .into_response();
+    assert_eq!(up.status(), StatusCode::CREATED);
+
+    let req: OllamaCreateRequest = serde_json::from_value(serde_json::json!({
+        "model": "bad-split",
+        "files": { "only-part.gguf": digest },
+        "stream": false
+    }))
+    .unwrap();
+    let resp = handle_create(State(state), Json(req)).await.into_response();
+    assert!(
+        resp.status().is_client_error() || resp.status().is_server_error(),
+        "expected /api/create to reject incomplete split, got {}",
+        resp.status()
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("declares 2 shards"), "{body}");
+    let store = OciStore::open(&store_path).unwrap();
+    assert!(store.find("bad-split").is_err());
+}
+
 #[test]
 fn keyed_lock_is_per_key_and_release_only_drops_unreferenced_entries() {
     let registry: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =

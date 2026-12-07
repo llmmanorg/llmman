@@ -447,12 +447,17 @@ pub fn read_info_full(path: &Path) -> anyhow::Result<Info> {
 
 /// Reads a GGUF header from an in-memory byte slice, identically to [`read_info`].
 pub fn read_info_bytes(bytes: &[u8]) -> anyhow::Result<Info> {
-    read_info_from_reader(
-        std::io::Cursor::new(bytes),
-        bytes.len() as u64,
-        "<bytes>",
-        MAX_ARRAY_ELEMENTS as u64,
-    )
+    read_info_reader(std::io::Cursor::new(bytes), bytes.len() as u64, "<bytes>")
+}
+
+/// Reads a GGUF header from any seekable reader bounded to `file_len` bytes,
+/// identically to [`read_info`].
+pub(crate) fn read_info_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    label: &str,
+) -> anyhow::Result<Info> {
+    read_info_from_reader(reader, file_len, label, MAX_ARRAY_ELEMENTS as u64)
 }
 
 fn read_info_up_to(path: &Path, max_array_elements: u64) -> anyhow::Result<Info> {
