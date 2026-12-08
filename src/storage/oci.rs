@@ -483,9 +483,10 @@ impl OciStore {
         })
     }
 
-    /// Read a blob's raw bytes.
+    /// Read a blob's raw bytes, refusing non-regular entries without blocking.
     pub fn read_blob(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
-        fs::read(self.blob_path(digest)?).with_context(|| format!("read blob {}", digest))
+        let path = self.blob_path(digest)?;
+        crate::verify::read_regular_blob(&path).with_context(|| format!("read blob {}", digest))
     }
 
     // ------------------------------------------------------------------

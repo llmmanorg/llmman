@@ -946,23 +946,32 @@ async fn pull_unexplained(
     model: &str,
 ) -> anyhow::Result<Vec<String>> {
     let existing = OciStore::open(store_path)
-        .and_then(|s| s.find(model))
+        .and_then(|s| s.find(model).map(|desc| (s, desc)))
         .ok()
         // a stale Hugging Face model (skipped GGUF as primary) is pulled again, not served
-        .filter(|desc| !crate::hf::pull::is_stale_stored_model(store_path, model, &desc.digest));
-    // In the store is not the same as trusted: it may predate the
-    // policy, or have come in under `warn`. Classification first so
+        .filter(|(_, desc)| {
+            !crate::hf::pull::is_stale_stored_model(store_path, model, &desc.digest)
+        });
+    // In the store is not the same as trusted or valid: it may predate the
+    // policy, have come in under `warn`, or have been stored before
+    // import-time split GGUF validation existed. Classification first so
     // a malformed llmman.conf can't break a cached non-OCI model no
     // policy could apply to; then an in-memory policy lookup, which
     // returns immediately when nothing is configured.
-    if let Some(desc) = existing {
-        if !crate::verify::is_registry_reference(model) {
-            return Ok(Vec::new());
-        }
-        if !crate::verify::is_enabled_for(model)? {
-            return Ok(Vec::new());
-        }
-        return verify_stored(store_path, model, &desc.digest);
+    if let Some((store, desc)) = existing {
+        let notices = if crate::verify::is_registry_reference(model)
+            && crate::verify::is_enabled_for(model)?
+        {
+            verify_stored(store_path, model, &desc.digest)?
+        } else {
+            Vec::new()
+        };
+        // Unlike the fresh-pull path below (which rolls back what it just
+        // wrote), a cached validation failure never removes the existing
+        // reference: it may be a locally built/imported copy or fail on a
+        // transient I/O error (matching `verify_layers_found`).
+        validate_pulled_gguf_splits(&store, store_path, &desc)?;
+        return Ok(notices);
     }
     let layout_dir = store_path
         .to_str()
@@ -1018,9 +1027,10 @@ async fn pull_unexplained(
     }
 }
 
-/// Validates split GGUF shards for a freshly pulled OCI image manifest, while
-/// skipping multi-manifest OCI indexes and Docker manifest lists that carry no
-/// `config`/`layers` (stored as-is by `go-shim/backend_docker.go`).
+/// Validates split GGUF shards for a stored or freshly pulled OCI image
+/// manifest, while skipping multi-manifest OCI indexes and Docker manifest
+/// lists that carry no `config`/`layers` (stored as-is by
+/// `go-shim/backend_docker.go`).
 fn validate_pulled_gguf_splits(
     store: &OciStore,
     store_path: &std::path::Path,

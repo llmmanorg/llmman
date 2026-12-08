@@ -851,30 +851,50 @@ fn blob_mismatch(store: &OciStore, desc: &Descriptor) -> Option<String> {
         Ok(path) => path,
         Err(e) => return Some(format!("{e:#}")),
     };
-    let mut file = match open_blob(&path) {
+    let mut file = match open_regular_blob(&path) {
         Ok(file) => file,
-        // Refused already; the stat only names the cause for the
-        // notice (a symlink is `ELOOP`, a directory on Windows a
-        // permission error) and is not what decided it.
-        Err(e) => {
-            return Some(match std::fs::symlink_metadata(&path) {
-                Ok(meta) if !meta.file_type().is_file() => {
-                    format!("{} is not a regular file: {e}", path.display())
-                }
-                _ => format!("open {}: {e}", path.display()),
-            })
-        }
+        Err(e) => return Some(format!("{e:#}")),
     };
-    match file.metadata() {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Some(format!("{} is not a regular file", path.display())),
-        Err(e) => return Some(format!("stat {}: {e}", path.display())),
-    }
     match crate::fsutil::sha256_of_reader(&mut file) {
         Ok(hex) if digests_match(&format!("sha256:{hex}"), &desc.digest) => None,
         Ok(hex) => Some(format!("hashes to sha256:{hex}")),
         Err(e) => Some(format!("hash {}: {e}", path.display())),
     }
+}
+
+/// Opens a stored blob without following a symlink or blocking on a FIFO, and
+/// checks the opened handle's file type so only a regular file is returned.
+pub(crate) fn open_regular_blob(path: &Path) -> anyhow::Result<std::fs::File> {
+    let file = match open_blob(path) {
+        Ok(file) => file,
+        // Refused already; the stat only names the cause for the
+        // notice (a symlink is `ELOOP`, a directory on Windows a
+        // permission error) and is not what decided it.
+        Err(e) => {
+            return Err(match std::fs::symlink_metadata(path) {
+                Ok(meta) if !meta.file_type().is_file() => anyhow::Error::new(e)
+                    .context(format!("{} is not a regular file", path.display())),
+                _ => anyhow::Error::new(e).context(format!("open {}", path.display())),
+            });
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok(file)
+}
+
+/// Opens `path` via [`open_regular_blob`] and reads its full contents.
+pub(crate) fn read_regular_blob(path: &Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = open_regular_blob(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(buf)
 }
 
 /// Opens a stored blob for hashing. On unix the final path component
@@ -2083,6 +2103,36 @@ mod tests {
         assert!(notices[0].contains("regular file"), "{notices:?}");
         let err = verify_layers(Mode::Enforce, &store, "model:q4", &desc).unwrap_err();
         assert!(err.to_string().contains("regular file"), "{err}");
+    }
+
+    #[test]
+    fn open_regular_blob_accepts_regular_files_and_rejects_non_regular_entries() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let regular = dir.path().join("blob.bin");
+        std::fs::write(&regular, b"hello blob").unwrap();
+        assert_eq!(read_regular_blob(&regular).unwrap(), b"hello blob");
+
+        let sub = dir.path().join("dir-blob");
+        std::fs::create_dir(&sub).unwrap();
+        let err = open_regular_blob(&sub).unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link-blob");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            let err = open_regular_blob(&link).unwrap_err();
+            assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+
+            let fifo = dir.path().join("fifo-blob");
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            // No writer opens the FIFO: returning promptly proves `O_NONBLOCK` + regular check.
+            let err = open_regular_blob(&fifo).unwrap_err();
+            assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        }
     }
 
     #[test]

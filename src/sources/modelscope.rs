@@ -67,7 +67,7 @@ pub(crate) async fn pull(reference: &str, ms_ref: &str, target: &Target<'_>) -> 
     // so a successful pull left an entry no later `llmman run
     // ms://owner/repo` could look up — it resolves the tag to "latest",
     // never "master".
-    if target.report_cached(reference, &format!("{owner}/{repo}")) {
+    if target.report_cached(reference, &format!("{owner}/{repo}"))? {
         return Ok(());
     }
 

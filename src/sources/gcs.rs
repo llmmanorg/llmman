@@ -31,7 +31,7 @@ struct GcsObject {
 pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Result<()> {
     let (bucket, prefix) = super::split_bucket_prefix(rest, reference)?;
 
-    if target.report_cached(reference, rest) {
+    if target.report_cached(reference, rest)? {
         return Ok(());
     }
 

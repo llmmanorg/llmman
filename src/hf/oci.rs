@@ -312,15 +312,16 @@ fn digest_to_path(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
 
 pub fn blob_exists(layout_dir: &Path, desc: &Descriptor) -> bool {
     match digest_to_path(layout_dir, &desc.digest) {
-        Ok(p) => std::fs::metadata(&p)
-            .map(|m| m.len() as i64 == desc.size)
+        Ok(p) => std::fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_file() && m.len() as i64 == desc.size)
             .unwrap_or(false),
         Err(_) => false,
     }
 }
 
 pub fn read_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>> {
-    std::fs::read(digest_to_path(layout_dir, digest)?).context("read blob")
+    let path = digest_to_path(layout_dir, digest)?;
+    crate::verify::read_regular_blob(&path).context("read blob")
 }
 
 /// Atomically writes `data` to the layout's blobs directory, keyed by its
@@ -534,33 +535,68 @@ pub fn ensure_layout(layout_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Returns the cached layer's filename if `reference` is already fully
-/// cached in `layout_dir` (manifest blob + every layer blob present), or
-/// `None` — mirrors `cachedLayerName`.
-pub fn cached_layer_name(layout_dir: &Path, reference: &str) -> Option<String> {
+fn cached_manifest(
+    layout_dir: &Path,
+    reference: &str,
+) -> Option<(String, crate::storage::oci::Manifest)> {
     let m = read_manifest_ref(layout_dir, reference).ok()?;
     if !blob_exists(layout_dir, &m) {
         return None;
     }
     let data = read_blob(layout_dir, &m.digest).ok()?;
-    let manifest: Manifest = serde_json::from_slice(&data).ok()?;
+    let manifest: crate::storage::oci::Manifest = serde_json::from_slice(&data).ok()?;
     for layer in &manifest.layers {
-        if !blob_exists(layout_dir, layer) {
+        let size = i64::try_from(layer.size).ok()?;
+        let desc = Descriptor {
+            digest: layer.digest.clone(),
+            size,
+            ..Default::default()
+        };
+        if !blob_exists(layout_dir, &desc) {
             return None;
         }
     }
-    if let Some(layer) = manifest.layers.first() {
-        for key in [ANNOTATION_FILEPATH, ANNOTATION_TITLE] {
-            if let Some(name) = layer.annotation(key) {
-                if !name.is_empty() {
-                    return Path::new(name)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    Some(reference.to_string())
+    let name = manifest
+        .layers
+        .first()
+        .and_then(|layer| {
+            [ANNOTATION_FILEPATH, ANNOTATION_TITLE]
+                .into_iter()
+                .find_map(|key| {
+                    layer
+                        .annotations
+                        .as_ref()?
+                        .get(key)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| Path::new(name).file_name())
+                        .map(|f| f.to_string_lossy().into_owned())
+                })
+        })
+        .unwrap_or_else(|| reference.to_string());
+    Some((name, manifest))
+}
+
+/// Returns the cached layer's filename if `reference` is already fully
+/// cached in `layout_dir` (manifest blob + every layer blob present), or
+/// `None` — mirrors `cachedLayerName`.
+pub fn cached_layer_name(layout_dir: &Path, reference: &str) -> Option<String> {
+    cached_manifest(layout_dir, reference).map(|(name, _)| name)
+}
+
+/// Checks whether `reference` is already fully cached in `layout_dir` and,
+/// when it is, validates its stored split GGUF set before accepting the
+/// cache hit. Prints `"Cached   <label>"` only after validation passes.
+pub(crate) fn check_cached(
+    layout_dir: &Path,
+    reference: &str,
+    label: Option<&str>,
+) -> Result<bool> {
+    let Some((name, manifest)) = cached_manifest(layout_dir, reference) else {
+        return Ok(false);
+    };
+    crate::modelpack::validate_stored_gguf_splits(layout_dir, &manifest)?;
+    eprintln!("Cached   {}", label.unwrap_or(&name));
+    Ok(true)
 }
 
 /// Prints "Cached &lt;label&gt;" and returns true if `reference` is
@@ -573,6 +609,34 @@ pub fn report_cached(layout_dir: &Path, reference: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Writes a minimal OCI manifest containing `layers` and records `reference`
+/// pointing at it, bypassing `build_cncf_manifest`'s split validation so tests
+/// can construct pre-existing invalid cached entries.
+#[cfg(test)]
+pub(crate) fn write_test_manifest_ref(
+    layout_dir: &Path,
+    reference: &str,
+    layers: Vec<Descriptor>,
+) -> Descriptor {
+    let cfg = write_blob(layout_dir, MEDIA_TYPE_MODEL_CONFIG, b"{}").unwrap();
+    let manifest = Manifest {
+        schema_version: 2,
+        media_type: MEDIA_TYPE_IMAGE_MANIFEST.to_string(),
+        artifact_type: Some(ARTIFACT_TYPE_MODEL_MANIFEST.to_string()),
+        config: cfg,
+        layers,
+        annotations: None,
+    };
+    let desc = write_blob(
+        layout_dir,
+        MEDIA_TYPE_IMAGE_MANIFEST,
+        &serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    write_manifest_ref(layout_dir, reference, desc.clone()).unwrap();
+    desc
 }
 
 /// The stored manifest and config blob of `reference` in `layout_dir`.
@@ -809,6 +873,62 @@ mod tests {
             cached_layer_name(&dir, "owner/repo:tag").as_deref(),
             Some("model.gguf")
         );
+    }
+
+    #[test]
+    fn check_cached_validates_split_gguf_and_keeps_missing_blobs_uncached() {
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+        assert!(!check_cached(&dir, "owner/repo:missing", None).unwrap());
+
+        let layer = |name: &str, bytes: &[u8]| {
+            let mut l = write_blob(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, bytes).unwrap();
+            l.annotations = Some(BTreeMap::from([(
+                ANNOTATION_FILEPATH.to_string(),
+                name.to_string(),
+            )]));
+            l
+        };
+
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+
+        // Valid cached split set passes.
+        write_test_manifest_ref(
+            &dir,
+            "owner/repo:good-split",
+            vec![
+                layer("m-00001-of-00002.gguf", &s0),
+                layer("m-00002-of-00002.gguf", &s1),
+            ],
+        );
+        assert!(check_cached(&dir, "owner/repo:good-split", None).unwrap());
+
+        // Pre-existing incomplete cached split fails validation.
+        write_test_manifest_ref(
+            &dir,
+            "owner/repo:bad-split",
+            vec![layer("m-00001-of-00002.gguf", &s0)],
+        );
+        let err = check_cached(&dir, "owner/repo:bad-split", None).unwrap_err();
+        assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+
+        // A ref whose layer blob is missing on disk is treated as uncached (`Ok(false)`).
+        let mut missing_layer = Descriptor {
+            media_type: MEDIA_TYPE_MODEL_WEIGHT_RAW.to_string(),
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            size: 16,
+            ..Default::default()
+        };
+        missing_layer.annotations = Some(BTreeMap::from([(
+            ANNOTATION_FILEPATH.to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        )]));
+        write_test_manifest_ref(&dir, "owner/repo:missing-blob", vec![missing_layer]);
+        assert!(!check_cached(&dir, "owner/repo:missing-blob", None).unwrap());
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn manifest_and_config(dir: &Path, commit: &str) -> (Manifest, serde_json::Value) {
