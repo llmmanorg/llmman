@@ -1010,15 +1010,27 @@ async fn pull_unexplained(
                 Ok(notices) => notices,
                 Err(e) => return Err(reject_stored(store_path, &normalized, e)),
             };
-            if let Err(e) = store
-                .read_manifest(&stored.digest)
-                .and_then(|m| crate::modelpack::validate_stored_gguf_splits(store_path, &m))
-            {
+            if let Err(e) = validate_pulled_gguf_splits(&store, store_path, &stored) {
                 return Err(reject_stored(store_path, &normalized, e));
             }
             Ok(notices)
         }
     }
+}
+
+/// Validates split GGUF shards for a freshly pulled OCI image manifest, while
+/// skipping multi-manifest OCI indexes and Docker manifest lists that carry no
+/// `config`/`layers` (stored as-is by `go-shim/backend_docker.go`).
+fn validate_pulled_gguf_splits(
+    store: &OciStore,
+    store_path: &std::path::Path,
+    stored: &crate::storage::oci::Descriptor,
+) -> anyhow::Result<()> {
+    if stored.is_manifest_index() {
+        return Ok(());
+    }
+    let manifest = store.read_manifest(&stored.digest)?;
+    crate::modelpack::validate_stored_gguf_splits(store_path, &manifest)
 }
 
 /// A failed on-demand pull as the caller sees it: a 404 when the source says

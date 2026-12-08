@@ -4488,6 +4488,82 @@ async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
 }
 
 #[test]
+fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OciStore::open(dir.path()).unwrap();
+
+    // 1. OCI image index and Docker manifest list have no config/layers; pull-time
+    // split validation must skip them rather than failing `read_manifest`.
+    for (name, media_type) in [
+        (
+            "example.invalid/multiarch-oci:v1",
+            crate::storage::oci::MEDIA_TYPE_OCI_INDEX,
+        ),
+        (
+            "example.invalid/multiarch-docker:v1",
+            crate::storage::oci::MEDIA_TYPE_DOCKER_MANIFEST_LIST,
+        ),
+    ] {
+        let index_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": media_type,
+            "manifests": []
+        });
+        let desc = store
+            .write_blob(media_type, &serde_json::to_vec(&index_json).unwrap())
+            .unwrap();
+        store.tag(desc, name).unwrap();
+        let stored = store.find(name).unwrap();
+        validate_pulled_gguf_splits(&store, dir.path(), &stored)
+            .unwrap_or_else(|e| panic!("expected index {media_type} to pass, got {e:#}"));
+    }
+
+    // 2. Single-image manifests still run split validation and fail on incomplete splits.
+    let p = crate::gguf::write_test_gguf_with(&[("split.no", 0), ("split.count", 2)]);
+    let shard_bytes = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).ok();
+    let mut layer = store
+        .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard_bytes)
+        .unwrap();
+    layer.annotations = Some(
+        [(
+            "org.cncf.model.filepath".to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        )]
+        .into(),
+    );
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    let manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg,
+        layers: vec![layer],
+        annotations: None,
+    };
+    let m_desc = store.write_manifest(&manifest).unwrap();
+    store.tag(m_desc, "example.invalid/bad-split:v1").unwrap();
+    let bad_stored = store.find("example.invalid/bad-split:v1").unwrap();
+    let err = validate_pulled_gguf_splits(&store, dir.path(), &bad_stored).unwrap_err();
+    assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+
+    // 3. Corrupt single-image manifests are still rejected.
+    let corrupt = store
+        .write_blob(
+            "application/vnd.oci.image.manifest.v1+json",
+            br#"{"schemaVersion":2}"#,
+        )
+        .unwrap();
+    store
+        .tag(corrupt, "example.invalid/corrupt-manifest:v1")
+        .unwrap();
+    let corrupt_stored = store.find("example.invalid/corrupt-manifest:v1").unwrap();
+    assert!(validate_pulled_gguf_splits(&store, dir.path(), &corrupt_stored).is_err());
+}
+
+#[test]
 fn keyed_lock_is_per_key_and_release_only_drops_unreferenced_entries() {
     let registry: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =
         StdMutex::new(HashMap::new());

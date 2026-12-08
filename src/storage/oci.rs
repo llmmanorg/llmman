@@ -53,6 +53,10 @@ where
     }
 }
 
+pub const MEDIA_TYPE_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub const MEDIA_TYPE_DOCKER_MANIFEST_LIST: &str =
+    "application/vnd.docker.distribution.manifest.list.v2+json";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Descriptor {
@@ -65,6 +69,16 @@ pub struct Descriptor {
         serialize_with = "serialize_sorted_annotations"
     )]
     pub annotations: Option<std::collections::HashMap<String, String>>,
+}
+
+impl Descriptor {
+    /// True when this descriptor refers to an OCI image index or Docker
+    /// manifest list (multi-manifest wrapper without `config`/`layers`).
+    pub fn is_manifest_index(&self) -> bool {
+        let mt = self.media_type.split(';').next().unwrap_or("").trim();
+        mt.eq_ignore_ascii_case(MEDIA_TYPE_OCI_INDEX)
+            || mt.eq_ignore_ascii_case(MEDIA_TYPE_DOCKER_MANIFEST_LIST)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

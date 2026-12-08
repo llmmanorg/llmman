@@ -747,22 +747,22 @@ pub(crate) fn validate_gguf_shards(
     Ok(())
 }
 
-/// Seekable window into `[start, start + len)` of an underlying file, used to
+/// Seekable window into `[start, start + len)` of an underlying reader, used to
 /// parse GGUF headers directly inside uncompressed tar blobs without extracting
 /// multi-gigabyte layers to disk.
-struct FileSlice<'a> {
-    file: &'a mut std::fs::File,
+struct ReadSlice<'a, R> {
+    reader: &'a mut R,
     start: u64,
     len: u64,
     pos: u64,
 }
 
-impl<'a> FileSlice<'a> {
-    fn new(file: &'a mut std::fs::File, start: u64, len: u64) -> std::io::Result<Self> {
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(start))?;
+impl<'a, R: std::io::Seek> ReadSlice<'a, R> {
+    fn new(reader: &'a mut R, start: u64, len: u64) -> std::io::Result<Self> {
+        use std::io::SeekFrom;
+        reader.seek(SeekFrom::Start(start))?;
         Ok(Self {
-            file,
+            reader,
             start,
             len,
             pos: 0,
@@ -770,20 +770,20 @@ impl<'a> FileSlice<'a> {
     }
 }
 
-impl std::io::Read for FileSlice<'_> {
+impl<R: std::io::Read> std::io::Read for ReadSlice<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let remaining = self.len.saturating_sub(self.pos);
         if remaining == 0 {
             return Ok(0);
         }
         let max = buf.len().min(remaining as usize);
-        let n = self.file.read(&mut buf[..max])?;
+        let n = self.reader.read(&mut buf[..max])?;
         self.pos += n as u64;
         Ok(n)
     }
 }
 
-impl std::io::Seek for FileSlice<'_> {
+impl<R: std::io::Seek> std::io::Seek for ReadSlice<'_, R> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         let next = match pos {
             std::io::SeekFrom::Start(n) => Some(n),
@@ -799,7 +799,7 @@ impl std::io::Seek for FileSlice<'_> {
         let abs = self.start.checked_add(next).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
         })?;
-        self.file.seek(std::io::SeekFrom::Start(abs))?;
+        self.reader.seek(std::io::SeekFrom::Start(abs))?;
         self.pos = next;
         Ok(self.pos)
     }
@@ -811,13 +811,20 @@ fn inspect_tar_gguf_shards(
     let file =
         std::fs::File::open(blob_path).with_context(|| format!("open {}", blob_path.display()))?;
     let blob_len = file.metadata()?.len();
-    let mut archive = tar::Archive::new(file);
+    inspect_tar_gguf_shards_reader(file, blob_len)
+}
+
+fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    blob_len: u64,
+) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
+    let mut archive = tar::Archive::new(reader);
     // Keyed by normalized full path (`layers::entry_name`) so later entries at
     // the same path (e.g. `tar --append` updates) overwrite earlier ones,
     // matching `layers::unpack_tar`.
     let mut entries: std::collections::BTreeMap<String, (std::ffi::OsString, u64, u64)> =
         std::collections::BTreeMap::new();
-    for entry in archive.entries().context("read tar archive")? {
+    for entry in archive.entries_with_seek().context("read tar archive")? {
         let entry = entry.context("read tar entry")?;
         let kind = entry.header().entry_type();
         if kind.is_pax_global_extensions() || kind.is_symlink() || kind.is_hard_link() {
@@ -849,12 +856,12 @@ fn inspect_tar_gguf_shards(
         .cloned()
         .collect();
     let chosen = if weights.is_empty() { all } else { weights };
-    let mut file = archive.into_inner();
+    let mut reader = archive.into_inner();
     let mut out = Vec::with_capacity(chosen.len());
     for (name, offset, size) in chosen {
         let avail = blob_len.saturating_sub(offset).min(size);
         let label = name.to_string_lossy().into_owned();
-        let info = FileSlice::new(&mut file, offset, avail)
+        let info = ReadSlice::new(&mut reader, offset, avail)
             .map_err(anyhow::Error::from)
             .and_then(|slice| crate::gguf::read_info_reader(slice, avail, &label));
         out.push((name, info));
@@ -903,7 +910,9 @@ pub(crate) fn validate_stored_gguf_splits(
                 .unwrap_or_else(|| std::ffi::OsString::from(layer_hex));
             shards.push((name, crate::gguf::read_info(&blob_path), ()));
         } else if !is_compressed {
-            for (name, info) in inspect_tar_gguf_shards(&blob_path)? {
+            let found = inspect_tar_gguf_shards(&blob_path)?;
+            anyhow::ensure!(!found.is_empty(), "no .gguf in tar layer {}", layer.digest);
+            for (name, info) in found {
                 shards.push((name, info, ()));
             }
         } else {
@@ -4129,6 +4138,40 @@ mod tests {
             "{err:#}"
         );
 
+        // 4b. Uncompressed tar layers selected as GGUF weight layers must contain at least
+        // one `.gguf` entry; empty or non-GGUF tar layers fail immediately at pull time.
+        let mut empty_tar_layer = raw_tar_blob(&[]);
+        empty_tar_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let (_, mut empty_tar_manifest) = manifest_with(vec![]);
+        empty_tar_manifest.layers = vec![empty_tar_layer];
+        let err = validate_stored_gguf_splits(store.root(), &empty_tar_manifest).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no .gguf in tar layer"),
+            "{err:#}"
+        );
+
+        let mut non_gguf_tar_layer = raw_tar_blob(&[("README.md", b"not a gguf")]);
+        non_gguf_tar_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let (_, mut non_gguf_tar_manifest) = manifest_with(vec![]);
+        non_gguf_tar_manifest.layers = vec![non_gguf_tar_layer];
+        let err = validate_stored_gguf_splits(store.root(), &non_gguf_tar_manifest).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no .gguf in tar layer"),
+            "{err:#}"
+        );
+
         // 5. Compressed tar layers defer to load time (avoiding double decompression at pull).
         let (_, mut gz_tar) = manifest_with(vec![]);
         gz_tar.layers = vec![tar_layer(
@@ -4146,6 +4189,80 @@ mod tests {
         assert!(
             format!("{load_err:#}").contains("declares 2 shards"),
             "{load_err:#}"
+        );
+    }
+
+    #[test]
+    fn inspect_tar_gguf_shards_seeks_past_large_payloads_without_reading_tensors() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicU64>,
+        }
+        impl std::io::Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for CountingCursor {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let padded_shard = |split_no: u32| -> Vec<u8> {
+            let p =
+                crate::gguf::write_test_gguf_with(&[("split.no", split_no), ("split.count", 2)]);
+            let mut bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            // Pad with 2 MiB of dummy tensor bytes after the GGUF header.
+            bytes.resize(bytes.len() + 2 * 1024 * 1024, 0);
+            bytes
+        };
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [
+                ("m-00001-of-00002.gguf", padded_shard(0)),
+                ("m-00002-of-00002.gguf", padded_shard(1)),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, body.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let blob_len = tar_bytes.len() as u64;
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let cursor = CountingCursor {
+            inner: std::io::Cursor::new(tar_bytes),
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        let inspected = inspect_tar_gguf_shards_reader(cursor, blob_len).unwrap();
+        assert_eq!(inspected.len(), 2);
+        let mut seen_nos = Vec::new();
+        for (_, info) in inspected {
+            let info = info.expect("padded shard header should parse cleanly");
+            assert_eq!(info.u64("split.count"), Some(2));
+            seen_nos.push(info.u64("split.no").unwrap());
+        }
+        seen_nos.sort_unstable();
+        assert_eq!(seen_nos, vec![0, 1]);
+
+        let total_read = bytes_read.load(Ordering::Relaxed);
+        assert!(
+            total_read < 64 * 1024,
+            "expected entries_with_seek() to skip 4+ MiB of tensor data, but read {total_read} bytes"
         );
     }
 
