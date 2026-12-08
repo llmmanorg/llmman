@@ -179,7 +179,7 @@ impl Observer {
                 break;
             }
         }
-        if self.lines.overflowed() {
+        if !self.done() && self.lines.overflowed() {
             self.end(ObservationEnd::Limit);
         }
         observation.ended = self.ended;
@@ -269,6 +269,7 @@ impl Observer {
                     let delta = choice.get("delta");
                     if text(delta, "reasoning_content").is_some()
                         || text(delta, "reasoning").is_some()
+                        || text(delta, "thinking").is_some()
                         || has_tool_arguments(choice)
                     {
                         marks.token = true;
@@ -279,8 +280,9 @@ impl Observer {
                         marks.token = true;
                         marks.answer = true;
                     }
-                    // The last content chunk names why the reply stopped.
-                    payload.terminal |= is_set(choice.get("finish_reason"));
+                    // A finish reason ends one choice, not the reply: with
+                    // several choices a later one may still send text, so
+                    // only `[DONE]` ends a chat reply.
                 }
             }
             Shape::Completions => {
@@ -290,7 +292,6 @@ impl Observer {
                         marks.token = true;
                         marks.answer = true;
                     }
-                    payload.terminal |= is_set(choice.get("finish_reason"));
                 }
             }
             Shape::Responses => {
@@ -373,11 +374,6 @@ fn event_type(value: &Value) -> Option<&str> {
     value.get("type").and_then(Value::as_str)
 }
 
-/// Whether `value` is present and not JSON `null`.
-fn is_set(value: Option<&Value>) -> bool {
-    !matches!(value, None | Some(Value::Null))
-}
-
 /// A nonempty string field of `value`. Whitespace alone counts as generated
 /// text.
 fn text<'a>(value: Option<&'a Value>, field: &str) -> Option<&'a str> {
@@ -387,17 +383,24 @@ fn text<'a>(value: Option<&'a Value>, field: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-/// Whether a chat delta carries tool-call arguments.
+/// Whether a chat delta carries tool-call arguments, in the `tool_calls`
+/// array or the legacy `function_call` object.
 fn has_tool_arguments(choice: &Value) -> bool {
-    choice
-        .get("delta")
+    let delta = choice.get("delta");
+    let in_array = delta
         .and_then(|delta| delta.get("tool_calls"))
         .and_then(Value::as_array)
         .is_some_and(|calls| {
             calls
                 .iter()
                 .any(|call| text(call.get("function"), "arguments").is_some())
-        })
+        });
+    in_array
+        || text(
+            delta.and_then(|delta| delta.get("function_call")),
+            "arguments",
+        )
+        .is_some()
 }
 
 /// A Responses delta event's text, when nonempty.
@@ -935,16 +938,16 @@ mod tests {
         for (shape, why, generated, terminal, later) in [
             (
                 Chat,
-                "the last chat content chunk names why the reply stopped",
+                "[DONE] ends a chat reply",
                 r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
-                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "[DONE]",
                 r#"{"choices":[{"delta":{"content":"late"}}]}"#,
             ),
             (
                 Completions,
-                "the legacy dialect reports the stop reason the same way",
+                "so does the legacy dialect's",
                 r#"{"choices":[{"text":"Once"}]}"#,
-                r#"{"choices":[{"text":"","finish_reason":"stop"}]}"#,
+                "[DONE]",
                 r#"{"choices":[{"text":"late"}]}"#,
             ),
             (
@@ -993,6 +996,92 @@ mod tests {
             );
             // Only the legacy text is answer text already.
             assert_eq!(observer.answer(), shape == Completions, "{why}");
+        }
+    }
+
+    /// A finish reason ends one choice, so a later choice's answer still
+    /// fires, in both chat dialects.
+    #[test]
+    fn a_finished_choice_does_not_end_the_reply() {
+        let mut chat = observer(Shape::Chat);
+        let first = observe_all(
+            &mut chat,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(first.milestones, TOKEN);
+        let later = observe_all(
+            &mut chat,
+            &[r#"{"choices":[{"index":1,"delta":{"content":"Hi"}}]}"#],
+        );
+        assert!(later.milestones.answer);
+
+        let mut completions = observer(Shape::Completions);
+        observe_all(
+            &mut completions,
+            &[r#"{"choices":[{"index":0,"text":"","finish_reason":"stop"}]}"#],
+        );
+        let later = observe_all(
+            &mut completions,
+            &[r#"{"choices":[{"index":1,"text":"Hi"}]}"#],
+        );
+        assert_eq!(later.milestones, BOTH);
+    }
+
+    /// Thinking and the legacy `function_call` are generated output too.
+    #[test]
+    fn thinking_and_legacy_function_call_arguments_fire_the_token() {
+        for delta in [
+            r#"{"thinking":"hm"}"#,
+            r#"{"function_call":{"arguments":"{}"}}"#,
+        ] {
+            let mut observer = chat();
+            let seen = observe_all(
+                &mut observer,
+                &[&format!(r#"{{"choices":[{{"delta":{delta}}}]}}"#)],
+            );
+            assert_eq!(seen.milestones, TOKEN, "{delta}");
+        }
+        let mut observer = chat();
+        let seen = observe_all(
+            &mut observer,
+            &[r#"{"choices":[{"delta":{"function_call":{"name":"f","arguments":""}}}]}"#],
+        );
+        assert_eq!(seen.milestones, Milestone::default(), "a name alone");
+    }
+
+    /// An oversized line after both milestones, in the same chunk, is not a
+    /// failure of the observation.
+    #[test]
+    fn an_overflow_after_both_milestones_is_not_reported() {
+        let mut observer = Observer::new(Dialect::OpenAi, 64).unwrap();
+        let mut chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n".to_vec();
+        chunk.extend(std::iter::repeat_n(b'x', 100));
+        chunk.push(b'\n');
+        let seen = observer.observe(&chunk);
+        assert_eq!(seen.milestones, BOTH);
+        assert_eq!(seen.ended, None);
+    }
+
+    /// The line ending does not count toward the limit, CR included.
+    #[test]
+    fn a_crlf_line_at_the_limit_fits() {
+        let line = r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#;
+        for pieces in [
+            vec![format!("{line}\r\n\r\n")],
+            vec![format!("{line}\r"), "\n\r\n".into()],
+        ] {
+            let mut observer = Observer::new(Dialect::OpenAi, line.len()).unwrap();
+            let mut seen = Observation::default();
+            for piece in &pieces {
+                let observed = observer.observe(piece.as_bytes());
+                seen.milestones |= observed.milestones;
+                seen.ended = seen.ended.or(observed.ended);
+            }
+            assert_eq!(seen.milestones, BOTH, "{pieces:?}");
+            assert_eq!(seen.ended, None);
         }
     }
 

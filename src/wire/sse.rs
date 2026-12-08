@@ -45,18 +45,25 @@ impl LineBuffer {
             return lines;
         }
         self.buf.extend_from_slice(chunk);
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            if self.limit.is_some_and(|limit| pos > limit) {
+        let mut start = 0;
+        while let Some(offset) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + offset;
+            let line = &self.buf[start..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if self.limit.is_some_and(|limit| line.len() > limit) {
                 return self.overflow(lines);
             }
             lines.push(
-                String::from_utf8_lossy(&self.buf[..pos])
+                String::from_utf8_lossy(line)
                     .trim_end_matches('\r')
                     .to_string(),
             );
-            self.buf.drain(..=pos);
+            start = end + 1;
         }
-        if self.limit.is_some_and(|limit| self.buf.len() > limit) {
+        self.buf.drain(..start);
+        // A trailing CR may be the first half of a CRLF ending.
+        let tail = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len();
+        if self.limit.is_some_and(|limit| tail > limit) {
             return self.overflow(lines);
         }
         lines
