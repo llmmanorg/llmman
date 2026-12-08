@@ -158,7 +158,7 @@ fn report_incomplete_images(store_root: &Path) {
             .map(|manifest| {
                 std::iter::once(&manifest.config)
                     .chain(manifest.layers.iter())
-                    .all(|l| blob_exists(store_root, &l.digest))
+                    .all(|l| blob_exists(&store, &l.digest, l.size))
             })
             .unwrap_or(false);
         if !complete {
@@ -170,16 +170,15 @@ fn report_incomplete_images(store_root: &Path) {
     }
 }
 
-/// True if `digest` ("sha256:<hex>") names a blob file that's actually
-/// present under `store_root`. Malformed digests (no `sha256:` prefix —
-/// shouldn't happen for anything llmman itself ever wrote, but a
-/// hand-edited or foreign-tool-written manifest could) count as "not
-/// present" rather than panicking.
-fn blob_exists(store_root: &Path, digest: &str) -> bool {
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return false;
-    };
-    store_root.join("blobs").join("sha256").join(hex).is_file()
+/// True if `digest` ("sha256:<hex>") names a regular blob file of
+/// `expected_size` bytes in `store` (without following symlinks), matching
+/// the read/write regular-file guard. Malformed digests (a hand-edited or
+/// foreign-tool-written manifest could carry one) are rejected by
+/// [`OciStore::blob_path`] and count as "not present" rather than panicking.
+fn blob_exists(store: &OciStore, digest: &str, expected_size: u64) -> bool {
+    store
+        .blob_path(digest)
+        .is_ok_and(|path| crate::hf::oci::is_reusable_blob(&path, expected_size))
 }
 
 #[cfg(test)]
@@ -202,17 +201,33 @@ mod tests {
 
     #[test]
     fn blob_exists_requires_the_sha256_prefix_and_a_real_file() {
-        let dir = std::env::temp_dir().join(format!("llmman-repair-test-{}", std::process::id()));
-        let blobs = dir.join("blobs").join("sha256");
-        std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("abc123"), b"hi").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path()).unwrap();
+        let desc = store.write_blob("text/plain", b"hi").unwrap();
 
-        assert!(blob_exists(&dir, "sha256:abc123"));
-        assert!(!blob_exists(&dir, "sha256:does-not-exist"));
-        assert!(!blob_exists(&dir, "abc123")); // missing "sha256:" prefix
-        assert!(!blob_exists(&dir, "md5:abc123")); // wrong algorithm prefix
+        assert!(blob_exists(&store, &desc.digest, 2));
+        assert!(!blob_exists(&store, &desc.digest, 1)); // truncated/wrong size
+        assert!(!blob_exists(&store, &desc.digest, 3)); // wrong size
+        assert!(!blob_exists(&store, &format!("sha256:{:064x}", 1), 2)); // does not exist
+        assert!(!blob_exists(&store, "sha256:", 0)); // empty digest
+        assert!(!blob_exists(&store, "sha256:abc123", 2)); // not a full sha256 hex
+        assert!(!blob_exists(&store, "sha256:../sha256/abc123", 2)); // path traversal
+        let hex = desc.digest.strip_prefix("sha256:").unwrap();
+        assert!(!blob_exists(&store, hex, 2)); // missing "sha256:" prefix
+        assert!(!blob_exists(&store, &format!("md5:{hex}"), 2)); // wrong algorithm prefix
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        let dir_digest = format!("sha256:{:064x}", 2);
+        std::fs::create_dir(store.blob_path(&dir_digest).unwrap()).unwrap();
+        assert!(!blob_exists(&store, &dir_digest, 0)); // directory, not a regular file
+
+        #[cfg(unix)]
+        {
+            let link_digest = format!("sha256:{:064x}", 3);
+            let target = dir.path().join("outside");
+            std::fs::write(&target, b"hi").unwrap();
+            std::os::unix::fs::symlink(&target, store.blob_path(&link_digest).unwrap()).unwrap();
+            assert!(!blob_exists(&store, &link_digest, 2));
+        }
     }
 
     // filetime_set (and its libc_timeval/set_file_times helpers) are

@@ -700,8 +700,7 @@ mod tests {
         let dir = tempfile();
         let desc = write_blob(&dir, "text/plain", b"manifest").unwrap();
         let path = digest_to_path(&dir, &desc.digest).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        crate::fsutil::set_mtime(&path, old).unwrap();
+        crate::fsutil::backdate_mtime(&path);
 
         write_blob(&dir, "text/plain", b"manifest").unwrap();
 
@@ -801,8 +800,7 @@ mod tests {
         let target = dir.join("external-target");
         std::fs::write(&target, b"other bytes").unwrap();
         assert_eq!(target.metadata().unwrap().len() as usize, data.len());
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        crate::fsutil::set_mtime(&target, old).unwrap();
+        crate::fsutil::backdate_mtime(&target);
         std::os::unix::fs::symlink(&target, &dest).unwrap();
 
         let desc = write_blob(&dir, "text/plain", data).unwrap();
@@ -840,8 +838,7 @@ mod tests {
             let target = dir.join("external-target");
             std::fs::write(&target, b"placeholder").unwrap();
             assert_eq!(target.metadata().unwrap().len() as usize, data.len());
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-            crate::fsutil::set_mtime(&target, old).unwrap();
+            crate::fsutil::backdate_mtime(&target);
             std::os::unix::fs::symlink(&target, &dest).unwrap();
 
             let src = dir.join("shard.bin");

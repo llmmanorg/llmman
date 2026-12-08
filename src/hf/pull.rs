@@ -808,7 +808,7 @@ mod tests {
         let dest = dir.join("dest");
         std::fs::write(&tmp, b"content").unwrap();
         std::fs::write(&dest, b"content").unwrap(); // a sibling already won
-        backdate(&dest);
+        crate::fsutil::backdate_mtime(&dest);
 
         assert!(!move_into_place(&tmp, &dest).unwrap());
         assert_fresh(&dest);
@@ -818,11 +818,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    fn backdate(path: &Path) {
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        crate::fsutil::set_mtime(path, old).unwrap();
     }
 
     fn assert_fresh(path: &Path) {
@@ -1292,7 +1287,7 @@ mod tests {
         let blob = dir.path().join("blobs").join("sha256").join(&hex);
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, &body).unwrap();
-        backdate(&blob);
+        crate::fsutil::backdate_mtime(&blob);
 
         // The mock serves no body, so this passes only by reusing the blob.
         let progress_key = "hf-pull-reused-blob";

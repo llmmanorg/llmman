@@ -18,6 +18,14 @@ pub fn set_mtime(path: &Path, when: std::time::SystemTime) -> std::io::Result<()
         .set_modified(when)
 }
 
+/// Backdates `path`'s mtime by two hours so tests can check whether an
+/// operation refreshed or left the file untouched.
+#[cfg(test)]
+pub(crate) fn backdate_mtime(path: &Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    set_mtime(path, old).unwrap();
+}
+
 /// Sets `path`'s mtime to now, ignoring failure. A reused blob is touched so
 /// a sweep's grace window and `rm`'s reclaim see it as used just now.
 pub fn touch(path: &Path) {
