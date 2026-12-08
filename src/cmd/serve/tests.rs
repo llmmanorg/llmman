@@ -4759,6 +4759,143 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
     );
 }
 
+#[tokio::test]
+async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OciStore::open(dir.path()).unwrap();
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    let gguf = crate::gguf::test_gguf_bytes_with(&[]);
+
+    let tag_single = |reference: &str, media_type: &str, filename: &str, bytes: &[u8]| {
+        let mut layer = store.write_blob(media_type, bytes).unwrap();
+        layer.annotations =
+            Some([("org.cncf.model.filepath".to_string(), filename.to_string())].into());
+        let desc = store
+            .write_manifest(&crate::storage::oci::Manifest {
+                schema_version: 2,
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                artifact_type: None,
+                config: cfg.clone(),
+                layers: vec![layer.clone()],
+                annotations: None,
+            })
+            .unwrap();
+        store.tag(desc.clone(), reference).unwrap();
+        (desc, layer)
+    };
+
+    // 1. Regular cached GGUF blob passes.
+    let ok_ref = "example.invalid/cached-regular:v1";
+    tag_single(
+        ok_ref,
+        "application/vnd.docker.ai.gguf.v3",
+        "model.gguf",
+        &gguf,
+    );
+    assert!(pull_checked(dir.path(), ok_ref).await.unwrap().is_empty());
+
+    // 2. Layer blob replaced by a directory fails with "regular file" and keeps the ref.
+    let dir_layer_ref = "example.invalid/cached-dir-layer:v1";
+    let (dir_desc, dir_layer) = tag_single(
+        dir_layer_ref,
+        "application/vnd.docker.ai.gguf.v3",
+        "model-dir.gguf",
+        &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 1024)]),
+    );
+    let dir_blob_path = store.blob_path(&dir_layer.digest).unwrap();
+    std::fs::remove_file(&dir_blob_path).unwrap();
+    std::fs::create_dir(&dir_blob_path).unwrap();
+    let err = pull_checked(dir.path(), dir_layer_ref).await.unwrap_err();
+    assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+    assert_eq!(store.find(dir_layer_ref).unwrap().digest, dir_desc.digest);
+
+    // 3. Manifest blob replaced by a directory fails promptly with "regular file".
+    let dir_manifest_ref = "example.invalid/cached-dir-manifest:v1";
+    let (dir_mdesc, _) = tag_single(
+        dir_manifest_ref,
+        crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        "manifest-dir.gguf",
+        &gguf,
+    );
+    let dir_mpath = store.blob_path(&dir_mdesc.digest).unwrap();
+    std::fs::remove_file(&dir_mpath).unwrap();
+    std::fs::create_dir(&dir_mpath).unwrap();
+    let err = pull_checked(dir.path(), dir_manifest_ref)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+    assert_eq!(
+        store.find(dir_manifest_ref).unwrap().digest,
+        dir_mdesc.digest
+    );
+
+    #[cfg(unix)]
+    {
+        let replace_with_fifo = |path: &std::path::Path| {
+            std::fs::remove_file(path).unwrap();
+            let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        };
+
+        // 4. Layer blob replaced by a symlink is rejected without following it.
+        let link_target = dir.path().join("outside-regular.gguf");
+        std::fs::write(&link_target, &gguf).unwrap();
+        let sym_ref = "example.invalid/cached-sym-layer:v1";
+        let (sym_desc, sym_layer) = tag_single(
+            sym_ref,
+            "application/vnd.docker.ai.gguf.v3",
+            "model-sym.gguf",
+            &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 2048)]),
+        );
+        let sym_path = store.blob_path(&sym_layer.digest).unwrap();
+        std::fs::remove_file(&sym_path).unwrap();
+        std::os::unix::fs::symlink(&link_target, &sym_path).unwrap();
+        let err = pull_checked(dir.path(), sym_ref).await.unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        assert_eq!(store.find(sym_ref).unwrap().digest, sym_desc.digest);
+
+        // 5. Layer blob replaced by a FIFO (no writer) fails promptly instead of hanging.
+        let fifo_layer_ref = "example.invalid/cached-fifo-layer:v1";
+        let (fifo_desc, fifo_layer) = tag_single(
+            fifo_layer_ref,
+            "application/vnd.docker.ai.gguf.v3",
+            "model-fifo.gguf",
+            &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 4096)]),
+        );
+        replace_with_fifo(&store.blob_path(&fifo_layer.digest).unwrap());
+        let err = pull_checked(dir.path(), fifo_layer_ref).await.unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        assert_eq!(store.find(fifo_layer_ref).unwrap().digest, fifo_desc.digest);
+
+        // 6. Manifest blob replaced by a FIFO (for both OCI and HF refs, exercising
+        // `is_stale_stored_model` as well) fails promptly instead of hanging.
+        for (idx, mref) in [
+            "example.invalid/cached-fifo-manifest:v1",
+            "hf.co/o/cached-fifo-manifest:latest",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mdesc, _) = tag_single(
+                mref,
+                crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+                &format!("fifo-manifest-{idx}.gguf"),
+                &gguf,
+            );
+            replace_with_fifo(&store.blob_path(&mdesc.digest).unwrap());
+            let err = pull_checked(dir.path(), mref).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("regular file"),
+                "{mref}: {err:#}"
+            );
+            assert_eq!(store.find(mref).unwrap().digest, mdesc.digest);
+        }
+    }
+}
+
 #[test]
 fn reject_stored_removes_matching_digest_and_preserves_concurrent_copy() {
     let dir = tempfile::tempdir().unwrap();

@@ -805,13 +805,16 @@ impl<R: std::io::Seek> std::io::Seek for ReadSlice<'_, R> {
     }
 }
 
-fn inspect_tar_gguf_shards(
-    blob_path: &Path,
-) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
-    let file =
-        std::fs::File::open(blob_path).with_context(|| format!("open {}", blob_path.display()))?;
-    let blob_len = file.metadata()?.len();
-    inspect_tar_gguf_shards_reader(file, blob_len)
+fn file_is_gguf(file: &mut std::fs::File) -> anyhow::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut magic = [0u8; 4];
+    let is_gguf = match file.read_exact(&mut magic) {
+        Ok(()) => &magic == b"GGUF",
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e.into()),
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(is_gguf)
 }
 
 fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
@@ -889,10 +892,15 @@ pub(crate) fn validate_stored_gguf_splits(
     let mut shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, ())> = Vec::new();
     for layer in weight_layers {
         let layer_hex = digest_hex(&layer.digest)?;
-        let blob_path = raw_blob_path(store_path, layer)?;
+        let blob_path = store_path.join("blobs").join("sha256").join(layer_hex);
+        let mut file = crate::verify::open_regular_blob(&blob_path)?;
+        let blob_len = file
+            .metadata()
+            .with_context(|| format!("stat {}", blob_path.display()))?
+            .len();
         let is_raw = layer.media_type == HF_GGUF_MEDIA_TYPE
             || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-            || blob_is_gguf(&blob_path);
+            || file_is_gguf(&mut file)?;
         let is_compressed = layers::tar_compression(layer) != Compression::None
             || layer.media_type.ends_with("+gzip")
             || layer.media_type.ends_with(".gzip")
@@ -903,9 +911,14 @@ pub(crate) fn validate_stored_gguf_splits(
                 .and_then(|p| Path::new(p).file_name())
                 .map(std::ffi::OsStr::to_owned)
                 .unwrap_or_else(|| std::ffi::OsString::from(layer_hex));
-            shards.push((name, crate::gguf::read_info(&blob_path), ()));
+            let label = blob_path.display().to_string();
+            shards.push((
+                name,
+                crate::gguf::read_info_reader(file, blob_len, &label),
+                (),
+            ));
         } else if !is_compressed {
-            let found = inspect_tar_gguf_shards(&blob_path)?;
+            let found = inspect_tar_gguf_shards_reader(file, blob_len)?;
             anyhow::ensure!(!found.is_empty(), "no .gguf in tar layer {}", layer.digest);
             for (name, info) in found {
                 shards.push((name, info, ()));
@@ -4166,6 +4179,55 @@ mod tests {
             format!("{load_err:#}").contains("declares 2 shards"),
             "{load_err:#}"
         );
+
+        // 6. Non-regular layer blobs (directory, and symlink/FIFO on Unix) are
+        // rejected promptly without blocking, even for non-split filenames.
+        let mut dir_blob_layer = store
+            .write_blob(
+                "application/vnd.docker.ai.gguf.v3",
+                &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 512)]),
+            )
+            .unwrap();
+        dir_blob_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "plain.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let dir_path = store.blob_path(&dir_blob_layer.digest).unwrap();
+        std::fs::remove_file(&dir_path).unwrap();
+        std::fs::create_dir(&dir_path).unwrap();
+        let (_, mut dir_manifest) = manifest_with(vec![]);
+        dir_manifest.layers = vec![dir_blob_layer];
+        let err = validate_stored_gguf_splits(store.root(), &dir_manifest).unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+
+        #[cfg(unix)]
+        {
+            let mut fifo_layer = store
+                .write_blob(
+                    "application/vnd.docker.ai.gguf.v3",
+                    &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 768)]),
+                )
+                .unwrap();
+            fifo_layer.annotations = Some(
+                [(
+                    "org.cncf.model.filepath".to_string(),
+                    "fifo.gguf".to_string(),
+                )]
+                .into(),
+            );
+            let fifo_path = store.blob_path(&fifo_layer.digest).unwrap();
+            std::fs::remove_file(&fifo_path).unwrap();
+            let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let (_, mut fifo_manifest) = manifest_with(vec![]);
+            fifo_manifest.layers = vec![fifo_layer];
+            let err = validate_stored_gguf_splits(store.root(), &fifo_manifest).unwrap_err();
+            assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        }
     }
 
     #[test]

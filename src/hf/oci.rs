@@ -312,15 +312,16 @@ fn digest_to_path(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
 
 pub fn blob_exists(layout_dir: &Path, desc: &Descriptor) -> bool {
     match digest_to_path(layout_dir, &desc.digest) {
-        Ok(p) => std::fs::metadata(&p)
-            .map(|m| m.len() as i64 == desc.size)
+        Ok(p) => std::fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_file() && m.len() as i64 == desc.size)
             .unwrap_or(false),
         Err(_) => false,
     }
 }
 
 pub fn read_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>> {
-    std::fs::read(digest_to_path(layout_dir, digest)?).context("read blob")
+    let path = digest_to_path(layout_dir, digest)?;
+    crate::verify::read_regular_blob(&path).context("read blob")
 }
 
 /// Atomically writes `data` to the layout's blobs directory, keyed by its
