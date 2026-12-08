@@ -1855,7 +1855,7 @@ fn extract_model_layers(
                     continue;
                 }
                 let dest = root.join(rel_path);
-                if !cached_layer_file_matches(&dest, layer.size) {
+                if !crate::hf::oci::is_reusable_blob(&dest, layer.size) {
                     let blob = raw_blob_path(store_path, layer)?;
                     cache_layer_file(&blob, &dest, layer.size)
                         .with_context(|| format!("cache {rel_path} from blob store"))?;
@@ -1979,14 +1979,8 @@ pub fn resolve_model_tree(
     })
 }
 
-fn cached_layer_file_matches(dest: &Path, layer_size: u64) -> bool {
-    dest.symlink_metadata()
-        .map(|m| m.is_file() && m.len() == layer_size)
-        .unwrap_or(false)
-}
-
 fn cache_layer_file(src: &Path, dest: &Path, layer_size: u64) -> anyhow::Result<()> {
-    if cached_layer_file_matches(dest, layer_size) {
+    if crate::hf::oci::is_reusable_blob(dest, layer_size) {
         return Ok(());
     }
     std::fs::create_dir_all(dest.parent().context("no parent")?)?;
@@ -2048,7 +2042,7 @@ fn copy_file_atomic(src: &Path, dest: &Path, layer_size: u64) -> anyhow::Result<
 fn rename_into_place(tmp: &Path, dest: &Path, layer_size: u64) -> anyhow::Result<()> {
     match std::fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
-        Err(_) if cached_layer_file_matches(dest, layer_size) => Ok(()),
+        Err(_) if crate::hf::oci::is_reusable_blob(dest, layer_size) => Ok(()),
         Err(e) => Err(e).with_context(|| format!("rename {} to {}", tmp.display(), dest.display())),
     }
 }

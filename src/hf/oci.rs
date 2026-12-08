@@ -310,13 +310,18 @@ fn digest_to_path(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
     Ok(layout_dir.join("blobs").join(alg).join(hex))
 }
 
+/// True when `path` itself (without following symlinks) is a regular file of
+/// `expected_size` bytes — matching the read-side regular-file guard.
+pub(crate) fn is_reusable_blob(path: &Path, expected_size: u64) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && m.len() == expected_size)
+}
+
 pub fn blob_exists(layout_dir: &Path, desc: &Descriptor) -> bool {
-    match digest_to_path(layout_dir, &desc.digest) {
-        Ok(p) => std::fs::symlink_metadata(&p)
-            .map(|m| m.file_type().is_file() && m.len() as i64 == desc.size)
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    let Ok(expected_size) = u64::try_from(desc.size) else {
+        return false;
+    };
+    digest_to_path(layout_dir, &desc.digest).is_ok_and(|p| is_reusable_blob(&p, expected_size))
 }
 
 pub fn read_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>> {
@@ -331,26 +336,33 @@ pub fn write_blob(layout_dir: &Path, media_type: &str, data: &[u8]) -> Result<De
     let dir = layout_dir.join("blobs").join("sha256");
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(digest.trim_start_matches("sha256:"));
-    if let Ok(m) = std::fs::metadata(&dest) {
-        if m.len() as usize == data.len() {
-            crate::fsutil::touch(&dest);
-            return Ok(Descriptor {
-                media_type: media_type.to_string(),
-                digest,
-                size: data.len() as i64,
-                ..Default::default()
-            });
-        }
+    if is_reusable_blob(&dest, data.len() as u64) {
+        crate::fsutil::touch(&dest);
+        return Ok(Descriptor {
+            media_type: media_type.to_string(),
+            digest,
+            size: data.len() as i64,
+            ..Default::default()
+        });
     }
     // A counter, not a name derived from the digest: two concurrent
     // writes of byte-identical content (same digest) would otherwise
     // share a tmp path and could truncate each other mid-write.
     let tmp = dir.join(format!("{}-{}.tmp", std::process::id(), next_counter()));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
+        f.write_all(data)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, &dest)?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        if !is_reusable_blob(&dest, data.len() as u64) {
+            return Err(e.into());
+        }
+    }
     Ok(Descriptor {
         media_type: media_type.to_string(),
         digest,
@@ -408,18 +420,20 @@ pub fn write_blob_from_file(
     let digest = format!("sha256:{hex}");
     let dest = dir.join(digest.trim_start_matches("sha256:"));
 
-    // Content-addressed, so an existing blob of this digest already
-    // holds exactly these bytes. Renaming (never writing to `dest`
+    // Content-addressed, so an existing regular blob of this digest and
+    // size already holds these bytes. Checking `symlink_metadata` matches
+    // the read-side regular-file guard so a symlink at `dest` is replaced
+    // by the rename instead of reused. Renaming (never writing to `dest`
     // directly) is what keeps a concurrent writer of the same digest
     // from ever seeing a half-written blob at its final path.
-    if dest.exists() {
+    if is_reusable_blob(&dest, size) {
         crate::fsutil::touch(&dest);
     } else {
         match std::fs::rename(&staged, &dest) {
             Ok(()) => {}
-            // A sibling won the race and published the identical blob
-            // first; POSIX overwrites silently, Windows errors.
-            Err(_) if dest.exists() => {}
+            // A sibling won the race and published the identical regular
+            // blob first; POSIX overwrites silently, Windows errors.
+            Err(_) if is_reusable_blob(&dest, size) => {}
             Err(e) => {
                 if !consume {
                     let _ = std::fs::remove_file(&tmp);
@@ -773,6 +787,130 @@ mod tests {
         let d1 = write_blob(&dir, "text/plain", b"same content").unwrap();
         let d2 = write_blob(&dir, "text/plain", b"same content").unwrap();
         assert_eq!(d1.digest, d2.digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_replaces_symlink_at_destination_with_regular_file() {
+        let dir = tempfile();
+        let data = b"cached blob";
+        let digest = format!("sha256:{:x}", Sha256::digest(data));
+        let dest = digest_to_path(&dir, &digest).unwrap();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+        let target = dir.join("external-target");
+        std::fs::write(&target, b"other bytes").unwrap();
+        assert_eq!(target.metadata().unwrap().len() as usize, data.len());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        crate::fsutil::set_mtime(&target, old).unwrap();
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+
+        let desc = write_blob(&dir, "text/plain", data).unwrap();
+        assert_eq!(desc.digest, digest);
+        assert!(std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(read_blob(&dir, &desc.digest).unwrap(), data);
+        assert_eq!(std::fs::read(&target).unwrap(), b"other bytes");
+        assert!(
+            target
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap()
+                > std::time::Duration::from_secs(60),
+            "symlink target must not be touched or reused"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_from_file_replaces_symlink_at_destination_with_regular_file() {
+        for consume in [false, true] {
+            let dir = tempfile();
+            let data = b"model shard";
+            let digest = format!("sha256:{:x}", Sha256::digest(data));
+            let dest = digest_to_path(&dir, &digest).unwrap();
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+            let target = dir.join("external-target");
+            std::fs::write(&target, b"placeholder").unwrap();
+            assert_eq!(target.metadata().unwrap().len() as usize, data.len());
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+            crate::fsutil::set_mtime(&target, old).unwrap();
+            std::os::unix::fs::symlink(&target, &dest).unwrap();
+
+            let src = dir.join("shard.bin");
+            std::fs::write(&src, data).unwrap();
+
+            let desc =
+                write_blob_from_file(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &src, consume).unwrap();
+            assert_eq!(desc.digest, digest);
+            assert!(std::fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_file());
+            assert_eq!(read_blob(&dir, &desc.digest).unwrap(), data);
+            assert_eq!(std::fs::read(&target).unwrap(), b"placeholder");
+            assert!(
+                target
+                    .metadata()
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .elapsed()
+                    .unwrap()
+                    > std::time::Duration::from_secs(60),
+                "symlink target must not be touched or reused (consume={consume})"
+            );
+            assert_eq!(src.exists(), !consume);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn write_blob_from_file_replaces_wrong_sized_regular_file() {
+        let dir = tempfile();
+        let data = b"complete shard";
+        let digest = format!("sha256:{:x}", Sha256::digest(data));
+        let dest = digest_to_path(&dir, &digest).unwrap();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"short").unwrap();
+
+        let src = dir.join("shard.bin");
+        std::fs::write(&src, data).unwrap();
+
+        let desc = write_blob_from_file(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &src, false).unwrap();
+        assert_eq!(desc.digest, digest);
+        assert_eq!(read_blob(&dir, &desc.digest).unwrap(), data);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_blob_and_from_file_fail_cleanly_when_destination_is_a_directory() {
+        let dir = tempfile();
+        let data = b"directory collision";
+        let digest = format!("sha256:{:x}", Sha256::digest(data));
+        let dest = digest_to_path(&dir, &digest).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        assert!(write_blob(&dir, "text/plain", data).is_err());
+
+        let src = dir.join("input.bin");
+        std::fs::write(&src, data).unwrap();
+        assert!(write_blob_from_file(&dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, &src, false).is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
