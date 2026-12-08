@@ -1008,10 +1008,10 @@ async fn pull_unexplained(
                 // this runs in the daemon, whose stderr is a log
                 // file nobody is watching. See verify::Verdict.
                 Ok(notices) => notices,
-                Err(e) => return Err(reject_stored(store_path, &normalized, e)),
+                Err(e) => return Err(reject_stored(store_path, &normalized, &stored.digest, e)),
             };
             if let Err(e) = validate_pulled_gguf_splits(&store, store_path, &stored) {
-                return Err(reject_stored(store_path, &normalized, e));
+                return Err(reject_stored(store_path, &normalized, &stored.digest, e));
             }
             Ok(notices)
         }
@@ -1068,7 +1068,7 @@ fn verify_stored(
         // blinked is not — least of all for an air-gapped deployment,
         // which is who runs `enforce` in the first place.
         Err(e) if crate::verify::is_indeterminate(&e) => Err(e),
-        Err(e) => Err(reject_stored(store_path, model, e)),
+        Err(e) => Err(reject_stored(store_path, model, digest, e)),
     }
 }
 
@@ -1109,16 +1109,19 @@ pub(crate) fn verify_layers_found(
     Ok((crate::verify::pinned_reference(reference, desc), notices))
 }
 
-/// Drops a reference the policy refused, so a later pull cannot find it
-/// present and hand it out unchecked; blobs are left to the GC sweep. A
-/// failed removal is reported alongside the rejection rather than
-/// swallowed — the store then holds something this daemon won't serve.
+/// Drops a reference the policy or validation refused only if it still names
+/// `expected_digest`, so a later pull cannot find the rejected manifest
+/// present while a concurrent retag/copy to a different digest is preserved;
+/// blobs are left to the GC sweep. A failed removal is reported alongside the
+/// rejection rather than swallowed — the store then holds something this
+/// daemon won't serve.
 fn reject_stored(
     store_path: &std::path::Path,
     reference: &str,
+    expected_digest: &str,
     cause: anyhow::Error,
 ) -> anyhow::Error {
-    match OciStore::open(store_path).and_then(|s| s.remove(reference)) {
+    match OciStore::open(store_path).and_then(|s| s.remove_if_digest(reference, expected_digest)) {
         Ok(_) => cause,
         Err(e) => cause.context(format!(
             "could not remove the rejected model {reference} from the store ({e:#}); \

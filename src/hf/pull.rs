@@ -968,12 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pull_rejects_mismatched_split_gguf_shards_before_recording_the_ref() {
-        let shard = |no: u32, count: u32| -> Vec<u8> {
-            let p = crate::gguf::write_test_gguf_with(&[("split.no", no), ("split.count", count)]);
-            let bytes = std::fs::read(&p).unwrap();
-            std::fs::remove_file(&p).ok();
-            bytes
-        };
+        let shard = crate::gguf::test_split_gguf_bytes;
         let endpoint = mock_repo_owned(vec![
             ("m-Q4_K_M-00001-of-00002.gguf".to_string(), shard(1, 2)),
             ("m-Q4_K_M-00002-of-00002.gguf".to_string(), shard(0, 2)),

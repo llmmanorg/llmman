@@ -4452,9 +4452,7 @@ async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
     inner.cache_path = cache_path;
     let state = AppState(Arc::new(inner));
 
-    let p = crate::gguf::write_test_gguf_with(&[("split.no", 0), ("split.count", 2)]);
-    let bytes = std::fs::read(&p).unwrap();
-    std::fs::remove_file(&p).ok();
+    let bytes = crate::gguf::test_split_gguf_bytes(0, 2);
     let digest = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
 
     let up = handle_blob_upload(
@@ -4484,7 +4482,7 @@ async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("declares 2 shards"), "{body}");
     let store = OciStore::open(&store_path).unwrap();
-    assert!(store.find("bad-split").is_err());
+    assert!(store.list().unwrap().is_empty());
 }
 
 #[test]
@@ -4519,9 +4517,7 @@ fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
     }
 
     // 2. Single-image manifests still run split validation and fail on incomplete splits.
-    let p = crate::gguf::write_test_gguf_with(&[("split.no", 0), ("split.count", 2)]);
-    let shard_bytes = std::fs::read(&p).unwrap();
-    std::fs::remove_file(&p).ok();
+    let shard_bytes = crate::gguf::test_split_gguf_bytes(0, 2);
     let mut layer = store
         .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard_bytes)
         .unwrap();
@@ -4615,6 +4611,80 @@ fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
             "expected corrupt manifest case {idx} to fail"
         );
     }
+}
+
+#[test]
+fn reject_stored_removes_matching_digest_and_preserves_concurrent_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    let cache_path = dir.path().join("cache");
+    let store = OciStore::open(&store_path).unwrap();
+
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    let bad_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"bad-layer")
+        .unwrap();
+    let good_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"good-layer")
+        .unwrap();
+
+    let bad_manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg.clone(),
+        layers: vec![bad_layer],
+        annotations: None,
+    };
+    let good_manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg,
+        layers: vec![good_layer],
+        annotations: None,
+    };
+    let bad_desc = store.write_manifest(&bad_manifest).unwrap();
+    let good_desc = store.write_manifest(&good_manifest).unwrap();
+    assert_ne!(bad_desc.digest, good_desc.digest);
+
+    let target = "example.invalid/target:v1";
+    let source = "example.invalid/good-source:v1";
+    store.tag(good_desc.clone(), source).unwrap();
+
+    // 1. Normal rollback: `target` still points to `bad_desc.digest` -> removed.
+    store.tag(bad_desc.clone(), target).unwrap();
+    let err = reject_stored(
+        &store_path,
+        target,
+        &bad_desc.digest,
+        anyhow::anyhow!("split validation failed"),
+    );
+    assert!(
+        format!("{err:#}").contains("split validation failed"),
+        "{err:#}"
+    );
+    assert!(store.find(target).is_err());
+
+    // 2. Concurrent copy replaces `target` with `good_desc` before rollback runs ->
+    // `reject_stored` still returns the original rejection error but preserves `good_desc`.
+    store.tag(bad_desc.clone(), target).unwrap();
+    crate::cmd::cp::copy(&store, &cache_path, source, target).unwrap();
+    assert_eq!(store.find(target).unwrap().digest, good_desc.digest);
+
+    let err = reject_stored(
+        &store_path,
+        target,
+        &bad_desc.digest,
+        anyhow::anyhow!("split validation failed"),
+    );
+    assert!(
+        format!("{err:#}").contains("split validation failed"),
+        "{err:#}"
+    );
+    assert_eq!(store.find(target).unwrap().digest, good_desc.digest);
 }
 
 #[test]

@@ -215,10 +215,11 @@ mod tests {
         let layout = tempdir("bad-split-layout");
         oci::ensure_layout(&layout).unwrap();
 
-        let p = crate::gguf::write_test_gguf_with(&[("split.no", 0), ("split.count", 2)]);
-        let bytes = std::fs::read(&p).unwrap();
-        std::fs::remove_file(&p).ok();
-        std::fs::write(src.join("only-part.gguf"), &bytes).unwrap();
+        std::fs::write(
+            src.join("only-part.gguf"),
+            crate::gguf::test_split_gguf_bytes(0, 2),
+        )
+        .unwrap();
 
         let err = pull(
             src.to_str().unwrap(),

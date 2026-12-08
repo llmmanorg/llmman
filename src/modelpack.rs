@@ -819,35 +819,25 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
     blob_len: u64,
 ) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
     let mut archive = tar::Archive::new(reader);
-    // Keyed by normalized full path (`layers::entry_name`) so later entries at
+    // Keyed by normalized full path (`layers::entry_target`) so later entries at
     // the same path (e.g. `tar --append` updates) overwrite earlier ones,
     // matching `layers::unpack_tar`.
     let mut entries: std::collections::BTreeMap<String, (std::ffi::OsString, u64, u64)> =
         std::collections::BTreeMap::new();
     for entry in archive.entries_with_seek().context("read tar archive")? {
         let entry = entry.context("read tar entry")?;
-        let kind = entry.header().entry_type();
-        if kind.is_pax_global_extensions() || kind.is_symlink() || kind.is_hard_link() {
+        let layers::EntryTarget::File(norm_path) = layers::entry_target(&entry)? else {
             continue;
-        }
-        let raw = String::from_utf8(entry.path_bytes().into_owned())
-            .map_err(|e| anyhow!("tar entry name {:?} is not UTF-8", e.into_bytes()))?;
-        let is_dir = kind.is_dir() || (kind.is_file() && raw.ends_with('/'));
-        if is_dir || !(kind.is_file() || kind.is_contiguous()) {
-            continue;
-        }
+        };
         let offset = entry.raw_file_position();
         let size = entry.size();
         let end = offset
             .checked_add(size)
-            .ok_or_else(|| anyhow!("tar entry {raw:?} body offset overflow"))?;
+            .ok_or_else(|| anyhow!("tar entry {norm_path:?} body offset overflow"))?;
         anyhow::ensure!(
             end <= blob_len,
-            "tar entry {raw:?} is truncated: declared {size} bytes at offset {offset} exceeds blob size {blob_len}"
+            "tar entry {norm_path:?} is truncated: declared {size} bytes at offset {offset} exceeds blob size {blob_len}"
         );
-        let Some(norm_path) = layers::entry_name(&raw)? else {
-            continue;
-        };
         let base = norm_path.rsplit('/').next().unwrap_or(&norm_path);
         if !is_gguf_filename(base) {
             continue;
@@ -3480,19 +3470,12 @@ mod tests {
         (store, cache, dir)
     }
 
-    fn test_split_shard_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
-        let p = crate::gguf::write_test_gguf_with(&[
-            ("split.no", split_no),
-            ("split.count", split_count),
-        ]);
-        let bytes = std::fs::read(&p).unwrap();
-        let _ = std::fs::remove_file(&p);
-        bytes
-    }
-
     #[test]
     fn a_split_gguf_is_laid_out_under_canonical_shard_names() {
-        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let (store, cache, dir) = raw_gguf_model(
             "split",
             &[
@@ -3532,7 +3515,10 @@ mod tests {
     fn a_split_gguf_hardlinks_the_blobs_instead_of_copying_or_symlinking() {
         use sha2::Digest as _;
         use std::os::unix::fs::MetadataExt;
-        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let (store, cache, dir) = raw_gguf_model(
             "links",
             &[
@@ -3559,7 +3545,10 @@ mod tests {
 
     #[test]
     fn a_split_gguf_leaves_the_full_tree_directory_alone() {
-        let (shard1, shard2) = (test_split_shard_bytes(0, 2), test_split_shard_bytes(1, 2));
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let names = ["main/m-00001-of-00002.gguf", "main/m-00002-of-00002.gguf"];
         let (store, cache, dir) =
             raw_gguf_model("tree", &[(names[0], &shard1), (names[1], &shard2)]);
@@ -3954,28 +3943,10 @@ mod tests {
 
     #[test]
     fn validate_stored_gguf_splits_checks_raw_and_uncompressed_tar_and_skips_compressed_tar() {
-        let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
-            let p = crate::gguf::write_test_gguf_with(&[
-                ("split.no", split_no),
-                ("split.count", split_count),
-            ]);
-            let bytes = std::fs::read(&p).unwrap();
-            let _ = std::fs::remove_file(&p);
-            bytes
-        };
-        let s0 = gguf_shard(0, 2);
-        let s1 = gguf_shard(1, 2);
-        let s_over_cap = gguf_shard(0, MAX_SPLIT_SHARDS as u32 + 1);
-        let proj = {
-            let p = crate::gguf::write_test_gguf_with_bools(
-                &[],
-                &[("general.architecture", "clip")],
-                &[("clip.has_vision_encoder", true)],
-            );
-            let bytes = std::fs::read(&p).unwrap();
-            let _ = std::fs::remove_file(&p);
-            bytes
-        };
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+        let s_over_cap = crate::gguf::test_split_gguf_bytes(0, MAX_SPLIT_SHARDS as u32 + 1);
+        let proj = crate::gguf::test_projector_gguf_bytes();
 
         // 1. Raw valid split + projector passes; invalid raw sets fail naming the file.
         let (store, mut ok_raw) = manifest_with(vec![]);
@@ -4220,10 +4191,7 @@ mod tests {
         }
 
         let padded_shard = |split_no: u32| -> Vec<u8> {
-            let p =
-                crate::gguf::write_test_gguf_with(&[("split.no", split_no), ("split.count", 2)]);
-            let mut bytes = std::fs::read(&p).unwrap();
-            let _ = std::fs::remove_file(&p);
+            let mut bytes = crate::gguf::test_split_gguf_bytes(split_no, 2);
             // Pad with 2 MiB of dummy tensor bytes after the GGUF header.
             bytes.resize(bytes.len() + 2 * 1024 * 1024, 0);
             bytes
@@ -4273,15 +4241,8 @@ mod tests {
 
     #[test]
     fn inspect_tar_gguf_shards_rejects_truncated_member_body_past_blob_len() {
-        let shard = |split_no: u32| -> Vec<u8> {
-            let p =
-                crate::gguf::write_test_gguf_with(&[("split.no", split_no), ("split.count", 2)]);
-            let bytes = std::fs::read(&p).unwrap();
-            let _ = std::fs::remove_file(&p);
-            bytes
-        };
-        let s0 = shard(0);
-        let s1 = shard(1);
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
         let mut s1_padded = s1.clone();
         s1_padded.resize(s1.len() + 8192, 0);
 

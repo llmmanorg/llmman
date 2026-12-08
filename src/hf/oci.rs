@@ -491,6 +491,7 @@ pub fn write_manifest_ref(
     ann.insert(ANNOTATION_REF_NAME.to_string(), reference.to_string());
     manifest_desc.annotations = Some(ann);
 
+    let _lock = crate::storage::oci::lock_refs(layout_dir)?;
     let path = manifest_ref_path(layout_dir, reference);
     let dir = path.parent().context("manifest ref path has no parent")?;
     std::fs::create_dir_all(dir)?;
@@ -916,15 +917,6 @@ mod tests {
         let dir = dir.path();
         ensure_layout(dir).unwrap();
 
-        let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
-            let p = crate::gguf::write_test_gguf_with(&[
-                ("split.no", split_no),
-                ("split.count", split_count),
-            ]);
-            let bytes = std::fs::read(&p).unwrap();
-            std::fs::remove_file(&p).ok();
-            bytes
-        };
         let layer = |name: &str, bytes: &[u8]| {
             let mut d = write_blob(dir, MEDIA_TYPE_MODEL_WEIGHT_RAW, bytes).unwrap();
             d.annotations = Some(BTreeMap::from([(
@@ -934,25 +926,12 @@ mod tests {
             d
         };
 
-        let s0 = gguf_shard(0, 2);
-        let s1 = gguf_shard(1, 2);
-        let s_over_cap = gguf_shard(0, crate::modelpack::MAX_SPLIT_SHARDS as u32 + 1);
-        let imatrix = {
-            let p = crate::gguf::write_test_gguf_with(&[("imatrix.chunk_count", 4)]);
-            let bytes = std::fs::read(&p).unwrap();
-            std::fs::remove_file(&p).ok();
-            bytes
-        };
-        let proj = {
-            let p = crate::gguf::write_test_gguf_with_bools(
-                &[],
-                &[("general.architecture", "clip")],
-                &[("clip.has_vision_encoder", true)],
-            );
-            let bytes = std::fs::read(&p).unwrap();
-            std::fs::remove_file(&p).ok();
-            bytes
-        };
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+        let s_over_cap =
+            crate::gguf::test_split_gguf_bytes(0, crate::modelpack::MAX_SPLIT_SHARDS as u32 + 1);
+        let imatrix = crate::gguf::test_gguf_bytes_with(&[("imatrix.chunk_count", 4)]);
+        let proj = crate::gguf::test_projector_gguf_bytes();
         let meta = ModelMeta {
             format: "gguf".to_string(),
             ..Default::default()
