@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest as Sha2Digest, Sha256};
 
 /// Per-process counter used only to make `OciStore::write_ref`'s temp
@@ -442,22 +443,16 @@ impl OciStore {
         Ok(self.root.join("blobs").join(algo).join(hex))
     }
 
-    /// Write `data` as a blob.  Returns its `Descriptor`.
+    /// Write `data` as a blob. Returns its `Descriptor`.
+    ///
+    /// Delegates to [`crate::hf::oci::write_blob`] so store writes share the
+    /// same regular-file reuse check and unique temp-file atomic rename.
     pub fn write_blob(&self, media_type: &str, data: &[u8]) -> anyhow::Result<Descriptor> {
-        let hex = hex::encode(Sha256::digest(data));
-        let digest = format!("sha256:{}", hex);
-        let path = self.root.join("blobs").join("sha256").join(&hex);
-        if path.exists() {
-            crate::fsutil::touch(&path);
-        } else {
-            let tmp = path.with_extension("tmp");
-            fs::write(&tmp, data)?;
-            fs::rename(tmp, &path)?;
-        }
+        let desc = crate::hf::oci::write_blob(&self.root, media_type, data)?;
         Ok(Descriptor {
-            media_type: media_type.into(),
-            digest,
-            size: data.len() as u64,
+            media_type: desc.media_type,
+            digest: desc.digest,
+            size: u64::try_from(desc.size).context("blob size is negative")?,
             annotations: None,
         })
     }
@@ -1868,6 +1863,26 @@ mod tests {
             .filter(|n| n.to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_blob_replaces_symlink_at_destination_with_regular_file() {
+        let dir = temp_store_dir("blob-symlink-replace");
+        let store = OciStore::open(&dir).unwrap();
+        let data = b"layer";
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(data)));
+        let dest = store.blob_path(&digest).unwrap();
+        let target = dir.join("external-target");
+        fs::write(&target, b"other").unwrap();
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+
+        let desc = store.write_blob("application/octet-stream", data).unwrap();
+        assert_eq!(desc.digest, digest);
+        assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_file());
+        assert_eq!(store.read_blob(&desc.digest).unwrap(), data);
+        assert_eq!(fs::read(&target).unwrap(), b"other");
         fs::remove_dir_all(&dir).unwrap();
     }
 
