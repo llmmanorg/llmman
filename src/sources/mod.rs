@@ -128,18 +128,14 @@ impl Target<'_> {
         self.store_as.unwrap_or(canonical)
     }
 
-    /// True once `canonical` is fully present in this layout, meaning
-    /// the caller must skip all network I/O. Always false for a
-    /// transfer's staging directory, which starts empty.
-    fn report_cached(&self, canonical: &str, label: &str) -> bool {
+    /// True once `canonical` is fully present in this layout and passes split
+    /// GGUF validation, meaning the caller must skip all network I/O. Always
+    /// false for a transfer's staging directory, which starts empty.
+    fn report_cached(&self, canonical: &str, label: &str) -> Result<bool> {
         if self.store_as.is_some() {
-            return false;
+            return Ok(false);
         }
-        if oci::cached_layer_name(self.layout_dir, canonical).is_none() {
-            return false;
-        }
-        eprintln!("Cached   {label}");
-        true
+        oci::check_cached(self.layout_dir, canonical, Some(label))
     }
 }
 

@@ -23,7 +23,7 @@ pub(crate) fn pull(local_path: &str, target: &Target<'_>) -> Result<()> {
     let canonical_root = dunce::canonicalize(root)
         .with_context(|| format!("canonicalize local path {local_path:?}"))?;
 
-    if target.report_cached(local_path, local_path) {
+    if target.report_cached(local_path, local_path)? {
         return Ok(());
     }
 
@@ -237,6 +237,40 @@ mod tests {
         std::fs::remove_dir_all(&layout).ok();
     }
 
+    #[test]
+    fn pull_rejects_invalid_cached_split_gguf_manifest() {
+        let src = tempdir("cached-bad-split-src");
+        let layout = tempdir("cached-bad-split-layout");
+        oci::ensure_layout(&layout).unwrap();
+
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let mut layer = oci::write_blob(&layout, oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &s0).unwrap();
+        layer.annotations = Some(std::collections::BTreeMap::from([(
+            oci::ANNOTATION_FILEPATH.to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        )]));
+        let local_ref = src.to_str().unwrap();
+        let mdesc = oci::write_test_manifest_ref(&layout, local_ref, vec![layer]);
+
+        let err = pull(
+            local_ref,
+            &Target {
+                layout_dir: &layout,
+                progress_key: "",
+                store_as: None,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+        assert_eq!(
+            oci::read_manifest_ref(&layout, local_ref).unwrap().digest,
+            mdesc.digest
+        );
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&layout).ok();
+    }
+
     fn create_symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -287,7 +321,9 @@ mod tests {
         assert_eq!(manifest.layers.len(), 1);
 
         // A second pull via the same link is recognized as cached.
-        assert!(target.report_cached(link_src.to_str().unwrap(), link_src.to_str().unwrap()));
+        assert!(target
+            .report_cached(link_src.to_str().unwrap(), link_src.to_str().unwrap())
+            .unwrap());
 
         std::fs::remove_dir_all(&real_src).ok();
         std::fs::remove_dir_all(link_src.parent().unwrap()).ok();

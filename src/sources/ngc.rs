@@ -43,7 +43,7 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
         segments.join("/")
     );
 
-    if target.report_cached(reference, model_path) {
+    if target.report_cached(reference, model_path)? {
         return Ok(());
     }
 

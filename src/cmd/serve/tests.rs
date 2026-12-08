@@ -1426,6 +1426,25 @@ fn state_with_peers(peers: Vec<String>, memory: u64) -> AppState {
     AppState(Arc::new(inner_with_peers(peers, memory)))
 }
 
+/// Writes a minimal valid empty-layers OCI manifest into `store` so tests that
+/// exercise `ensure_model` against a stubbed stored ref pass cached manifest
+/// validation before reaching `check_running_by_digest` or `resolve_model`.
+fn write_empty_manifest(store: &OciStore) -> crate::storage::oci::Descriptor {
+    let config = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    store
+        .write_manifest(&crate::storage::oci::Manifest {
+            schema_version: 2,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            artifact_type: None,
+            config,
+            layers: Vec::new(),
+            annotations: None,
+        })
+        .unwrap()
+}
+
 /// [`state_with_peers`]'s `Inner`, for a test that sets more.
 fn inner_with_peers(peers: Vec<String>, memory: u64) -> Inner {
     let dir = std::env::temp_dir().join(format!(
@@ -1436,16 +1455,9 @@ fn inner_with_peers(peers: Vec<String>, memory: u64) -> Inner {
             .unwrap()
             .as_nanos()
     ));
-    let desc = crate::storage::oci::Descriptor {
-        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        digest: "sha256:a1b2".into(),
-        size: 0,
-        annotations: None,
-    };
-    OciStore::open(&dir)
-        .unwrap()
-        .tag(desc, "docker.io/ai/m:latest")
-        .unwrap();
+    let store = OciStore::open(&dir).unwrap();
+    let desc = write_empty_manifest(&store);
+    store.tag(desc, "docker.io/ai/m:latest").unwrap();
     let mut inner = test_inner(dir);
     inner.peers = peers;
     inner.memory = memory;
@@ -3944,35 +3956,27 @@ async fn a_tag_reaches_the_process_a_load_by_digest_registered() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let state = test_state_at(dir.clone());
-    let desc = |digest: &str| crate::storage::oci::Descriptor {
-        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        digest: digest.into(),
-        size: 0,
-        annotations: None,
-    };
     let store = OciStore::open(&dir).unwrap();
-    store
-        .tag(desc("sha256:df01"), "docker.io/ai/m-df@sha256:df01")
-        .unwrap();
-    store
-        .tag(desc("sha256:df01"), "docker.io/ai/m-df:latest")
-        .unwrap();
+    let desc = write_empty_manifest(&store);
+    let digest_ref = format!("docker.io/ai/m-df@{}", desc.digest);
+    store.tag(desc.clone(), &digest_ref).unwrap();
+    store.tag(desc.clone(), "docker.io/ai/m-df:latest").unwrap();
     {
         let mut running = running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 0);
-        running.digest = "sha256:df01".into();
+        running.digest = desc.digest;
         state
             .0
             .manager
             .lock()
             .await
             .running
-            .insert("docker.io/ai/m-df@sha256:df01".into(), running);
+            .insert(digest_ref.clone(), running);
     }
 
     let (key, target, guard) = ensure_model(&state, "docker.io/ai/m-df", None, None)
         .await
         .expect("the tag must find the running content rather than load again");
-    assert_eq!(key, "docker.io/ai/m-df@sha256:df01");
+    assert_eq!(key, digest_ref);
     assert!(matches!(target, Target::Local(0)));
     drop(guard);
 
@@ -4611,6 +4615,148 @@ fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
             "expected corrupt manifest case {idx} to fail"
         );
     }
+}
+
+#[tokio::test]
+async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OciStore::open(dir.path()).unwrap();
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+
+    let raw_layer = |filename: &str, bytes: &[u8]| {
+        let mut layer = store
+            .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, bytes)
+            .unwrap();
+        layer.annotations =
+            Some([("org.cncf.model.filepath".to_string(), filename.to_string())].into());
+        layer
+    };
+    let tag_layers = |reference: &str, layers: Vec<crate::storage::oci::Descriptor>| {
+        let desc = store
+            .write_manifest(&crate::storage::oci::Manifest {
+                schema_version: 2,
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                artifact_type: None,
+                config: cfg.clone(),
+                layers,
+                annotations: None,
+            })
+            .unwrap();
+        store.tag(desc.clone(), reference).unwrap();
+        desc
+    };
+
+    let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+    let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+
+    // 1. Pre-existing incomplete split GGUFs fail cached pulls across OCI, HF,
+    // and local-path refs, while leaving the stored refs intact (non-destructive).
+    for reference in [
+        "example.invalid/cached-bad-split:v1",
+        "hf.co/o/cached-bad-split:latest",
+        "/models/cached-bad-split",
+    ] {
+        let desc = tag_layers(reference, vec![raw_layer("m-00001-of-00002.gguf", &s0)]);
+        let err = pull_checked(dir.path(), reference).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("declares 2 shards"),
+            "{reference}: {err:#}"
+        );
+        assert_eq!(
+            store.find(reference).unwrap().digest,
+            desc.digest,
+            "cached pull validation must not remove pre-existing ref {reference}"
+        );
+    }
+
+    // 2. Unreadable split-suffixed GGUF also fails cached pull and keeps the ref.
+    let corrupt_ref = "example.invalid/cached-corrupt-split:v1";
+    let corrupt_desc = tag_layers(
+        corrupt_ref,
+        vec![raw_layer("m-00001-of-00002.gguf", b"GGUF truncated")],
+    );
+    let err = pull_checked(dir.path(), corrupt_ref).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("m-00001-of-00002.gguf"),
+        "{err:#}"
+    );
+    assert_eq!(store.find(corrupt_ref).unwrap().digest, corrupt_desc.digest);
+
+    // 3. Valid cached split GGUF passes without touching any remote source.
+    let ok_ref = "example.invalid/cached-good-split:v1";
+    tag_layers(
+        ok_ref,
+        vec![
+            raw_layer("m-00001-of-00002.gguf", &s0),
+            raw_layer("m-00002-of-00002.gguf", &s1),
+        ],
+    );
+    let notices = pull_checked(dir.path(), ok_ref).await.unwrap();
+    assert!(notices.is_empty());
+
+    // 4. Cached OCI image index and omitted-mediaType manifest keep compatibility,
+    // while an omitted-mediaType manifest with an invalid split is still rejected.
+    let index_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": crate::storage::oci::MEDIA_TYPE_OCI_INDEX,
+        "manifests": []
+    }))
+    .unwrap();
+    let index_desc = store
+        .write_blob(crate::storage::oci::MEDIA_TYPE_OCI_INDEX, &index_bytes)
+        .unwrap();
+    store
+        .tag(index_desc, "example.invalid/cached-index:v1")
+        .unwrap();
+    assert!(pull_checked(dir.path(), "example.invalid/cached-index:v1")
+        .await
+        .unwrap()
+        .is_empty());
+
+    let non_gguf = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"hello")
+        .unwrap();
+    let omit_ok_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "config": &cfg,
+        "layers": [non_gguf]
+    }))
+    .unwrap();
+    let omit_ok_desc = store
+        .write_blob("application/vnd.oci.image.manifest.v1+json", &omit_ok_bytes)
+        .unwrap();
+    store
+        .tag(omit_ok_desc, "example.invalid/cached-omit-mt-ok:v1")
+        .unwrap();
+    assert!(
+        pull_checked(dir.path(), "example.invalid/cached-omit-mt-ok:v1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let omit_bad_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "config": &cfg,
+        "layers": [raw_layer("m-00001-of-00002.gguf", &s0)]
+    }))
+    .unwrap();
+    let omit_bad_desc = store
+        .write_blob(
+            "application/vnd.oci.image.manifest.v1+json",
+            &omit_bad_bytes,
+        )
+        .unwrap();
+    let omit_bad_ref = "example.invalid/cached-omit-mt-bad:v1";
+    store.tag(omit_bad_desc.clone(), omit_bad_ref).unwrap();
+    let err = pull_checked(dir.path(), omit_bad_ref).await.unwrap_err();
+    assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+    assert_eq!(
+        store.find(omit_bad_ref).unwrap().digest,
+        omit_bad_desc.digest
+    );
 }
 
 #[test]

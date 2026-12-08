@@ -53,7 +53,7 @@ async fn pull_from_scoped(
 
     oci::ensure_layout(layout_dir)?;
     if !cached_primary_is_skipped(layout_dir, reference)
-        && oci::report_cached(layout_dir, reference)
+        && oci::check_cached(layout_dir, reference, None)?
     {
         return Ok(());
     }
@@ -1185,6 +1185,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(first_layer_name(dir.path()), "m-IQ4_NL.gguf");
+    }
+
+    #[tokio::test]
+    async fn a_cached_pull_rejects_an_invalid_stored_split_gguf_without_hitting_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        oci::ensure_layout(dir.path()).unwrap();
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let mut layer = oci::write_blob(dir.path(), oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &s0).unwrap();
+        layer.annotations = Some(BTreeMap::from([(
+            oci::ANNOTATION_FILEPATH.to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        )]));
+        let mdesc = oci::write_test_manifest_ref(dir.path(), "hf.co/o/r:latest", vec![layer]);
+
+        let err = pull_from(
+            "hf.co/o/r:latest",
+            dir.path(),
+            "hf-pull-cached-bad-split",
+            |_| panic!("an invalid cached split must fail locally without hitting the Hub"),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+        assert_eq!(
+            oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest")
+                .unwrap()
+                .digest,
+            mdesc.digest
+        );
     }
 
     #[tokio::test]

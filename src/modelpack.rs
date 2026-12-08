@@ -864,11 +864,11 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
     Ok(out)
 }
 
-/// Validates split GGUF shards in a manifest that has just landed in
-/// `store_path` (for OCI registry pulls). Raw blobs and uncompressed tar layers
-/// are inspected directly in `blobs/sha256` without extracting to cache; if any
-/// weight layer is a compressed tar archive, validation is deferred to load
-/// time (`resolve_gguf`) to avoid decompressing multi-GB archives twice or
+/// Validates split GGUF shards in a manifest stored in `store_path` (for fresh
+/// OCI registry pulls and cached pull checks). Raw blobs and uncompressed tar
+/// layers are inspected directly in `blobs/sha256` without extracting to cache;
+/// if any weight layer is a compressed tar archive, validation is deferred to
+/// load time (`resolve_gguf`) to avoid decompressing multi-GB archives twice or
 /// validating a partial shard subset.
 pub(crate) fn validate_stored_gguf_splits(
     store_path: &Path,
