@@ -24,6 +24,9 @@
 //! - [`wire`]: a request from any client dialect to the wire an upstream
 //!   speaks, and the reply back as the client's dialect ([`wire::translate_request`],
 //!   [`wire::Transcoder`]).
+//!   [`wire::milestones`] times the first generated token of a client's event
+//!   stream and [`wire::fields`] reads the `model` and `stream` of a native
+//!   request.
 //! - [`reasoning`]: a thinking request to the parameters a provider and model
 //!   take, from [`reasoning::Facts`] (a caller adds its own with [`reasoning::Overrides`]).
 //! - [`providers`]: the catalog of providers (base URL, wire, auth scheme) and
@@ -33,8 +36,8 @@
 //!   which counters it reported and whether they are final ([`usage::Evidence`]),
 //!   and their price ([`usage::Rate`]).
 //! - [`credentials`] and [`authscheme`]: the types a request is authenticated
-//!   with, and where a credential goes on it. Stored credentials, logins and
-//!   cloud chains are the daemon's.
+//!   with, where a credential goes on it and the header that presents it.
+//!   Stored credentials, logins and cloud chains are the daemon's.
 //! - [`endpoints`]: Bedrock and Vertex base URLs from a region or project.
 //!
 //! [`thinking`], [`harmony`], [`chat_template`] and [`ordered`] are helpers

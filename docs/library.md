@@ -17,10 +17,12 @@ adds the AWS signing crates and the `sigv4` module. Both are in `daemon`.
 | | `gateway` (the library layer) | `daemon` only |
 |---|---|---|
 | Translation | `wire`: five client dialects, two upstream wires, stream transcoder | the serve handlers that call it (`cmd::serve`) |
+| Native requests | `wire::fields`: `model_of`, `stream_of`, `first_u64`, `has_part`, the readers of the fields most requests share | |
+| Timing | `wire::milestones`: `Observer`, the first generated token and first answer token of a client's event stream | |
 | Thinking | `reasoning`: request to upstream parameters, offered levels | |
 | Catalog | `providers`: types, built-in endpoints, models.dev parsing, layers, subscription and cloud providers read from environment variables | the models.dev download and its cache, key lookup from the store, `llmman.conf` |
 | Usage | `usage`: `Decoder`, `Evidence`, `Presence`, `Tokens`, `Rate`, `Entry` | the `usage.jsonl` ledger file |
-| Credentials | `credentials`: `Secret`, `Resolved`, `RequestSigner`, `Status`; `authscheme`: where a credential goes on a request | stored keys, OAuth logins, external sources, cloud credential chains |
+| Credentials | `credentials`: `Secret`, `Resolved`, `RequestSigner`, `Status`; `authscheme`: where a credential goes on a request, its configuration names (`Scheme::from_name`), the header that presents it (`Scheme::credential_header`) | stored keys, OAuth logins, external sources, cloud credential chains |
 | Endpoints | `endpoints`: Bedrock and Vertex base URLs, the `anthropic-beta` values Bedrock accepts | |
 | Signing | `sigv4` (feature `sigv4`): the headers that SigV4-sign a request | |
 | Everything else | `thinking`, `harmony`, `chat_template`, `ordered` | CLI, container and process backends, llama.cpp and MLX, web UI, Go shim, S3 source, Xet downloads |
@@ -100,6 +102,61 @@ for `Decoder::evidence`:
 rounded up, in integer arithmetic, so a sum comes out the same in any order. A
 `Cost` may carry a rate for longer-lived cache writes
 (`Cost::cache_write_1h`); models.dev publishes none, so a caller supplies it.
+
+## Timing the first token
+
+`wire::milestones::Observer` reads the bytes sent *to a client*, after any
+translation, as they go, and says when the reply first carried generated
+content. Build one per response with `Observer::new(dialect, max_line_bytes)`
+(`Observer::completions` for the legacy Completions stream; Ollama and Gemini
+have none) and pass each chunk, split anywhere, to `observe`:
+
+- `Milestone::token` fires on the first generated output of any kind:
+  reasoning, answer text, a refusal or tool-call arguments.
+  `Milestone::answer` fires on answer text or a refusal alone. Each fires once,
+  on the chunk that carried it; a role announcement, an empty delta and a
+  usage-only event generate nothing.
+- It holds one partial line and one event under assembly, keeps nothing once
+  an event is classified, and stops parsing when both milestones have fired or
+  the dialect's terminal event (`[DONE]`, a `finish_reason`, a Responses end
+  event, `message_stop`) arrives. The bytes are the caller's to send on
+  unchanged.
+- A payload that is not JSON, or a line or event over `max_line_bytes`, ends
+  observation: `Observation::ended` says `ObservationEnd::Malformed` or
+  `ObservationEnd::Limit` on that chunk, and the milestones already seen stand.
+
+```rust
+use llmman::wire::{milestones::Observer, Dialect};
+
+let mut observer = Observer::new(Dialect::Responses, 1 << 20).unwrap();
+let seen = observer.observe(
+    b"data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"hm\"}\n\n",
+);
+assert!(seen.milestones.token && !seen.milestones.answer);
+```
+
+## Reading a native request
+
+`wire::fields` has the readers every native request needs, over a
+`serde_json::Map`, with errors written to be sent to a client as a `400`:
+`model_of` (a non-empty string `model`, else "model must be a non-empty
+string"), `stream_of(object, can_stream)` (absent or `null` is `false`, a
+non-boolean is "stream must be a boolean", `true` for an API with no stream is
+"this API cannot be streamed"), `first_u64` (the first of several field names
+that holds an unsigned integer) and `has_part` (whether any content part has
+one of the given `type`s).
+
+## Placing a credential
+
+`authscheme::Scheme::from_name` reads the three names a configuration gives
+(`bearer`, `api-key` for `Authorization: Api-Key <key>`, `x-api-key`), exactly
+and in lower case, and `Scheme::name` gives one back.
+`Scheme::credential_header` takes the wire and a raw credential and presents it
+as a header name and a sensitive header value, for a caller that sends its own
+requests. It refuses an empty credential,
+one that is not visible ASCII without spaces, and a scheme that places the
+credential in the query string, with a `CredentialError` whose message never
+holds the credential.
 
 ## Extension points
 
