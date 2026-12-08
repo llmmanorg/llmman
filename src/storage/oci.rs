@@ -32,6 +32,20 @@ use sha2::{Digest as Sha2Digest, Sha256};
 static WRITE_REF_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MANIFESTS_V2_DIR: &str = "manifests-v2";
+const REF_LOCK_FILE: &str = ".ref.lock";
+
+/// Exclusive advisory lock on `<root>/.ref.lock`, coordinating concurrent
+/// manifest reference writes and removals across threads and processes. The
+/// lock file is never unlinked, preventing inode races.
+pub(crate) fn lock_refs(root: &Path) -> anyhow::Result<fs::File> {
+    fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
+    let path = root.join(REF_LOCK_FILE);
+    let file = crate::managed::open_lock_file(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
 
 // ---------------------------------------------------------------------------
 // Minimal OCI spec types (no external crate needed)
@@ -53,6 +67,10 @@ where
     }
 }
 
+pub const MEDIA_TYPE_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub const MEDIA_TYPE_DOCKER_MANIFEST_LIST: &str =
+    "application/vnd.docker.distribution.manifest.list.v2+json";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Descriptor {
@@ -67,10 +85,21 @@ pub struct Descriptor {
     pub annotations: Option<std::collections::HashMap<String, String>>,
 }
 
+impl Descriptor {
+    /// True when this descriptor refers to an OCI image index or Docker
+    /// manifest list (multi-manifest wrapper without `config`/`layers`).
+    pub fn is_manifest_index(&self) -> bool {
+        let mt = self.media_type.split(';').next().unwrap_or("").trim();
+        mt.eq_ignore_ascii_case(MEDIA_TYPE_OCI_INDEX)
+            || mt.eq_ignore_ascii_case(MEDIA_TYPE_DOCKER_MANIFEST_LIST)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub media_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_type: Option<String>,
@@ -270,6 +299,7 @@ impl OciStore {
     }
 
     fn write_ref(&self, reference: &str, desc: &Descriptor) -> anyhow::Result<()> {
+        let _lock = lock_refs(&self.root)?;
         let path = self.ref_path(reference);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -296,6 +326,20 @@ impl OciStore {
     }
 
     fn remove_ref(&self, reference: &str) -> anyhow::Result<bool> {
+        let _lock = lock_refs(&self.root)?;
+        self.remove_ref_locked(reference, None)
+    }
+
+    /// Removes `reference`'s pointers under the held ref lock. With
+    /// `expected_digest`, a pointer that names another digest is left alone.
+    fn remove_ref_locked(
+        &self,
+        reference: &str,
+        expected_digest: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let held = |desc: &Descriptor| {
+            expected_digest.is_none_or(|digest| desc.digest.eq_ignore_ascii_case(digest))
+        };
         let path = self.ref_path(reference);
         let legacy = self.legacy_ref_path(reference);
         // Explicit removal is the only operation allowed to delete an old
@@ -304,20 +348,36 @@ impl OciStore {
         // Read both candidates before deleting either one, so a filesystem
         // error on the legacy path cannot leave a partially removed ref.
         let remove_new = match self.read_ref_if_present(&path, reference) {
-            Ok(desc) => desc
-                .as_ref()
-                .and_then(stored_ref_name)
-                .is_some_and(|stored| same_ref_name(stored, reference)),
+            Ok(Some(desc)) => match stored_ref_name(&desc) {
+                Some(stored) if same_ref_name(stored, reference) => {
+                    if !held(&desc) {
+                        // Another write already repointed this reference
+                        // (e.g. a concurrent `/api/copy` or `tag`): leave it.
+                        return Ok(false);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Ok(None) => false,
             // The current path names exactly one reference, so an
             // unparsable pointer there is its own: let `rm` clear it.
-            Err(err) if err.chain().any(|cause| cause.is::<serde_json::Error>()) => true,
+            // A digest check has nothing to compare it with.
+            Err(err)
+                if expected_digest.is_none()
+                    && err.chain().any(|cause| cause.is::<serde_json::Error>()) =>
+            {
+                true
+            }
             Err(err) => return Err(err),
         };
         let remove_legacy = self
             .read_legacy_ref(reference)?
             .as_ref()
-            .and_then(stored_ref_name)
-            .is_some_and(|stored| same_ref_name(stored, reference));
+            .is_some_and(|desc| {
+                stored_ref_name(desc).is_some_and(|stored| same_ref_name(stored, reference))
+                    && held(desc)
+            });
         for candidate in [
             remove_new.then_some(&path),
             remove_legacy.then_some(&legacy),
@@ -325,8 +385,13 @@ impl OciStore {
         .into_iter()
         .flatten()
         {
-            fs::remove_file(candidate)
-                .with_context(|| format!("remove manifest ref {reference}"))?;
+            match fs::remove_file(candidate) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("remove manifest ref {reference}"));
+                }
+            }
         }
         Ok(remove_new || remove_legacy)
     }
@@ -580,6 +645,32 @@ impl OciStore {
         Ok(name.to_owned())
     }
 
+    /// Removes `reference` only if its stored pointer still names
+    /// `expected_digest` (ASCII case-insensitive), coordinated atomically with
+    /// concurrent ref writes (`tag` / `copy` / `create` / `write_manifest_ref`)
+    /// via `<root>/.ref.lock`.
+    ///
+    /// Returns `Ok(true)` if a matching pointer was removed, or `Ok(false)` if
+    /// the reference was already removed or has since been repointed to a
+    /// different digest.
+    pub fn remove_if_digest(&self, reference: &str, expected_digest: &str) -> anyhow::Result<bool> {
+        let _lock = lock_refs(&self.root)?;
+        if self.remove_ref_locked(reference, Some(expected_digest))? {
+            return Ok(true);
+        }
+        let refs = self.list_refs();
+        let Some(i) = matching_index(&refs, reference) else {
+            return Ok(false);
+        };
+        if !refs[i].digest.eq_ignore_ascii_case(expected_digest) {
+            return Ok(false);
+        }
+        let Some(name) = stored_ref_name(&refs[i]) else {
+            return Ok(false);
+        };
+        self.remove_ref_locked(name, Some(expected_digest))
+    }
+
     /// The one stored tag whose manifest digest starts with `id` (see
     /// [`parse_id`]), or `None` if no digest does. A prefix of several
     /// manifests, or a manifest held by several tags, is an error naming them.
@@ -718,6 +809,8 @@ impl OciStore {
 
         let mut layers: Vec<Descriptor> = Vec::new();
         let mut rel_paths: Vec<String> = Vec::new();
+        let mut gguf_shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, bool)> =
+            Vec::new();
 
         // One layer per file in deterministic path order (uncompressed tar,
         // or the file itself with raw; filename preserved via annotations).
@@ -744,13 +837,17 @@ impl OciStore {
             let mut annotations = std::collections::HashMap::new();
             annotations.insert("org.cncf.model.filepath".into(), rel.clone());
             annotations.insert("org.opencontainers.image.title".into(), rel.clone());
-            if crate::modelpack::is_gguf_filename(&rel)
-                && self.stored_gguf_is_projector(&desc, tar_entry.as_deref())
-            {
-                annotations.insert(
-                    crate::hf::oci::ANNOTATION_ROLE.into(),
-                    crate::hf::oci::ROLE_PROJECTOR.into(),
-                );
+            if crate::modelpack::is_gguf_filename(&rel) {
+                let info = self.read_stored_gguf_info(&desc, tar_entry.as_deref());
+                let is_projector = info.as_ref().is_ok_and(crate::gguf::Info::is_projector);
+                if is_projector {
+                    annotations.insert(
+                        crate::hf::oci::ANNOTATION_ROLE.into(),
+                        crate::hf::oci::ROLE_PROJECTOR.into(),
+                    );
+                }
+                let is_mmproj = is_projector || crate::modelpack::is_mmproj_name(&rel);
+                gguf_shards.push((std::ffi::OsString::from(&rel), info, is_mmproj));
             }
             desc.annotations = Some(annotations);
             layers.push(desc);
@@ -759,6 +856,8 @@ impl OciStore {
         if layers.is_empty() {
             return Err(anyhow!("no files found in {}", src_dir.display()));
         }
+
+        crate::modelpack::validate_gguf_shards(gguf_shards)?;
 
         let format = crate::modelpack::weight_format(rel_paths.iter().map(String::as_str));
 
@@ -804,19 +903,27 @@ impl OciStore {
         Ok(manifest_desc)
     }
 
-    /// Classifies a GGUF layer from the exact bytes stored in the layer
+    /// Reads a GGUF layer's header from the exact bytes stored in the layer
     /// (`tar_entry` for single-file tar layers, or the content-addressed blob
     /// at `desc.digest` for raw layers) without re-reading the source path.
-    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
+    fn read_stored_gguf_info(
+        &self,
+        desc: &Descriptor,
+        tar_entry: Option<&[u8]>,
+    ) -> anyhow::Result<crate::gguf::Info> {
         match tar_entry {
-            Some(bytes) => {
-                crate::gguf::read_info_bytes(bytes).is_ok_and(|info| info.is_projector())
-            }
+            Some(bytes) => crate::gguf::read_info_bytes(bytes),
             None => self
                 .blob_path(&desc.digest)
-                .and_then(|p| crate::gguf::read_info(&p))
-                .is_ok_and(|info| info.is_projector()),
+                .and_then(|p| crate::gguf::read_info(&p)),
         }
+    }
+
+    /// Classifies a GGUF layer from the exact bytes stored in the layer.
+    #[cfg(test)]
+    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
+        self.read_stored_gguf_info(desc, tar_entry)
+            .is_ok_and(|info| info.is_projector())
     }
 }
 
@@ -1909,6 +2016,92 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_invalid_split_gguf_and_accepts_valid_split_with_projector() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+        let s_over_cap =
+            crate::gguf::test_split_gguf_bytes(0, crate::modelpack::MAX_SPLIT_SHARDS as u32 + 1);
+        let imatrix = crate::gguf::test_gguf_bytes_with(&[("imatrix.chunk_count", 4)]);
+        let proj = crate::gguf::test_projector_gguf_bytes();
+
+        for raw in [false, true] {
+            let ok_ctx = dir.path().join(format!("ok-{raw}"));
+            fs::create_dir_all(&ok_ctx).unwrap();
+            fs::write(ok_ctx.join("a-vision.gguf"), &proj).unwrap();
+            fs::write(ok_ctx.join("imatrix.gguf"), &imatrix).unwrap();
+            fs::write(ok_ctx.join("m-00001-of-00002.gguf"), &s0).unwrap();
+            fs::write(ok_ctx.join("m-00002-of-00002.gguf"), &s1).unwrap();
+            let ok_tag = format!("example.invalid/split-ok-{raw}:v1");
+            store
+                .build(&ok_ctx, &ok_tag, &std::collections::HashMap::new(), raw)
+                .unwrap();
+            assert!(store.find(&ok_tag).is_ok());
+
+            for (case, files, expected) in [
+                (
+                    "incomplete",
+                    vec![("only-part.gguf", s0.as_slice())],
+                    "declares 2 shards",
+                ),
+                (
+                    "over-cap",
+                    vec![("six-digit.gguf", s_over_cap.as_slice())],
+                    "exceeding maximum 99999",
+                ),
+                (
+                    "mismatch",
+                    vec![
+                        ("m-00002-of-00002.gguf", s0.as_slice()),
+                        ("m-00001-of-00002.gguf", s1.as_slice()),
+                    ],
+                    "m-00001-of-00002.gguf",
+                ),
+                (
+                    "corrupt-split-suffix",
+                    vec![("m-00001-of-00002.gguf", b"GGUF truncated".as_slice())],
+                    "m-00001-of-00002.gguf",
+                ),
+            ] {
+                let bad_ctx = dir.path().join(format!("bad-{case}-{raw}"));
+                fs::create_dir_all(&bad_ctx).unwrap();
+                for (name, bytes) in files {
+                    fs::write(bad_ctx.join(name), bytes).unwrap();
+                }
+                let bad_tag = format!("example.invalid/split-bad-{case}-{raw}:v1");
+                let err = store
+                    .build(&bad_ctx, &bad_tag, &std::collections::HashMap::new(), raw)
+                    .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expected),
+                    "raw={raw} case={case}: {err:#}"
+                );
+                assert!(
+                    store.find(&bad_tag).is_err(),
+                    "failed build must not tag {bad_tag}"
+                );
+            }
+
+            // Unreadable file without a split suffix keeps the existing fallback.
+            let plain_ctx = dir.path().join(format!("plain-corrupt-{raw}"));
+            fs::create_dir_all(&plain_ctx).unwrap();
+            fs::write(plain_ctx.join("plain.gguf"), b"GGUF truncated").unwrap();
+            let plain_tag = format!("example.invalid/plain-corrupt-{raw}:v1");
+            store
+                .build(
+                    &plain_ctx,
+                    &plain_tag,
+                    &std::collections::HashMap::new(),
+                    raw,
+                )
+                .unwrap();
+            assert!(store.find(&plain_tag).is_ok());
+        }
+    }
+
+    #[test]
     fn build_records_modelpack_weight_format_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let store = OciStore::open(dir.path().join("store")).unwrap();
@@ -2648,6 +2841,87 @@ mod tests {
 
         let err = store.find("reg.example/ns/model:sub").unwrap_err();
         assert!(err.downcast_ref::<NotFound>().is_some(), "got: {err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_if_digest_removes_matching_and_preserves_replaced_ref() {
+        let dir = temp_store_dir("remove-if-digest");
+        let store = OciStore::open(&dir).unwrap();
+        let reference = "docker.io/ai/target:v1";
+
+        let bad_desc = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", b"bad")
+            .unwrap();
+        let good_desc = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", b"good")
+            .unwrap();
+        assert_ne!(bad_desc.digest, good_desc.digest);
+
+        // 1. Normal rollback: matching digest (case-insensitive) is removed.
+        store.tag(bad_desc.clone(), reference).unwrap();
+        assert!(store
+            .remove_if_digest(reference, &bad_desc.digest.to_ascii_uppercase())
+            .unwrap());
+        assert!(store.find(reference).is_err());
+
+        // 2. Already absent: returns Ok(false) cleanly.
+        assert!(!store.remove_if_digest(reference, &bad_desc.digest).unwrap());
+
+        // 3. Replaced by a different digest: preserved untouched.
+        store.tag(good_desc.clone(), reference).unwrap();
+        assert!(!store.remove_if_digest(reference, &bad_desc.digest).unwrap());
+        assert_eq!(store.find(reference).unwrap().digest, good_desc.digest);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_if_digest_and_concurrent_retag_never_lose_replacement() {
+        let dir = temp_store_dir("remove-if-digest-race");
+        let store = OciStore::open(&dir).unwrap();
+        let reference = "docker.io/ai/raced:latest";
+
+        let bad_desc = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", b"bad-race")
+            .unwrap();
+        let good_desc = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", b"good-race")
+            .unwrap();
+
+        // Repeatedly race `remove_if_digest(reference, bad)` against `tag(good, reference)`
+        // from two OS threads starting on a barrier. Under `<root>/.ref.lock`, whichever
+        // order wins must leave `reference` pointing at `good_desc` — never deleted.
+        for _ in 0..40 {
+            store.tag(bad_desc.clone(), reference).unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b1 = std::sync::Arc::clone(&barrier);
+            let dir_remove = dir.clone();
+            let bad_digest = bad_desc.digest.clone();
+            let remover = std::thread::spawn(move || {
+                let s = OciStore::open(&dir_remove).unwrap();
+                b1.wait();
+                s.remove_if_digest(reference, &bad_digest).unwrap()
+            });
+
+            let b2 = std::sync::Arc::clone(&barrier);
+            let dir_tag = dir.clone();
+            let good_clone = good_desc.clone();
+            let tagger = std::thread::spawn(move || {
+                let s = OciStore::open(&dir_tag).unwrap();
+                b2.wait();
+                s.tag(good_clone, reference).unwrap();
+            });
+
+            let _ = remover.join().unwrap();
+            tagger.join().unwrap();
+
+            let found = store
+                .find(reference)
+                .expect("concurrent replacement must not be deleted by stale rollback");
+            assert_eq!(found.digest, good_desc.digest);
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

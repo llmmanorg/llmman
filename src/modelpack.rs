@@ -430,7 +430,7 @@ fn is_mmproj_layer(l: &crate::storage::oci::Descriptor) -> bool {
 }
 
 /// Whether a GGUF file name, in any case, is a companion projector's.
-fn is_mmproj_name(name: &str) -> bool {
+pub(crate) fn is_mmproj_name(name: &str) -> bool {
     name.to_lowercase().contains("mmproj")
 }
 
@@ -543,113 +543,161 @@ fn extract_gguf_layer(
         .1)
 }
 
-/// Validates and orders candidate GGUF shards for staging. When any shard
-/// declares `split.count > 1`, every shard must parse cleanly, declare an
-/// integer `split.no`, agree on `split.count`, match any `-<index>-of-<count>`
-/// filename suffix against its header, and cover every slot `0..split.count`
-/// without gaps or duplicates. Confirmed non-split extras (such as
-/// `imatrix.gguf`) are dropped; unreadable or mismatched shards fail naming
-/// the file.
-fn order_gguf_shards(
-    shards: Vec<(std::ffi::OsString, PathBuf)>,
-) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
-    let split_suffix = |name: &str| -> anyhow::Result<Option<(u64, u64)>> {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
-            return Ok(None);
-        };
-        let idx: u64 = idx.parse().map_err(|_| {
-            anyhow::anyhow!("split GGUF {name}: invalid shard index {idx} in filename suffix")
-        })?;
-        let total: u64 = total.parse().map_err(|_| {
-            anyhow::anyhow!("split GGUF {name}: invalid shard count {total} in filename suffix")
-        })?;
-        Ok(Some((idx, total)))
+/// Maximum `split.count` representable in llama.cpp's five-digit
+/// `<prefix>-NNNNN-of-MMMMM.gguf` shard filename format.
+pub(crate) const MAX_SPLIT_SHARDS: u64 = 99_999;
+
+fn shard_err(name: &std::ffi::OsStr, detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("split GGUF {}: {detail}", name.to_string_lossy())
+}
+
+fn split_suffix(name: &std::ffi::OsStr) -> anyhow::Result<Option<(u64, u64)>> {
+    let name_str = name.to_string_lossy();
+    let base = name_str.rsplit(['/', '\\']).next().unwrap_or(&name_str);
+    let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
+        return Ok(None);
     };
+    let idx: u64 = idx.parse().map_err(|_| {
+        shard_err(
+            name,
+            format_args!("invalid shard index {idx} in filename suffix"),
+        )
+    })?;
+    let total: u64 = total.parse().map_err(|_| {
+        shard_err(
+            name,
+            format_args!("invalid shard count {total} in filename suffix"),
+        )
+    })?;
+    Ok(Some((idx, total)))
+}
 
-    let mut split: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
-    let mut plain: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-    let mut unreadable: Vec<(std::ffi::OsString, PathBuf, anyhow::Error)> = Vec::new();
+/// Validates and orders pre-parsed GGUF shard headers. When any shard declares
+/// `split.count` in `2..=MAX_SPLIT_SHARDS`, every shard must parse cleanly,
+/// declare an integer `split.no`, agree on `split.count`, match any
+/// `-<index>-of-<count>` filename suffix against its header, and cover every
+/// slot `0..split.count` without gaps or duplicates. Confirmed non-split extras
+/// (such as `imatrix.gguf`) are dropped; unreadable, out-of-range, or
+/// mismatched shards fail naming the file.
+fn validate_and_order_gguf_shards<T: Ord>(
+    shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, T)>,
+) -> anyhow::Result<Vec<(std::ffi::OsString, T)>> {
+    let mut split: Vec<(u64, u64, std::ffi::OsString, T)> = Vec::new();
+    let mut plain: Vec<(std::ffi::OsString, T)> = Vec::new();
+    let mut unreadable: Vec<(std::ffi::OsString, T, anyhow::Error)> = Vec::new();
 
-    for (name, src) in shards {
-        match crate::gguf::read_info(&src) {
+    for (name, info, item) in shards {
+        match info {
             Ok(info) => match info.metadata.get("split.count") {
-                None => plain.push((name, src)),
+                None => plain.push((name, item)),
                 Some(val) => match val.as_u64() {
-                    Some(count) if count > 1 => {
+                    Some(count) if (2..=MAX_SPLIT_SHARDS).contains(&count) => {
                         let Some(no) = info.u64("split.no") else {
-                            anyhow::bail!(
-                                "split GGUF {}: header declares split.count={count} without a valid split.no",
-                                name.to_string_lossy()
-                            );
+                            return Err(shard_err(
+                                &name,
+                                format_args!(
+                                    "header declares split.count={count} without a valid split.no"
+                                ),
+                            ));
                         };
-                        split.push((no, count, name, src));
+                        split.push((no, count, name, item));
                     }
-                    Some(1) => plain.push((name, src)),
-                    Some(count) => anyhow::bail!(
-                        "split GGUF {}: header declares invalid split.count={count}",
-                        name.to_string_lossy()
-                    ),
-                    None => anyhow::bail!(
-                        "split GGUF {}: header declares invalid non-integer split.count",
-                        name.to_string_lossy()
-                    ),
+                    Some(1) => plain.push((name, item)),
+                    Some(count) if count > MAX_SPLIT_SHARDS => {
+                        return Err(shard_err(
+                            &name,
+                            format_args!(
+                                "header declares split.count={count} exceeding maximum {MAX_SPLIT_SHARDS}"
+                            ),
+                        ));
+                    }
+                    Some(count) => {
+                        return Err(shard_err(
+                            &name,
+                            format_args!("header declares invalid split.count={count}"),
+                        ));
+                    }
+                    None => {
+                        return Err(shard_err(
+                            &name,
+                            "header declares invalid non-integer split.count",
+                        ));
+                    }
                 },
             },
-            Err(err) => unreadable.push((name, src, err)),
+            Err(err) => unreadable.push((name, item, err)),
         }
     }
 
     for (name, _) in &plain {
-        let name_str = name.to_string_lossy();
-        if let Some((idx, total)) = split_suffix(&name_str)? {
-            anyhow::ensure!(
-                total <= 1,
-                "split GGUF {name_str}: filename indicates shard {idx} of {total}, \
-                 but header has no split.count > 1"
-            );
+        if let Some((idx, total)) = split_suffix(name)? {
+            if total > 1 {
+                return Err(shard_err(
+                    name,
+                    format_args!(
+                        "filename indicates shard {idx} of {total}, \
+                         but header has no split.count > 1"
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (name, _, err) in &unreadable {
+        if let Some((_, total)) = split_suffix(name)? {
+            if total > 1 {
+                return Err(shard_err(
+                    name,
+                    format_args!("corrupt or unreadable shard: {err:#}"),
+                ));
+            }
         }
     }
 
     if split.is_empty() {
-        let mut all: Vec<(std::ffi::OsString, PathBuf)> = plain
+        let mut all: Vec<(std::ffi::OsString, T)> = plain
             .into_iter()
-            .chain(unreadable.into_iter().map(|(n, p, _)| (n, p)))
+            .chain(unreadable.into_iter().map(|(n, item, _)| (n, item)))
             .collect();
         all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         return Ok(all);
     }
 
     if let Some((name, _, err)) = unreadable.into_iter().next() {
-        anyhow::bail!(
-            "corrupt or unreadable GGUF shard {}: {err:#}",
-            name.to_string_lossy()
-        );
+        return Err(shard_err(
+            &name,
+            format_args!("corrupt or unreadable shard: {err:#}"),
+        ));
     }
 
     let expected = split[0].1;
-    let mut slots: std::collections::BTreeMap<u64, (std::ffi::OsString, PathBuf)> =
+    let mut slots: std::collections::BTreeMap<u64, (std::ffi::OsString, T)> =
         std::collections::BTreeMap::new();
-    for (no, count, name, src) in split {
-        {
-            let name_str = name.to_string_lossy();
-            anyhow::ensure!(
-                count == expected,
-                "split GGUF {name_str}: header declares split.count={count}, expected {expected}"
-            );
-            if let Some((file_idx, file_count)) = split_suffix(&name_str)? {
-                anyhow::ensure!(
-                    no.checked_add(1) == Some(file_idx) && file_count == count,
-                    "split GGUF {name_str}: filename indicates shard {file_idx} of {file_count}, \
-                     but header declares split.no={no} of {count}"
-                );
-            }
-            anyhow::ensure!(
-                no < expected && !slots.contains_key(&no),
-                "split GGUF {name_str}: out-of-range or duplicate split.no={no} for {expected} shards"
-            );
+    for (no, count, name, item) in split {
+        if count != expected {
+            return Err(shard_err(
+                &name,
+                format_args!("header declares split.count={count}, expected {expected}"),
+            ));
         }
-        slots.insert(no, (name, src));
+        if let Some((file_idx, file_count)) = split_suffix(&name)? {
+            if no.checked_add(1) != Some(file_idx) || file_count != count {
+                return Err(shard_err(
+                    &name,
+                    format_args!(
+                        "filename indicates shard {file_idx} of {file_count}, \
+                         but header declares split.no={no} of {count}"
+                    ),
+                ));
+            }
+        }
+        if no >= expected || slots.contains_key(&no) {
+            return Err(shard_err(
+                &name,
+                format_args!("out-of-range or duplicate split.no={no} for {expected} shards"),
+            ));
+        }
+        slots.insert(no, (name, item));
     }
 
     let found = slots.len() as u64;
@@ -658,6 +706,217 @@ fn order_gguf_shards(
         "split GGUF declares {expected} shards, found {found}"
     );
     Ok(slots.into_values().collect())
+}
+
+/// Validates and orders candidate GGUF shards on disk for staging.
+fn order_gguf_shards(
+    shards: Vec<(std::ffi::OsString, PathBuf)>,
+) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+    let parsed = shards
+        .into_iter()
+        .map(|(name, src)| {
+            let info = crate::gguf::read_info(&src);
+            (name, info, src)
+        })
+        .collect();
+    validate_and_order_gguf_shards(parsed)
+}
+
+/// Validates candidate GGUF layers at import/pull/create/build time using the
+/// same split rules as [`order_gguf_shards`], excluding companion
+/// projector/`mmproj` files when any non-projector GGUF weight layer is present
+/// (falling back to the first GGUF layer otherwise, matching [`resolve_gguf`]).
+pub(crate) fn validate_gguf_shards(
+    candidates: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, bool)>,
+) -> anyhow::Result<()> {
+    let has_weight = candidates.iter().any(|(_, _, is_mmproj)| !*is_mmproj);
+    let selected: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, ())> = if has_weight {
+        candidates
+            .into_iter()
+            .filter(|(_, _, is_mmproj)| !*is_mmproj)
+            .map(|(name, info, _)| (name, info, ()))
+            .collect()
+    } else {
+        candidates
+            .into_iter()
+            .take(1)
+            .map(|(name, info, _)| (name, info, ()))
+            .collect()
+    };
+    validate_and_order_gguf_shards(selected)?;
+    Ok(())
+}
+
+/// Seekable window into `[start, start + len)` of an underlying reader, used to
+/// parse GGUF headers directly inside uncompressed tar blobs without extracting
+/// multi-gigabyte layers to disk.
+struct ReadSlice<'a, R> {
+    reader: &'a mut R,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a, R: std::io::Seek> ReadSlice<'a, R> {
+    fn new(reader: &'a mut R, start: u64, len: u64) -> std::io::Result<Self> {
+        use std::io::SeekFrom;
+        reader.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            reader,
+            start,
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ReadSlice<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let max = buf.len().min(remaining as usize);
+        let n = self.reader.read(&mut buf[..max])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for ReadSlice<'_, R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            std::io::SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start or past u64::MAX",
+            )
+        })?;
+        let abs = self.start.checked_add(next).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
+        })?;
+        self.reader.seek(std::io::SeekFrom::Start(abs))?;
+        self.pos = next;
+        Ok(self.pos)
+    }
+}
+
+fn inspect_tar_gguf_shards(
+    blob_path: &Path,
+) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
+    let file =
+        std::fs::File::open(blob_path).with_context(|| format!("open {}", blob_path.display()))?;
+    let blob_len = file.metadata()?.len();
+    inspect_tar_gguf_shards_reader(file, blob_len)
+}
+
+fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    blob_len: u64,
+) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
+    let mut archive = tar::Archive::new(reader);
+    // Keyed by normalized full path (`layers::entry_target`) so later entries at
+    // the same path (e.g. `tar --append` updates) overwrite earlier ones,
+    // matching `layers::unpack_tar`.
+    let mut entries: std::collections::BTreeMap<String, (std::ffi::OsString, u64, u64)> =
+        std::collections::BTreeMap::new();
+    for entry in archive.entries_with_seek().context("read tar archive")? {
+        let entry = entry.context("read tar entry")?;
+        let layers::EntryTarget::File(norm_path) = layers::entry_target(&entry)? else {
+            continue;
+        };
+        let offset = entry.raw_file_position();
+        let size = entry.size();
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("tar entry {norm_path:?} body offset overflow"))?;
+        anyhow::ensure!(
+            end <= blob_len,
+            "tar entry {norm_path:?} is truncated: declared {size} bytes at offset {offset} exceeds blob size {blob_len}"
+        );
+        let base = norm_path.rsplit('/').next().unwrap_or(&norm_path);
+        if !is_gguf_filename(base) {
+            continue;
+        }
+        let base_os = std::ffi::OsString::from(base);
+        entries.insert(norm_path, (base_os, offset, size));
+    }
+    let all: Vec<(std::ffi::OsString, u64, u64)> = entries.into_values().collect();
+    let weights: Vec<_> = all
+        .iter()
+        .filter(|(name, _, _)| !is_mmproj_name(&name.to_string_lossy()))
+        .cloned()
+        .collect();
+    let chosen = if weights.is_empty() { all } else { weights };
+    let mut reader = archive.into_inner();
+    let mut out = Vec::with_capacity(chosen.len());
+    for (name, offset, size) in chosen {
+        let label = name.to_string_lossy().into_owned();
+        let info = ReadSlice::new(&mut reader, offset, size)
+            .map_err(anyhow::Error::from)
+            .and_then(|slice| crate::gguf::read_info_reader(slice, size, &label));
+        out.push((name, info));
+    }
+    Ok(out)
+}
+
+/// Validates split GGUF shards in a manifest that has just landed in
+/// `store_path` (for OCI registry pulls). Raw blobs and uncompressed tar layers
+/// are inspected directly in `blobs/sha256` without extracting to cache; if any
+/// weight layer is a compressed tar archive, validation is deferred to load
+/// time (`resolve_gguf`) to avoid decompressing multi-GB archives twice or
+/// validating a partial shard subset.
+pub(crate) fn validate_stored_gguf_splits(
+    store_path: &Path,
+    manifest: &crate::storage::oci::Manifest,
+) -> anyhow::Result<()> {
+    let Some((primary, _)) = gguf_layers(manifest) else {
+        return Ok(());
+    };
+    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
+        .layers
+        .iter()
+        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
+        .collect();
+    if weight_layers.is_empty() {
+        weight_layers.push(primary);
+    }
+
+    let mut shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, ())> = Vec::new();
+    for layer in weight_layers {
+        let layer_hex = digest_hex(&layer.digest)?;
+        let blob_path = raw_blob_path(store_path, layer)?;
+        let is_raw = layer.media_type == HF_GGUF_MEDIA_TYPE
+            || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+            || blob_is_gguf(&blob_path);
+        let is_compressed = layers::tar_compression(layer) != Compression::None
+            || layer.media_type.ends_with("+gzip")
+            || layer.media_type.ends_with(".gzip")
+            || layer.media_type.ends_with("+zstd")
+            || layer.media_type.ends_with(".zstd");
+        if is_raw {
+            let name = layer_filepath(layer)
+                .and_then(|p| Path::new(p).file_name())
+                .map(std::ffi::OsStr::to_owned)
+                .unwrap_or_else(|| std::ffi::OsString::from(layer_hex));
+            shards.push((name, crate::gguf::read_info(&blob_path), ()));
+        } else if !is_compressed {
+            let found = inspect_tar_gguf_shards(&blob_path)?;
+            anyhow::ensure!(!found.is_empty(), "no .gguf in tar layer {}", layer.digest);
+            for (name, info) in found {
+                shards.push((name, info, ()));
+            }
+        } else {
+            return Ok(());
+        }
+    }
+
+    validate_and_order_gguf_shards(shards)?;
+    Ok(())
 }
 
 /// Cache directory suffix of a split GGUF's flattened layout, kept apart from
@@ -3213,14 +3472,17 @@ mod tests {
 
     #[test]
     fn a_split_gguf_is_laid_out_under_canonical_shard_names() {
-        let (shard1, shard2) = (b"GGUFshard-one".as_slice(), b"GGUFshard-two".as_slice());
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let (store, cache, dir) = raw_gguf_model(
             "split",
             &[
-                ("Q4-00002-of-00002.gguf", shard2),
+                ("Q4-00002-of-00002.gguf", &shard2),
                 ("mmproj-F16.gguf", b"GGUFproj"),
                 ("LICENSE", b"MIT"),
-                ("Q4-00001-of-00002.gguf", shard1),
+                ("Q4-00001-of-00002.gguf", &shard1),
             ],
         );
         let ModelPath::Gguf(first, Some(mmproj)) =
@@ -3253,11 +3515,15 @@ mod tests {
     fn a_split_gguf_hardlinks_the_blobs_instead_of_copying_or_symlinking() {
         use sha2::Digest as _;
         use std::os::unix::fs::MetadataExt;
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let (store, cache, dir) = raw_gguf_model(
             "links",
             &[
-                ("m-00001-of-00002.gguf", b"GGUFone"),
-                ("m-00002-of-00002.gguf", b"GGUFtwo"),
+                ("m-00001-of-00002.gguf", &shard1),
+                ("m-00002-of-00002.gguf", &shard2),
             ],
         );
         let ModelPath::Gguf(first, None) =
@@ -3268,7 +3534,7 @@ mod tests {
         let blob = store
             .root()
             .join("blobs/sha256")
-            .join(hex::encode(sha2::Sha256::digest(b"GGUFone")));
+            .join(hex::encode(sha2::Sha256::digest(&shard1)));
         assert_eq!(first, dir.join("model-00001-of-00002.gguf"));
         assert!(!first.symlink_metadata().unwrap().is_symlink());
         assert_eq!(
@@ -3279,9 +3545,13 @@ mod tests {
 
     #[test]
     fn a_split_gguf_leaves_the_full_tree_directory_alone() {
+        let (shard1, shard2) = (
+            crate::gguf::test_split_gguf_bytes(0, 2),
+            crate::gguf::test_split_gguf_bytes(1, 2),
+        );
         let names = ["main/m-00001-of-00002.gguf", "main/m-00002-of-00002.gguf"];
         let (store, cache, dir) =
-            raw_gguf_model("tree", &[(names[0], b"GGUFone"), (names[1], b"GGUFtwo")]);
+            raw_gguf_model("tree", &[(names[0], &shard1), (names[1], &shard2)]);
         let tree = resolve_model_tree(store.root(), &cache, "example.invalid/tree:v1").unwrap();
         resolve_model(store.root(), &cache, "example.invalid/tree:v1").unwrap();
         assert_ne!(tree.root, dir);
@@ -3527,6 +3797,8 @@ mod tests {
         };
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
+        let s_max = gguf_shard(0, MAX_SPLIT_SHARDS as u32);
+        let s_over_cap = gguf_shard(0, MAX_SPLIT_SHARDS as u32 + 1);
         let s_huge = gguf_shard(0, u32::MAX);
         let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
         let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
@@ -3577,9 +3849,19 @@ mod tests {
                 "declares 2 shards",
             ),
             (
+                "split-max-count",
+                vec![("max-part.gguf", s_max.as_slice())],
+                "declares 99999 shards",
+            ),
+            (
+                "split-over-five-digits",
+                vec![("six-digit.gguf", s_over_cap.as_slice())],
+                "exceeding maximum 99999",
+            ),
+            (
                 "split-oversized-count",
                 vec![("huge-part.gguf", s_huge.as_slice())],
-                "declares 4294967295 shards",
+                "huge-part.gguf",
             ),
             (
                 "split-missing-no",
@@ -3639,6 +3921,16 @@ mod tests {
                 ],
                 "zero-count.gguf",
             ),
+            (
+                "split-lone-corrupt-suffix",
+                vec![("m-00001-of-00002.gguf", corrupt)],
+                "m-00001-of-00002.gguf",
+            ),
+            (
+                "split-corrupt-overflow-suffix",
+                vec![("m-18446744073709551616-of-2.gguf", corrupt)],
+                "m-18446744073709551616-of-2.gguf",
+            ),
         ] {
             let (st, c, _) = raw_gguf_model(tag, &files);
             let err = resolve_model(st.root(), &c, &format!("example.invalid/{tag}:v1"))
@@ -3647,6 +3939,345 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains(expected_sub), "{tag}: {msg}");
         }
+    }
+
+    #[test]
+    fn validate_stored_gguf_splits_checks_raw_and_uncompressed_tar_and_skips_compressed_tar() {
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+        let s_over_cap = crate::gguf::test_split_gguf_bytes(0, MAX_SPLIT_SHARDS as u32 + 1);
+        let proj = crate::gguf::test_projector_gguf_bytes();
+
+        // 1. Raw valid split + projector passes; invalid raw sets fail naming the file.
+        let (store, mut ok_raw) = manifest_with(vec![]);
+        let mut proj_layer = raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "a-vision.gguf",
+            &proj,
+        );
+        proj_layer
+            .annotations
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(
+                crate::hf::oci::ANNOTATION_ROLE.to_string(),
+                crate::hf::oci::ROLE_PROJECTOR.to_string(),
+            );
+        ok_raw.layers = vec![
+            proj_layer,
+            raw_layer(
+                &store,
+                crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+                "m-00002-of-00002.gguf",
+                &s1,
+            ),
+            raw_layer(
+                &store,
+                crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+                "m-00001-of-00002.gguf",
+                &s0,
+            ),
+        ];
+        validate_stored_gguf_splits(store.root(), &ok_raw).unwrap();
+
+        let (_, mut bad_raw) = manifest_with(vec![]);
+        bad_raw.layers = vec![raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "six-digit.gguf",
+            &s_over_cap,
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &bad_raw).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("six-digit.gguf")
+                && format!("{err:#}").contains("exceeding maximum 99999"),
+            "{err:#}"
+        );
+
+        // 2. Uncompressed tar layers are inspected directly without extracting to cache.
+        let (_, mut ok_tar) = manifest_with(vec![]);
+        ok_tar.layers = vec![
+            tar_layer(&store, "weight", "tar", &[("sub/p1.gguf", &s1)]),
+            tar_layer(&store, "weight", "tar", &[("sub/p0.gguf", &s0)]),
+        ];
+        validate_stored_gguf_splits(store.root(), &ok_tar).unwrap();
+
+        let (_, mut bad_tar) = manifest_with(vec![]);
+        bad_tar.layers = vec![tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[
+                ("sub/m-00002-of-00002.gguf", &s0),
+                ("sub/m-00001-of-00002.gguf", &s1),
+            ],
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &bad_tar).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("m-00001-of-00002.gguf"),
+            "{err:#}"
+        );
+
+        // 3. Unreadable file with multi-shard filename suffix fails (raw & tar),
+        // while an unreadable file without a split suffix preserves fallback.
+        let (_, mut lone_corrupt_raw) = manifest_with(vec![]);
+        lone_corrupt_raw.layers = vec![raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "m-00001-of-00002.gguf",
+            b"GGUF truncated",
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &lone_corrupt_raw).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("m-00001-of-00002.gguf"),
+            "{err:#}"
+        );
+
+        let (_, mut plain_corrupt_raw) = manifest_with(vec![]);
+        plain_corrupt_raw.layers = vec![raw_layer(
+            &store,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+            "plain.gguf",
+            b"GGUF truncated",
+        )];
+        validate_stored_gguf_splits(store.root(), &plain_corrupt_raw).unwrap();
+
+        // 4. Appended/updated tar archives use last-entry-wins per normalized full path,
+        // matching `layers::unpack_tar` (including `./` prefixes); distinct paths still
+        // collide on duplicate `split.no`.
+        let raw_tar_blob = |entries: &[(&str, &[u8])]| -> crate::storage::oci::Descriptor {
+            let mut out = Vec::new();
+            for (name, body) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                let name_bytes = name.as_bytes();
+                header.as_old_mut().name[..name_bytes.len()].copy_from_slice(name_bytes);
+                header.set_cksum();
+                out.extend_from_slice(header.as_bytes());
+                out.extend_from_slice(body);
+                let rem = body.len() % 512;
+                if rem != 0 {
+                    out.resize(out.len() + (512 - rem), 0);
+                }
+            }
+            out.resize(out.len() + 1024, 0);
+            let mut layer = store
+                .write_blob("application/vnd.cncf.model.weight.v1.tar", &out)
+                .unwrap();
+            layer.annotations = Some(
+                [(
+                    "org.cncf.model.filepath".to_string(),
+                    "sub/p0.gguf".to_string(),
+                )]
+                .into(),
+            );
+            layer
+        };
+        let (_, mut appended_ok_tar) = manifest_with(vec![]);
+        appended_ok_tar.layers = vec![raw_tar_blob(&[
+            ("sub/p0.gguf", b"GGUF old corrupt"),
+            ("./sub/p0.gguf", &s0),
+            ("sub/p1.gguf", &s1),
+        ])];
+        validate_stored_gguf_splits(store.root(), &appended_ok_tar).unwrap();
+        let app_desc = store.write_manifest(&appended_ok_tar).unwrap();
+        store
+            .tag(app_desc, "example.invalid/tar-appended-ok:v1")
+            .unwrap();
+        let cache = store.root().join("cache");
+        assert!(matches!(
+            resolve_model(store.root(), &cache, "example.invalid/tar-appended-ok:v1").unwrap(),
+            ModelPath::Gguf(_, None)
+        ));
+
+        let (_, mut appended_bad_tar) = manifest_with(vec![]);
+        appended_bad_tar.layers = vec![raw_tar_blob(&[
+            ("sub/p0.gguf", &s0),
+            ("./sub/p0.gguf", b"GGUF replacement corrupt"),
+            ("sub/p1.gguf", &s1),
+        ])];
+        let err = validate_stored_gguf_splits(store.root(), &appended_bad_tar).unwrap_err();
+        assert!(format!("{err:#}").contains("p0.gguf"), "{err:#}");
+
+        let (_, mut distinct_dup_tar) = manifest_with(vec![]);
+        distinct_dup_tar.layers = vec![tar_layer(
+            &store,
+            "weight",
+            "tar",
+            &[("a/p0.gguf", &s0), ("b/p0.gguf", &s0), ("a/p1.gguf", &s1)],
+        )];
+        let err = validate_stored_gguf_splits(store.root(), &distinct_dup_tar).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate split.no=0"),
+            "{err:#}"
+        );
+
+        // 4b. Uncompressed tar layers selected as GGUF weight layers must contain at least
+        // one `.gguf` entry; empty or non-GGUF tar layers fail immediately at pull time.
+        let mut empty_tar_layer = raw_tar_blob(&[]);
+        empty_tar_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let (_, mut empty_tar_manifest) = manifest_with(vec![]);
+        empty_tar_manifest.layers = vec![empty_tar_layer];
+        let err = validate_stored_gguf_splits(store.root(), &empty_tar_manifest).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no .gguf in tar layer"),
+            "{err:#}"
+        );
+
+        let mut non_gguf_tar_layer = raw_tar_blob(&[("README.md", b"not a gguf")]);
+        non_gguf_tar_layer.annotations = Some(
+            [(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            )]
+            .into(),
+        );
+        let (_, mut non_gguf_tar_manifest) = manifest_with(vec![]);
+        non_gguf_tar_manifest.layers = vec![non_gguf_tar_layer];
+        let err = validate_stored_gguf_splits(store.root(), &non_gguf_tar_manifest).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no .gguf in tar layer"),
+            "{err:#}"
+        );
+
+        // 5. Compressed tar layers defer to load time (avoiding double decompression at pull).
+        let (_, mut gz_tar) = manifest_with(vec![]);
+        gz_tar.layers = vec![tar_layer(
+            &store,
+            "weight",
+            "tar+gzip",
+            &[("only-part.gguf", &s0)],
+        )];
+        validate_stored_gguf_splits(store.root(), &gz_tar).unwrap();
+        let gz_desc = store.write_manifest(&gz_tar).unwrap();
+        store.tag(gz_desc, "example.invalid/gz-bad:v1").unwrap();
+        let load_err = resolve_model(store.root(), &cache, "example.invalid/gz-bad:v1")
+            .err()
+            .expect("compressed bad split must still fail at load");
+        assert!(
+            format!("{load_err:#}").contains("declares 2 shards"),
+            "{load_err:#}"
+        );
+    }
+
+    #[test]
+    fn inspect_tar_gguf_shards_seeks_past_large_payloads_without_reading_tensors() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicU64>,
+        }
+        impl std::io::Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for CountingCursor {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let padded_shard = |split_no: u32| -> Vec<u8> {
+            let mut bytes = crate::gguf::test_split_gguf_bytes(split_no, 2);
+            // Pad with 2 MiB of dummy tensor bytes after the GGUF header.
+            bytes.resize(bytes.len() + 2 * 1024 * 1024, 0);
+            bytes
+        };
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [
+                ("m-00001-of-00002.gguf", padded_shard(0)),
+                ("m-00002-of-00002.gguf", padded_shard(1)),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, body.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let blob_len = tar_bytes.len() as u64;
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let cursor = CountingCursor {
+            inner: std::io::Cursor::new(tar_bytes),
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        let inspected = inspect_tar_gguf_shards_reader(cursor, blob_len).unwrap();
+        assert_eq!(inspected.len(), 2);
+        let mut seen_nos = Vec::new();
+        for (_, info) in inspected {
+            let info = info.expect("padded shard header should parse cleanly");
+            assert_eq!(info.u64("split.count"), Some(2));
+            seen_nos.push(info.u64("split.no").unwrap());
+        }
+        seen_nos.sort_unstable();
+        assert_eq!(seen_nos, vec![0, 1]);
+
+        let total_read = bytes_read.load(Ordering::Relaxed);
+        assert!(
+            total_read < 64 * 1024,
+            "expected entries_with_seek() to skip 4+ MiB of tensor data, but read {total_read} bytes"
+        );
+    }
+
+    #[test]
+    fn inspect_tar_gguf_shards_rejects_truncated_member_body_past_blob_len() {
+        let s0 = crate::gguf::test_split_gguf_bytes(0, 2);
+        let s1 = crate::gguf::test_split_gguf_bytes(1, 2);
+        let mut s1_padded = s1.clone();
+        s1_padded.resize(s1.len() + 8192, 0);
+
+        // Build a complete tar, then truncate the tail of the second shard's body
+        // while keeping its GGUF header intact.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [
+                ("m-00001-of-00002.gguf", s0.as_slice()),
+                ("m-00002-of-00002.gguf", s1_padded.as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        // Keep shard 0 (header + padded body) + shard 1 tar header + shard 1 GGUF header,
+        // dropping the trailing 4 KiB of shard 1's declared body.
+        let s0_block_len = 512 + s0.len().div_ceil(512) * 512;
+        let truncated_len = s0_block_len + 512 + s1.len().div_ceil(512) * 512;
+        assert!(truncated_len < tar_bytes.len());
+        tar_bytes.truncate(truncated_len);
+
+        let err =
+            inspect_tar_gguf_shards_reader(std::io::Cursor::new(tar_bytes), truncated_len as u64)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("truncated")
+                && format!("{err:#}").contains("m-00002-of-00002.gguf"),
+            "{err:#}"
+        );
     }
 
     #[test]

@@ -4442,6 +4442,251 @@ async fn blob_upload_refuses_a_body_that_does_not_match_and_keeps_nothing() {
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    let cache_path = dir.path().join("cache");
+    let mut inner = test_inner(store_path.clone());
+    inner.cache_path = cache_path;
+    let state = AppState(Arc::new(inner));
+
+    let bytes = crate::gguf::test_split_gguf_bytes(0, 2);
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+
+    let up = handle_blob_upload(
+        State(state.clone()),
+        UrlPath(digest.clone()),
+        Body::from(bytes),
+    )
+    .await
+    .into_response();
+    assert_eq!(up.status(), StatusCode::CREATED);
+
+    let req: OllamaCreateRequest = serde_json::from_value(serde_json::json!({
+        "model": "bad-split",
+        "files": { "only-part.gguf": digest },
+        "stream": false
+    }))
+    .unwrap();
+    let resp = handle_create(State(state), Json(req)).await.into_response();
+    assert!(
+        resp.status().is_client_error() || resp.status().is_server_error(),
+        "expected /api/create to reject incomplete split, got {}",
+        resp.status()
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("declares 2 shards"), "{body}");
+    let store = OciStore::open(&store_path).unwrap();
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[test]
+fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OciStore::open(dir.path()).unwrap();
+
+    // 1. OCI image index and Docker manifest list have no config/layers; pull-time
+    // split validation must skip them rather than failing `read_manifest`.
+    for (name, media_type) in [
+        (
+            "example.invalid/multiarch-oci:v1",
+            crate::storage::oci::MEDIA_TYPE_OCI_INDEX,
+        ),
+        (
+            "example.invalid/multiarch-docker:v1",
+            crate::storage::oci::MEDIA_TYPE_DOCKER_MANIFEST_LIST,
+        ),
+    ] {
+        let index_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": media_type,
+            "manifests": []
+        });
+        let desc = store
+            .write_blob(media_type, &serde_json::to_vec(&index_json).unwrap())
+            .unwrap();
+        store.tag(desc, name).unwrap();
+        let stored = store.find(name).unwrap();
+        validate_pulled_gguf_splits(&store, dir.path(), &stored)
+            .unwrap_or_else(|e| panic!("expected index {media_type} to pass, got {e:#}"));
+    }
+
+    // 2. Single-image manifests still run split validation and fail on incomplete splits.
+    let shard_bytes = crate::gguf::test_split_gguf_bytes(0, 2);
+    let mut layer = store
+        .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard_bytes)
+        .unwrap();
+    layer.annotations = Some(
+        [(
+            "org.cncf.model.filepath".to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        )]
+        .into(),
+    );
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    let manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg,
+        layers: vec![layer],
+        annotations: None,
+    };
+    let m_desc = store.write_manifest(&manifest).unwrap();
+    store.tag(m_desc, "example.invalid/bad-split:v1").unwrap();
+    let bad_stored = store.find("example.invalid/bad-split:v1").unwrap();
+    let err = validate_pulled_gguf_splits(&store, dir.path(), &bad_stored).unwrap_err();
+    assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+
+    // 3. Valid OCI image manifests omitting the optional body `mediaType` pass
+    // (for both non-GGUF and valid split GGUF images) while still enforcing split validation.
+    let non_gguf_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"hello")
+        .unwrap();
+    let omit_mt_non_gguf = serde_json::json!({
+        "schemaVersion": 2,
+        "config": &manifest.config,
+        "layers": [non_gguf_layer]
+    });
+    let omit_mt_bytes = serde_json::to_vec(&omit_mt_non_gguf).unwrap();
+    let parsed_hf: crate::hf::oci::Manifest = serde_json::from_slice(&omit_mt_bytes).unwrap();
+    assert!(parsed_hf.media_type.is_empty());
+    let omit_mt_desc = store
+        .write_blob("application/vnd.oci.image.manifest.v1+json", &omit_mt_bytes)
+        .unwrap();
+    store
+        .tag(omit_mt_desc, "example.invalid/omit-mediatype-ok:v1")
+        .unwrap();
+    let omit_mt_stored = store.find("example.invalid/omit-mediatype-ok:v1").unwrap();
+    validate_pulled_gguf_splits(&store, dir.path(), &omit_mt_stored).unwrap();
+
+    let omit_mt_bad_split = serde_json::json!({
+        "schemaVersion": 2,
+        "config": &manifest.config,
+        "layers": &manifest.layers
+    });
+    let omit_mt_bad_desc = store
+        .write_blob(
+            "application/vnd.oci.image.manifest.v1+json",
+            &serde_json::to_vec(&omit_mt_bad_split).unwrap(),
+        )
+        .unwrap();
+    store
+        .tag(
+            omit_mt_bad_desc,
+            "example.invalid/omit-mediatype-bad-split:v1",
+        )
+        .unwrap();
+    let omit_mt_bad_stored = store
+        .find("example.invalid/omit-mediatype-bad-split:v1")
+        .unwrap();
+    let err = validate_pulled_gguf_splits(&store, dir.path(), &omit_mt_bad_stored).unwrap_err();
+    assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+
+    // 4. Corrupt single-image manifests missing required fields or with invalid types are still rejected.
+    for (idx, raw) in [
+        br#"{"schemaVersion":2}"#.as_slice(),
+        br#"{"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+        br#"{"schemaVersion":2,"config":{"digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+        br#"{"schemaVersion":2,"mediaType":null,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let corrupt = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", raw)
+            .unwrap();
+        let name = format!("example.invalid/corrupt-manifest-{idx}:v1");
+        store.tag(corrupt, &name).unwrap();
+        let corrupt_stored = store.find(&name).unwrap();
+        assert!(
+            validate_pulled_gguf_splits(&store, dir.path(), &corrupt_stored).is_err(),
+            "expected corrupt manifest case {idx} to fail"
+        );
+    }
+}
+
+#[test]
+fn reject_stored_removes_matching_digest_and_preserves_concurrent_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    let cache_path = dir.path().join("cache");
+    let store = OciStore::open(&store_path).unwrap();
+
+    let cfg = store
+        .write_blob("application/vnd.oci.image.config.v1+json", b"{}")
+        .unwrap();
+    let bad_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"bad-layer")
+        .unwrap();
+    let good_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"good-layer")
+        .unwrap();
+
+    let bad_manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg.clone(),
+        layers: vec![bad_layer],
+        annotations: None,
+    };
+    let good_manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        artifact_type: None,
+        config: cfg,
+        layers: vec![good_layer],
+        annotations: None,
+    };
+    let bad_desc = store.write_manifest(&bad_manifest).unwrap();
+    let good_desc = store.write_manifest(&good_manifest).unwrap();
+    assert_ne!(bad_desc.digest, good_desc.digest);
+
+    let target = "example.invalid/target:v1";
+    let source = "example.invalid/good-source:v1";
+    store.tag(good_desc.clone(), source).unwrap();
+
+    // 1. Normal rollback: `target` still points to `bad_desc.digest` -> removed.
+    store.tag(bad_desc.clone(), target).unwrap();
+    let err = reject_stored(
+        &store_path,
+        target,
+        &bad_desc.digest,
+        anyhow::anyhow!("split validation failed"),
+    );
+    assert!(
+        format!("{err:#}").contains("split validation failed"),
+        "{err:#}"
+    );
+    assert!(store.find(target).is_err());
+
+    // 2. Concurrent copy replaces `target` with `good_desc` before rollback runs ->
+    // `reject_stored` still returns the original rejection error but preserves `good_desc`.
+    store.tag(bad_desc.clone(), target).unwrap();
+    crate::cmd::cp::copy(&store, &cache_path, source, target).unwrap();
+    assert_eq!(store.find(target).unwrap().digest, good_desc.digest);
+
+    let err = reject_stored(
+        &store_path,
+        target,
+        &bad_desc.digest,
+        anyhow::anyhow!("split validation failed"),
+    );
+    assert!(
+        format!("{err:#}").contains("split validation failed"),
+        "{err:#}"
+    );
+    assert_eq!(store.find(target).unwrap().digest, good_desc.digest);
+}
+
 #[test]
 fn keyed_lock_is_per_key_and_release_only_drops_unreferenced_entries() {
     let registry: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =

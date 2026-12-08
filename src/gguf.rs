@@ -447,12 +447,17 @@ pub fn read_info_full(path: &Path) -> anyhow::Result<Info> {
 
 /// Reads a GGUF header from an in-memory byte slice, identically to [`read_info`].
 pub fn read_info_bytes(bytes: &[u8]) -> anyhow::Result<Info> {
-    read_info_from_reader(
-        std::io::Cursor::new(bytes),
-        bytes.len() as u64,
-        "<bytes>",
-        MAX_ARRAY_ELEMENTS as u64,
-    )
+    read_info_reader(std::io::Cursor::new(bytes), bytes.len() as u64, "<bytes>")
+}
+
+/// Reads a GGUF header from any seekable reader bounded to `file_len` bytes,
+/// identically to [`read_info`].
+pub(crate) fn read_info_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    label: &str,
+) -> anyhow::Result<Info> {
+    read_info_from_reader(reader, file_len, label, MAX_ARRAY_ELEMENTS as u64)
 }
 
 fn read_info_up_to(path: &Path, max_array_elements: u64) -> anyhow::Result<Info> {
@@ -739,6 +744,50 @@ pub(crate) fn write_test_gguf_with_bools(
 ) -> std::path::PathBuf {
     use std::io::Write;
 
+    let buf = test_gguf_bytes_with_bools(extra_u32, extra_str, extra_bool);
+    // The pid and a process-wide counter keep parallel tests apart: a
+    // clock alone collides on Windows, whose system time advances in
+    // coarse ticks, so two tests in one tick read each other's file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "llmman-gguf-test-{}-{}.gguf",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut f = File::create(&path).unwrap();
+    f.write_all(&buf).unwrap();
+    path
+}
+
+/// The bytes [`write_test_gguf_with`] would write, without a file.
+#[cfg(test)]
+pub(crate) fn test_gguf_bytes_with(extra_u32: &[(&str, u32)]) -> Vec<u8> {
+    test_gguf_bytes_with_bools(extra_u32, &[], &[])
+}
+
+/// Shard `split_no` of a `split_count`-way split GGUF header.
+#[cfg(test)]
+pub(crate) fn test_split_gguf_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
+    test_gguf_bytes_with(&[("split.no", split_no), ("split.count", split_count)])
+}
+
+/// A multimodal projector's GGUF header.
+#[cfg(test)]
+pub(crate) fn test_projector_gguf_bytes() -> Vec<u8> {
+    test_gguf_bytes_with_bools(
+        &[],
+        &[("general.architecture", "clip")],
+        &[("clip.has_vision_encoder", true)],
+    )
+}
+
+/// The bytes [`write_test_gguf_with_bools`] would write, without a file.
+#[cfg(test)]
+pub(crate) fn test_gguf_bytes_with_bools(
+    extra_u32: &[(&str, u32)],
+    extra_str: &[(&str, &str)],
+    extra_bool: &[(&str, bool)],
+) -> Vec<u8> {
     fn write_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
         buf.extend_from_slice(s.as_bytes());
@@ -786,19 +835,7 @@ pub(crate) fn write_test_gguf_with_bools(
     buf.extend_from_slice(&8u64.to_le_bytes());
     buf.extend_from_slice(&12u32.to_le_bytes()); // ggml_type = Q4_K
     buf.extend_from_slice(&0u64.to_le_bytes()); // offset
-
-    // The pid and a process-wide counter keep parallel tests apart: a
-    // clock alone collides on Windows, whose system time advances in
-    // coarse ticks, so two tests in one tick read each other's file.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "llmman-gguf-test-{}-{}.gguf",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut f = File::create(&path).unwrap();
-    f.write_all(&buf).unwrap();
-    path
+    buf
 }
 
 #[cfg(test)]

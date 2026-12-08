@@ -1001,16 +1001,36 @@ async fn pull_unexplained(
             // ...and confirmed afterwards against what actually
             // landed, so a tag repointed mid-pull can't slip
             // past the check that just passed.
-            let stored = OciStore::open(store_path)?.find(&normalized)?;
-            match guard.confirm(&stored.digest) {
+            let store = OciStore::open(store_path)?;
+            let stored = store.find(&normalized)?;
+            let notices = match guard.confirm(&stored.digest) {
                 // Relayed to the client rather than logged here:
                 // this runs in the daemon, whose stderr is a log
                 // file nobody is watching. See verify::Verdict.
-                Ok(notices) => Ok(notices),
-                Err(e) => Err(reject_stored(store_path, &normalized, e)),
+                Ok(notices) => notices,
+                Err(e) => return Err(reject_stored(store_path, &normalized, &stored.digest, e)),
+            };
+            if let Err(e) = validate_pulled_gguf_splits(&store, store_path, &stored) {
+                return Err(reject_stored(store_path, &normalized, &stored.digest, e));
             }
+            Ok(notices)
         }
     }
+}
+
+/// Validates split GGUF shards for a freshly pulled OCI image manifest, while
+/// skipping multi-manifest OCI indexes and Docker manifest lists that carry no
+/// `config`/`layers` (stored as-is by `go-shim/backend_docker.go`).
+fn validate_pulled_gguf_splits(
+    store: &OciStore,
+    store_path: &std::path::Path,
+    stored: &crate::storage::oci::Descriptor,
+) -> anyhow::Result<()> {
+    if stored.is_manifest_index() {
+        return Ok(());
+    }
+    let manifest = store.read_manifest(&stored.digest)?;
+    crate::modelpack::validate_stored_gguf_splits(store_path, &manifest)
 }
 
 /// A failed on-demand pull as the caller sees it: a 404 when the source says
@@ -1048,7 +1068,7 @@ fn verify_stored(
         // blinked is not — least of all for an air-gapped deployment,
         // which is who runs `enforce` in the first place.
         Err(e) if crate::verify::is_indeterminate(&e) => Err(e),
-        Err(e) => Err(reject_stored(store_path, model, e)),
+        Err(e) => Err(reject_stored(store_path, model, digest, e)),
     }
 }
 
@@ -1089,16 +1109,19 @@ pub(crate) fn verify_layers_found(
     Ok((crate::verify::pinned_reference(reference, desc), notices))
 }
 
-/// Drops a reference the policy refused, so a later pull cannot find it
-/// present and hand it out unchecked; blobs are left to the GC sweep. A
-/// failed removal is reported alongside the rejection rather than
-/// swallowed — the store then holds something this daemon won't serve.
+/// Drops a reference the policy or validation refused only if it still names
+/// `expected_digest`, so a later pull cannot find the rejected manifest
+/// present while a concurrent retag/copy to a different digest is preserved;
+/// blobs are left to the GC sweep. A failed removal is reported alongside the
+/// rejection rather than swallowed — the store then holds something this
+/// daemon won't serve.
 fn reject_stored(
     store_path: &std::path::Path,
     reference: &str,
+    expected_digest: &str,
     cause: anyhow::Error,
 ) -> anyhow::Error {
-    match OciStore::open(store_path).and_then(|s| s.remove(reference)) {
+    match OciStore::open(store_path).and_then(|s| s.remove_if_digest(reference, expected_digest)) {
         Ok(_) => cause,
         Err(e) => cause.context(format!(
             "could not remove the rejected model {reference} from the store ({e:#}); \

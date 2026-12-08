@@ -209,6 +209,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn pull_rejects_invalid_split_gguf_before_writing_manifest_ref() {
+        let src = tempdir("bad-split-src");
+        let layout = tempdir("bad-split-layout");
+        oci::ensure_layout(&layout).unwrap();
+
+        std::fs::write(
+            src.join("only-part.gguf"),
+            crate::gguf::test_split_gguf_bytes(0, 2),
+        )
+        .unwrap();
+
+        let err = pull(
+            src.to_str().unwrap(),
+            &Target {
+                layout_dir: &layout,
+                progress_key: "",
+                store_as: None,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+        assert!(oci::read_manifest_ref(&layout, src.to_str().unwrap()).is_err());
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&layout).ok();
+    }
+
     fn create_symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
         {

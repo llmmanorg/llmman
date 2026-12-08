@@ -915,6 +915,17 @@ mod tests {
 
     /// A Hub serving repository `o/r` at `SHA` with exactly `files`.
     async fn mock_repo(files: &'static [(&'static str, &'static [u8])]) -> String {
+        mock_repo_owned(
+            files
+                .iter()
+                .map(|(path, body)| ((*path).to_string(), body.to_vec()))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn mock_repo_owned(files: Vec<(String, Vec<u8>)>) -> String {
+        let files = std::sync::Arc::new(files);
         let tree = serde_json::Value::Array(
             files
                 .iter()
@@ -936,20 +947,42 @@ mod tests {
                     async move { tree }
                 }),
             )
-            .fallback(move |uri: axum::http::Uri| async move {
-                let served = uri
-                    .path()
-                    .strip_prefix(&format!("/o/r/resolve/{SHA}/"))
-                    .and_then(|path| files.iter().find(|(f, _)| *f == path));
-                match served {
-                    Some((_, body)) => (axum::http::StatusCode::OK, body.to_vec()),
-                    None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+            .fallback(move |uri: axum::http::Uri| {
+                let files = files.clone();
+                async move {
+                    let served = uri
+                        .path()
+                        .strip_prefix(&format!("/o/r/resolve/{SHA}/"))
+                        .and_then(|path| files.iter().find(|(f, _)| f == path));
+                    match served {
+                        Some((_, body)) => (axum::http::StatusCode::OK, body.clone()),
+                        None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                    }
                 }
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         endpoint
+    }
+
+    #[tokio::test]
+    async fn a_pull_rejects_mismatched_split_gguf_shards_before_recording_the_ref() {
+        let shard = crate::gguf::test_split_gguf_bytes;
+        let endpoint = mock_repo_owned(vec![
+            ("m-Q4_K_M-00001-of-00002.gguf".to_string(), shard(1, 2)),
+            ("m-Q4_K_M-00002-of-00002.gguf".to_string(), shard(0, 2)),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-bad-split", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("m-Q4_K_M-00001-of-00002.gguf"), "{msg}");
+        assert!(oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest").is_err());
     }
 
     const DFLASH: &str = "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2-BF16.gguf";

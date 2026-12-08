@@ -98,29 +98,21 @@ pub(super) fn unpack_tar(reader: impl Read, dest: &Path) -> anyhow::Result<()> {
     let mut archive = tar::Archive::new(reader);
     for entry in archive.entries().context("read tar archive")? {
         let mut entry = entry.context("read tar entry")?;
-        let raw = String::from_utf8(entry.path_bytes().into_owned())
-            .map_err(|e| anyhow!("tar entry name {:?} is not UTF-8", e.into_bytes()))?;
-        let kind = entry.header().entry_type();
-        if kind.is_pax_global_extensions() {
-            continue;
-        }
-        if kind.is_symlink() || kind.is_hard_link() {
-            eprintln!("[llmman] skipping link {raw:?} in a model layer");
-            continue;
-        }
-        let is_dir = kind.is_dir() || (kind.is_file() && raw.ends_with('/'));
-        if !(is_dir || kind.is_file() || kind.is_contiguous()) {
-            bail!("tar entry {raw:?} is not a regular file or directory");
-        }
-        let Some(name) = entry_name(&raw)? else {
-            continue;
+        let name = match entry_target(&entry)? {
+            EntryTarget::Skip => continue,
+            EntryTarget::Link(raw) => {
+                eprintln!("[llmman] skipping link {raw:?} in a model layer");
+                continue;
+            }
+            EntryTarget::Dir(name) => {
+                let target = dest.join(&name);
+                std::fs::create_dir_all(&target)
+                    .with_context(|| format!("create {}", target.display()))?;
+                continue;
+            }
+            EntryTarget::File(name) => name,
         };
         let target = dest.join(&name);
-        if is_dir {
-            std::fs::create_dir_all(&target)
-                .with_context(|| format!("create {}", target.display()))?;
-            continue;
-        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
@@ -130,6 +122,42 @@ pub(super) fn unpack_tar(reader: impl Read, dest: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("write {}", target.display()))?;
     }
     Ok(())
+}
+
+/// What a tar entry is to model extraction, as [`unpack_tar`] and the pull-time
+/// split GGUF inspection both see it.
+pub(super) enum EntryTarget {
+    /// Nothing to extract: a pax global header or the model root itself.
+    Skip,
+    /// A symlink or hard link, which is never extracted.
+    Link(String),
+    /// A directory, by its path relative to the model root.
+    Dir(String),
+    /// A regular file, by its path relative to the model root.
+    File(String),
+}
+
+/// Classifies `entry` for extraction. Devices and FIFOs, and paths that could
+/// land outside the model root, are an error.
+pub(super) fn entry_target<R: Read>(entry: &tar::Entry<'_, R>) -> anyhow::Result<EntryTarget> {
+    let raw = String::from_utf8(entry.path_bytes().into_owned())
+        .map_err(|e| anyhow!("tar entry name {:?} is not UTF-8", e.into_bytes()))?;
+    let kind = entry.header().entry_type();
+    if kind.is_pax_global_extensions() {
+        return Ok(EntryTarget::Skip);
+    }
+    if kind.is_symlink() || kind.is_hard_link() {
+        return Ok(EntryTarget::Link(raw));
+    }
+    let is_dir = kind.is_dir() || (kind.is_file() && raw.ends_with('/'));
+    if !(is_dir || kind.is_file() || kind.is_contiguous()) {
+        bail!("tar entry {raw:?} is not a regular file or directory");
+    }
+    Ok(match entry_name(&raw)? {
+        None => EntryTarget::Skip,
+        Some(name) if is_dir => EntryTarget::Dir(name),
+        Some(name) => EntryTarget::File(name),
+    })
 }
 
 /// The path of a tar entry relative to the model root, `None` for the root
