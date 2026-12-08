@@ -836,6 +836,15 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
         if is_dir || !(kind.is_file() || kind.is_contiguous()) {
             continue;
         }
+        let offset = entry.raw_file_position();
+        let size = entry.size();
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("tar entry {raw:?} body offset overflow"))?;
+        anyhow::ensure!(
+            end <= blob_len,
+            "tar entry {raw:?} is truncated: declared {size} bytes at offset {offset} exceeds blob size {blob_len}"
+        );
         let Some(norm_path) = layers::entry_name(&raw)? else {
             continue;
         };
@@ -844,10 +853,7 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
             continue;
         }
         let base_os = std::ffi::OsString::from(base);
-        entries.insert(
-            norm_path,
-            (base_os, entry.raw_file_position(), entry.size()),
-        );
+        entries.insert(norm_path, (base_os, offset, size));
     }
     let all: Vec<(std::ffi::OsString, u64, u64)> = entries.into_values().collect();
     let weights: Vec<_> = all
@@ -859,11 +865,10 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
     let mut reader = archive.into_inner();
     let mut out = Vec::with_capacity(chosen.len());
     for (name, offset, size) in chosen {
-        let avail = blob_len.saturating_sub(offset).min(size);
         let label = name.to_string_lossy().into_owned();
-        let info = ReadSlice::new(&mut reader, offset, avail)
+        let info = ReadSlice::new(&mut reader, offset, size)
             .map_err(anyhow::Error::from)
-            .and_then(|slice| crate::gguf::read_info_reader(slice, avail, &label));
+            .and_then(|slice| crate::gguf::read_info_reader(slice, size, &label));
         out.push((name, info));
     }
     Ok(out)
@@ -4263,6 +4268,54 @@ mod tests {
         assert!(
             total_read < 64 * 1024,
             "expected entries_with_seek() to skip 4+ MiB of tensor data, but read {total_read} bytes"
+        );
+    }
+
+    #[test]
+    fn inspect_tar_gguf_shards_rejects_truncated_member_body_past_blob_len() {
+        let shard = |split_no: u32| -> Vec<u8> {
+            let p =
+                crate::gguf::write_test_gguf_with(&[("split.no", split_no), ("split.count", 2)]);
+            let bytes = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            bytes
+        };
+        let s0 = shard(0);
+        let s1 = shard(1);
+        let mut s1_padded = s1.clone();
+        s1_padded.resize(s1.len() + 8192, 0);
+
+        // Build a complete tar, then truncate the tail of the second shard's body
+        // while keeping its GGUF header intact.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [
+                ("m-00001-of-00002.gguf", s0.as_slice()),
+                ("m-00002-of-00002.gguf", s1_padded.as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        // Keep shard 0 (header + padded body) + shard 1 tar header + shard 1 GGUF header,
+        // dropping the trailing 4 KiB of shard 1's declared body.
+        let s0_block_len = 512 + s0.len().div_ceil(512) * 512;
+        let truncated_len = s0_block_len + 512 + s1.len().div_ceil(512) * 512;
+        assert!(truncated_len < tar_bytes.len());
+        tar_bytes.truncate(truncated_len);
+
+        let err =
+            inspect_tar_gguf_shards_reader(std::io::Cursor::new(tar_bytes), truncated_len as u64)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("truncated")
+                && format!("{err:#}").contains("m-00002-of-00002.gguf"),
+            "{err:#}"
         );
     }
 

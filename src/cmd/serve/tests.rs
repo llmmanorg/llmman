@@ -4549,18 +4549,72 @@ fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
     let err = validate_pulled_gguf_splits(&store, dir.path(), &bad_stored).unwrap_err();
     assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
 
-    // 3. Corrupt single-image manifests are still rejected.
-    let corrupt = store
+    // 3. Valid OCI image manifests omitting the optional body `mediaType` pass
+    // (for both non-GGUF and valid split GGUF images) while still enforcing split validation.
+    let non_gguf_layer = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", b"hello")
+        .unwrap();
+    let omit_mt_non_gguf = serde_json::json!({
+        "schemaVersion": 2,
+        "config": &manifest.config,
+        "layers": [non_gguf_layer]
+    });
+    let omit_mt_bytes = serde_json::to_vec(&omit_mt_non_gguf).unwrap();
+    let parsed_hf: crate::hf::oci::Manifest = serde_json::from_slice(&omit_mt_bytes).unwrap();
+    assert!(parsed_hf.media_type.is_empty());
+    let omit_mt_desc = store
+        .write_blob("application/vnd.oci.image.manifest.v1+json", &omit_mt_bytes)
+        .unwrap();
+    store
+        .tag(omit_mt_desc, "example.invalid/omit-mediatype-ok:v1")
+        .unwrap();
+    let omit_mt_stored = store.find("example.invalid/omit-mediatype-ok:v1").unwrap();
+    validate_pulled_gguf_splits(&store, dir.path(), &omit_mt_stored).unwrap();
+
+    let omit_mt_bad_split = serde_json::json!({
+        "schemaVersion": 2,
+        "config": &manifest.config,
+        "layers": &manifest.layers
+    });
+    let omit_mt_bad_desc = store
         .write_blob(
             "application/vnd.oci.image.manifest.v1+json",
-            br#"{"schemaVersion":2}"#,
+            &serde_json::to_vec(&omit_mt_bad_split).unwrap(),
         )
         .unwrap();
     store
-        .tag(corrupt, "example.invalid/corrupt-manifest:v1")
+        .tag(
+            omit_mt_bad_desc,
+            "example.invalid/omit-mediatype-bad-split:v1",
+        )
         .unwrap();
-    let corrupt_stored = store.find("example.invalid/corrupt-manifest:v1").unwrap();
-    assert!(validate_pulled_gguf_splits(&store, dir.path(), &corrupt_stored).is_err());
+    let omit_mt_bad_stored = store
+        .find("example.invalid/omit-mediatype-bad-split:v1")
+        .unwrap();
+    let err = validate_pulled_gguf_splits(&store, dir.path(), &omit_mt_bad_stored).unwrap_err();
+    assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
+
+    // 4. Corrupt single-image manifests missing required fields or with invalid types are still rejected.
+    for (idx, raw) in [
+        br#"{"schemaVersion":2}"#.as_slice(),
+        br#"{"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+        br#"{"schemaVersion":2,"config":{"digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+        br#"{"schemaVersion":2,"mediaType":null,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000","size":2},"layers":[]}"#.as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let corrupt = store
+            .write_blob("application/vnd.oci.image.manifest.v1+json", raw)
+            .unwrap();
+        let name = format!("example.invalid/corrupt-manifest-{idx}:v1");
+        store.tag(corrupt, &name).unwrap();
+        let corrupt_stored = store.find(&name).unwrap();
+        assert!(
+            validate_pulled_gguf_splits(&store, dir.path(), &corrupt_stored).is_err(),
+            "expected corrupt manifest case {idx} to fail"
+        );
+    }
 }
 
 #[test]

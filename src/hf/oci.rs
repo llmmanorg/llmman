@@ -60,7 +60,11 @@ impl Descriptor {
 pub struct Manifest {
     #[serde(rename = "schemaVersion")]
     pub schema_version: i32,
-    #[serde(rename = "mediaType")]
+    #[serde(
+        rename = "mediaType",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub media_type: String,
     #[serde(
         rename = "artifactType",
