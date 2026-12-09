@@ -9,7 +9,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version` |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
-| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
+| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
 | Prometheus | `/metrics` (off unless `LLMMAN_METRICS` is `1`, `true`, `yes` or `on`) |
@@ -555,7 +555,8 @@ refuses it (403).
 A phone (or any client) can get a token of its own instead of the
 daemon's API key, so the key never leaves the computer and each device
 can be revoked on its own. `llmman pair` does the operator's half: it
-shows a QR code and waits for a phone to use it.
+shows a QR code with the time the code has left, mints and shows a new one when
+it expires, and waits for a phone to use one or for Ctrl+C, which voids the code.
 
 1. The operator mints a code: `POST /llmman/pair/codes` answers
    `201 {"code", "expires_at", "url", "name", "uri"}`. `code` is 8
@@ -573,12 +574,13 @@ shows a QR code and waits for a phone to use it.
    of control characters and cut to 64 characters.
 3. The device sends its token (`llmd_…`) as it would an API key. A token
    opens every route an API key does except the operator's own: minting
-   codes, `GET /llmman/devices` and `DELETE /llmman/devices/{id}`, which
+   codes, voiding them, `GET /llmman/devices` and `DELETE /llmman/devices/{id}`, which
    answer `403` to a device. The shell still needs its own token.
 
 `GET /llmman/devices` lists `{"devices": [{"id", "name", "created_at",
 "last_seen"}]}`; `DELETE /llmman/devices/{id}` revokes one (`204`, or
-`404`). `llmman pair --list` and `llmman pair --revoke <id>` do the same.
+`404`). `DELETE /llmman/pair/codes/{code}` voids an outstanding code (`204`,
+or `404`). `llmman pair --list` and `llmman pair --revoke <id>` do the same.
 
 Only each token's SHA-256 is kept, owner-only, in
 `devices-<host>-<port>.json` in llmman's data directory: one file per

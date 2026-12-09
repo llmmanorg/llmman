@@ -3,6 +3,7 @@
 //!
 //! - `POST /llmman/pair/codes` (operator): a code, valid [`CODE_TTL`],
 //!   single use, held in memory only, so a restart voids it.
+//!   `DELETE /llmman/pair/codes/{code}` (operator) voids one early.
 //! - `POST /llmman/pair {code, device_name}` (no credential): the token,
 //!   shown once. Only its SHA-256 is kept, in `devices-<host>-<port>.json`
 //!   in llmman's data directory: one file per listener, as the shell's
@@ -156,6 +157,16 @@ impl Devices {
             expires: now + CODE_TTL,
         });
         Ok((code, SystemTime::now() + CODE_TTL))
+    }
+
+    /// Voids an outstanding code; whether there was one.
+    pub(super) fn void(&self, code: &str) -> bool {
+        let wanted = super::auth::digest(&normalize_code(code));
+        let mut s = self.lock();
+        let before = s.codes.len();
+        s.codes
+            .retain(|c| !super::auth::digests_match(&super::auth::digest(&c.code), &wanted));
+        s.codes.len() != before
     }
 
     /// Trades a code for a new device's `(token, id)`.
@@ -391,6 +402,22 @@ pub(super) async fn handle_mint(
         .into_response())
 }
 
+pub(super) async fn handle_void(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(code): UrlPath<String>,
+) -> Result<Response, AppError> {
+    operator_only(&caller)?;
+    if state.0.devices.void(&code) {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(AppError::status(
+            StatusCode::NOT_FOUND,
+            "no outstanding pairing code",
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct RedeemRequest {
     #[serde(default)]
@@ -532,6 +559,20 @@ mod tests {
     }
 
     #[test]
+    fn a_voided_code_no_longer_pairs() {
+        let d = Devices::in_memory();
+        let (code, _) = d.mint().unwrap();
+        let (other, _) = d.mint().unwrap();
+        assert!(d.void(&code.to_lowercase()));
+        assert!(!d.void(&code), "already gone");
+        assert!(matches!(
+            d.redeem(&code, "phone"),
+            Err(RedeemError::Invalid)
+        ));
+        assert!(d.redeem(&other, "phone").is_ok(), "the other is untouched");
+    }
+
+    #[test]
     fn at_most_five_codes_are_outstanding() {
         let d = Devices::in_memory();
         let first = d.mint().unwrap().0;
@@ -665,5 +706,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "not a 401");
+    }
+
+    #[tokio::test]
+    async fn only_the_operator_voids_a_code() {
+        use super::super::test_support::{serve_router, test_inner};
+        use super::super::{auth, AppState};
+        let mut inner = test_inner(std::env::temp_dir());
+        inner.auth = auth::Policy::with_keys(["operator-key"]);
+        let (code, _) = inner.devices.mint().unwrap();
+        let url = serve_router(AppState(std::sync::Arc::new(inner))).await;
+        let c = reqwest::Client::new();
+        let path = format!("{url}/llmman/pair/codes/{code}");
+
+        let r = c.delete(&path).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = c
+            .delete(&path)
+            .bearer_auth("operator-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let r = c
+            .delete(&path)
+            .bearer_auth("operator-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }

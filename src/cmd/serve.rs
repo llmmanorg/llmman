@@ -5283,6 +5283,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         .route("/llmman/connect", get(connect::handle_connect))
         .route("/llmman/pair", post(pair::handle_redeem))
         .route("/llmman/pair/codes", post(pair::handle_mint))
+        .route("/llmman/pair/codes/:code", delete(pair::handle_void))
         .route("/llmman/devices", get(pair::handle_list))
         .route("/llmman/devices/:id", delete(pair::handle_revoke))
         .route("/llmman/search", get(search::handle_search))

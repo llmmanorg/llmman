@@ -1,3 +1,5 @@
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -25,14 +27,41 @@ struct Connect {
 struct Minted {
     code: String,
     uri: Option<String>,
+    expires_at: String,
 }
+
+enum Outcome {
+    Paired(Device),
+    Expired,
+    Interrupted,
+}
+
+/// The daemon's code lifetime, for a reply with no usable `expires_at`.
+const FALLBACK_TTL: Duration = Duration::from_secs(5 * 60);
+const TICK: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_secs(2);
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Lets Ctrl+C void the code on show instead of killing the command.
+#[cfg(unix)]
+fn catch_interrupt() {
+    extern "C" fn interrupted(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t) };
+}
+
+#[cfg(not(unix))]
+fn catch_interrupt() {}
 
 #[derive(Deserialize)]
 struct Devices {
     devices: Vec<Device>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Device {
     id: String,
     name: String,
@@ -79,34 +108,117 @@ pub fn run(args: &PairArgs) -> anyhow::Result<()> {
     );
 
     let before: Vec<String> = devices()?.into_iter().map(|d| d.id).collect();
-    let minted: Minted = post_json("/llmman/pair/codes")?;
-    let uri = minted
-        .uri
-        .context("llmman serve minted a code without an address to pair with")?;
-    print_qr(&uri)?;
-    println!("Scan this with the llmman app, or enter the code by hand:");
-    println!();
-    println!("    {}-{}", &minted.code[..4], &minted.code[4..]);
-    println!();
-    println!("  {uri}");
-    println!();
-    println!(
-        "The code works once, for 5 minutes. Waiting for a phone to pair with {}…",
-        connect.name
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(5 * 60);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_secs(2));
-        if let Some(new) = devices()?.into_iter().find(|d| !before.contains(&d.id)) {
-            println!(
-                "Paired {}. `llmman pair --revoke {}` revokes it.",
-                new.name, new.id
-            );
-            return Ok(());
+    catch_interrupt();
+    let tty = std::io::stdout().is_terminal();
+    let mut erase = String::new();
+    loop {
+        let minted: Minted = post_json("/llmman/pair/codes")?;
+        let uri = minted
+            .uri
+            .clone()
+            .context("llmman serve minted a code without an address to pair with")?;
+        let block = block(&minted.code, &uri, &connect.name)?;
+        let lines = block.matches('\n').count();
+        print!("{erase}{block}");
+        let left = time_left(&minted.expires_at, chrono::Utc::now());
+        match wait(left, &before, tty) {
+            Ok(Outcome::Paired(new)) => {
+                println!(
+                    "Paired {}. `llmman pair --revoke {}` revokes it.",
+                    new.name, new.id
+                );
+                return Ok(());
+            }
+            Ok(Outcome::Expired) => {
+                erase = if tty {
+                    format!("\r\x1b[{lines}A\x1b[J")
+                } else {
+                    "\n".into()
+                };
+            }
+            Ok(Outcome::Interrupted) => {
+                void(&minted.code);
+                println!("\nStopped; the code no longer works.");
+                return Ok(());
+            }
+            Err(e) => {
+                void(&minted.code);
+                return Err(e);
+            }
         }
     }
-    anyhow::bail!("the code expired before a phone used it; run `llmman pair` again")
+}
+
+/// What a phone needs to pair: the QR code, the code to type and the link.
+fn block(code: &str, uri: &str, name: &str) -> anyhow::Result<String> {
+    Ok(format!(
+        "{}\nScan this with the llmman app to pair with {name}, or enter the code by hand:\n\n    {}-{}\n\n  {uri}\n\n",
+        qr_text(uri)?,
+        &code[..4],
+        &code[4..]
+    ))
+}
+
+/// How long a code has left, or the usual lifetime when `expires_at`
+/// does not parse or is not ahead of `now`.
+fn time_left(expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Duration {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .ok()
+        .and_then(|t| (t.with_timezone(&chrono::Utc) - now).to_std().ok())
+        .filter(|d| !d.is_zero())
+        .unwrap_or(FALLBACK_TTL)
+}
+
+fn countdown(left: Duration) -> String {
+    let secs = left.as_secs();
+    format!(
+        "Code works once, expires in {}:{:02}. Ctrl+C to stop.",
+        secs / 60,
+        secs % 60
+    )
+}
+
+/// Until a phone pairs, `left` runs out or Ctrl+C. On a terminal the
+/// countdown line is rewritten every tick.
+fn wait(left: Duration, before: &[String], tty: bool) -> anyhow::Result<Outcome> {
+    let end = Instant::now() + left;
+    let mut next_poll = Instant::now();
+    if !tty {
+        println!("{}", countdown(left));
+    }
+    let clear = |tty: bool| {
+        if tty {
+            print!("\r\x1b[2K");
+        }
+    };
+    loop {
+        let now = Instant::now();
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            clear(tty);
+            return Ok(Outcome::Interrupted);
+        }
+        if now >= next_poll {
+            if let Some(new) = devices()?.into_iter().find(|d| !before.contains(&d.id)) {
+                clear(tty);
+                return Ok(Outcome::Paired(new));
+            }
+            next_poll = now + POLL;
+        }
+        if now >= end {
+            clear(tty);
+            return Ok(Outcome::Expired);
+        }
+        if tty {
+            print!("\r\x1b[2K{}", countdown(end - now));
+            std::io::stdout().flush().ok();
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// Best effort: a code already used or expired is gone anyway.
+fn void(code: &str) {
+    let _ = delete(&format!("/llmman/pair/codes/{code}"));
 }
 
 fn devices() -> anyhow::Result<Vec<Device>> {
@@ -114,15 +226,19 @@ fn devices() -> anyhow::Result<Vec<Device>> {
 }
 
 fn revoke(id: &str) -> anyhow::Result<()> {
-    let path = format!("/llmman/devices/{id}");
+    delete(&format!("/llmman/devices/{id}"))?;
+    println!("Revoked {id}.");
+    Ok(())
+}
+
+fn delete(path: &str) -> anyhow::Result<()> {
     succeeded(
-        &path,
+        path,
         crate::daemon::client()?
             .delete(format!("{}{path}", crate::daemon::server()))
             .send()
             .with_context(|| format!("request {path}"))?,
     )?;
-    println!("Revoked {id}.");
     Ok(())
 }
 
@@ -156,11 +272,6 @@ fn post_json<T: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<T> {
 /// Two modules per character cell (upper and lower half blocks), dark on
 /// light whatever the terminal's colours, with the four-module quiet zone
 /// a camera needs.
-fn print_qr(text: &str) -> anyhow::Result<()> {
-    println!("{}", qr_text(text)?);
-    Ok(())
-}
-
 fn qr_text(text: &str) -> anyhow::Result<String> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M)
         .context("encoding the QR code")?;
@@ -197,6 +308,23 @@ fn qr_text(text: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_has_the_time_the_daemon_gave_it() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let left = |at: &str| time_left(at, now);
+        assert_eq!(left("2026-01-01T00:02:30Z"), Duration::from_secs(150));
+        assert_eq!(left("2025-12-31T23:00:00Z"), FALLBACK_TTL, "already past");
+        assert_eq!(left("soon"), FALLBACK_TTL, "unparsable");
+    }
+
+    #[test]
+    fn the_countdown_reads_minutes_and_seconds() {
+        assert!(countdown(Duration::from_secs(247)).contains("4:07"));
+        assert!(countdown(Duration::from_secs(60)).contains("1:00"));
+    }
 
     #[test]
     fn the_qr_is_square_with_a_quiet_zone() {
