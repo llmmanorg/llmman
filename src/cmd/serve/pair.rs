@@ -394,6 +394,7 @@ pub(super) async fn handle_mint(
         Json(serde_json::json!({
             "code": code,
             "expires_at": expires_at,
+            "expires_in": CODE_TTL.as_secs(),
             "url": url,
             "name": info.name,
             "uri": uri,
@@ -645,6 +646,7 @@ mod tests {
             .await
             .unwrap();
         let code = minted["code"].as_str().unwrap().to_string();
+        assert_eq!(minted["expires_in"], CODE_TTL.as_secs());
 
         let r = c
             .post(format!("{url}/llmman/pair"))

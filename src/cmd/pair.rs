@@ -27,7 +27,7 @@ struct Connect {
 struct Minted {
     code: String,
     uri: Option<String>,
-    expires_at: String,
+    expires_in: Option<u64>,
 }
 
 enum Outcome {
@@ -36,7 +36,7 @@ enum Outcome {
     Interrupted,
 }
 
-/// The daemon's code lifetime, for a reply with no usable `expires_at`.
+/// The daemon's code lifetime, for a reply with no usable `expires_in`.
 const FALLBACK_TTL: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_secs(2);
@@ -53,7 +53,26 @@ fn catch_interrupt() {
     unsafe { libc::signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t) };
 }
 
-#[cfg(not(unix))]
+/// Windows: a live tokio listener makes its console handler swallow Ctrl+C.
+#[cfg(windows)]
+fn catch_interrupt() {
+    match tokio::signal::windows::ctrl_c() {
+        Ok(mut ctrl_c) => {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+                    rt.block_on(ctrl_c.recv());
+                    INTERRUPTED.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        Err(e) => eprintln!(
+            "warning: could not register a Ctrl+C handler ({e}): Ctrl+C will end llmman \
+             without voiding the code"
+        ),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn catch_interrupt() {}
 
 #[derive(Deserialize)]
@@ -118,11 +137,12 @@ pub fn run(args: &PairArgs) -> anyhow::Result<()> {
             .clone()
             .context("llmman serve minted a code without an address to pair with")?;
         let block = block(&minted.code, &uri, &connect.name)?;
-        let lines = block.matches('\n').count();
         print!("{erase}{block}");
-        let left = time_left(&minted.expires_at, chrono::Utc::now());
+        let left = time_left(minted.expires_in);
         match wait(left, &before, tty) {
             Ok(Outcome::Paired(new)) => {
+                // A phone may have used the previous code after its last poll.
+                voided(&minted.code);
                 println!(
                     "Paired {}. `llmman pair --revoke {}` revokes it.",
                     new.name, new.id
@@ -130,19 +150,18 @@ pub fn run(args: &PairArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             Ok(Outcome::Expired) => {
-                erase = if tty {
-                    format!("\r\x1b[{lines}A\x1b[J")
-                } else {
-                    "\n".into()
-                };
+                erase = clear_block(&block, console::Term::stdout().size_checked());
             }
             Ok(Outcome::Interrupted) => {
-                void(&minted.code);
-                println!("\nStopped; the code no longer works.");
+                if voided(&minted.code) {
+                    println!("\nStopped; the code no longer works.");
+                } else {
+                    println!("\nStopped.");
+                }
                 return Ok(());
             }
             Err(e) => {
-                void(&minted.code);
+                let _ = void(&minted.code);
                 return Err(e);
             }
         }
@@ -159,14 +178,35 @@ fn block(code: &str, uri: &str, name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// How long a code has left, or the usual lifetime when `expires_at`
-/// does not parse or is not ahead of `now`.
-fn time_left(expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Duration {
-    chrono::DateTime::parse_from_rfc3339(expires_at)
-        .ok()
-        .and_then(|t| (t.with_timezone(&chrono::Utc) - now).to_std().ok())
+/// How long a code has left by the daemon's count, not by comparing clocks.
+fn time_left(expires_in: Option<u64>) -> Duration {
+    expires_in
+        .map(Duration::from_secs)
         .filter(|d| !d.is_zero())
         .unwrap_or(FALLBACK_TTL)
+}
+
+/// Rows `text` takes on a terminal `cols` wide, long lines wrapped.
+fn rows(text: &str, cols: u16) -> usize {
+    text.lines()
+        .map(|l| {
+            console::measure_text_width(l)
+                .div_ceil(usize::from(cols))
+                .max(1)
+        })
+        .sum()
+}
+
+/// What goes before the next code: an erase of `block` and the countdown under it when both
+/// fit a terminal of `size` (rows, columns), else a blank line.
+fn clear_block(block: &str, size: Option<(u16, u16)>) -> String {
+    if let Some((height, cols)) = size {
+        let used = rows(block, cols);
+        if used < usize::from(height) {
+            return format!("\r\x1b[{used}A\x1b[J");
+        }
+    }
+    "\n".into()
 }
 
 fn countdown(left: Duration) -> String {
@@ -216,9 +256,27 @@ fn wait(left: Duration, before: &[String], tty: bool) -> anyhow::Result<Outcome>
     }
 }
 
-/// Best effort: a code already used or expired is gone anyway.
-fn void(code: &str) {
-    let _ = delete(&format!("/llmman/pair/codes/{code}"));
+/// Voids `code`. The daemon's own 404 means it is gone already.
+fn void(code: &str) -> anyhow::Result<()> {
+    let path = format!("/llmman/pair/codes/{code}");
+    let resp = send_delete(&path)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let body = resp.text().unwrap_or_default();
+        anyhow::ensure!(
+            crate::daemon::api_error(&body).is_some(),
+            "this llmman serve cannot void codes (is it an older version?)"
+        );
+        return Ok(());
+    }
+    succeeded(&path, resp)?;
+    Ok(())
+}
+
+/// Whether the daemon confirmed `code` is void; says so on stderr if not.
+fn voided(code: &str) -> bool {
+    void(code)
+        .inspect_err(|e| eprintln!("Could not void the code ({e:#}); it works until it expires."))
+        .is_ok()
 }
 
 fn devices() -> anyhow::Result<Vec<Device>> {
@@ -231,14 +289,15 @@ fn revoke(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn send_delete(path: &str) -> anyhow::Result<reqwest::blocking::Response> {
+    crate::daemon::client()?
+        .delete(format!("{}{path}", crate::daemon::server()))
+        .send()
+        .with_context(|| format!("request {path}"))
+}
+
 fn delete(path: &str) -> anyhow::Result<()> {
-    succeeded(
-        path,
-        crate::daemon::client()?
-            .delete(format!("{}{path}", crate::daemon::server()))
-            .send()
-            .with_context(|| format!("request {path}"))?,
-    )?;
+    succeeded(path, send_delete(path)?)?;
     Ok(())
 }
 
@@ -311,13 +370,32 @@ mod tests {
 
     #[test]
     fn a_code_has_the_time_the_daemon_gave_it() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let left = |at: &str| time_left(at, now);
-        assert_eq!(left("2026-01-01T00:02:30Z"), Duration::from_secs(150));
-        assert_eq!(left("2025-12-31T23:00:00Z"), FALLBACK_TTL, "already past");
-        assert_eq!(left("soon"), FALLBACK_TTL, "unparsable");
+        assert_eq!(time_left(Some(150)), Duration::from_secs(150));
+        assert_eq!(time_left(Some(0)), FALLBACK_TTL, "none left");
+        assert_eq!(time_left(None), FALLBACK_TTL, "not given");
+    }
+
+    #[test]
+    fn a_block_is_erased_in_place_only_where_it_fits() {
+        let block = format!(
+            "\x1b[30;47m{}\x1b[0m\n\n{}\n",
+            "█".repeat(10),
+            "x".repeat(25)
+        );
+        assert_eq!(rows(&block, 40), 3);
+        assert_eq!(rows(&block, 10), 1 + 1 + 3, "the long line wraps");
+        assert_eq!(clear_block(&block, Some((4, 40))), "\r\x1b[3A\x1b[J");
+        assert_eq!(
+            clear_block(&block, Some((3, 40))),
+            "\n",
+            "no room for the countdown"
+        );
+        assert_eq!(
+            clear_block(&block, Some((5, 10))),
+            "\n",
+            "wrapped, taller than the terminal"
+        );
+        assert_eq!(clear_block(&block, None), "\n", "size unknown");
     }
 
     #[test]

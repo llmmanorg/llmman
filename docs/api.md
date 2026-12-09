@@ -559,10 +559,11 @@ shows a QR code with the time the code has left, mints and shows a new one when
 it expires, and waits for a phone to use one or for Ctrl+C, which voids the code.
 
 1. The operator mints a code: `POST /llmman/pair/codes` answers
-   `201 {"code", "expires_at", "url", "name", "uri"}`. `code` is 8
+   `201 {"code", "expires_at", "expires_in", "url", "name", "uri"}`. `code` is 8
    characters of Crockford base32, single use, valid for 5 minutes and
    held in memory only, so a restart voids it; at most 5 are
-   outstanding. `uri` is
+   outstanding. `expires_in` is the seconds it has left, for a client whose clock
+   differs from the daemon's. `uri` is
    `llmman://pair?url=<base URL>&code=<code>&name=<hostname>`, each value
    percent-encoded, built from `/llmman/connect`'s first URL (`null` when
    it has none).
