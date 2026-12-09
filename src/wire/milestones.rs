@@ -94,6 +94,9 @@ enum Shape {
     Messages,
 }
 
+/// The most of a chunk handed to the line buffer at once.
+const SLICE_BYTES: usize = 8 << 10;
+
 /// Observes one streamed response's client-facing events, as bytes in
 /// chunks. One per response; see the [module](self).
 #[derive(Debug)]
@@ -110,6 +113,8 @@ pub struct Observer {
     /// The response's terminal event arrived: nothing further is classified,
     /// even when a milestone is still unobserved.
     terminal: bool,
+    /// The next line is the stream's first, which may open with a BOM.
+    first_line: bool,
 }
 
 impl Observer {
@@ -145,6 +150,7 @@ impl Observer {
             answer: false,
             ended: None,
             terminal: false,
+            first_line: true,
         }
     }
 
@@ -174,13 +180,20 @@ impl Observer {
         if self.stopped() {
             return observation;
         }
-        for line in self.lines.push(chunk) {
-            if !self.line(&line, &mut observation.milestones) {
+        // Bounded slices keep the lines materialized at once small.
+        'slices: for slice in chunk.chunks(SLICE_BYTES) {
+            for line in self.lines.push(slice) {
+                if !self.line(&line, &mut observation.milestones) {
+                    break 'slices;
+                }
+            }
+            if self.lines.overflowed() {
+                self.end(ObservationEnd::Limit);
                 break;
             }
         }
-        if !self.done() && self.lines.overflowed() {
-            self.end(ObservationEnd::Limit);
+        if self.stopped() {
+            self.lines = LineBuffer::new();
         }
         observation.ended = self.ended;
         observation
@@ -209,6 +222,11 @@ impl Observer {
     /// One complete line, without its terminator; returns whether feeding
     /// continues.
     fn line(&mut self, line: &str, fired: &mut Milestone) -> bool {
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
         if line.is_empty() {
             self.dispatch(fired);
             return !self.stopped();
@@ -315,6 +333,15 @@ impl Observer {
                     Some("response.refusal.done") => {
                         marks.answer = text(Some(value), "refusal").is_some();
                         marks.token = marks.answer;
+                    }
+                    Some(
+                        "response.reasoning_text.done" | "response.reasoning_summary_text.done",
+                    ) => marks.token = text(Some(value), "text").is_some(),
+                    Some("response.function_call_arguments.done") => {
+                        marks.token = text(Some(value), "arguments").is_some();
+                    }
+                    Some("response.custom_tool_call_input.done") => {
+                        marks.token = text(Some(value), "input").is_some();
                     }
                     _ => {}
                 }
@@ -1063,6 +1090,42 @@ mod tests {
         let seen = observer.observe(&chunk);
         assert_eq!(seen.milestones, BOTH);
         assert_eq!(seen.ended, None);
+    }
+
+    #[test]
+    fn lone_cr_framing_and_a_leading_bom_are_read() {
+        let event = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}";
+        for stream in [format!("{event}\r\rx"), format!("\u{feff}{event}\n\n")] {
+            for cut in 0..stream.len() {
+                if !stream.is_char_boundary(cut) && cut > 3 {
+                    continue;
+                }
+                let mut observer = chat();
+                let bytes = stream.as_bytes();
+                let first = observer.observe(&bytes[..cut]);
+                let second = observer.observe(&bytes[cut..]);
+                assert_eq!(
+                    first.milestones | second.milestones,
+                    BOTH,
+                    "{stream:?} at {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responses_done_events_with_complete_output_fire_the_token() {
+        for (kind, field) in [
+            ("response.reasoning_text.done", "text"),
+            ("response.reasoning_summary_text.done", "text"),
+            ("response.function_call_arguments.done", "arguments"),
+            ("response.custom_tool_call_input.done", "input"),
+        ] {
+            let mut observer = Observer::new(Dialect::Responses, LIMIT).unwrap();
+            let seen = observer
+                .observe(format!("data: {{\"type\":\"{kind}\",\"{field}\":\"x\"}}\n\n").as_bytes());
+            assert!(seen.milestones.token && !seen.milestones.answer, "{kind}");
+        }
     }
 
     /// The line ending does not count toward the limit, CR included.

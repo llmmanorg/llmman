@@ -118,8 +118,8 @@ have none) and pass each chunk, split anywhere, to `observe`:
   usage-only event generate nothing.
 - It holds one partial line and one event under assembly, keeps nothing once
   an event is classified, and stops parsing when both milestones have fired or
-  the dialect's terminal event (`[DONE]`, a `finish_reason`, a Responses end
-  event, `message_stop`) arrives. The bytes are the caller's to send on
+  the dialect's terminal event (`[DONE]`, a Responses end event,
+  `message_stop`) arrives. The bytes are the caller's to send on
   unchanged.
 - A payload that is not JSON, or a line or event over `max_line_bytes`, ends
   observation: `Observation::ended` says `ObservationEnd::Malformed` or

@@ -46,19 +46,24 @@ impl LineBuffer {
         }
         self.buf.extend_from_slice(chunk);
         let mut start = 0;
-        while let Some(offset) = self.buf[start..].iter().position(|&b| b == b'\n') {
+        // A line ends at LF, CRLF or a lone CR; a CR at the end of the
+        // buffer waits for the next byte to say which.
+        while let Some(offset) = self.buf[start..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
             let end = start + offset;
+            let skip = match (self.buf[end], self.buf.get(end + 1)) {
+                (b'\r', None) => break,
+                (b'\r', Some(b'\n')) => 2,
+                _ => 1,
+            };
             let line = &self.buf[start..end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
             if self.limit.is_some_and(|limit| line.len() > limit) {
                 return self.overflow(lines);
             }
-            lines.push(
-                String::from_utf8_lossy(line)
-                    .trim_end_matches('\r')
-                    .to_string(),
-            );
-            start = end + 1;
+            lines.push(String::from_utf8_lossy(line).into_owned());
+            start = end + skip;
         }
         self.buf.drain(..start);
         // A trailing CR may be the first half of a CRLF ending.
@@ -227,6 +232,10 @@ mod tests {
         assert_eq!(lines.push(b"short\n123456789\nafter\n"), ["short"]);
         assert!(lines.overflowed());
         assert!(lines.push(b"more\n").is_empty());
+
+        let mut lines = LineBuffer::new();
+        assert_eq!(lines.push(b"a\rb\r"), ["a"]);
+        assert_eq!(lines.push(b"\nc\r\rd\r\n"), ["b", "c", "", "d"]);
 
         let mut lines = LineBuffer::with_limit(8);
         for piece in b"123456789".chunks(2) {
