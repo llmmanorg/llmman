@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn lone_cr_framing_and_a_leading_bom_are_read() {
         let event = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}";
-        for stream in [format!("{event}\r\rx"), format!("\u{feff}{event}\n\n")] {
+        for stream in [format!("{event}\r\r"), format!("\u{feff}{event}\n\n")] {
             for cut in 0..stream.len() {
                 if !stream.is_char_boundary(cut) && cut > 3 {
                     continue;

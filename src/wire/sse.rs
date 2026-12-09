@@ -17,6 +17,9 @@ pub struct LineBuffer {
     buf: Vec<u8>,
     limit: Option<usize>,
     overflowed: bool,
+    // The last line ended at a CR that closed a read; an LF first in the
+    // next read is the other half of that CRLF.
+    skip_lf: bool,
 }
 
 impl LineBuffer {
@@ -46,16 +49,25 @@ impl LineBuffer {
         }
         self.buf.extend_from_slice(chunk);
         let mut start = 0;
-        // A line ends at LF, CRLF or a lone CR; a CR at the end of the
-        // buffer waits for the next byte to say which.
+        if self.skip_lf && !self.buf.is_empty() {
+            self.skip_lf = false;
+            if self.buf[0] == b'\n' {
+                start = 1;
+            }
+        }
+        // A line ends at LF, CRLF or a lone CR. A CR that ends the buffer
+        // ends its line now; a following LF is skipped on the next push.
         while let Some(offset) = self.buf[start..]
             .iter()
             .position(|&b| b == b'\n' || b == b'\r')
         {
             let end = start + offset;
             let skip = match (self.buf[end], self.buf.get(end + 1)) {
-                (b'\r', None) => break,
                 (b'\r', Some(b'\n')) => 2,
+                (b'\r', None) => {
+                    self.skip_lf = true;
+                    1
+                }
                 _ => 1,
             };
             let line = &self.buf[start..end];
@@ -66,9 +78,7 @@ impl LineBuffer {
             start = end + skip;
         }
         self.buf.drain(..start);
-        // A trailing CR may be the first half of a CRLF ending.
-        let tail = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len();
-        if self.limit.is_some_and(|limit| tail > limit) {
+        if self.limit.is_some_and(|limit| self.buf.len() > limit) {
             return self.overflow(lines);
         }
         lines
@@ -234,8 +244,10 @@ mod tests {
         assert!(lines.push(b"more\n").is_empty());
 
         let mut lines = LineBuffer::new();
-        assert_eq!(lines.push(b"a\rb\r"), ["a"]);
-        assert_eq!(lines.push(b"\nc\r\rd\r\n"), ["b", "c", "", "d"]);
+        assert_eq!(lines.push(b"a\rb\r"), ["a", "b"]);
+        assert_eq!(lines.push(b"\nc\r\rd\r\n"), ["c", "", "d"]);
+        assert_eq!(lines.push(b"e\r"), ["e"]);
+        assert_eq!(lines.push(b"f\n"), ["f"]);
 
         let mut lines = LineBuffer::with_limit(8);
         for piece in b"123456789".chunks(2) {
