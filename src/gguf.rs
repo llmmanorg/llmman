@@ -104,7 +104,6 @@ impl Value {
 /// data, which this reader never touches.
 #[derive(Debug, Clone)]
 struct TensorInfo {
-    #[allow(dead_code)]
     name: String,
     dims: Vec<u64>,
     ggml_type: u32,
@@ -115,6 +114,8 @@ struct TensorInfo {
 pub struct Info {
     pub metadata: HashMap<String, Value>,
     pub tensor_count: u64,
+    /// Tensor names in header order (used to detect duplicates across split shards).
+    pub tensor_names: Vec<String>,
     /// Total element count across every tensor (i.e. the model's
     /// parameter count) — independent of quantization, matching how
     /// `ollama show`'s own "Parameters" figure counts elements, not
@@ -544,10 +545,12 @@ fn read_info_from_reader<R: Read + Seek>(
         .min(u64::MAX as u128) as u64;
 
     let quantization = dominant_quantization(&tensors);
+    let tensor_names = tensors.into_iter().map(|t| t.name).collect();
 
     Ok(Info {
         metadata,
         tensor_count,
+        tensor_names,
         parameter_count,
         quantization,
     })
@@ -765,10 +768,21 @@ pub(crate) fn test_gguf_bytes_with(extra_u32: &[(&str, u32)]) -> Vec<u8> {
     test_gguf_bytes_with_bools(extra_u32, &[], &[])
 }
 
-/// Shard `split_no` of a `split_count`-way split GGUF header.
+/// Shard `split_no` of a `split_count`-way split GGUF header, with a
+/// shard-unique tensor name (`blk.{split_no}.weight`).
 #[cfg(test)]
 pub(crate) fn test_split_gguf_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
-    test_gguf_bytes_with(&[("split.no", split_no), ("split.count", split_count)])
+    let tensor_name = format!("blk.{split_no}.weight");
+    test_gguf_bytes_raw(
+        &[
+            ("llama.context_length", 4096),
+            ("split.no", split_no),
+            ("split.count", split_count),
+        ],
+        &[("general.architecture", "llama")],
+        &[],
+        &[tensor_name.as_str()],
+    )
 }
 
 /// A multimodal projector's GGUF header.
@@ -788,6 +802,25 @@ pub(crate) fn test_gguf_bytes_with_bools(
     extra_str: &[(&str, &str)],
     extra_bool: &[(&str, bool)],
 ) -> Vec<u8> {
+    let mut u32s = Vec::with_capacity(1 + extra_u32.len());
+    u32s.push(("llama.context_length", 4096));
+    u32s.extend_from_slice(extra_u32);
+    let mut strs = Vec::with_capacity(1 + extra_str.len());
+    strs.push(("general.architecture", "llama"));
+    strs.extend_from_slice(extra_str);
+    test_gguf_bytes_raw(&u32s, &strs, extra_bool, &["blk.0.weight"])
+}
+
+/// Builds a minimal GGUF v3 header with exactly the given KV entries and 2-D
+/// Q4_K tensor names (no implicit defaults), so tests can construct shards
+/// that omit metadata keys, carry zero tensors, or declare custom tensor sets.
+#[cfg(test)]
+pub(crate) fn test_gguf_bytes_raw(
+    u32s: &[(&str, u32)],
+    strs: &[(&str, &str)],
+    bools: &[(&str, bool)],
+    tensor_names: &[&str],
+) -> Vec<u8> {
     fn write_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
         buf.extend_from_slice(s.as_bytes());
@@ -796,45 +829,36 @@ pub(crate) fn test_gguf_bytes_with_bools(
     let mut buf = Vec::new();
     buf.extend_from_slice(b"GGUF");
     buf.extend_from_slice(&3u32.to_le_bytes()); // version
-    buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
-    let kv_count = 2 + extra_u32.len() + extra_str.len() + extra_bool.len();
+    buf.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes()); // tensor_count
+    let kv_count = u32s.len() + strs.len() + bools.len();
     buf.extend_from_slice(&(kv_count as u64).to_le_bytes()); // metadata_kv_count
 
-    // general.architecture = "llama"
-    write_string(&mut buf, "general.architecture");
-    buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
-    write_string(&mut buf, "llama");
-
-    // llama.context_length = 4096 (u32)
-    write_string(&mut buf, "llama.context_length");
-    buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
-    buf.extend_from_slice(&4096u32.to_le_bytes());
-
-    for (key, value) in extra_u32 {
+    for (key, value) in u32s {
         write_string(&mut buf, key);
         buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
         buf.extend_from_slice(&value.to_le_bytes());
     }
 
-    for (key, value) in extra_str {
+    for (key, value) in strs {
         write_string(&mut buf, key);
         buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
         write_string(&mut buf, value);
     }
 
-    for (key, value) in extra_bool {
+    for (key, value) in bools {
         write_string(&mut buf, key);
         buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
         buf.push(u8::from(*value));
     }
 
-    // one tensor: "blk.0.weight", 2 dims [4, 8], type Q4_K (12)
-    write_string(&mut buf, "blk.0.weight");
-    buf.extend_from_slice(&2u32.to_le_bytes()); // n_dims
-    buf.extend_from_slice(&4u64.to_le_bytes());
-    buf.extend_from_slice(&8u64.to_le_bytes());
-    buf.extend_from_slice(&12u32.to_le_bytes()); // ggml_type = Q4_K
-    buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+    for name in tensor_names {
+        write_string(&mut buf, name);
+        buf.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&8u64.to_le_bytes());
+        buf.extend_from_slice(&12u32.to_le_bytes()); // ggml_type = Q4_K
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+    }
     buf
 }
 
