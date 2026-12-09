@@ -2480,10 +2480,7 @@ mod tests {
     fn marker_is_fresh_is_false_for_a_stale_mtime() {
         let path = std::env::temp_dir().join(format!("llmman-marker-stale-{}", std::process::id()));
         std::fs::write(&path, b"").unwrap();
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
-            .unwrap();
-        drop(file);
+        crate::fsutil::backdate_mtime_by(&path, Duration::from_secs(120));
         let fresh = marker_is_fresh(&path, Duration::from_secs(60));
         let _ = std::fs::remove_file(&path);
         assert!(!fresh);
@@ -2504,12 +2501,7 @@ mod tests {
         assert!(path.is_file(), "marker not created at {}", path.display());
         // Backdate the mtime so the freshness assertion below can only
         // pass because of the touch, not the recent creation.
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
-            .unwrap();
+        crate::fsutil::backdate_mtime_by(&path, Duration::from_secs(120));
         assert!(!marker_is_fresh(&path, Duration::from_secs(60)));
         marker.touch();
         assert!(marker_is_fresh(&path, Duration::from_secs(60)));
@@ -2533,12 +2525,7 @@ mod tests {
     }
 
     fn backdate(path: &Path) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - 2 * DOWNLOAD_MARKER_STALE_AFTER)
-            .unwrap();
+        crate::fsutil::backdate_mtime_by(path, 2 * DOWNLOAD_MARKER_STALE_AFTER);
     }
 
     /// What a waiting client reads back: the status text while the

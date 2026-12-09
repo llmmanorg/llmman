@@ -18,12 +18,19 @@ pub fn set_mtime(path: &Path, when: std::time::SystemTime) -> std::io::Result<()
         .set_modified(when)
 }
 
+/// Backdates `path`'s mtime by `age` so tests can simulate stale files or
+/// check whether an operation refreshed or left the file untouched.
+#[cfg(test)]
+pub(crate) fn backdate_mtime_by(path: &Path, age: std::time::Duration) {
+    let old = std::time::SystemTime::now() - age;
+    set_mtime(path, old).unwrap();
+}
+
 /// Backdates `path`'s mtime by two hours so tests can check whether an
 /// operation refreshed or left the file untouched.
 #[cfg(test)]
 pub(crate) fn backdate_mtime(path: &Path) {
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-    set_mtime(path, old).unwrap();
+    backdate_mtime_by(path, std::time::Duration::from_secs(2 * 60 * 60));
 }
 
 /// Sets `path`'s mtime to now, ignoring failure. A reused blob is touched so
@@ -727,6 +734,41 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp left");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backdate_mtime_by_sets_mtime_earlier_by_requested_age() {
+        let dir = temp_dir("backdate-mtime-by");
+        let path = dir.join("stamp");
+        std::fs::write(&path, b"x").unwrap();
+
+        let tolerance = std::time::Duration::from_secs(60);
+
+        let age = std::time::Duration::from_secs(600);
+        let start = std::time::SystemTime::now();
+        backdate_mtime_by(&path, age);
+        let end = std::time::SystemTime::now();
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            after >= start - age - tolerance && after <= end - age + tolerance,
+            "expected mtime within {tolerance:?} of now - {age:?}, got {after:?} (window [{:?}, {:?}])",
+            start - age,
+            end - age
+        );
+
+        let default_age = std::time::Duration::from_secs(2 * 60 * 60);
+        let start = std::time::SystemTime::now();
+        backdate_mtime(&path);
+        let end = std::time::SystemTime::now();
+        let two_hours_old = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            two_hours_old >= start - default_age - tolerance
+                && two_hours_old <= end - default_age + tolerance,
+            "expected default backdate_mtime within {tolerance:?} of now - {default_age:?}, got {two_hours_old:?} (window [{:?}, {:?}])",
+            start - default_age,
+            end - default_age
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
