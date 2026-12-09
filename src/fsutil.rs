@@ -18,12 +18,19 @@ pub fn set_mtime(path: &Path, when: std::time::SystemTime) -> std::io::Result<()
         .set_modified(when)
 }
 
+/// Backdates `path`'s mtime by `age` so tests can simulate stale files or
+/// check whether an operation refreshed or left the file untouched.
+#[cfg(test)]
+pub(crate) fn backdate_mtime_by(path: &Path, age: std::time::Duration) {
+    let old = std::time::SystemTime::now() - age;
+    set_mtime(path, old).unwrap();
+}
+
 /// Backdates `path`'s mtime by two hours so tests can check whether an
 /// operation refreshed or left the file untouched.
 #[cfg(test)]
 pub(crate) fn backdate_mtime(path: &Path) {
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-    set_mtime(path, old).unwrap();
+    backdate_mtime_by(path, std::time::Duration::from_secs(2 * 60 * 60));
 }
 
 /// Sets `path`'s mtime to now, ignoring failure. A reused blob is touched so
@@ -727,6 +734,32 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp left");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backdate_mtime_by_sets_mtime_earlier_by_requested_age() {
+        let dir = temp_dir("backdate-mtime-by");
+        let path = dir.join("stamp");
+        std::fs::write(&path, b"x").unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let age = std::time::Duration::from_secs(600);
+        backdate_mtime_by(&path, age);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let diff = before.duration_since(after).unwrap();
+        assert!(
+            diff >= std::time::Duration::from_secs(540),
+            "expected mtime backdated by ~600s, got {diff:?}"
+        );
+
+        backdate_mtime(&path);
+        let two_hours_old = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let two_hours_diff = before.duration_since(two_hours_old).unwrap();
+        assert!(
+            two_hours_diff >= std::time::Duration::from_secs(90 * 60),
+            "expected default backdate_mtime ~2h earlier, got {two_hours_diff:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

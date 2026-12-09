@@ -2978,12 +2978,7 @@ mod tests {
         for p in [&old, &other] {
             std::fs::write(p, b"x").unwrap();
         }
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - PULL_PROGRESS_STALE * 2)
-            .unwrap();
+        crate::fsutil::backdate_mtime_by(&old, PULL_PROGRESS_STALE * 2);
 
         let mut relay = PullRelay::at(&dir, 80).unwrap();
         assert!(!old.exists(), "a dead client's file is swept");

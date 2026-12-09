@@ -1155,19 +1155,9 @@ mod tests {
         for path in [&old, &young, &other] {
             std::fs::write(path, "x").unwrap();
         }
-        let aged = std::time::SystemTime::now() - STALE_AFTER - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(aged)
-            .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&other)
-            .unwrap()
-            .set_modified(aged)
-            .unwrap();
+        let age = STALE_AFTER + std::time::Duration::from_secs(60);
+        crate::fsutil::backdate_mtime_by(&old, age);
+        crate::fsutil::backdate_mtime_by(&other, age);
         sweep(dir, "models", "json");
         !old.exists() && young.exists() && other.exists()
     }
@@ -1203,13 +1193,7 @@ mod tests {
     fn an_old_file_a_running_launch_holds_is_not_swept() {
         let dir = super::super::test_temp_dir("models-held");
         let path = write_transient(&dir, "held", "json", "{}").unwrap();
-        let aged = std::time::SystemTime::now() - STALE_AFTER - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(aged)
-            .unwrap();
+        crate::fsutil::backdate_mtime_by(&path, STALE_AFTER + std::time::Duration::from_secs(60));
         sweep(&dir, "held", "json");
         assert!(path.exists(), "swept from under a running launch");
         finish_file(&path);
