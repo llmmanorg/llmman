@@ -742,23 +742,32 @@ mod tests {
         let dir = temp_dir("backdate-mtime-by");
         let path = dir.join("stamp");
         std::fs::write(&path, b"x").unwrap();
-        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let tolerance = std::time::Duration::from_secs(60);
 
         let age = std::time::Duration::from_secs(600);
+        let start = std::time::SystemTime::now();
         backdate_mtime_by(&path, age);
+        let end = std::time::SystemTime::now();
         let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let diff = before.duration_since(after).unwrap();
         assert!(
-            diff >= std::time::Duration::from_secs(540),
-            "expected mtime backdated by ~600s, got {diff:?}"
+            after >= start - age - tolerance && after <= end - age + tolerance,
+            "expected mtime within {tolerance:?} of now - {age:?}, got {after:?} (window [{:?}, {:?}])",
+            start - age,
+            end - age
         );
 
+        let default_age = std::time::Duration::from_secs(2 * 60 * 60);
+        let start = std::time::SystemTime::now();
         backdate_mtime(&path);
+        let end = std::time::SystemTime::now();
         let two_hours_old = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let two_hours_diff = before.duration_since(two_hours_old).unwrap();
         assert!(
-            two_hours_diff >= std::time::Duration::from_secs(90 * 60),
-            "expected default backdate_mtime ~2h earlier, got {two_hours_diff:?}"
+            two_hours_old >= start - default_age - tolerance
+                && two_hours_old <= end - default_age + tolerance,
+            "expected default backdate_mtime within {tolerance:?} of now - {default_age:?}, got {two_hours_old:?} (window [{:?}, {:?}])",
+            start - default_age,
+            end - default_age
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
