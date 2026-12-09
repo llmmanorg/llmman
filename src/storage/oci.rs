@@ -1795,16 +1795,7 @@ mod tests {
             .write_blob("application/octet-stream", b"layer")
             .unwrap();
         let path = store.blob_path(&desc.digest).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        let touch = |t| {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(t)
-                .unwrap()
-        };
-        touch(old);
+        crate::fsutil::backdate_mtime(&path);
 
         store
             .write_blob("application/octet-stream", b"layer")
@@ -1836,13 +1827,7 @@ mod tests {
         );
         let path = store.blob_path(&first.digest).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"layer file");
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        crate::fsutil::backdate_mtime(&path);
 
         let second = store
             .write_blob_file("application/octet-stream", &src)
@@ -1876,6 +1861,7 @@ mod tests {
         let dest = store.blob_path(&digest).unwrap();
         let target = dir.join("external-target");
         fs::write(&target, b"other").unwrap();
+        crate::fsutil::backdate_mtime(&target);
         std::os::unix::fs::symlink(&target, &dest).unwrap();
 
         let desc = store.write_blob("application/octet-stream", data).unwrap();
@@ -1883,6 +1869,17 @@ mod tests {
         assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_file());
         assert_eq!(store.read_blob(&desc.digest).unwrap(), data);
         assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert!(
+            target
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap()
+                > std::time::Duration::from_secs(60),
+            "symlink target must not be touched or reused"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
