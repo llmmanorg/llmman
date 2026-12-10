@@ -364,7 +364,8 @@ pub(super) fn listed_model_facts(
             let Ok(manifest) = store.read_manifest(&img.digest) else {
                 return Arc::default();
             };
-            let gguf = crate::modelpack::gguf_info(store_path, cache_path, &manifest);
+            let (gguf, weights_pending) =
+                crate::modelpack::gguf_info_checked(store_path, cache_path, &manifest);
             let projector = crate::modelpack::projector_info(store_path, cache_path, &manifest);
             let template = match &gguf {
                 Some(info) => info.str("tokenizer.chat_template").map(str::to_string),
@@ -378,10 +379,10 @@ pub(super) fn listed_model_facts(
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer projector is unextracted.
+            // Not cached while a tar-layer weight shard or projector is unextracted.
             let projector_pending =
                 projector.is_none() && crate::modelpack::has_projector_layer(&manifest);
-            if gguf.is_some() && !projector_pending {
+            if gguf.is_some() && !weights_pending && !projector_pending {
                 MODEL_FACTS
                     .lock()
                     .unwrap()

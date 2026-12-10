@@ -10776,3 +10776,154 @@ async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_an
 
     let _ = std::fs::remove_dir_all(&store_dir);
 }
+
+#[tokio::test]
+async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keeps_mounted_sets_apart(
+) {
+    let shard0 = crate::gguf::test_gguf_bytes_raw(
+        &[
+            ("llama.context_length", 4096),
+            ("general.file_type", 15),
+            ("split.no", 0),
+            ("split.count", 2),
+        ],
+        &[
+            ("general.architecture", "llama"),
+            ("tokenizer.chat_template", "{{ prompt }}"),
+        ],
+        &[],
+        &["blk.0.weight"],
+    );
+    let shard1 = crate::gguf::test_gguf_bytes_raw(
+        &[("split.no", 1), ("split.count", 2)],
+        &[],
+        &[],
+        &["blk.1.weight", "blk.2.weight"],
+    );
+
+    // Stored 2-shard model with shard 0 in an unextracted tar layer and shard 1
+    // as a raw GGUF blob: /api/tags must not cache partial facts from shard 1
+    // alone, and once shard 0 is extracted it must report & cache full metadata.
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(shard0.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "model-00001-of-00002.gguf", shard0.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let store_dir = fresh_store_dir("split-pending-cache");
+    let store = OciStore::open(&store_dir).unwrap();
+    let mut d0 = store
+        .write_blob("application/vnd.oci.image.layer.v1.tar", &tar_buf)
+        .unwrap();
+    d0.annotations.get_or_insert_with(Default::default).insert(
+        "org.cncf.model.filepath".to_string(),
+        "model-00001-of-00002.gguf".to_string(),
+    );
+    let mut d1 = store
+        .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard1)
+        .unwrap();
+    d1.annotations.get_or_insert_with(Default::default).insert(
+        "org.cncf.model.filepath".to_string(),
+        "model-00002-of-00002.gguf".to_string(),
+    );
+    let config = store
+        .write_blob("application/vnd.cncf.model.config.v1+json", b"{}")
+        .unwrap();
+    let manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+        artifact_type: None,
+        config,
+        layers: vec![d0, d1],
+        annotations: None,
+    };
+    let mdesc = store.write_manifest(&manifest).unwrap();
+    store
+        .tag(mdesc, "docker.io/ai/split-pending:latest")
+        .unwrap();
+
+    // Mounted directory holding two complete split sets (`alpha`: 32+32=64,
+    // `beta`: 64+96=160): must report `alpha`'s 64 rather than mixing sets.
+    let alpha1 = crate::gguf::test_gguf_bytes_raw(
+        &[("split.no", 1), ("split.count", 2)],
+        &[],
+        &[],
+        &["blk.1.weight"],
+    );
+    let beta0 = crate::gguf::test_gguf_bytes_raw(
+        &[("split.no", 0), ("split.count", 2)],
+        &[("general.architecture", "qwen2")],
+        &[],
+        &["blk.0.weight", "blk.1.weight"],
+    );
+    let beta1 = crate::gguf::test_gguf_bytes_raw(
+        &[("split.no", 1), ("split.count", 2)],
+        &[],
+        &[],
+        &["blk.2.weight", "blk.3.weight", "blk.4.weight"],
+    );
+    let mount_dir = tempfile::tempdir().unwrap();
+    std::fs::write(mount_dir.path().join("alpha-00001-of-00002.gguf"), &shard0).unwrap();
+    std::fs::write(mount_dir.path().join("alpha-00002-of-00002.gguf"), &alpha1).unwrap();
+    std::fs::write(mount_dir.path().join("beta-00001-of-00002.gguf"), &beta0).unwrap();
+    std::fs::write(mount_dir.path().join("beta-00002-of-00002.gguf"), &beta1).unwrap();
+
+    let state = with_mounted(
+        test_inner(store_dir.clone()),
+        "two-split-sets",
+        mount_dir.path(),
+    );
+
+    // Before shard 0 is extracted, facts must not be cached yet.
+    let (before_tags, _) = both_lists(&state).await;
+    let pending = before_tags
+        .iter()
+        .find(|m| m["name"] == "docker.io/ai/split-pending:latest")
+        .expect("pending model listed");
+    assert_eq!(pending["details"]["family"], "");
+    assert_eq!(pending["details"]["parameter_size"], "");
+    assert_eq!(ollama::cached_model_facts(&store_dir), 0);
+
+    // Mounted directory with two distinct split sets reports `alpha`'s 64.
+    let mounted = before_tags
+        .iter()
+        .find(|m| m["name"] == "two-split-sets")
+        .expect("mounted model listed");
+    assert_eq!(mounted["details"]["family"], "llama");
+    assert_eq!(mounted["details"]["parameter_size"], "64");
+    let (status, show_body) = show_mounted(&state, "two-split-sets").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show_body["details"]["family"], "llama");
+    assert_eq!(show_body["details"]["parameter_size"], "64");
+
+    // Extract shard 0 via resolve_model; subsequent /api/tags sees full facts and caches them.
+    crate::modelpack::resolve_model(
+        &state.0.store_path,
+        &state.0.cache_path,
+        "docker.io/ai/split-pending:latest",
+    )
+    .unwrap();
+    let (after_tags, _) = both_lists(&state).await;
+    let ready = after_tags
+        .iter()
+        .find(|m| m["name"] == "docker.io/ai/split-pending:latest")
+        .expect("ready model listed");
+    assert_eq!(ready["details"]["family"], "llama");
+    assert_eq!(ready["details"]["parameter_size"], "96");
+    assert_eq!(ready["details"]["quantization_level"], "Q4_K_M");
+    assert_eq!(ollama::cached_model_facts(&store_dir), 1);
+
+    let (status, show_ready) = show_mounted(&state, "docker.io/ai/split-pending:latest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show_ready["details"]["family"], "llama");
+    assert_eq!(show_ready["details"]["parameter_size"], "96");
+    assert_eq!(show_ready["template"], "{{ prompt }}");
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
