@@ -749,21 +749,17 @@ pub(super) fn finish() {
 /// [`finish`] for one file, so a test does not end every other test's.
 #[cfg(test)]
 pub(super) fn finish_file(path: &Path) {
-    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut released = Vec::new();
-    let mut i = 0;
-    while i < written.len() {
-        if written[i].0 == path {
-            released.push(written.swap_remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    drop(written);
-    for (_, held) in released {
-        let _ = held.unlock();
-        drop(held);
-    }
+    WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(p, held)| {
+            if p == path {
+                let _ = held.unlock();
+                false
+            } else {
+                true
+            }
+        });
     let _ = std::fs::remove_file(path);
 }
 
