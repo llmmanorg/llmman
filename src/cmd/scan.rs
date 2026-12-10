@@ -92,7 +92,7 @@ fn resolve_target(model: &str, no_pull: bool) -> anyhow::Result<Target> {
     )?;
     let pinned = match crate::storage::split_ref_digest(&reference).1 {
         Some(_) => reference.clone(),
-        None => format!("{reference}@{}", desc.digest),
+        None => crate::storage::pin_ref_to_digest(&reference, &desc.digest),
     };
     // Resolving also extracts the file the server would load, as `show` does.
     let served = resolve_model(&store_path, &cache_path, &pinned);

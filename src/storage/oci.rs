@@ -1012,22 +1012,46 @@ pub fn parse_id(raw: &str) -> Option<String> {
 /// stored names, which reach `ref_matches_precise` from the annotation
 /// and not through that parser.
 pub fn split_ref_digest(reference: &str) -> (&str, Option<&str>) {
+    match split_at_suffix(reference) {
+        Some((base, suffix)) if suffix.contains(':') => (base, Some(suffix)),
+        _ => (reference, None),
+    }
+}
+
+/// Splits `<name>[:tag]@<revision>`, the Hugging Face branch, tag or commit
+/// a pinned pull names. After an `@`, a ':' means a digest
+/// ([`split_ref_digest`]) and none a revision, as a git ref cannot have one.
+pub fn split_ref_revision(reference: &str) -> (&str, Option<&str>) {
+    match split_at_suffix(reference) {
+        Some((base, suffix)) if !suffix.contains(':') => (base, Some(suffix)),
+        _ => (reference, None),
+    }
+}
+
+/// `<name>@<digest>` for the name of `reference`, replacing any digest or
+/// revision it carried.
+pub fn pin_ref_to_digest(reference: &str, digest: &str) -> String {
+    format!("{}@{digest}", without_ref_suffix(reference))
+}
+
+/// `reference` with the digest or revision after its `@` removed.
+fn without_ref_suffix(reference: &str) -> &str {
+    split_at_suffix(reference).map_or(reference, |(base, _)| base)
+}
+
+/// The cut shared by [`split_ref_digest`] and [`split_ref_revision`].
+fn split_at_suffix(reference: &str) -> Option<(&str, &str)> {
     // The same guard as `default_tag`: an absolute path or a URI is
     // opaque to `shortnames::validate_reference`, so an `@` in its last
     // component is part of the name, not a digest, and splitting it
     // would let `s3://bucket/model@sha256:…` resolve to a stored
     // `s3://bucket/model` of that digest instead of importing the key.
     if reference.starts_with('/') || reference.contains("://") {
-        return (reference, None);
+        return None;
     }
     let last_slash = reference.rfind('/').map_or(0, |i| i + 1);
-    match reference[last_slash..].find('@') {
-        Some(offset) => {
-            let at = last_slash + offset;
-            (&reference[..at], Some(&reference[at + 1..]))
-        }
-        None => (reference, None),
-    }
+    let at = last_slash + reference[last_slash..].find('@')?;
+    Some((&reference[..at], &reference[at + 1..]))
 }
 
 /// The repository part of a reference: everything before a tag or digest,
@@ -1036,7 +1060,7 @@ pub fn split_ref_digest(reference: &str) -> (&str, Option<&str>) {
 /// manifest references use, a `:` after the last `/`, so
 /// a host port stays.
 pub fn repo_name(reference: &str) -> &str {
-    let (base, _) = split_ref_digest(reference);
+    let base = without_ref_suffix(reference);
     let last_slash = base.rfind('/').map_or(0, |i| i + 1);
     match base[last_slash..].find(':') {
         Some(offset) => &base[..last_slash + offset],
@@ -1316,6 +1340,10 @@ pub fn default_tag(reference: &str) -> String {
     if reference.starts_with('/') || reference.contains("://") {
         return reference.to_owned();
     }
+    // The tag goes before a revision: `hf.co/o/r:latest@abc`.
+    if let (base, Some(revision)) = split_ref_revision(reference) {
+        return format!("{}@{revision}", default_tag(base));
+    }
     let after_slash = &reference[reference.rfind('/').unwrap_or(0)..];
     if after_slash.contains(':') {
         reference.to_owned()
@@ -1341,6 +1369,7 @@ pub(crate) fn split_digest(digest: &str) -> anyhow::Result<(&str, &str)> {
 }
 
 pub fn tag_from_ref(reference: &str) -> &str {
+    let reference = split_ref_revision(reference).0;
     if let Some(pos) = reference.rfind(':') {
         if pos > reference.rfind('/').unwrap_or(0) {
             return &reference[pos + 1..];
@@ -1545,6 +1574,80 @@ mod tests {
         assert_eq!(repo_name("docker.io/ai/m:v9@sha256:aa"), "docker.io/ai/m");
         assert_eq!(repo_name("localhost:5000/m"), "localhost:5000/m");
         assert_eq!(repo_name("localhost:5000/m:v1"), "localhost:5000/m");
+    }
+
+    /// A Hugging Face revision after the `@` is part of the name, not a digest.
+    #[test]
+    fn a_revision_is_part_of_the_name_and_not_a_digest() {
+        assert_eq!(
+            split_ref_digest("hf.co/o/r:latest@abc123"),
+            ("hf.co/o/r:latest@abc123", None)
+        );
+        assert_eq!(
+            split_ref_revision("hf.co/o/r:latest@abc123"),
+            ("hf.co/o/r:latest", Some("abc123"))
+        );
+        assert_eq!(split_ref_revision("hf.co/o/r"), ("hf.co/o/r", None));
+        // A digest is still a digest; opaque names keep their `@`.
+        assert_eq!(
+            split_ref_revision("docker.io/ai/m@sha256:aa"),
+            ("docker.io/ai/m@sha256:aa", None)
+        );
+        assert_eq!(
+            split_ref_digest("docker.io/ai/m:v9@sha256:aa"),
+            ("docker.io/ai/m:v9", Some("sha256:aa"))
+        );
+        assert_eq!(split_ref_revision("s3://b/k@x"), ("s3://b/k@x", None));
+
+        assert_eq!(default_tag("hf.co/o/r@abc"), "hf.co/o/r:latest@abc");
+        assert_eq!(default_tag("hf.co/o/r:Q4_K_M@abc"), "hf.co/o/r:Q4_K_M@abc");
+        assert_eq!(
+            default_tag("docker.io/ai/m@sha256:aa"),
+            "docker.io/ai/m@sha256:aa"
+        );
+        assert_eq!(repo_name("hf.co/o/r@abc"), "hf.co/o/r");
+        assert_eq!(repo_name("hf.co/o/r:Q4_K_M@abc"), "hf.co/o/r");
+        assert_eq!(tag_from_ref("hf.co/o/r:Q4_K_M@abc"), "Q4_K_M");
+        assert_eq!(tag_from_ref("hf.co/o/r@abc"), "latest");
+
+        // A digest replaces a revision instead of stacking on it.
+        assert_eq!(
+            pin_ref_to_digest("hf.co/o/r:latest@abc", "sha256:aa"),
+            "hf.co/o/r:latest@sha256:aa"
+        );
+        assert_eq!(
+            pin_ref_to_digest("docker.io/ai/m:v1@sha256:00", "sha256:aa"),
+            "docker.io/ai/m:v1@sha256:aa"
+        );
+    }
+
+    #[test]
+    fn the_store_keeps_each_pin_of_a_repository_apart() {
+        let dir = temp_store_dir("revision-pins");
+        let store = OciStore::open(&dir).unwrap();
+        let tagged = |digest: &str, name: &str| {
+            let mut d = desc_with_ref("unused");
+            d.digest = digest.into();
+            store.tag(d, name).unwrap();
+        };
+        tagged("sha256:aaaa", "hf.co/o/r:latest");
+        tagged("sha256:bbbb", "hf.co/o/r:latest@v1");
+        tagged("sha256:cccc", "hf.co/o/r:Q4_K_M@v1");
+
+        let digest = |name: &str| store.find(name).unwrap().digest;
+        assert_eq!(digest("hf.co/o/r"), "sha256:aaaa");
+        assert_eq!(digest("hf.co/o/r:latest@v1"), "sha256:bbbb");
+        assert_eq!(digest("hf.co/o/r@v1"), "sha256:bbbb");
+        assert_eq!(digest("hf.co/o/r:Q4_K_M@v1"), "sha256:cccc");
+        assert!(store.find("hf.co/o/r@v2").is_err());
+        assert_eq!(digest("hf.co/o/r:latest@sha256:bbbb"), "sha256:bbbb");
+
+        store.remove("hf.co/o/r@v1").unwrap();
+        assert!(store.find("hf.co/o/r@v1").is_err());
+        assert_eq!(digest("hf.co/o/r"), "sha256:aaaa");
+        assert_eq!(digest("hf.co/o/r:Q4_K_M@v1"), "sha256:cccc");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pointer at a digest-shaped path that holds another digest is not

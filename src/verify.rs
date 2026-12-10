@@ -26,6 +26,11 @@
 //!
 //! `LLMMAN_VERIFY=off|warn|enforce` overrides the mode (not the keys) for
 //! every reference, which is the useful knob in CI.
+//!
+//! Hugging Face, ModelScope, the object stores and local paths publish no
+//! signature, so a rule cannot verify them. `sources = "deny"` refuses them
+//! where the mode is `enforce` ([`check_source`]);
+//! `LLMMAN_VERIFY_SOURCES=allow|deny` overrides it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -75,6 +80,26 @@ impl std::fmt::Display for Mode {
     }
 }
 
+/// What `enforce` means for a source with no signature to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sources {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl Sources {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Sources::Allow),
+            "deny" => Ok(Sources::Deny),
+            other => Err(format!(
+                "unknown sources setting {other:?} (expected \"allow\" or \"deny\")"
+            )),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -112,6 +137,10 @@ pub struct Policy {
     /// `LLMMAN_VERIFY_LAYERS`, overriding `layers_mode`; resolved once
     /// at load like `forced_mode`.
     forced_layers_mode: Option<Mode>,
+    /// `sources`; optional so later files win, like `default_mode`.
+    sources: Option<Sources>,
+    /// `LLMMAN_VERIFY_SOURCES`, resolved once at load like `forced_mode`.
+    forced_sources: Option<Sources>,
     /// Ascending precedence: the *last* matching rule wins.
     rules: Vec<Rule>,
     /// `trusted_root`: the Sigstore TrustedRoot keyless rules are
@@ -170,6 +199,16 @@ impl Policy {
             .map(|s| Mode::parse(s).context("`layers`"))
             .transpose()?;
 
+        let sources = conf
+            .sources
+            .as_deref()
+            .map(|s| {
+                Sources::parse(s)
+                    .map_err(|e| anyhow!(e))
+                    .context("`sources`")
+            })
+            .transpose()?;
+
         let mut rules = Vec::with_capacity(conf.trust.len());
         for entry in &conf.trust {
             validate_pattern("pattern", &entry.pattern)?;
@@ -202,6 +241,8 @@ impl Policy {
             forced_mode: None,
             layers_mode,
             forced_layers_mode: None,
+            sources,
+            forced_sources: None,
             rules,
             trusted_root: conf
                 .trusted_root
@@ -224,12 +265,16 @@ impl Policy {
     /// a broad one's key set, or "trust the org key everywhere except
     /// here" would be inexpressible.
     pub fn decide(&self, reference: &str) -> Decision {
-        let repo = canonical_repository(repository_of(reference));
+        self.decide_repository(&canonical_repository(repository_of(reference)))
+    }
+
+    /// [`Policy::decide`] for an already canonical repository string.
+    fn decide_repository(&self, repo: &str) -> Decision {
         let winner = self
             .rules
             .iter()
             .rev()
-            .find(|rule| glob_match(&rule.pattern, &repo));
+            .find(|rule| glob_match(&rule.pattern, repo));
         let mut decision = match winner {
             Some(rule) => Decision {
                 mode: rule.mode,
@@ -265,10 +310,42 @@ impl Policy {
         if let Some(mode) = later.layers_mode {
             self.layers_mode = Some(mode);
         }
+        if let Some(sources) = later.sources {
+            self.sources = Some(sources);
+        }
         if let Some(root) = later.trusted_root {
             self.trusted_root = Some(root);
         }
         self.rules.extend(later.rules);
+    }
+
+    /// `LLMMAN_VERIFY_SOURCES`, else `[verify] sources`, else `Allow`.
+    fn sources(&self) -> Sources {
+        self.forced_sources.or(self.sources).unwrap_or_default()
+    }
+
+    /// Applies the policy to a pull from the resolved reference `source`,
+    /// which has no signature to check. The mode is the one [`Policy::decide`]
+    /// gives it (a rule matching `hf.co/myorg/**`, or `LLMMAN_VERIFY`):
+    /// With `sources = "deny"`, `enforce` refuses and `warn` returns a
+    /// notice; with `allow` (the default) nothing changes.
+    fn check_source(&self, source: &str) -> anyhow::Result<Vec<String>> {
+        let mode = self.decide_repository(&source_key(source)).mode;
+        let kind = source_kind(source);
+        match (mode, self.sources()) {
+            (Mode::Off, _) | (_, Sources::Allow) => Ok(Vec::new()),
+            (Mode::Warn, Sources::Deny) => Ok(vec![format!(
+                "warning: {source} is not checked: {kind} publishes no signature llmman can \
+                 verify, and [verify] sources = \"deny\" would refuse it under enforce"
+            )]),
+            (Mode::Enforce, Sources::Deny) => bail!(
+                "{source} comes from {kind}, which publishes no signature llmman can verify, \
+                 and verification is \"enforce\" for it while [verify] sources is \"deny\" \
+                 (or LLMMAN_VERIFY_SOURCES=deny), so it is refused. Use an OCI registry whose \
+                 signature you trust, bring the model into one with `llmman transfer \
+                 --sign-key`, or set sources = \"allow\""
+            ),
+        }
     }
 
     /// The layer-hashing mode: `LLMMAN_VERIFY_LAYERS`, else the merged
@@ -305,7 +382,18 @@ fn load_uncached() -> anyhow::Result<Policy> {
     }
     merged.forced_mode = mode_override()?;
     merged.forced_layers_mode = layers_mode_override()?;
+    merged.forced_sources = sources_override()?;
     Ok(merged)
+}
+
+/// Applies `[verify]` to a pull or transfer from `source` (Hugging Face,
+/// `ms://`, `ngc://`, `s3://`, `gs://` or a path): the one check every entry
+/// point goes through. Returns the notices to show. An unloadable policy is
+/// an error, as for a registry reference.
+pub fn check_source(source: &str) -> anyhow::Result<Vec<String>> {
+    Policy::load()
+        .with_context(|| format!("cannot apply the [verify] policy to {source}"))?
+        .check_source(source)
 }
 
 /// The mode for hashing stored layers on a cold load: `LLMMAN_VERIFY_LAYERS`,
@@ -402,6 +490,21 @@ fn layers_mode_override() -> anyhow::Result<Option<Mode>> {
     )
 }
 
+/// `LLMMAN_VERIFY_SOURCES`, if set; a typo fails the load, as in [`mode_override`].
+fn sources_override() -> anyhow::Result<Option<Sources>> {
+    match std::env::var("LLMMAN_VERIFY_SOURCES")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => Ok(None),
+        Some(raw) => Sources::parse(raw)
+            .map(Some)
+            .map_err(|e| anyhow!(e))
+            .context("LLMMAN_VERIFY_SOURCES"),
+    }
+}
+
 /// Split out so it is testable without touching the process environment;
 /// `var_name` names the variable in the error.
 fn parse_override(raw: Option<&str>, var_name: &'static str) -> anyhow::Result<Option<Mode>> {
@@ -450,6 +553,70 @@ fn repository_of(reference: &str) -> &str {
         }
     }
     r
+}
+
+/// What a rule's `pattern` is matched against for an unsigned source:
+/// `hf.co/owner/repo` for Hugging Face however spelled, `ms://owner/repo`
+/// for ModelScope, the reference as written for the rest. Only the host is
+/// lowercased, as the rule lookup is case-sensitive.
+fn source_key(source: &str) -> String {
+    if let Some(rest) = source
+        .strip_prefix("hf://")
+        .or_else(|| source.strip_prefix("huggingface://"))
+    {
+        // `hf://owner/repo` has no host, as in `crate::hf::classify`.
+        let host_less = rest.split('/').filter(|s| !s.is_empty()).count() == 2;
+        return hub_key(&if host_less {
+            format!("hf.co/{rest}")
+        } else {
+            rest.to_string()
+        });
+    }
+    if let Some(rest) = source
+        .strip_prefix("ms://")
+        .or_else(|| source.strip_prefix("modelscope://"))
+    {
+        let last_slash = rest.rfind('/').map_or(0, |i| i + 1);
+        let name = match rest[last_slash..].find(':') {
+            Some(i) => &rest[..last_slash + i],
+            None => rest,
+        };
+        return format!("ms://{name}");
+    }
+    if crate::sources::handles(source) {
+        return source.to_string();
+    }
+    hub_key(source)
+}
+
+/// `reference` without tag or revision, `huggingface.co` as `hf.co`.
+fn hub_key(reference: &str) -> String {
+    let repo = repository_of(reference);
+    let Some((host, rest)) = repo.split_once('/') else {
+        return repo.to_string();
+    };
+    match host.to_ascii_lowercase().as_str() {
+        "huggingface.co" | "www.huggingface.co" => format!("hf.co/{rest}"),
+        host => format!("{host}/{rest}"),
+    }
+}
+
+/// How an error names where `source` is from.
+fn source_kind(source: &str) -> &'static str {
+    let scheme = |s: &str| source.starts_with(s);
+    if scheme("ms://") || scheme("modelscope://") || scheme("modelscope.cn/") {
+        "ModelScope"
+    } else if scheme("ngc://") {
+        "NVIDIA NGC"
+    } else if scheme("s3://") {
+        "S3"
+    } else if scheme("gs://") {
+        "Google Cloud Storage"
+    } else if source.starts_with('/') {
+        "a local path"
+    } else {
+        "Hugging Face"
+    }
 }
 
 /// Normalizes a repository to its one fully-qualified spelling, so every
@@ -803,7 +970,7 @@ pub fn is_registry_reference(reference: &str) -> bool {
         return false;
     }
     let host = reference.split('/').next().unwrap_or(reference);
-    !crate::hf::is_known_hf_host(host)
+    !crate::hf::is_known_hf_host(&host.to_ascii_lowercase())
 }
 
 /// Whether any checking would happen for `reference` at all. Lets a
@@ -1143,8 +1310,7 @@ pub fn verify_layers(
 /// pointer is rewritten between the check and the load, the load opens
 /// whatever it now names. Only registry-style references are pinned.
 pub fn pinned_reference(reference: &str, desc: &Descriptor) -> String {
-    let (name, _) = crate::storage::split_ref_digest(reference);
-    let pinned = format!("{name}@{}", desc.digest);
+    let pinned = crate::storage::pin_ref_to_digest(reference, &desc.digest);
     if crate::storage::split_ref_digest(&pinned).1 == Some(desc.digest.as_str()) {
         pinned
     } else {
@@ -1158,6 +1324,116 @@ mod tests {
 
     fn policy(text: &str) -> Policy {
         Policy::parse(text, Path::new("/etc/llmman")).expect("parse policy")
+    }
+
+    fn policy_forced(text: &str, mode: Option<Mode>, sources: Option<Sources>) -> Policy {
+        let mut p = policy(text);
+        p.forced_mode = mode;
+        p.forced_sources = sources;
+        p
+    }
+
+    const HF: &str = "hf.co/owner/repo:latest";
+
+    #[test]
+    fn sources_deny_refuses_an_unverifiable_source_only_under_enforce() {
+        let deny = |mode: &str| policy(&format!("default = \"{mode}\"\nsources = \"deny\"\n"));
+        for source in [
+            HF,
+            "hf.co/owner/repo:Q4_K_M@7ae557604adf67be50417f59c2c2f167def9a775",
+            "ms://owner/repo",
+            "s3://bucket/models/m.gguf",
+            "gs://bucket/m",
+            "ngc://org/team/m",
+            "/models/m.gguf",
+        ] {
+            let err = deny("enforce")
+                .check_source(source)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(source) && err.contains("sources"), "{err}");
+            let notices = deny("warn").check_source(source).unwrap();
+            assert!(notices.len() == 1 && notices[0].contains("not checked"));
+            assert!(deny("off").check_source(source).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn sources_allow_is_the_default_and_changes_nothing_in_any_mode() {
+        for mode in ["enforce", "warn", "off"] {
+            let p = policy(&format!("default = \"{mode}\"\n"));
+            assert!(p.check_source(HF).unwrap().is_empty(), "{mode}");
+        }
+        assert_eq!(Policy::default().sources(), Sources::Allow);
+    }
+
+    #[test]
+    fn sources_deny_follows_the_mode_a_rule_or_the_environment_gives() {
+        let text = r#"
+            sources = "deny"
+
+            [[trust]]
+            pattern = "hf.co/myorg/**"
+            keys    = ["keys/myorg.pub"]
+            mode    = "enforce"
+        "#;
+        let p = policy(text);
+        for source in [
+            "hf.co/myorg/m:latest",
+            "huggingface.co/myorg/m:Q4_K_M@main",
+            "hf://myorg/m",
+            "HUGGINGFACE.CO/myorg/m",
+            "Hf.Co/myorg/m:latest",
+            "hf://HF.CO/myorg/m",
+        ] {
+            assert!(p.check_source(source).is_err(), "{source}");
+        }
+        assert!(p.check_source("hf.co/other/m:latest").unwrap().is_empty());
+        assert!(p.check_source("s3://bucket/key").unwrap().is_empty());
+
+        let up = policy_forced(text, Some(Mode::Enforce), None);
+        assert!(up.check_source("hf.co/other/m:latest").is_err());
+        let down = policy_forced(text, Some(Mode::Off), None);
+        assert!(down.check_source("hf.co/myorg/m").unwrap().is_empty());
+        let allowed = policy_forced(text, None, Some(Sources::Allow));
+        assert!(allowed.check_source("hf.co/myorg/m").unwrap().is_empty());
+        let denied = policy_forced("default = \"enforce\"\n", None, Some(Sources::Deny));
+        assert!(denied.check_source(HF).is_err());
+    }
+
+    #[test]
+    fn a_rule_pattern_matches_a_source_by_its_repository() {
+        for (source, key) in [
+            ("hf.co/o/r:Q4_K_M@abc", "hf.co/o/r"),
+            ("www.huggingface.co/o/r:latest", "hf.co/o/r"),
+            ("hf://o/r:Q4@abc", "hf.co/o/r"),
+            ("hf://hf.co/o/r", "hf.co/o/r"),
+            // Only the host folds; the owner and repository keep their case.
+            ("HuggingFace.CO/Org/Repo", "hf.co/Org/Repo"),
+            ("HF.CO/Org/Repo:Q4", "hf.co/Org/Repo"),
+            ("hf://HF.CO/Org/Repo", "hf.co/Org/Repo"),
+            ("hf://Org/Repo", "hf.co/Org/Repo"),
+            ("MODELSCOPE.CN/Org/Repo:latest", "modelscope.cn/Org/Repo"),
+            ("ms://o/r:master", "ms://o/r"),
+            ("modelscope://o/r", "ms://o/r"),
+            ("s3://b/k.gguf", "s3://b/k.gguf"),
+            ("/models/a:b@c", "/models/a:b@c"),
+        ] {
+            assert_eq!(source_key(source), key, "{source}");
+        }
+    }
+
+    #[test]
+    fn sources_come_from_the_merged_files_and_a_bad_value_is_refused() {
+        let mut merged = policy("sources = \"deny\"\n");
+        merged.merge(policy("default = \"warn\"\n"));
+        assert_eq!(merged.sources(), Sources::Deny);
+        merged.merge(policy("sources = \"allow\"\n"));
+        assert_eq!(merged.sources(), Sources::Allow);
+
+        let err = Policy::parse("sources = \"maybe\"\n", Path::new("/etc/llmman")).unwrap_err();
+        assert!(format!("{err:#}").contains("sources"), "{err:#}");
+        assert!(Sources::parse(" ALLOW ").is_ok() && Sources::parse("").is_err());
     }
 
     /// The other tests hand `Policy` a `[verify]` section on its own.
@@ -1903,6 +2179,7 @@ mod tests {
             "hf.co/org/model",
             "huggingface.co/org/model",
             "modelscope.cn/org/model",
+            "HUGGINGFACE.CO/org/model",
             "hf://org/model",
             "huggingface://org/model",
             "ms://org/model",

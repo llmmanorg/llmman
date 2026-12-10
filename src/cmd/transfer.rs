@@ -6,7 +6,8 @@ use crate::hf::ClassifiedRef;
 
 #[derive(Args, Debug)]
 pub struct TransferArgs {
-    /// Source reference to transfer from, e.g. `hf.co/owner/repo`,
+    /// Source reference to transfer from, e.g. `hf.co/owner/repo` (or
+    /// `hf.co/owner/repo@commit` to pin a revision),
     /// `registry.example.com/repo:tag`, or any other reference `llmman
     /// pull` understands (hf://, ms://, ngc://, s3://, gs://, ...)
     #[arg(value_name = "SOURCE")]
@@ -51,7 +52,8 @@ pub struct TransferArgs {
 /// signed over the digest the transfer reports pushing. HuggingFace and
 /// object-store sources have no signature to check, which is why
 /// `--sign-key` exists here — a transfer into a registry is where an
-/// unsigned upstream becomes something you vouch for.
+/// unsigned upstream becomes something you vouch for. `[verify] sources =
+/// "deny"` refuses them as in a pull.
 pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
     let source = crate::shortnames::resolve(&args.source)?;
     let destination = crate::shortnames::resolve(&args.destination)?;
@@ -65,7 +67,14 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
 
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     let (outcome, source_confirmed) = rt.block_on(async {
-        match crate::hf::classify(&source).await {
+        let classified = crate::hf::classify(&source).await;
+        // A source with no signature gets the `sources` check a pull does.
+        if !matches!(classified, ClassifiedRef::Other(_)) {
+            for notice in crate::verify::check_source(&source)? {
+                eprintln!("[llmman] {notice}");
+            }
+        }
+        match classified {
             ClassifiedRef::Hf(reference) => crate::hf::transfer::transfer(&reference, &destination)
                 .await
                 .map(|o| (o, true)),

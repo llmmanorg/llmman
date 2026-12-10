@@ -88,6 +88,9 @@ pub struct Conf {
     /// Signature trust policy — see [`crate::verify`].
     #[serde(default)]
     pub verify: VerifyConf,
+    /// See [`pull_pickle`].
+    #[serde(default)]
+    pub pull: PullConf,
     /// Peer daemons — see `cmd::serve::aggregation`.
     #[serde(default)]
     pub aggregation: AggregationConf,
@@ -534,6 +537,10 @@ pub struct VerifyConf {
     /// about signatures, this about the bytes already on disk.
     #[serde(default)]
     pub layers: Option<String>,
+    /// `allow` (default) or `deny`: refuse a source with no signature to
+    /// check (Hugging Face, `s3://`, a path) where the mode is `enforce`.
+    #[serde(default)]
+    pub sources: Option<String>,
     /// `[[verify.trust]]` entries, in the order they appear.
     #[serde(default)]
     pub trust: Vec<TrustConf>,
@@ -542,6 +549,60 @@ pub struct VerifyConf {
     /// against. Relative to this file's directory, like `keys`.
     #[serde(default)]
     pub trusted_root: Option<String>,
+}
+
+/// The `[pull]` section.
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PullConf {
+    /// `allow` (default) or `deny` PyTorch pickle weights in a Hugging Face
+    /// pull. A string so `llmman config set` can write it.
+    #[serde(default)]
+    pub pickle: Option<String>,
+}
+
+/// What a Hugging Face pull does with pickle weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PicklePolicy {
+    #[default]
+    Allow,
+    /// Skip them, and refuse a repository with no other weights.
+    Deny,
+}
+
+impl PicklePolicy {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Self::Allow),
+            "deny" => Ok(Self::Deny),
+            other => Err(format!(
+                "unknown pickle policy {other:?} (expected \"allow\" or \"deny\")"
+            )),
+        }
+    }
+}
+
+/// `LLMMAN_PULL_PICKLE`, else the merged `[pull] pickle`, else `Allow`. An
+/// unreadable configuration or an unparsable value is an error, not `Allow`.
+pub fn pull_pickle() -> Result<PicklePolicy, String> {
+    pull_pickle_from(
+        std::env::var("LLMMAN_PULL_PICKLE").ok().as_deref(),
+        files()?,
+    )
+}
+
+fn pull_pickle_from(env: Option<&str>, files: &[File]) -> Result<PicklePolicy, String> {
+    if let Some(value) = env.map(str::trim).filter(|v| !v.is_empty()) {
+        return PicklePolicy::parse(value).map_err(|e| format!("LLMMAN_PULL_PICKLE: {e}"));
+    }
+    let mut policy = PicklePolicy::default();
+    for file in files {
+        if let Some(value) = &file.conf.pull.pickle {
+            policy = PicklePolicy::parse(value)
+                .map_err(|e| format!("{}: pull.pickle: {e}", file.path.display()))?;
+        }
+    }
+    Ok(policy)
 }
 
 /// One `[[verify.trust]]` entry.
@@ -759,6 +820,12 @@ pub(crate) fn parse(text: &str) -> Result<Conf, String> {
 /// `llmman config set` refuses it on the spot.
 fn validate(conf: &Conf) -> Result<(), String> {
     Managed::default().apply(&conf.managed)?;
+    if let Some(value) = &conf.pull.pickle {
+        PicklePolicy::parse(value).map_err(|e| format!("pull.pickle: {e}"))?;
+    }
+    if let Some(value) = &conf.verify.sources {
+        crate::verify::Sources::parse(value).map_err(|e| format!("verify.sources: {e}"))?;
+    }
     let mut seen: HashMap<String, &str> = HashMap::new();
     for (host, r) in &conf.registries {
         let canonical = canonical_registry_host(host).ok_or_else(|| {
@@ -1581,6 +1648,56 @@ mod tests {
 
     fn conf(text: &str) -> Conf {
         parse(text).expect("valid conf")
+    }
+
+    fn pull_file(name: &str, text: &str) -> File {
+        File {
+            path: PathBuf::from(format!("/{name}/llmman.conf")),
+            dir: PathBuf::from(format!("/{name}")),
+            conf: conf(text),
+        }
+    }
+
+    #[test]
+    fn pull_pickle_defaults_to_allow_later_files_win_and_the_environment_wins_over_both() {
+        assert_eq!(pull_pickle_from(None, &[]), Ok(PicklePolicy::Allow));
+        let files = [
+            pull_file("etc", "[pull]\npickle = \"deny\"\n"),
+            pull_file("home", "[aliases]\na = \"b/c\"\n"),
+        ];
+        assert_eq!(pull_pickle_from(None, &files), Ok(PicklePolicy::Deny));
+        let files = [
+            pull_file("etc", "[pull]\npickle = \"deny\"\n"),
+            pull_file("home", "[pull]\npickle = \"allow\"\n"),
+        ];
+        assert_eq!(pull_pickle_from(None, &files), Ok(PicklePolicy::Allow));
+        assert_eq!(
+            pull_pickle_from(Some("Deny"), &files),
+            Ok(PicklePolicy::Deny)
+        );
+        assert_eq!(
+            pull_pickle_from(Some("  "), &files),
+            Ok(PicklePolicy::Allow)
+        );
+    }
+
+    #[test]
+    fn a_pickle_policy_nobody_can_read_is_an_error_and_not_allow() {
+        let err = pull_pickle_from(Some("denyy"), &[]).unwrap_err();
+        assert!(err.contains("LLMMAN_PULL_PICKLE"), "{err}");
+        let err = parse("[pull]\npickle = \"maybe\"\n").unwrap_err();
+        assert!(err.contains("pull.pickle"), "{err}");
+        assert!(parse("[pull]\npickel = \"deny\"\n").is_err());
+    }
+
+    #[test]
+    fn verify_sources_is_validated_when_the_file_is_read() {
+        assert!(conf("[verify]\nsources = \"deny\"\n")
+            .verify
+            .sources
+            .is_some());
+        let err = parse("[verify]\nsources = \"block\"\n").unwrap_err();
+        assert!(err.contains("verify.sources"), "{err}");
     }
 
     #[test]

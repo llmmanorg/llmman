@@ -2,7 +2,8 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct PullArgs {
-    /// Registry reference to pull (e.g. registry.example.com/mymodel:latest)
+    /// Registry reference to pull (e.g. registry.example.com/mymodel:latest);
+    /// for Hugging Face, owner/repo[:quant][@commit-or-branch] pins a revision
     #[arg(value_name = "REFERENCE")]
     pub reference: String,
 }

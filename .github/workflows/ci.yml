@@ -1688,6 +1688,10 @@ jobs:
     # small-model sampling variance), so unlike the 17 launch tests above
     # it never multiplies by MAX_ATTEMPTS.
     #
+    # +10 for the one-off `launch hermes` runtime warm-up
+    # (`warm_integration_runtime` in tests/launch_e2e.rs), which has its own
+    # TIMEOUT and runs before the attempts.
+    #
     # +60 more for `serve_vllm_safetensors_model` and
     # `serve_sglang_safetensors_model` (20 min each, no retries, like the
     # mlx test) and "Install SGLang (e2e)"'s 40-minute budget.

@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use super::client::HttpStatusError;
 use super::oci;
+pub use crate::config::PicklePolicy;
 
 /// One entry from the HuggingFace tree API — mirrors `hfFile`.
 #[derive(Debug, Clone, Deserialize)]
@@ -218,17 +219,74 @@ pub async fn fetch_model_info(
     repo: &str,
     token: Option<&str>,
 ) -> Result<ModelInfo> {
-    let url = format!("{endpoint}api/models/{owner}/{repo}");
-    get_json(client, &url, token)
+    fetch_model_info_at(client, endpoint, owner, repo, None, token).await
+}
+
+/// [`fetch_model_info`] for a pinned `revision` (branch, tag or commit): the
+/// Hub's `revision` endpoint names the commit. A pinned lookup must come
+/// back with a full commit sha, never `main`, and a full sha must come back
+/// as itself.
+pub async fn fetch_model_info_at(
+    client: &reqwest::Client,
+    endpoint: &str,
+    owner: &str,
+    repo: &str,
+    revision: Option<&str>,
+    token: Option<&str>,
+) -> Result<ModelInfo> {
+    let Some(revision) = revision else {
+        let url = format!("{endpoint}api/models/{owner}/{repo}");
+        return model_info_from(client, &url, owner, repo, None, token).await;
+    };
+    // `push` percent-encodes, so the revision cannot change the endpoint.
+    let mut url = reqwest::Url::parse(&format!("{endpoint}api/models/{owner}/{repo}/revision"))
+        .with_context(|| format!("build the revision URL for {owner}/{repo}"))?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("HF endpoint {endpoint:?} cannot carry a path"))?
+        .push(revision);
+    let info = model_info_from(client, url.as_str(), owner, repo, Some(revision), token).await?;
+    if !is_full_commit(info.sha()) {
+        anyhow::bail!(
+            "the Hub did not say which commit revision {revision:?} of {owner}/{repo} is \
+             (it answered {:?}), so the pull cannot be pinned to it",
+            info.sha()
+        );
+    }
+    if is_full_commit(revision) && !info.sha().eq_ignore_ascii_case(revision) {
+        anyhow::bail!(
+            "asked the Hub for commit {revision} of {owner}/{repo} and it answered with {}",
+            info.sha()
+        );
+    }
+    Ok(info)
+}
+
+async fn model_info_from(
+    client: &reqwest::Client,
+    url: &str,
+    owner: &str,
+    repo: &str,
+    revision: Option<&str>,
+    token: Option<&str>,
+) -> Result<ModelInfo> {
+    get_json(client, url, token)
         .await
         .context("HF model info")
         .map_err(|e| {
-            if repo_is_missing(&e, token.is_some()) {
-                crate::storage::oci::source_not_found(e)
-            } else {
-                e
+            if !repo_is_missing(&e, token.is_some()) {
+                return e;
             }
+            let e = match revision {
+                Some(revision) => e.context(format!("revision {revision:?} of {owner}/{repo}")),
+                None => e,
+            };
+            crate::storage::oci::source_not_found(e)
         })
+}
+
+/// A full commit sha: 40 hex digits (SHA-1) or 64 (SHA-256).
+fn is_full_commit(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Whether `err`, from asking the Hub about a repository, says it is not
@@ -1006,6 +1064,8 @@ fn extension(path: &str) -> String {
     ext_of(&basename_lower(path)).to_string()
 }
 
+/// A `.bin`, `.pt` or `.pth` file (PyTorch pickle), by extension alone: the
+/// Hub's listing says nothing else. `Deny` exempts an OpenVINO IR `.bin`.
 fn is_pickle_weight(path: &str) -> bool {
     matches!(extension(path).as_str(), "bin" | "pt" | "pth")
 }
@@ -1037,6 +1097,15 @@ fn weight_family(path: &str) -> (&str, String, Shard) {
 /// not downloaded or stored as weights. Empty unless one is a weight file
 /// (safetensors, bin, pt, pth): a README, configs or lone `.xml` is not a model.
 pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
+    select_downloadable_hf_files_with(files, PicklePolicy::Allow).unwrap_or_default()
+}
+
+/// [`select_downloadable_hf_files`] under a pickle policy. `Deny` also drops
+/// every pickle weight and fails when that leaves no weights.
+pub fn select_downloadable_hf_files_with(
+    files: &[HfFile],
+    pickle: PicklePolicy,
+) -> Result<Vec<HfFile>> {
     let mut safetensors: HashMap<(&str, String), HashSet<Shard>> = HashMap::new();
     let candidates: Vec<&HfFile> = files
         .iter()
@@ -1064,20 +1133,42 @@ pub fn select_downloadable_hf_files(files: &[HfFile]) -> Vec<HfFile> {
         .filter(|f| !(is_pickle_weight(&f.path) && replaced(&f.path)))
         .collect();
     let keep = crate::modelpack::keep_paired_xml_paths(remaining.iter().map(|f| f.path.as_str()));
-    let picked: Vec<HfFile> = remaining
+    let mut picked: Vec<HfFile> = remaining
         .into_iter()
         .filter(|f| keep.contains(f.path.as_str()))
         .cloned()
         .collect();
-    let has_weights = picked.iter().any(|f| {
-        crate::sources::classify_file(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-            && extension(&f.path) != "xml"
-    });
-    if has_weights {
-        picked
-    } else {
-        Vec::new()
+    let has_weights = |picked: &[HfFile]| {
+        picked.iter().any(|f| {
+            crate::sources::classify_file(&f.path) == oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+                && extension(&f.path) != "xml"
+        })
+    };
+    if !has_weights(&picked) {
+        return Ok(Vec::new());
     }
+    if pickle == PicklePolicy::Deny {
+        let ir_weights: HashSet<String> =
+            crate::modelpack::openvino_paired_bin_paths(picked.iter().map(|f| f.path.as_str()))
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let is_pickle = |path: &str| is_pickle_weight(path) && !ir_weights.contains(path);
+        let (pickled, safe): (Vec<HfFile>, Vec<HfFile>) =
+            picked.into_iter().partition(|f| is_pickle(&f.path));
+        picked = safe;
+        if !pickled.is_empty() && !has_weights(&picked) {
+            let names: Vec<&str> = pickled.iter().map(|f| f.path.as_str()).collect();
+            anyhow::bail!(
+                "its only weights are PyTorch pickle files ({}), which can run code when they \
+                 are loaded, and [pull] pickle is \"deny\" (or LLMMAN_PULL_PICKLE=deny); \
+                 pull a repository that has safetensors or GGUF weights, or set pickle = \
+                 \"allow\"",
+                names.join(", ")
+            );
+        }
+    }
+    Ok(picked)
 }
 
 /// ModelPack `config.format` for a non-GGUF HuggingFace repository's
@@ -1094,24 +1185,73 @@ pub fn non_gguf_format(files: &[HfFile]) -> &'static str {
     .unwrap_or("safetensors")
 }
 
+/// A Hugging Face reference `host/owner/repo[:tag][@revision]` taken apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfRef {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    /// The quant (`Q4_K_M`) or `latest`; empty when the reference has none.
+    pub tag: String,
+    /// The branch, tag or commit after `@`.
+    pub revision: Option<String>,
+}
+
+impl HfRef {
+    /// The repository's model info at this reference's revision.
+    pub async fn model_info(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+        token: Option<&str>,
+    ) -> Result<ModelInfo> {
+        let revision = self.revision.as_deref();
+        fetch_model_info_at(client, endpoint, &self.owner, &self.repo, revision, token).await
+    }
+
+    /// [`select_downloadable_hf_files_with`], naming the repository in an error.
+    pub fn select_files(&self, files: &[HfFile], pickle: PicklePolicy) -> Result<Vec<HfFile>> {
+        select_downloadable_hf_files_with(files, pickle)
+            .with_context(|| format!("{}/{}", self.owner, self.repo))
+    }
+}
+
 /// Splits a (possibly `:latest`-normalized) HF reference
-/// "host/owner/repo[:tag]" into its four components.
-pub fn parse_hf_ref(reference: &str) -> Result<(String, String, String, String)> {
-    let last_colon = reference.rfind(':').map(|i| i as isize).unwrap_or(-1);
-    let last_slash = reference.rfind('/').map(|i| i as isize).unwrap_or(-1);
+/// "host/owner/repo[:tag][@revision]". An `@` suffix with a ':' is a digest,
+/// which the Hub is not addressed by, and is refused.
+pub fn parse_hf_ref(reference: &str) -> Result<HfRef> {
+    let (reference_tag, revision) = match reference.split_once('@') {
+        Some((_, suffix)) if suffix.contains(':') => anyhow::bail!(
+            "invalid HuggingFace reference {reference:?}: {suffix:?} is a digest, and the Hub \
+             is addressed by a revision (a branch, a tag or a commit sha)"
+        ),
+        Some((_, "")) => {
+            anyhow::bail!("invalid HuggingFace reference {reference:?}: empty revision after '@'")
+        }
+        Some((name, suffix)) => (name, Some(suffix.to_string())),
+        None => (reference, None),
+    };
+    let last_colon = reference_tag.rfind(':').map(|i| i as isize).unwrap_or(-1);
+    let last_slash = reference_tag.rfind('/').map(|i| i as isize).unwrap_or(-1);
     let (rest, tag) = if last_colon > last_slash {
         (
-            &reference[..last_colon as usize],
-            reference[last_colon as usize + 1..].to_string(),
+            &reference_tag[..last_colon as usize],
+            reference_tag[last_colon as usize + 1..].to_string(),
         )
     } else {
-        (reference, String::new())
+        (reference_tag, String::new())
     };
     let parts: Vec<&str> = rest.splitn(3, '/').collect();
     let [host, owner, repo] = parts[..] else {
         anyhow::bail!("invalid HuggingFace reference {reference:?}: expected host/owner/repo");
     };
-    Ok((host.to_string(), owner.to_string(), repo.to_string(), tag))
+    Ok(HfRef {
+        host: host.to_string(),
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        tag,
+        revision,
+    })
 }
 
 #[allow(dead_code)]
@@ -1494,27 +1634,131 @@ mod tests {
         );
     }
 
+    fn hf_ref(host: &str, tag: &str, revision: Option<&str>) -> HfRef {
+        HfRef {
+            host: host.to_string(),
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+            tag: tag.to_string(),
+            revision: revision.map(str::to_string),
+        }
+    }
+
     #[test]
     fn parse_hf_ref_splits_host_owner_repo_tag() {
-        let (host, owner, repo, tag) = parse_hf_ref("huggingface.co/owner/repo:Q4_K_M").unwrap();
         assert_eq!(
-            (host.as_str(), owner.as_str(), repo.as_str(), tag.as_str()),
-            ("huggingface.co", "owner", "repo", "Q4_K_M")
+            parse_hf_ref("huggingface.co/o/r:Q4_K_M").unwrap(),
+            hf_ref("huggingface.co", "Q4_K_M", None)
+        );
+        assert_eq!(
+            parse_hf_ref("huggingface.co/o/r").unwrap(),
+            hf_ref("huggingface.co", "", None)
         );
     }
 
     #[test]
-    fn parse_hf_ref_without_tag() {
-        let (host, owner, repo, tag) = parse_hf_ref("huggingface.co/owner/repo").unwrap();
-        assert_eq!(
-            (host.as_str(), owner.as_str(), repo.as_str(), tag.as_str()),
-            ("huggingface.co", "owner", "repo", "")
-        );
+    fn parse_hf_ref_reads_the_revision_after_the_tag() {
+        for (reference, tag, revision) in [
+            ("hf.co/o/r@main", "", "main"),
+            ("hf.co/o/r:Q4_K_M@main", "Q4_K_M", "main"),
+            ("huggingface.co/o/r:latest@v1.0", "latest", "v1.0"),
+        ] {
+            let host = reference.split('/').next().unwrap();
+            assert_eq!(
+                parse_hf_ref(reference).unwrap(),
+                hf_ref(host, tag, Some(revision))
+            );
+        }
+        for reference in ["hf.co/o/r:latest@sha256:abc", "hf.co/o/r:latest@"] {
+            assert!(parse_hf_ref(reference).is_err(), "{reference}");
+        }
     }
 
     #[test]
     fn parse_hf_ref_rejects_malformed_ref() {
         assert!(parse_hf_ref("not-enough-parts").is_err());
+    }
+
+    fn picked_under(files: &[&str], pickle: PicklePolicy) -> Result<Vec<String>> {
+        let files: Vec<HfFile> = files.iter().map(|p| file(p, 1)).collect();
+        select_downloadable_hf_files_with(&files, pickle)
+            .map(|picked| picked.into_iter().map(|f| f.path).collect())
+    }
+
+    #[test]
+    fn pickle_deny_drops_every_pickle_file_beside_safe_weights() {
+        let repo = [
+            "config.json",
+            "model-00001-of-00002.safetensors",
+            "pytorch_model-00001-of-00002.bin",
+            "training_args.bin",
+            "optimizer.pt",
+        ];
+        assert_eq!(
+            picked_under(&repo, PicklePolicy::Allow).unwrap().len(),
+            repo.len()
+        );
+        assert_eq!(
+            picked_under(&repo, PicklePolicy::Deny).unwrap(),
+            ["config.json", "model-00001-of-00002.safetensors"]
+        );
+    }
+
+    #[test]
+    fn pickle_deny_refuses_a_repository_whose_only_weights_are_pickle() {
+        for repo in [&["config.json", "pytorch_model.bin"][..], &["model.pth"]] {
+            let err = picked_under(repo, PicklePolicy::Deny)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("[pull] pickle") && err.contains(repo[repo.len() - 1]));
+            assert!(!picked_under(repo, PicklePolicy::Allow).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn pickle_deny_keeps_openvino_pairs_and_empty_selections() {
+        let ir = ["config.json", "openvino_model.xml", "openvino_model.bin"];
+        assert_eq!(picked_under(&ir, PicklePolicy::Deny).unwrap(), ir);
+        assert_eq!(
+            picked_under(&["m.xml", "m.bin", "training_args.bin"], PicklePolicy::Deny).unwrap(),
+            ["m.xml", "m.bin"]
+        );
+        // A `.bin` with no `.xml` of its own name is not IR.
+        assert!(picked_under(&["a/m.xml", "b/m.bin"], PicklePolicy::Deny).is_err());
+        // No weights at all stays the old empty answer.
+        assert!(picked_under(&["README.md"], PicklePolicy::Deny)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_model_info_asks_for_the_revision_and_needs_a_full_commit() {
+        const SHA: &str = "7ae557604adf67be50417f59c2c2f167def9a775";
+        let json = |sha: &str| format!("{{\"sha\":\"{sha}\"}}").into_bytes();
+        let (endpoint, seen) = super::super::mock_routes(vec![
+            // The revision is encoded into one path segment.
+            ("/api/models/o/r/revision/feat%2Fx".to_string(), json(SHA)),
+            ("/api/models/o/r/revision/v1".to_string(), json("main")),
+            ("/api/models/o/r/revision/v2".to_string(), b"{}".to_vec()),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let at = |revision: &'static str| {
+            fetch_model_info_at(&client, &endpoint, "o", "r", Some(revision), None)
+        };
+
+        assert_eq!(at("feat/x").await.unwrap().sha(), SHA);
+        // Anything but a full commit sha is no pin, even if the Hub says 200.
+        for revision in ["v1", "v2"] {
+            let err = at(revision).await.unwrap_err().to_string();
+            assert!(err.contains("which commit"), "{err}");
+        }
+        let err = at("a?b#c").await.unwrap_err();
+        assert!(crate::storage::oci::is_source_not_found(&err), "{err:#}");
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap(),
+            "/api/models/o/r/revision/a%3Fb%23c"
+        );
     }
 
     #[test]

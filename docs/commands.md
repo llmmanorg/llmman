@@ -40,6 +40,7 @@ Every command and API that takes a model reads it by one rule:
 | `unsloth/Qwen4-35B-A3B-GGUF` (one slash, no host) | Hugging Face: `hf.co/unsloth/Qwen4-35B-A3B-GGUF` |
 | `registry.example.com/org/model:tag` | That registry, as written |
 | `hf://owner/repo` | Hugging Face, even without a slash |
+| `owner/repo:Q4_K_M@7ae5576…`, `hf.co/owner/repo@main` | Hugging Face at that commit, branch or tag ([details](verification.md#pin-a-hugging-face-commit)) |
 | `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written |
 | an `[aliases]` name | Its target ([configuration.md](configuration.md#short-name-aliases)) |
 

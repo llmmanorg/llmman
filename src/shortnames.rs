@@ -104,6 +104,15 @@ struct ParsedRef<'a> {
     model: &'a str,
     tag: Option<&'a str>,
     digest: Option<&'a str>,
+    /// A Hugging Face branch, tag or commit after "@". Exclusive with `digest`.
+    revision: Option<&'a str>,
+}
+
+impl ParsedRef<'_> {
+    /// What follows the "@": the digest or the revision.
+    fn suffix(&self) -> Option<&str> {
+        self.digest.or(self.revision)
+    }
 }
 
 /// Maximum byte length for a registry host (including an optional ":port").
@@ -197,6 +206,31 @@ fn check_digest(digest: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an "@revision" suffix of a Hugging Face reference: one path
+/// segment, `[A-Za-z0-9_][A-Za-z0-9_.-]*` without "..". A ':' cannot occur,
+/// which tells it from a digest; a '/' is refused (use the commit sha).
+fn check_revision(revision: &str) -> Result<(), String> {
+    check_part(revision, "revision", true, MAX_PART_LEN)?;
+    if revision.contains("..") || revision.ends_with('.') {
+        return Err(format!(
+            "revision {revision:?} is not a valid branch, tag or commit name"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an `@` suffix that is not a digest can be a revision: only on a
+/// reference that resolves to Hugging Face (`hf://`, a Hub host, or a bare
+/// `owner/repo`).
+fn takes_revision(scheme: Option<&str>, host: Option<&str>, has_namespace: bool) -> bool {
+    match (scheme, host) {
+        (Some("hf" | "huggingface"), _) => true,
+        (Some(_), _) => false,
+        (None, Some(host)) => crate::hf::is_known_hf_host(host),
+        (None, None) => has_namespace,
+    }
+}
+
 /// True if a leading path component names a registry host rather than a
 /// namespace: it contains a dot or colon (a "host:port" form, e.g.
 /// "localhost:5000"; a real repository name never contains a colon itself,
@@ -217,7 +251,9 @@ fn is_host_component(first: &str) -> bool {
 ///   - Optional known scheme prefix ([`REGISTRY_SCHEMES`] only; any other
 ///     "scheme://" is malformed). The remainder parses with the same rules,
 ///     so "hf://owner/repo" has no host and "hf://hf.co/owner/repo" does.
-///   - "@digest" (split at the first '@'): `<algo>:<hex>`.
+///   - "@digest" (split at the first '@'): `<algo>:<hex>`. On a reference
+///     that resolves to Hugging Face (see [`takes_revision`]) anything else
+///     after the '@' is a revision, see [`check_revision`].
 ///   - ":tag" (a ':' after the last '/'): a name part. A ':' before the
 ///     last '/' belongs to the host:port instead.
 ///   - The rest splits on '/': the first of two or more components is the
@@ -250,11 +286,8 @@ fn parse_registry_ref(reference: &str) -> Result<ParsedRef<'_>, InvalidReference
         return Err(fail("empty reference after scheme".to_owned()));
     }
 
-    let (rest, digest) = match rest.split_once('@') {
-        Some((rest, digest)) => {
-            check_digest(digest).map_err(fail)?;
-            (rest, Some(digest))
-        }
+    let (rest, at_suffix) = match rest.split_once('@') {
+        Some((rest, suffix)) => (rest, Some(suffix)),
         None => (rest, None),
     };
 
@@ -288,6 +321,19 @@ fn parse_registry_ref(reference: &str) -> Result<ParsedRef<'_>, InvalidReference
     }
     check_part(model, "model", true, MAX_PART_LEN).map_err(fail)?;
 
+    let (digest, revision) = match at_suffix {
+        None => (None, None),
+        Some(suffix) => match check_digest(suffix) {
+            Ok(()) => (Some(suffix), None),
+            Err(not_a_digest) if !takes_revision(scheme, host, !namespace.is_empty()) => {
+                return Err(fail(not_a_digest));
+            }
+            Err(_) => {
+                check_revision(suffix).map_err(fail)?;
+                (None, Some(suffix))
+            }
+        },
+    };
     let parsed = ParsedRef {
         scheme,
         host,
@@ -295,6 +341,7 @@ fn parse_registry_ref(reference: &str) -> Result<ParsedRef<'_>, InvalidReference
         model,
         tag,
         digest,
+        revision,
     };
     // The decomposition must be lossless: rejoining the parts reproduces
     // the input byte for byte, so no byte of an accepted reference can
@@ -322,9 +369,9 @@ fn rejoin(parsed: &ParsedRef<'_>) -> String {
         out.push(':');
         out.push_str(tag);
     }
-    if let Some(digest) = parsed.digest {
+    if let Some(suffix) = parsed.suffix() {
         out.push('@');
-        out.push_str(digest);
+        out.push_str(suffix);
     }
     out
 }
@@ -397,6 +444,17 @@ fn assert_parsed_ref_grammar(parsed: &ParsedRef<'_>, reference: &str) {
     assert_name_part("model", parsed.model, true, MAX_PART_LEN);
     if let Some(tag) = parsed.tag {
         assert_name_part("tag", tag, true, MAX_PART_LEN);
+    }
+    if let Some(revision) = parsed.revision {
+        assert!(
+            parsed.digest.is_none(),
+            "{reference:?} parsed both a digest and a revision"
+        );
+        assert_name_part("revision", revision, true, MAX_PART_LEN);
+        assert!(
+            !revision.contains("..") && !revision.ends_with('.'),
+            "{reference:?} parsed a malformed revision: {revision:?}"
+        );
     }
     if let Some(digest) = parsed.digest {
         assert_ne!(digest, "..", "{reference:?} parsed with a \"..\" digest");
@@ -701,9 +759,35 @@ mod tests {
             "ngc://org/team/model",
             "/abs/path/model.gguf",
             "/models/My Model/x.gguf",
+            "hf.co/owner/repo@main",
+            "owner/repo@7ae557604adf67be50417f59c2c2f167def9a775",
+            "hf.co/owner/repo:Q4_K_M@v1.0",
+            "huggingface://owner/repo:Q4_K_M@main",
+            "hf.co/owner/repo@sha256:abc",
         ] {
             assert!(validate_reference(r).is_ok(), "{r:?} should be accepted");
         }
+    }
+
+    #[test]
+    fn validate_reference_rejects_a_revision_where_none_can_apply() {
+        for r in [
+            // Only a digest follows an "@" off Hugging Face.
+            "gemma4@main",
+            "registry.example.com/org/model:tag@main",
+            "ms://owner/repo@main",
+            "hf.co/owner/repo@refs/pr/1",
+            "hf.co/owner/repo@a..b",
+            "hf.co/owner/repo@.hidden",
+            "hf.co/owner/repo@",
+            "hf.co/owner/repo@main:Q4_K_M",
+            "hf.co/owner/repo@a@b",
+            "hf.co/owner/repo@sha256:xyz",
+        ] {
+            assert!(validate_reference(r).is_err(), "{r:?} should be rejected");
+        }
+        assert!(validate_reference(&format!("hf.co/owner/repo@{}", "a".repeat(129))).is_err());
+        assert!(validate_reference(&format!("hf.co/owner/repo@{}", "a".repeat(128))).is_ok());
     }
 
     #[test]
@@ -823,6 +907,8 @@ mod tests {
             "modelscope://owner/repo",
             "example.com:5000/ns/model:tag",
             "localhost/ns/model",
+            "hf.co/owner/repo:Q4_K_M@main",
+            "hf://owner/repo@v1.0",
         ] {
             let parsed = parse_registry_ref(r).unwrap_or_else(|e| panic!("{e}"));
             // Deliberate copy of rejoin(): an independent oracle, so a bug
@@ -842,9 +928,9 @@ mod tests {
                 rejoined.push(':');
                 rejoined.push_str(tag);
             }
-            if let Some(digest) = parsed.digest {
+            if let Some(suffix) = parsed.suffix() {
                 rejoined.push('@');
-                rejoined.push_str(digest);
+                rejoined.push_str(suffix);
             }
             assert_eq!(rejoined, r);
         }
@@ -1022,6 +1108,7 @@ mod tests {
                 "team/pinned".to_string(),
                 "registry.example.com/team/pinned:1".to_string(),
             ),
+            ("pinned".to_string(), "hf.co/acme/custom@abc123".to_string()),
         ]);
         for (reference, want) in [
             // No slash: docker.io/ai/<ref>.
@@ -1061,6 +1148,11 @@ mod tests {
             ),
             ("huggingface://owner/repo", "hf.co/owner/repo"),
             ("hf://gemma4", "hf.co/gemma4"),
+            // A Hugging Face revision survives resolution, and an alias may carry one.
+            ("owner/repo@main", "hf.co/owner/repo@main"),
+            ("owner/repo:Q4_K_M@abc123", "hf.co/owner/repo:Q4_K_M@abc123"),
+            ("hf://owner/repo@abc123", "hf.co/owner/repo@abc123"),
+            ("pinned", "hf.co/acme/custom@abc123"),
             ("ms://owner/repo", "ms://owner/repo"),
             ("modelscope://owner/repo", "ms://owner/repo"),
             ("ngc://org/team/model", "ngc://org/team/model"),
@@ -1086,6 +1178,7 @@ mod tests {
             "unsloth/Qwen4-35B-A3B-GGUF",
             "ai/qwen3.5:0.8b",
             "hf.co/foo/bar:tag",
+            "hf.co/foo/bar:tag@abc123",
             "hf://owner/repo",
             "ms://owner/repo",
             "s3://bucket/key",

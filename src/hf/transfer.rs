@@ -90,7 +90,14 @@ mod docker {
 
     pub async fn transfer(reference: &str, destination: &str) -> Result<super::TransferOutcome> {
         let _guard = progress::DoneGuard(destination);
-        let (host, owner, repo, tag) = api::parse_hf_ref(reference)?;
+        let hf = api::parse_hf_ref(reference)?;
+        let api::HfRef {
+            host,
+            owner,
+            repo,
+            tag,
+            ..
+        } = hf.clone();
         let endpoint = super::super::hf_endpoint(&host);
         let token = super::super::token();
         let api_client = super::super::api_client()?;
@@ -103,8 +110,9 @@ mod docker {
         let session = std::sync::Arc::new(crate::ffi::push_session_open(destination)?);
 
         progress::set_status(destination, "pushing");
-        let info =
-            api::fetch_model_info(&api_client, &endpoint, &owner, &repo, token.as_deref()).await?;
+        let info = hf
+            .model_info(&api_client, &endpoint, token.as_deref())
+            .await?;
         let commit = info.commit().to_string();
         // The recorded revision is the raw sha: "" when the Hub gives none,
         // never the "main" branch name the URLs fall back to.
@@ -326,7 +334,7 @@ mod docker {
                         return Err(api::nemo_asr_without_gguf(&owner, &repo, &model_type));
                     }
                 }
-                let to_download = api::select_downloadable_hf_files(&files);
+                let to_download = hf.select_files(&files, super::super::pickle_policy()?)?;
                 if to_download.is_empty() {
                     anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
                 }
