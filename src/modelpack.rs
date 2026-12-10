@@ -1399,15 +1399,81 @@ pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
     layers.len()
 }
 
+/// True when every shard in `shards` agrees on any declared
+/// `general.architecture`, `general.file_type`, and `split.tensors.count`
+/// without duplicate tensor names (and, when `check_tensor_total` is true,
+/// the summed `tensor_count` matches any declared `split.tensors.count`).
+fn headers_compatible(shards: &[&crate::gguf::Info], check_tensor_total: bool) -> bool {
+    let mut expected_arch: Option<&str> = None;
+    let mut expected_file_type: Option<u64> = None;
+    let mut expected_tensors: Option<u64> = None;
+    let mut total_tensors: u64 = 0;
+    let mut seen_tensors: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for info in shards {
+        if let Some(val) = info.metadata.get("general.architecture") {
+            let Some(arch) = val.as_str() else {
+                return false;
+            };
+            if let Some(prev) = expected_arch {
+                if prev != arch {
+                    return false;
+                }
+            } else {
+                expected_arch = Some(arch);
+            }
+        }
+        if let Some(val) = info.metadata.get("general.file_type") {
+            let Some(ft) = val.as_u64() else {
+                return false;
+            };
+            if let Some(prev) = expected_file_type {
+                if prev != ft {
+                    return false;
+                }
+            } else {
+                expected_file_type = Some(ft);
+            }
+        }
+        if let Some(val) = info.metadata.get("split.tensors.count") {
+            let Some(tc) = val.as_u64() else {
+                return false;
+            };
+            if let Some(prev) = expected_tensors {
+                if prev != tc {
+                    return false;
+                }
+            } else {
+                expected_tensors = Some(tc);
+            }
+        }
+        if check_tensor_total {
+            let Some(next_total) = total_tensors.checked_add(info.tensor_count) else {
+                return false;
+            };
+            total_tensors = next_total;
+            for tensor in &info.tensor_names {
+                if !seen_tensors.insert(tensor.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    !check_tensor_total || expected_tensors.is_none_or(|expected| total_tensors == expected)
+}
+
 /// Combines parsed headers from a model's primary GGUF file(s) into one
 /// [`crate::gguf::Info`] anchored on shard 0 (preferring `split.no == 0`).
 ///
-/// When a split set is complete and unambiguous (every declared shard
-/// `0..split.count` was parsed once with matching `split.count`, and no
-/// selected source failed to parse), `parameter_count` is the saturating sum
-/// across all shards (and `quantization` falls back to later shards if shard 0
-/// carries no tensors, e.g. `--split-no-tensor-first`). When any selected
-/// source is missing/unreadable, conflicting or duplicate split indices appear,
+/// When a split set is complete, unambiguous, and metadata-compatible (every
+/// declared shard `0..split.count` was parsed once with matching `split.count`,
+/// agreeing `general.architecture` / `general.file_type` / `split.tensors.count`,
+/// no duplicate tensor names, and no unreadable selected source),
+/// `parameter_count` is the saturating sum across all shards (and
+/// `quantization` falls back to later shards if shard 0 carries no tensors,
+/// e.g. `--split-no-tensor-first`). When any selected source is
+/// missing/unreadable, conflicting or duplicate split indices/metadata appear,
 /// or multiple non-split GGUF files exist without `split.count`,
 /// `parameter_count` is cleared to `0` so callers never mistake one shard or a
 /// mixed/partial set for the whole model.
@@ -1419,50 +1485,66 @@ fn combine_gguf_shards(
     if parsed.is_empty() {
         return None;
     }
-    let primary_idx = parsed
+    let candidate_primary_idx = parsed
         .iter()
         .position(|i| i.u64("split.no") == Some(0))
         .unwrap_or(0);
+    // Only promote a later `split.no == 0` shard over `parsed[0]` when its
+    // declared model identity does not conflict with `parsed[0]`.
+    let primary_idx = if candidate_primary_idx != 0
+        && !headers_compatible(&[&parsed[0], &parsed[candidate_primary_idx]], false)
+    {
+        0
+    } else {
+        candidate_primary_idx
+    };
     let mut primary = parsed.remove(primary_idx);
 
     if let Some(expected) = primary.u64("split.count").filter(|&c| c > 1) {
-        let mut shards: std::collections::BTreeMap<u64, (u64, Option<String>)> =
-            std::collections::BTreeMap::new();
-        let mut ambiguous = false;
-        let mut record = |info: &crate::gguf::Info| {
-            let Some(count_val) = info.metadata.get("split.count") else {
-                return;
-            };
-            match count_val.as_u64() {
-                Some(1) => return,
-                Some(count) if count == expected => {}
-                _ => {
-                    ambiguous = true;
-                    return;
-                }
-            }
-            match info.u64("split.no").filter(|&n| n < expected) {
-                Some(no) => {
-                    if shards
-                        .insert(no, (info.parameter_count, info.quantization.clone()))
-                        .is_some()
-                    {
+        let aggregate = {
+            let mut shards: std::collections::BTreeMap<u64, &crate::gguf::Info> =
+                std::collections::BTreeMap::new();
+            let mut ambiguous = false;
+            for info in std::iter::once(&primary).chain(parsed.iter()) {
+                let Some(count_val) = info.metadata.get("split.count") else {
+                    continue;
+                };
+                match count_val.as_u64() {
+                    Some(1) => continue,
+                    Some(count) if count == expected => {}
+                    _ => {
                         ambiguous = true;
+                        continue;
                     }
                 }
-                None => ambiguous = true,
+                match info.u64("split.no").filter(|&n| n < expected) {
+                    Some(no) => {
+                        if shards.insert(no, info).is_some() {
+                            ambiguous = true;
+                        }
+                    }
+                    None => ambiguous = true,
+                }
+            }
+            let ordered: Vec<&crate::gguf::Info> = shards.values().copied().collect();
+            if !ambiguous
+                && !has_unreadable
+                && ordered.len() as u64 == expected
+                && headers_compatible(&ordered, true)
+            {
+                let total_params = ordered
+                    .iter()
+                    .fold(0u64, |acc, info| acc.saturating_add(info.parameter_count));
+                let fallback_quant = ordered.iter().find_map(|info| info.quantization.clone());
+                Some((total_params, fallback_quant))
+            } else {
+                None
             }
         };
-        record(&primary);
-        for info in &parsed {
-            record(info);
-        }
-        if !ambiguous && !has_unreadable && shards.len() as u64 == expected {
-            primary.parameter_count = shards
-                .values()
-                .fold(0u64, |acc, (count, _)| acc.saturating_add(*count));
+        if let Some((total_params, fallback_quant)) = aggregate {
+            primary.parameter_count = total_params;
             if primary.quantization.is_none() {
-                primary.quantization = shards.into_values().find_map(|(_, q)| q);
+                primary.quantization = fallback_quant;
             }
         } else {
             primary.parameter_count = 0;
@@ -2060,16 +2142,24 @@ pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
     let first = crate::gguf::read_info(&files[0]).ok()?;
     let total_sources = files.len();
     if first.u64("split.count").is_some_and(|c| c > 1) {
-        let mut parsed = Vec::with_capacity(total_sources);
+        // When the selected file has no `-<index>-of-<total>` suffix, only
+        // consider other suffixless siblings so a separate named split set
+        // (e.g. `beta-00002-of-00002.gguf`) cannot be paired with it.
+        let suffixless_siblings: Vec<&PathBuf> = files[1..]
+            .iter()
+            .filter(|p| split_gguf_prefix(p).is_none())
+            .collect();
+        let selected_sources = 1 + suffixless_siblings.len();
+        let mut parsed = Vec::with_capacity(selected_sources);
         parsed.push(first);
         let mut has_unreadable = false;
-        for p in &files[1..] {
+        for p in suffixless_siblings {
             match crate::gguf::read_info(p) {
                 Ok(info) => parsed.push(info),
                 Err(_) => has_unreadable = true,
             }
         }
-        combine_gguf_shards(parsed, total_sources, has_unreadable)
+        combine_gguf_shards(parsed, selected_sources, has_unreadable)
     } else {
         combine_gguf_shards(vec![first], total_sources, false)
     }
@@ -5994,5 +6084,56 @@ mod tests {
             gguf_info(store.root(), cache.path(), &corrupt_manifest).expect("stored corrupt extra");
         assert_eq!(corrupt_info.architecture(), Some("llama"));
         assert_eq!(corrupt_info.parameter_count, 0);
+
+        // 12. Suffixless shard 0 (`a.gguf`, llama) next to a named shard 1 from
+        // another model (`beta-00002-of-00002.gguf`, qwen2 or arch-less): preserves
+        // `a.gguf`'s metadata and suppresses parameter_count.
+        let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[("general.architecture", "qwen2")],
+            &[],
+            &["blk.1.weight"],
+        );
+        let suffixless_vs_named = tempfile::tempdir().unwrap();
+        std::fs::write(suffixless_vs_named.path().join("a.gguf"), &alpha0).unwrap();
+        std::fs::write(
+            suffixless_vs_named.path().join("beta-00002-of-00002.gguf"),
+            &qwen_s1,
+        )
+        .unwrap();
+        let mixed_named_info =
+            dir_gguf_info(suffixless_vs_named.path()).expect("suffixless vs named");
+        assert_eq!(mixed_named_info.architecture(), Some("llama"));
+        assert_eq!(mixed_named_info.parameter_count, 0);
+
+        // 13. Two suffixless shards with conflicting architectures (`a.gguf` llama
+        // shard 0 + `b.gguf` qwen2 shard 1): preserves `a.gguf` and suppresses sum.
+        let suffixless_conflict = tempfile::tempdir().unwrap();
+        std::fs::write(suffixless_conflict.path().join("a.gguf"), &alpha0).unwrap();
+        std::fs::write(suffixless_conflict.path().join("b.gguf"), &qwen_s1).unwrap();
+        let conflict_info =
+            dir_gguf_info(suffixless_conflict.path()).expect("conflicting suffixless shards");
+        assert_eq!(conflict_info.architecture(), Some("llama"));
+        assert_eq!(conflict_info.parameter_count, 0);
+
+        // 14. Selected suffixless shard 1 (`a.gguf`, qwen2) next to suffixless
+        // shard 0 (`b.gguf`, llama): keeps selected `a.gguf` metadata and zero count.
+        let reverse_conflict = tempfile::tempdir().unwrap();
+        std::fs::write(reverse_conflict.path().join("a.gguf"), &qwen_s1).unwrap();
+        std::fs::write(reverse_conflict.path().join("b.gguf"), &alpha0).unwrap();
+        let rev_info =
+            dir_gguf_info(reverse_conflict.path()).expect("selected shard1 conflicting shard0");
+        assert_eq!(rev_info.architecture(), Some("qwen2"));
+        assert_eq!(rev_info.parameter_count, 0);
+
+        // 15. Compatible suffixless complete pair (`a0.gguf` llama + `a1.gguf`)
+        // still sums cleanly.
+        let compat_suffixless = tempfile::tempdir().unwrap();
+        std::fs::write(compat_suffixless.path().join("a0.gguf"), &alpha0).unwrap();
+        std::fs::write(compat_suffixless.path().join("a1.gguf"), &alpha1).unwrap();
+        let compat_info =
+            dir_gguf_info(compat_suffixless.path()).expect("compatible suffixless pair");
+        assert_eq!(compat_info.architecture(), Some("llama"));
+        assert_eq!(compat_info.parameter_count, 64);
     }
 }
