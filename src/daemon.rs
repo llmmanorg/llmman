@@ -228,6 +228,20 @@ struct LockedRecord {
     owner_only: bool,
 }
 
+/// Whether someone else holds a lock on `file`. A probe that wins the lock
+/// unlocks at once: closing its descriptor would not release the lock while a
+/// forked child still holds an inherited copy.
+fn locked_elsewhere(file: &std::fs::File) -> bool {
+    match file.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 /// The records someone holds a lock on. The OS releases a lock when
 /// its holder exits, so a record left by a daemon that crashed is never
 /// among them, even while another daemon is starting.
@@ -239,11 +253,7 @@ fn locked_records<'a>(dir: &Path, name: &'a str) -> impl Iterator<Item = LockedR
         .filter_map(move |entry| {
             let port = record_port(entry.file_name().to_str()?, name)?;
             let record = std::fs::File::open(entry.path()).ok()?;
-            matches!(
-                record.try_lock_shared(),
-                Err(std::fs::TryLockError::WouldBlock)
-            )
-            .then(|| LockedRecord {
+            locked_elsewhere(&record).then(|| LockedRecord {
                 port,
                 path: entry.path(),
                 owner_only: owner_only(&record),
@@ -293,10 +303,7 @@ fn lock_path(dir: &Path, name: &str) -> PathBuf {
 /// record.
 fn legacy_port_record(dir: &Path, name: &str) -> Option<PathBuf> {
     let lock = std::fs::File::open(lock_path(dir, name)).ok()?;
-    if !matches!(
-        lock.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ) {
+    if !locked_elsewhere(&lock) {
         return None;
     }
     locked_records(dir, name)
@@ -320,7 +327,17 @@ fn ignored_record(record: &Path, lock: &Path) -> String {
 pub struct PortLock {
     dir: PathBuf,
     name: String,
-    _lock: std::fs::File,
+    lock: std::fs::File,
+}
+
+impl Drop for PortLock {
+    fn drop(&mut self) {
+        // Closing one descriptor does not release a Unix flock while a
+        // concurrently forked child still holds an inherited O_CLOEXEC copy
+        // before exec; an explicit unlock drops the lock on the shared open
+        // file description immediately.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl PortLock {
@@ -376,7 +393,7 @@ impl PortLock {
         Ok(PortLock {
             dir,
             name,
-            _lock: file,
+            lock: file,
         })
     }
 
@@ -421,7 +438,7 @@ impl PortLock {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(PortRecord { path, _lock: file })
+        Ok(PortRecord { path, lock: file })
     }
 }
 
@@ -467,12 +484,15 @@ fn owner_only(_: &std::fs::File) -> bool {
 /// A daemon's published port. Dropping it removes the record.
 pub struct PortRecord {
     path: PathBuf,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 }
 
 impl Drop for PortRecord {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        // Release the lock on the shared open file description explicitly
+        // rather than waiting for any inherited O_CLOEXEC copy to close.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -2590,6 +2610,58 @@ mod tests {
         // the port lock, clients start one.
         drop(earlier);
         assert_eq!(legacy_port_record(dir.path(), NAME), None);
+    }
+
+    /// Simulates a concurrently forked child that inherited an O_CLOEXEC copy
+    /// of the lock descriptor and has not yet called exec. Dropping `PortLock`
+    /// or `PortRecord` must still release the flock immediately rather than
+    /// waiting for the inherited descriptor to close.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_port_lock_and_record_releases_flock_despite_inherited_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock = acquire(dir.path(), Duration::ZERO).unwrap();
+        let path = dir.path().join(format!("{NAME}-53097.port"));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let legacy_holder = std::fs::File::open(&path).unwrap();
+        legacy_holder.lock().unwrap();
+
+        // Duplicate the open file description just like fork() before exec().
+        let _inherited_lock_fd = lock.lock.try_clone().unwrap();
+        assert_eq!(legacy_port_record(dir.path(), NAME), Some(path));
+
+        drop(lock);
+        assert_eq!(
+            legacy_port_record(dir.path(), NAME),
+            None,
+            "dropping PortLock must unlock the shared open file description immediately"
+        );
+        drop(legacy_holder);
+
+        // Same invariant for PortRecord: use a fresh directory so this
+        // zero-wait acquire does not share a `.lock` file with the preceding
+        // `legacy_port_record` probe, and verify dropping `PortRecord` unlocks
+        // the open file description even if a duplicate descriptor is open.
+        let record_dir = tempfile::tempdir().unwrap();
+        let lock = acquire(record_dir.path(), Duration::ZERO).unwrap();
+        let record = lock.publish(53098).unwrap();
+        let record_path = record_dir.path().join(format!("{NAME}-53098.port"));
+        let probe = std::fs::File::open(&record_path).unwrap();
+        let _inherited_record_fd = record.lock.try_clone().unwrap();
+        assert!(matches!(
+            probe.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        drop(record);
+        assert!(
+            probe.try_lock_shared().is_ok(),
+            "dropping PortRecord must unlock the shared open file description immediately"
+        );
+        let _ = probe.unlock();
     }
 
     #[cfg(unix)]
