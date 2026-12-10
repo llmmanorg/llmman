@@ -10690,3 +10690,89 @@ async fn a_mounted_model_is_never_routed_to_a_peer() {
     assert!(seen.lock().await.is_empty());
     let _ = std::fs::remove_dir_all(&state.0.store_path);
 }
+
+#[tokio::test]
+async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_and_mounted() {
+    let shard0 = crate::gguf::test_gguf_bytes_raw(
+        &[
+            ("llama.context_length", 4096),
+            ("general.file_type", 15),
+            ("split.no", 0),
+            ("split.count", 2),
+        ],
+        &[("general.architecture", "llama")],
+        &[],
+        &["blk.0.weight"],
+    );
+    let shard1 = crate::gguf::test_gguf_bytes_raw(
+        &[("split.no", 1), ("split.count", 2)],
+        &[],
+        &[],
+        &["blk.1.weight", "blk.2.weight"],
+    );
+
+    // 1. Stored 2-shard raw GGUF model.
+    let store_dir = fresh_store_dir("split-param-size");
+    let store = OciStore::open(&store_dir).unwrap();
+    let mut d0 = store
+        .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard0)
+        .unwrap();
+    d0.annotations.get_or_insert_with(Default::default).insert(
+        "org.cncf.model.filepath".to_string(),
+        "model-00001-of-00002.gguf".to_string(),
+    );
+    let mut d1 = store
+        .write_blob(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &shard1)
+        .unwrap();
+    d1.annotations.get_or_insert_with(Default::default).insert(
+        "org.cncf.model.filepath".to_string(),
+        "model-00002-of-00002.gguf".to_string(),
+    );
+    let config = store
+        .write_blob("application/vnd.cncf.model.config.v1+json", b"{}")
+        .unwrap();
+    let manifest = crate::storage::oci::Manifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+        artifact_type: None,
+        config,
+        layers: vec![d1, d0],
+        annotations: None,
+    };
+    let mdesc = store.write_manifest(&manifest).unwrap();
+    store
+        .tag(mdesc, "docker.io/ai/split-stored:latest")
+        .unwrap();
+
+    // 2. Mounted 2-shard GGUF directory.
+    let mount_dir = tempfile::tempdir().unwrap();
+    std::fs::write(mount_dir.path().join("model-00001-of-00002.gguf"), &shard0).unwrap();
+    std::fs::write(mount_dir.path().join("model-00002-of-00002.gguf"), &shard1).unwrap();
+
+    let state = with_mounted(
+        test_inner(store_dir.clone()),
+        "split-mounted",
+        mount_dir.path(),
+    );
+
+    let (tags, _) = both_lists(&state).await;
+    for name in ["docker.io/ai/split-stored:latest", "split-mounted"] {
+        let entry = tags
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("{name} not in tags: {tags:?}"));
+        assert_eq!(entry["details"]["family"], "llama", "{name}");
+        assert_eq!(entry["details"]["parameter_size"], "96", "{name}");
+        assert_eq!(entry["details"]["quantization_level"], "Q4_K_M", "{name}");
+    }
+
+    for name in ["docker.io/ai/split-stored:latest", "split-mounted"] {
+        let (status, body) = show_mounted(&state, name).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(body["details"]["family"], "llama", "{name}");
+        assert_eq!(body["details"]["parameter_size"], "96", "{name}");
+        assert_eq!(body["details"]["quantization_level"], "Q4_K_M", "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+}

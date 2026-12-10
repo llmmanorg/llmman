@@ -1399,21 +1399,119 @@ pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
     layers.len()
 }
 
+/// Combines parsed headers from a model's primary GGUF file(s) into one
+/// [`crate::gguf::Info`] anchored on shard 0 (preferring `split.no == 0`).
+///
+/// When a split set is complete (every declared shard `0..split.count` was
+/// parsed), `parameter_count` is the saturating sum across all shards (and
+/// `quantization` falls back to later shards if shard 0 carries no tensors,
+/// e.g. `--split-no-tensor-first`). When any shard is missing/unreadable or
+/// multiple non-split GGUF files exist without `split.count`, `parameter_count`
+/// is cleared to `0` so callers never mistake one shard for the whole model.
+fn combine_gguf_shards(
+    mut parsed: Vec<crate::gguf::Info>,
+    total_sources: usize,
+) -> Option<crate::gguf::Info> {
+    if parsed.is_empty() {
+        return None;
+    }
+    let primary_idx = parsed
+        .iter()
+        .position(|i| i.u64("split.no") == Some(0))
+        .unwrap_or(0);
+    let mut primary = parsed.swap_remove(primary_idx);
+
+    if let Some(expected) = primary.u64("split.count").filter(|&c| c > 1) {
+        let mut shards: std::collections::BTreeMap<u64, (u64, Option<String>)> =
+            std::collections::BTreeMap::new();
+        let mut record = |info: &crate::gguf::Info| {
+            if info.u64("split.count") == Some(expected) {
+                if let Some(no) = info.u64("split.no").filter(|&n| n < expected) {
+                    shards
+                        .entry(no)
+                        .or_insert_with(|| (info.parameter_count, info.quantization.clone()));
+                }
+            }
+        };
+        record(&primary);
+        for info in &parsed {
+            record(info);
+        }
+        if shards.len() as u64 == expected {
+            primary.parameter_count = shards
+                .values()
+                .fold(0u64, |acc, (count, _)| acc.saturating_add(*count));
+            if primary.quantization.is_none() {
+                primary.quantization = shards.into_values().find_map(|(_, q)| q);
+            }
+        } else {
+            primary.parameter_count = 0;
+        }
+    } else if total_sources > 1 {
+        // Multiple GGUF files without a `split.count` header: avoid reporting
+        // a single file's tensor count as the whole model.
+        primary.parameter_count = 0;
+    }
+
+    Some(primary)
+}
+
 /// The model's parsed GGUF header: the blob as stored, or a tar layer
-/// already extracted. Like [`chat_template`] it extracts nothing itself,
-/// so a read-only caller never copies a checkout into the cache. `None`
-/// for a checkout-layout model, or a header that will not parse.
+/// already extracted. For split GGUF sets, metadata comes from shard 0 and
+/// `parameter_count` is summed across every shard when all shards are
+/// readable (or zeroed when incomplete). Like [`chat_template`] it extracts
+/// nothing itself, so a read-only caller never copies a checkout into the
+/// cache. `None` for a checkout-layout model, or a header that will not parse.
 pub fn gguf_info(
     store_path: &Path,
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<crate::gguf::Info> {
-    let (primary, _) = gguf_layers(manifest)?;
-    let path = raw_blob_path(store_path, primary)
-        .ok()
-        .filter(|p| blob_is_gguf(p))
-        .or_else(|| cached_gguf(cache_path, digest_hex(&primary.digest).ok()?))?;
-    crate::gguf::read_info(&path).ok()
+    let layers: Vec<&crate::storage::oci::Descriptor> = manifest
+        .layers
+        .iter()
+        .filter(|l| is_model_or_projector_gguf(l))
+        .collect();
+    if layers.is_empty() {
+        return None;
+    }
+    let weights: Vec<&crate::storage::oci::Descriptor> = layers
+        .iter()
+        .copied()
+        .filter(|l| !is_mmproj_layer(l))
+        .collect();
+    let weight_layers = if weights.is_empty() { layers } else { weights };
+
+    let mut parsed = Vec::new();
+    let mut total_sources = 0usize;
+    for layer in weight_layers {
+        if let Some(path) = raw_blob_path(store_path, layer)
+            .ok()
+            .filter(|p| blob_is_gguf(p))
+        {
+            total_sources += 1;
+            if let Ok(info) = crate::gguf::read_info(&path) {
+                parsed.push(info);
+            }
+            continue;
+        }
+        let cached = digest_hex(&layer.digest)
+            .ok()
+            .map(|hex| cached_weight_ggufs(cache_path, hex))
+            .unwrap_or_default();
+        if cached.is_empty() {
+            total_sources += 1;
+        } else {
+            total_sources += cached.len();
+            for path in cached {
+                if let Ok(info) = crate::gguf::read_info(&path) {
+                    parsed.push(info);
+                }
+            }
+        }
+    }
+
+    combine_gguf_shards(parsed, total_sources)
 }
 
 /// The GGUF header of the companion mmproj layer, read like [`gguf_info`].
@@ -1537,6 +1635,37 @@ fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
         .map(|e| e.path())
         .find(|p| is_gguf_fs_path(p))
         .or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
+}
+
+/// Every primary weight GGUF a tar layer was already extracted to (falling
+/// back to all GGUF files if every one looks like mmproj), if any.
+fn cached_weight_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
+    let layer_dir = cache_path.join(layer_hex);
+    let direct: Vec<PathBuf> = std::fs::read_dir(&layer_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_gguf_fs_path(p))
+        .collect();
+    if !direct.is_empty() {
+        return direct;
+    }
+    let Some(extracted) = layers::extracted_files(&layer_dir) else {
+        return Vec::new();
+    };
+    let ggufs = find_ggufs(&extracted);
+    let weights: Vec<PathBuf> = ggufs
+        .iter()
+        .filter(|p| !is_mmproj_path(p))
+        .cloned()
+        .collect();
+    if weights.is_empty() {
+        ggufs
+    } else {
+        weights
+    }
 }
 
 /// The manifest's primary GGUF layer and its companion mmproj layer, if
@@ -1845,6 +1974,28 @@ pub fn dir_gguf_shard_count(dir: &Path) -> usize {
         0 => ggufs.len(),
         weights => weights,
     }
+}
+
+/// [`gguf_info`] of a mounted model directory on disk: anchors metadata on
+/// shard 0 and sums `parameter_count` across all primary shards when the split
+/// set is complete.
+pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
+    let ggufs = root_ggufs(dir).ok()?;
+    if ggufs.is_empty() {
+        return None;
+    }
+    let weights: Vec<PathBuf> = ggufs
+        .iter()
+        .filter(|p| !is_mmproj_path(p))
+        .cloned()
+        .collect();
+    let files = if weights.is_empty() { ggufs } else { weights };
+    let total_sources = files.len();
+    let parsed: Vec<crate::gguf::Info> = files
+        .iter()
+        .filter_map(|p| crate::gguf::read_info(p).ok())
+        .collect();
+    combine_gguf_shards(parsed, total_sources)
 }
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
@@ -5516,5 +5667,128 @@ mod tests {
         ] {
             assert!(!kept.contains(dropped), "{dropped} should be dropped");
         }
+    }
+
+    #[test]
+    fn gguf_info_and_dir_gguf_info_sum_parameter_count_across_split_shards() {
+        // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
+        // architecture and carries 2 tensors (64 params).
+        let shard0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 2),
+            ],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let shard1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[],
+            &[],
+            &["blk.1.weight", "blk.2.weight"],
+        );
+        let projector = crate::gguf::test_projector_gguf_bytes();
+
+        // 1. Complete 2-shard raw manifest (stored shard 1 before shard 0) + mmproj:
+        // anchors metadata on shard 0 and sums only the primary weight shards (32 + 64 = 96).
+        let (store, mut manifest) = manifest_with(vec![]);
+        let add_layer = |store: &OciStore, bytes: &[u8], name: &str| {
+            let mut d = store.write_blob(HF_GGUF_MEDIA_TYPE, bytes).unwrap();
+            d.annotations
+                .get_or_insert_with(Default::default)
+                .insert("org.cncf.model.filepath".to_string(), name.to_string());
+            d
+        };
+        let d1 = add_layer(&store, &shard1, "m-00002-of-00002.gguf");
+        let d0 = add_layer(&store, &shard0, "m-00001-of-00002.gguf");
+        let dproj = add_layer(&store, &projector, "mmproj-F16.gguf");
+        manifest.layers = vec![d1.clone(), d0.clone(), dproj.clone()];
+
+        let cache = tempfile::tempdir().unwrap();
+        let info = gguf_info(store.root(), cache.path(), &manifest).expect("split info");
+        assert_eq!(info.architecture(), Some("llama"));
+        assert_eq!(info.context_length(), Some(4096));
+        assert_eq!(info.parameter_count, 96);
+        assert_eq!(info.reported_parameter_count(), Some(96));
+
+        // 2. `--split-no-tensor-first`: shard 0 has 0 tensors; sum and quantization come from shard 1.
+        let meta_only_shard0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 2),
+            ],
+            &[("general.architecture", "llama")],
+            &[],
+            &[],
+        );
+        let d0_empty = add_layer(&store, &meta_only_shard0, "m-00001-of-00002.gguf");
+        let mut meta_first_manifest = manifest.clone();
+        meta_first_manifest.layers = vec![d0_empty, d1.clone()];
+        let info =
+            gguf_info(store.root(), cache.path(), &meta_first_manifest).expect("meta-first info");
+        assert_eq!(info.architecture(), Some("llama"));
+        assert_eq!(info.parameter_count, 64);
+        assert_eq!(info.quantization.as_deref(), Some("Q4_K"));
+
+        // 3. Incomplete split set (missing shard 1): keeps shard 0 metadata, zeroes parameter_count.
+        let mut incomplete = manifest.clone();
+        incomplete.layers = vec![d0.clone(), dproj];
+        let info = gguf_info(store.root(), cache.path(), &incomplete).expect("partial info");
+        assert_eq!(info.architecture(), Some("llama"));
+        assert_eq!(info.parameter_count, 0);
+        assert_eq!(info.reported_parameter_count(), None);
+
+        // 4. Single multi-shard tar layer after extraction sums across every unpacked shard.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (name, bytes) in [
+                ("m-00002-of-00002.gguf", shard1.as_slice()),
+                ("m-00001-of-00002.gguf", shard0.as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, bytes).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut tar_desc = store
+            .write_blob("application/vnd.oci.image.layer.v1.tar", &tar_buf)
+            .unwrap();
+        tar_desc
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            );
+        let mut tar_manifest = manifest.clone();
+        tar_manifest.layers = vec![tar_desc.clone()];
+        assert!(gguf_info(store.root(), cache.path(), &tar_manifest).is_none());
+        layers::extract_tar_layer(store.root(), cache.path(), &tar_desc, Compression::None)
+            .unwrap();
+        let tar_info =
+            gguf_info(store.root(), cache.path(), &tar_manifest).expect("extracted tar info");
+        assert_eq!(tar_info.architecture(), Some("llama"));
+        assert_eq!(tar_info.parameter_count, 96);
+
+        // 5. Mounted directory with out-of-order shards + mmproj + unrelated non-split imatrix.
+        let mount = tempfile::tempdir().unwrap();
+        std::fs::write(mount.path().join("aaa-00002-of-00002.gguf"), &shard1).unwrap();
+        std::fs::write(mount.path().join("zzz-00001-of-00002.gguf"), &shard0).unwrap();
+        std::fs::write(mount.path().join("mmproj-F16.gguf"), &projector).unwrap();
+        std::fs::write(
+            mount.path().join("imatrix.gguf"),
+            crate::gguf::test_gguf_bytes_raw(&[], &[], &[], &["imp.0"]),
+        )
+        .unwrap();
+        let mounted_info = dir_gguf_info(mount.path()).expect("mounted split info");
+        assert_eq!(mounted_info.architecture(), Some("llama"));
+        assert_eq!(mounted_info.parameter_count, 96);
     }
 }

@@ -146,6 +146,16 @@ impl Info {
         self.str("general.architecture")
     }
 
+    /// Parameter count to report in `show` / Ollama `details`: the header's
+    /// explicit non-zero `general.parameter_count`, else the tensor element
+    /// count `self.parameter_count` (which is zero when no complete count is
+    /// available).
+    pub fn reported_parameter_count(&self) -> Option<u64> {
+        self.u64("general.parameter_count")
+            .filter(|&n| n > 0)
+            .or_else(|| (self.parameter_count > 0).then_some(self.parameter_count))
+    }
+
     /// `{architecture}.context_length`, if both are present.
     pub fn context_length(&self) -> Option<u64> {
         let arch = self.architecture()?;
@@ -1385,5 +1395,26 @@ mod tests {
                 .any(|c| c.to_string().contains("nesting too deep")),
             "got: {err:#}"
         );
+    }
+
+    #[test]
+    fn reported_parameter_count_prefers_nonzero_metadata_then_tensor_sum() {
+        let mut info = Info {
+            parameter_count: 96,
+            ..Default::default()
+        };
+        assert_eq!(info.reported_parameter_count(), Some(96));
+
+        info.metadata
+            .insert("general.parameter_count".to_string(), Value::U64(0));
+        assert_eq!(info.reported_parameter_count(), Some(96));
+
+        info.metadata
+            .insert("general.parameter_count".to_string(), Value::U64(1234));
+        assert_eq!(info.reported_parameter_count(), Some(1234));
+
+        info.metadata.clear();
+        info.parameter_count = 0;
+        assert_eq!(info.reported_parameter_count(), None);
     }
 }
