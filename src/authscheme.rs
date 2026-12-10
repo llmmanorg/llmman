@@ -130,6 +130,66 @@ impl Scheme {
             (other, _) => other.clone(),
         }
     }
+
+    /// The names a configuration may give a scheme, in the order
+    /// [`Scheme::from_name`] reads them.
+    pub const NAMES: [&'static str; 3] = ["bearer", "api-key", "x-api-key"];
+
+    /// The scheme a configuration names: `bearer` is [`Scheme::Bearer`],
+    /// `api-key` is `Authorization: Api-Key <key>` and `x-api-key` is
+    /// [`Scheme::XApiKey`]. The match is exact, in lower case, unlike the
+    /// `auth` field of [`Scheme::from_fields`], which also reads `header` and
+    /// `query` and ignores case and surrounding space.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bearer" => Some(Self::Bearer),
+            "api-key" => Some(Self::Authorization(API_KEY_PREFIX.to_string())),
+            "x-api-key" => Some(Self::XApiKey),
+            _ => None,
+        }
+    }
+
+    /// The configuration name of this scheme ([`Scheme::NAMES`]), the inverse
+    /// of [`Scheme::from_name`]; `None` for a scheme with no such name,
+    /// [`Scheme::Default`] included.
+    pub fn name(&self) -> Option<&'static str> {
+        match self {
+            Self::Bearer => Some("bearer"),
+            Self::Authorization(prefix) if prefix == API_KEY_PREFIX => Some("api-key"),
+            Self::XApiKey => Some("x-api-key"),
+            _ => None,
+        }
+    }
+
+    /// The header that presents `credential` on a request to a provider
+    /// speaking `wire`, its value marked sensitive. Only a credential of
+    /// visible ASCII, without a space, is presented, so it can neither end the
+    /// header nor add another; the scheme's prefix is added here and never
+    /// belongs to the stored key. A scheme that places the credential in the
+    /// query string has no header to give.
+    pub fn credential_header(
+        &self,
+        wire: Wire,
+        credential: &str,
+    ) -> Result<(HeaderName, HeaderValue), CredentialError> {
+        if credential.is_empty() {
+            return Err(CredentialError::Empty);
+        }
+        if !credential.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(CredentialError::Characters);
+        }
+        match self.place(wire, credential) {
+            Placement::Header { name, value } => {
+                let name =
+                    HeaderName::from_bytes(name.as_bytes()).map_err(|_| CredentialError::Scheme)?;
+                let mut value =
+                    HeaderValue::from_str(&value).map_err(|_| CredentialError::Scheme)?;
+                value.set_sensitive(true);
+                Ok((name, value))
+            }
+            Placement::Query { .. } => Err(CredentialError::Query),
+        }
+    }
 }
 
 /// A credential put where a [`Scheme`] says ([`Scheme::place`]).
@@ -152,6 +212,38 @@ impl std::fmt::Debug for Placement {
             .finish_non_exhaustive()
     }
 }
+
+/// The `Authorization` prefix of the `api-key` scheme ([`Scheme::from_name`]).
+const API_KEY_PREFIX: &str = "Api-Key";
+
+/// Why [`Scheme::credential_header`] gave no header. None of the messages
+/// holds any of the credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialError {
+    /// The credential is empty.
+    Empty,
+    /// The credential has a byte that is not visible ASCII, or a space.
+    Characters,
+    /// The scheme puts the credential in the query string, not a header.
+    Query,
+    /// The scheme's own header name or prefix is not a legal header.
+    Scheme,
+}
+
+impl std::fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "credential is empty",
+            Self::Characters => {
+                "credential contains characters not allowed in an HTTP header token"
+            }
+            Self::Query => "the scheme places the credential in the query string, not a header",
+            Self::Scheme => "the scheme does not make a legal header",
+        })
+    }
+}
+
+impl std::error::Error for CredentialError {}
 
 /// Everything about authenticating to one provider except the credential
 /// itself.
@@ -778,6 +870,186 @@ mod tests {
         );
         let printed = format!("{:?}", place(Scheme::Bearer, Wire::OpenAi));
         assert!(!printed.contains("sk-9"), "{printed}");
+    }
+
+    #[test]
+    fn scheme_names_round_trip() {
+        assert_eq!(Scheme::NAMES, ["bearer", "api-key", "x-api-key"]);
+        assert_eq!(Scheme::from_name("bearer"), Some(Scheme::Bearer));
+        assert_eq!(
+            Scheme::from_name("api-key"),
+            Some(Scheme::Authorization("Api-Key".into()))
+        );
+        assert_eq!(Scheme::from_name("x-api-key"), Some(Scheme::XApiKey));
+        for name in Scheme::NAMES {
+            let scheme = Scheme::from_name(name).expect(name);
+            assert_eq!(scheme.name(), Some(name));
+        }
+        for scheme in [
+            Scheme::Bearer,
+            Scheme::Authorization("Api-Key".into()),
+            Scheme::XApiKey,
+        ] {
+            assert_eq!(Scheme::from_name(scheme.name().unwrap()), Some(scheme));
+        }
+    }
+
+    #[test]
+    fn scheme_names_are_matched_exactly() {
+        for name in [
+            "",
+            "Bearer",
+            "BEARER",
+            " bearer",
+            "bearer ",
+            "Api-Key",
+            "api_key",
+            "apikey",
+            "X-Api-Key",
+            "x_api_key",
+            "authorization",
+            "default",
+            "header",
+            "query",
+        ] {
+            assert_eq!(Scheme::from_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_three_placements_have_a_name() {
+        assert_eq!(Scheme::Default.name(), None);
+        assert_eq!(Scheme::Header("api-key".into()).name(), None);
+        assert_eq!(Scheme::Query("key".into()).name(), None);
+        assert_eq!(Scheme::Authorization("Token".into()).name(), None);
+        assert_eq!(Scheme::Authorization("api-key".into()).name(), None);
+        // The names `as_str` reports are unchanged.
+        assert_eq!(
+            Scheme::Authorization("Api-Key".into()).as_str(),
+            "authorization"
+        );
+        assert_eq!(Scheme::Bearer.as_str(), "bearer");
+    }
+
+    #[test]
+    fn a_credential_header_follows_the_scheme_and_is_sensitive() {
+        let header = |scheme: Scheme, wire| {
+            let (name, value) = scheme.credential_header(wire, "raw-secret-123").unwrap();
+            assert!(value.is_sensitive());
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap().to_string(),
+            )
+        };
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            header(Scheme::Bearer, Wire::OpenAi),
+            pair("authorization", "Bearer raw-secret-123")
+        );
+        assert_eq!(
+            header(Scheme::from_name("api-key").unwrap(), Wire::OpenAi),
+            pair("authorization", "Api-Key raw-secret-123")
+        );
+        assert_eq!(
+            header(Scheme::XApiKey, Wire::OpenAi),
+            pair("x-api-key", "raw-secret-123")
+        );
+        assert_eq!(
+            header(Scheme::Header("api-key".into()), Wire::OpenAi),
+            pair("api-key", "raw-secret-123")
+        );
+        // The default is the wire's own.
+        assert_eq!(
+            header(Scheme::Default, Wire::OpenAi),
+            pair("authorization", "Bearer raw-secret-123")
+        );
+        assert_eq!(
+            header(Scheme::Default, Wire::Anthropic),
+            pair("x-api-key", "raw-secret-123")
+        );
+    }
+
+    #[test]
+    fn a_credential_header_refuses_what_is_not_a_token() {
+        let schemes = Scheme::NAMES.map(|name| Scheme::from_name(name).unwrap());
+        for scheme in &schemes {
+            let refuse = |credential: &str| scheme.credential_header(Wire::OpenAi, credential);
+            assert_eq!(refuse(""), Err(CredentialError::Empty));
+            for bad in [
+                "has space",
+                " lead",
+                "trail ",
+                "tab\there",
+                "line\nbreak",
+                "carriage\rreturn",
+                "nul\0byte",
+                "bell\x07",
+                "del\x7f",
+                "caf\u{e9}",
+                "\u{1f511}",
+            ] {
+                assert_eq!(refuse(bad), Err(CredentialError::Characters), "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_credential_header_refuses_a_query_scheme() {
+        assert_eq!(
+            Scheme::Query("key".into()).credential_header(Wire::OpenAi, "sk-1"),
+            Err(CredentialError::Query)
+        );
+        // The credential is checked first.
+        assert_eq!(
+            Scheme::Query("key".into()).credential_header(Wire::OpenAi, ""),
+            Err(CredentialError::Empty)
+        );
+    }
+
+    #[test]
+    fn a_credential_header_refuses_a_scheme_that_is_no_header() {
+        for scheme in [
+            Scheme::Header("bad name".into()),
+            Scheme::Header(String::new()),
+            Scheme::Authorization("bad\nprefix".into()),
+        ] {
+            assert_eq!(
+                scheme.credential_header(Wire::OpenAi, "sk-1"),
+                Err(CredentialError::Scheme),
+                "{scheme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_error_never_holds_the_credential() {
+        let secret = "sk-secret value\n";
+        let schemes = [
+            Scheme::Bearer,
+            Scheme::Query("key".into()),
+            Scheme::Header("bad name".into()),
+        ];
+        for scheme in schemes {
+            let err = scheme.credential_header(Wire::OpenAi, secret).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("sk-"),
+                "{shown}"
+            );
+        }
+        for scheme in [
+            Scheme::Query("key".into()),
+            Scheme::Header("bad name".into()),
+        ] {
+            let err = scheme
+                .credential_header(Wire::OpenAi, "sk-secret")
+                .unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("sk-"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

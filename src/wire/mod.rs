@@ -13,8 +13,10 @@
 //!   reply held whole.
 //!
 //! The client dialects are in [`responses`], [`messages`], [`gemini`],
-//! [`ollama`] and [`openai`]; [`anthropic`] is the Messages upstream and
-//! [`sse`] reads a chat-completions stream.
+//! [`ollama`] and [`openai`]; [`anthropic`] is the Messages upstream,
+//! [`sse`] reads a chat-completions stream, [`milestones`] times the first
+//! generated token of a reply read by a client and [`fields`] reads the
+//! `model` and `stream` of a native request.
 //!
 //! ```
 //! use llmman::providers::Wire;
@@ -44,9 +46,11 @@ use crate::providers::Wire;
 use crate::reasoning::Facts;
 
 pub mod anthropic;
+pub mod fields;
 pub mod gemini;
 pub mod ids;
 pub mod messages;
+pub mod milestones;
 pub mod ollama;
 pub mod openai;
 pub mod responses;
