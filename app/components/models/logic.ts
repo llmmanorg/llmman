@@ -146,17 +146,19 @@ export function filterVariants(variants: readonly Variant[], group: string | nul
 /**
  * The variant a card opens on: the one picked earlier, else the one a
  * tagless pull takes, else the largest that fits this computer comfortably,
- * else the smallest.
+ * else the smallest; builds this computer cannot run are skipped unless
+ * nothing else is left.
  */
 export function initialVariant(
   variants: readonly Variant[],
   memory: number,
   picked?: string | null,
 ): Variant | undefined {
-  const bySize = sortBySize(variants);
+  const runnable = variants.filter((v) => !v.unsupported);
+  const bySize = sortBySize(runnable.length ? runnable : variants);
   return (
     (picked ? variants.find((v) => sameRef(v.name, picked)) : undefined) ??
-    variants.find((v) => v.default) ??
+    bySize.find((v) => v.default) ??
     bySize.filter((v) => fitOf(v.size, memory) === "ok").at(-1) ??
     bySize[0]
   );

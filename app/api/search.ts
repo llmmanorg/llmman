@@ -21,6 +21,8 @@ export interface Variant {
   size: number;
   /** The one a tagless pull takes. */
   default: boolean;
+  /** This computer cannot run it (an MLX build off Apple silicon). */
+  unsupported?: boolean;
 }
 
 /** `GET /llmman/search/model`: a search row's tags with sizes, and its repo's facts. */
