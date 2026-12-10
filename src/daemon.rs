@@ -1498,19 +1498,27 @@ fn new_pull_bar(total: u64, reference: &str, target: ProgressDrawTarget) -> Prog
 ///
 /// Returns an error if the stream reports one, or if it ends without ever
 /// reporting "success".
-pub fn stream_progress(path: &str, reference: &str) -> anyhow::Result<()> {
-    stream_progress_with(path, reference).map(|_| ())
+pub fn stream_progress(
+    path: &str,
+    reference: &str,
+    hf_token: Option<&crate::hf::RequestToken>,
+) -> anyhow::Result<()> {
+    stream_progress_with(path, reference, hf_token).map(|_| ())
 }
 
 /// [`stream_progress`], returning the manifest digest the stream
 /// reported, when it reported one. `/api/push` does, for `--sign-key`.
-pub fn stream_progress_with(path: &str, reference: &str) -> anyhow::Result<Option<String>> {
-    let body = serde_json::json!({"model": reference});
+pub fn stream_progress_with(
+    path: &str,
+    reference: &str,
+    hf_token: Option<&crate::hf::RequestToken>,
+) -> anyhow::Result<Option<String>> {
+    let mut body = serde_json::json!({"model": reference});
+    if let Some(token) = hf_token {
+        body["hf_token"] = token.as_str().into();
+    }
 
-    let client = client_builder()?
-        .timeout(None) // model transfers can take much longer than any sane fixed timeout
-        .build()
-        .context("build http client")?;
+    let client = progress_client(hf_token.is_some())?;
     let resp = client
         .post(format!("{}{path}", server()))
         .json(&body)
@@ -1530,6 +1538,16 @@ pub fn stream_progress_with(path: &str, reference: &str) -> anyhow::Result<Optio
         progress.line(&line, &mut out, &mut err)?;
     }
     progress.finish(&mut out)
+}
+
+/// The client for a pull/push stream. A request carrying a token must not
+/// follow a 307/308 to another origin, which would resend the body there.
+fn progress_client(carries_token: bool) -> anyhow::Result<reqwest::blocking::Client> {
+    let mut builder = client_builder()?.timeout(None); // transfers outlast any fixed timeout
+    if carries_token {
+        builder = builder.redirect(crate::authscheme::same_origin_redirects());
+    }
+    builder.build().context("build http client")
 }
 
 /// The state [`stream_progress_with`] keeps across a pull/push stream's
@@ -1815,11 +1833,16 @@ pub fn show(reference: &str) -> anyhow::Result<Option<ShowResponse>> {
 ///
 /// Mirrors ollama's `showOrPullModel`: Show, Pull on a 404, Show again —
 /// so a bad reference fails before the prompt loop.
-pub fn ensure_model_pulled(reference: &str) -> anyhow::Result<ShowResponse> {
+///
+/// `hf_token` is asked only when a pull is needed.
+pub fn ensure_model_pulled(
+    reference: &str,
+    hf_token: impl FnOnce() -> anyhow::Result<Option<crate::hf::RequestToken>>,
+) -> anyhow::Result<ShowResponse> {
     if let Some(info) = show(reference)? {
         return Ok(info);
     }
-    stream_progress("/api/pull", reference)?;
+    stream_progress("/api/pull", reference, hf_token()?.as_ref())?;
     show(reference)?.ok_or_else(|| anyhow::anyhow!("{reference}: not found after pull"))
 }
 
@@ -1830,7 +1853,7 @@ pub fn ensure_model_pulled(reference: &str) -> anyhow::Result<ShowResponse> {
 /// `cmd::serve::ollama`'s `push_impl` for why a caller-supplied key path
 /// is not something an unauthenticated loopback endpoint may accept.
 pub fn push(reference: &str) -> anyhow::Result<Option<String>> {
-    stream_progress_with("/api/push", reference)
+    stream_progress_with("/api/push", reference, None)
 }
 
 /// POSTs the Ollama unload sentinel (`{"model": reference, "keep_alive":
@@ -2503,6 +2526,37 @@ mod tests {
             .text()
             .unwrap();
         assert_eq!(body, "pong");
+    }
+
+    #[test]
+    fn a_pull_carrying_a_token_does_not_follow_a_redirect_to_another_origin() {
+        use std::io::{Read, Write};
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/", elsewhere.local_addr().unwrap());
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/pull", proxy.local_addr().unwrap());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = proxy.accept() {
+                let _ = stream.read(&mut [0u8; 1024]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let status = progress_client(true)
+            .unwrap()
+            .post(&url)
+            .json(&serde_json::json!({"model": "m", "hf_token": "hf_x"}))
+            .send()
+            .unwrap()
+            .status();
+        assert_eq!(status, 307, "stopped at the redirect");
+        assert!(
+            elsewhere.accept().is_err(),
+            "nothing reached the other origin"
+        );
     }
 
     #[test]
@@ -3707,7 +3761,7 @@ mod tests {
             "hf.co/o/m",
             &[
                 r#"{"status":"pulling","total":100,"completed":0}"#,
-                r#"{"notice":"huggingface.co rate limited this IP, retrying in 61s; run `llmman login hf.co` or set HF_TOKEN where `llmman serve` runs for higher limits"}"#,
+                r#"{"notice":"huggingface.co rate limited this IP, retrying in 61s; pass --hf-token, set HF_TOKEN or run `llmman login hf.co` for higher limits"}"#,
                 r#"{"status":"pulling","total":100,"completed":100}"#,
                 r#"{"status":"success"}"#,
             ],

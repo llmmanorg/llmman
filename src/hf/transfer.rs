@@ -21,14 +21,23 @@ use crate::ffi::TransferOutcome;
 /// `huggingface://` scheme prefix) directly to `destination`. Reports
 /// what was pushed and the manifest digest that now sits at the
 /// destination — mirrors `ffi::transfer`'s own contract.
-pub async fn transfer(reference: &str, destination: &str) -> Result<TransferOutcome> {
+///
+/// `token`, when given, is used instead of [`super::token`].
+pub async fn transfer(
+    reference: &str,
+    destination: &str,
+    token: Option<&str>,
+) -> Result<TransferOutcome> {
     #[cfg(feature = "docker")]
     {
-        docker::transfer(reference, destination).await
+        let token = super::PullToken::resolve(token);
+        docker::transfer(reference, destination, token.as_deref())
+            .await
+            .map_err(|e| token.explain(e))
     }
     #[cfg(not(feature = "docker"))]
     {
-        via_temp_pull(reference, destination).await
+        via_temp_pull(reference, destination, token).await
     }
 }
 
@@ -38,7 +47,11 @@ pub async fn transfer(reference: &str, destination: &str) -> Result<TransferOutc
 /// report whether the destination actually changed, unlike the docker
 /// path's real per-blob answer.
 #[cfg_attr(feature = "docker", allow(dead_code))]
-async fn via_temp_pull(reference: &str, destination: &str) -> Result<TransferOutcome> {
+async fn via_temp_pull(
+    reference: &str,
+    destination: &str,
+    token: Option<&str>,
+) -> Result<TransferOutcome> {
     let tmp = std::env::temp_dir().join(format!(
         "llmman-hf-transfer-{}-{}",
         std::process::id(),
@@ -48,7 +61,7 @@ async fn via_temp_pull(reference: &str, destination: &str) -> Result<TransferOut
     // `ffi::push` resolves what to push by an *exact* ref lookup — so
     // the staged model has to also be findable under `destination`
     // before the push can find it at all.
-    let result = super::pull::pull(reference, &tmp, "")
+    let result = super::pull::pull(reference, &tmp, "", token)
         .await
         .and_then(|()| super::oci::alias_manifest_ref(&tmp, reference, destination))
         .and_then(|()| {
@@ -88,7 +101,11 @@ mod docker {
     use super::super::progress;
     use crate::xet_fetch::XetFileRef;
 
-    pub async fn transfer(reference: &str, destination: &str) -> Result<super::TransferOutcome> {
+    pub async fn transfer(
+        reference: &str,
+        destination: &str,
+        token: Option<&str>,
+    ) -> Result<super::TransferOutcome> {
         let _guard = progress::DoneGuard(destination);
         let hf = api::parse_hf_ref(reference)?;
         let api::HfRef {
@@ -99,7 +116,6 @@ mod docker {
             ..
         } = hf.clone();
         let endpoint = super::super::hf_endpoint(&host);
-        let token = super::super::token();
         let api_client = super::super::api_client()?;
         let dl_client = super::super::download_client()?;
         let head_client = super::super::head_client()?;
@@ -110,9 +126,7 @@ mod docker {
         let session = std::sync::Arc::new(crate::ffi::push_session_open(destination)?);
 
         progress::set_status(destination, "pushing");
-        let info = hf
-            .model_info(&api_client, &endpoint, token.as_deref())
-            .await?;
+        let info = hf.model_info(&api_client, &endpoint, token).await?;
         let commit = info.commit().to_string();
         // The recorded revision is the raw sha: "" when the Hub gives none,
         // never the "main" branch name the URLs fall back to.
@@ -122,15 +136,7 @@ mod docker {
             ..Default::default()
         };
 
-        let files = api::fetch_files(
-            &api_client,
-            &endpoint,
-            &owner,
-            &repo,
-            &commit,
-            token.as_deref(),
-        )
-        .await?;
+        let files = api::fetch_files(&api_client, &endpoint, &owner, &repo, &commit, token).await?;
 
         let mut changed = false;
         let diffusion = api::is_diffusion_repo(&files);
@@ -161,7 +167,7 @@ mod docker {
                             &repo,
                             &commit,
                             f,
-                            token.as_deref(),
+                            token,
                             &session,
                             &mut changed,
                         )
@@ -180,7 +186,7 @@ mod docker {
                             &repo,
                             &commit,
                             file,
-                            token.as_deref(),
+                            token,
                             &session,
                             &mut changed,
                         )
@@ -194,7 +200,7 @@ mod docker {
                             from,
                             path,
                             role,
-                            token.as_deref(),
+                            token,
                         )
                         .await?;
                         layers.push(
@@ -203,7 +209,7 @@ mod docker {
                                 &head_client,
                                 &b,
                                 role,
-                                token.as_deref(),
+                                token,
                                 &session,
                                 &mut changed,
                             )
@@ -211,20 +217,16 @@ mod docker {
                         );
                     }
                     if let Some(te_ref) = plan.text_encoder {
-                        let b = super::super::resolve_text_encoder(
-                            &api_client,
-                            &host,
-                            te_ref,
-                            token.as_deref(),
-                        )
-                        .await?;
+                        let b =
+                            super::super::resolve_text_encoder(&api_client, &host, te_ref, token)
+                                .await?;
                         layers.push(
                             transfer_borrowed(
                                 &dl_client,
                                 &head_client,
                                 &b,
                                 "text_encoder",
-                                token.as_deref(),
+                                token,
                                 &session,
                                 &mut changed,
                             )
@@ -241,7 +243,7 @@ mod docker {
                             &repo,
                             &commit,
                             &mmproj,
-                            token.as_deref(),
+                            token,
                             &session,
                             &mut changed,
                         )
@@ -261,7 +263,7 @@ mod docker {
                         &repo,
                         &commit,
                         &enc,
-                        token.as_deref(),
+                        token,
                         &session,
                         &mut changed,
                     )
@@ -277,7 +279,7 @@ mod docker {
                             &repo,
                             &commit,
                             &dft,
-                            token.as_deref(),
+                            token,
                             &session,
                             &mut changed,
                         )
@@ -304,7 +306,7 @@ mod docker {
                         &repo,
                         &commit,
                         &lic,
-                        token.as_deref(),
+                        token,
                         &session,
                         &mut changed,
                     )
@@ -327,7 +329,7 @@ mod docker {
                         &owner,
                         &repo,
                         &commit,
-                        token.as_deref(),
+                        token,
                     )
                     .await
                     {
@@ -349,7 +351,7 @@ mod docker {
                         repo.clone(),
                         commit.clone(),
                     );
-                    let (token, session) = (token.clone(), session.clone());
+                    let (token, session) = (token.map(str::to_string), session.clone());
                     async move {
                         let mut pushed = false;
                         let mut d = transfer_layer(
@@ -387,7 +389,7 @@ mod docker {
                         &owner,
                         &repo,
                         &commit,
-                        token.as_deref(),
+                        token,
                     )
                     .await;
                     meta.diffusion_outputs = api::diffusers_outputs(class.as_deref());

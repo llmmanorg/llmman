@@ -154,6 +154,20 @@ it("shows the daemon's error and frees the slot", async () => {
   await settle();
 });
 
+it("refuses to send a Hugging Face token to a plain-http daemon, then lets a retry without one go", async () => {
+  const { pulls } = daemon(() => response('{"status":"success"}\n'));
+  const { result } = await mounted();
+  await act(() => void result.current.startPull(REF, "hf_secret"));
+  await waitFor(() => expect(result.current.pull?.error).toBeTruthy());
+  expect(result.current.pull?.error?.message).toMatch(/Not sending the Hugging Face token/);
+  expect(pulls()).toHaveLength(0);
+  await act(() => result.current.dismissPull());
+  await act(() => void result.current.startPull(REF));
+  await waitFor(() => expect(result.current.pull?.done).toBe(true));
+  expect(pulls().map((p) => JSON.parse(p.init.body!))).toEqual([{ model: REF, stream: true }]);
+  await settle();
+});
+
 it("stops watching without an error", async () => {
   daemon(forever);
   const { result } = await mounted();

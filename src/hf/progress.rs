@@ -28,7 +28,7 @@ struct Entry {
 const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 tokio::task_local! {
-    static CURRENT_KEY: String;
+    static CURRENT: (String, bool);
 }
 
 static STATE: LazyLock<Mutex<HashMap<String, Entry>>> =
@@ -100,9 +100,10 @@ pub fn add_completed(key: &str, delta: i64) {
         .completed += delta;
 }
 
-/// Runs `fut` with `key` as the pull [`rate_limited`] reports to.
-pub async fn scoped<F: std::future::Future>(key: &str, fut: F) -> F::Output {
-    CURRENT_KEY.scope(key.to_string(), fut).await
+/// Runs `fut` with `key` as the pull [`rate_limited`] reports to, and whether
+/// that pull sends a token.
+pub async fn scoped<F: std::future::Future>(key: &str, authenticated: bool, fut: F) -> F::Output {
+    CURRENT.scope((key.to_string(), authenticated), fut).await
 }
 
 /// Queues `notice` for `key`, unless one was queued within [`NOTICE_INTERVAL`]
@@ -138,8 +139,8 @@ pub fn take_notices(key: &str) -> Vec<String> {
 /// Notices the pull of this task (see [`scoped`]) of a rate limit and retry
 /// after `delay`.
 pub fn rate_limited(delay: Duration) {
-    let _ = CURRENT_KEY.try_with(|key| {
-        notify(key, rate_limit_notice(delay, super::token().is_some()));
+    let _ = CURRENT.try_with(|(key, authenticated)| {
+        notify(key, rate_limit_notice(delay, *authenticated));
     });
 }
 
@@ -150,8 +151,8 @@ fn rate_limit_notice(delay: Duration, authenticated: bool) -> String {
         format!("huggingface.co rate limited this account, retrying in {secs}s")
     } else {
         format!(
-            "huggingface.co rate limited this IP, retrying in {secs}s; run `llmman login hf.co` \
-             or set HF_TOKEN where `llmman serve` runs for higher limits"
+            "huggingface.co rate limited this IP, retrying in {secs}s; pass --hf-token, set \
+             HF_TOKEN or run `llmman login hf.co` for higher limits"
         )
     }
 }
@@ -220,8 +221,8 @@ mod tests {
         let anonymous = rate_limit_notice(Duration::from_millis(60_400), false);
         assert_eq!(
             anonymous,
-            "huggingface.co rate limited this IP, retrying in 61s; run `llmman login hf.co` \
-             or set HF_TOKEN where `llmman serve` runs for higher limits"
+            "huggingface.co rate limited this IP, retrying in 61s; pass --hf-token, set \
+             HF_TOKEN or run `llmman login hf.co` for higher limits"
         );
         assert_eq!(
             rate_limit_notice(Duration::from_secs(5), true),
@@ -264,7 +265,7 @@ mod tests {
         reset(mine, "pulling");
         reset(other, "pulling");
         rate_limited(Duration::from_secs(61)); // outside any pull: nobody hears it
-        scoped(mine, async { rate_limited(Duration::from_secs(61)) }).await;
+        scoped(mine, false, async { rate_limited(Duration::from_secs(61)) }).await;
         let heard = take_notices(mine);
         assert_eq!(heard.len(), 1, "{heard:?}");
         assert!(heard[0].contains("retrying in 61s"), "{heard:?}");

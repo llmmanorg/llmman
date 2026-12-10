@@ -4,11 +4,13 @@
 import { useEffect } from "react";
 import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
+import { hfCardUnreadable } from "@/api/errors";
 import type { ModelCard, Variant } from "@/api/search";
 import { Icon } from "@/components/Icon";
 import { Avatar } from "@/components/models/Avatar";
 import { Chip, Muted, RegistryBadge, SectionTitle, useTextSizeKey } from "@/components/models/bits";
 import { Stat } from "@/components/models/HitRow";
+import { HfTokenField, useHfToken } from "@/components/models/HfTokenField";
 import { LocalTagRow } from "@/components/models/LocalTagRow";
 import {
   cardTags,
@@ -51,7 +53,13 @@ export function ModelCardView({ name }: { name: string }) {
   const held = localOf(name, local);
   const finished = models.noticesFor(name);
   const pullingHere = pullOf(pull, name);
-  const chosen = info ? chosenVariant(info.variants, memory, models.picked(name)) : undefined;
+  // A gated or private repo's card cannot load without a token, but it can still be pulled with one.
+  const unreadable = entry instanceof Error && registryOf(name) === "hf" && hfCardUnreadable(entry);
+  const chosen = info
+    ? chosenVariant(info.variants, memory, models.picked(name))
+    : unreadable
+      ? (chosenVariant([], memory, models.picked(name)) ?? { name, tag: "latest", size: 0, default: true })
+      : undefined;
 
   return (
     // The scroll view is the screen's root, so the native tab bar tracks it.
@@ -83,9 +91,9 @@ export function ModelCardView({ name }: { name: string }) {
         <PullPanel
           pull={pull}
           onStop={models.stopWatching}
-          onRetry={() => {
+          onRetry={(hfToken) => {
             models.dismissPull();
-            models.startPull(pull.ref);
+            models.startPull(pull.ref, hfToken);
           }}
           onDismiss={models.dismissPull}
         />
@@ -96,6 +104,7 @@ export function ModelCardView({ name }: { name: string }) {
       ) : entry instanceof Error ? (
         <View style={styles.block}>
           <ErrorBox error={entry} title="Could not load this model" onRetry={() => loadCard(name)} />
+          {chosen ? <PullAction name={name} chosen={chosen} /> : null}
         </View>
       ) : (
         <Body name={name} info={entry} chosen={chosen} />
@@ -151,7 +160,7 @@ function Header({ name, info }: { name: string; info: ModelCard | null }) {
 
 function Body({ name, info, chosen }: { name: string; info: ModelCard; chosen: Variant | undefined }) {
   const c = useTheme();
-  const { local, memory, pull } = useModelsTab();
+  const { local, memory } = useModelsTab();
   const many = info.variants.length > 1;
   const tags = cardTags(info.tags);
   return (
@@ -190,13 +199,7 @@ function Body({ name, info, chosen }: { name: string; info: ModelCard; chosen: V
           {fitSentence(chosen, memory) ? (
             <Text style={[styles.fit, { color: c.textMuted }]}>{fitSentence(chosen, memory)}</Text>
           ) : null}
-          {pullOf(pull, name) ? null : (
-            <PullAction
-              chosen={chosen}
-              have={holds(chosen, local)}
-              busy={!!pull && !pull.error && !pull.done}
-            />
-          )}
+          <PullAction name={name} chosen={chosen} />
         </>
       )}
 
@@ -222,18 +225,25 @@ function Body({ name, info, chosen }: { name: string; info: ModelCard; chosen: V
 }
 
 /** The card's one action, right under the version it acts on. */
-function PullAction({ chosen, have, busy }: { chosen: Variant; have: boolean; busy: boolean }) {
+function PullAction({ name, chosen }: { name: string; chosen: Variant }) {
   const c = useTheme();
-  const { startPull, pull } = useModelsTab();
+  const { startPull, pull, local } = useModelsTab();
+  const hf = useHfToken();
+  if (pullOf(pull, name)) return null;
+  const have = holds(chosen, local);
+  const busy = !!pull && !pull.error && !pull.done;
   const title = have
     ? `${chosen.tag} is on this computer`
     : `Pull ${chosen.tag}${chosen.size ? ` · ${formatBytes(chosen.size)}` : ""}`;
   return (
     <View style={styles.action}>
+      {have || registryOf(chosen.name) !== "hf" ? null : <HfTokenField {...hf} />}
       <Button
         title={title}
         disabled={have || busy}
-        onPress={() => startPull(chosen.name)}
+        onPress={() => {
+          if (startPull(chosen.name, hf.text)) hf.clear();
+        }}
         icon={
           <Icon
             name={

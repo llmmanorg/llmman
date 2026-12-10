@@ -55,6 +55,8 @@ mod decide;
 pub struct RunArgs {
     #[arg(value_name = "MODEL")]
     pub model: String,
+    #[command(flatten)]
+    pub hf_token: super::hf_token::HfTokenArgs,
     /// Chat with MODEL at this hosted provider (openai, anthropic,
     /// openrouter, …) instead of locally. The request still goes through
     /// `llmman serve`, which forwards it upstream; MODEL is the
@@ -316,7 +318,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
             // surface until the first message was submitted to /api/chat,
             // well after the `> ` prompt had already been shown and read
             // from. The same Show also answers ollama's `opts.MultiModal`.
-            let info = crate::daemon::ensure_model_pulled(&model)?;
+            let info = args.hf_token.ensure_pulled(&model)?;
             // A decision model answers questions instead of chatting.
             if info.decision() {
                 return decide::run(&model, args, info.multimodal(), interactive);

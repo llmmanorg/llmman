@@ -24,7 +24,8 @@
 //! `HF_TOKEN` env var (fallback `HUGGING_FACE_HUB_TOKEN`), then the token
 //! file at `token_path()` (`$HF_HOME/token`, or `$HF_TOKEN_PATH` if set),
 //! then, only while that file does not exist, the pre-#736 location
-//! `legacy_token_path()`.
+//! `legacy_token_path()`. A token sent with the request ([`PullToken`]) comes
+//! before all of these.
 
 pub mod api;
 pub mod client;
@@ -242,6 +243,108 @@ fn resolve_token(
     file()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The token in this process's environment only, which a command forwards to
+/// the daemon.
+pub fn env_token() -> Option<String> {
+    resolve_token(|var| std::env::var(var).ok(), || None)
+}
+
+/// A token given with a command or request, for that pull only. `Debug`
+/// redacts it, so no struct holding it can leak it.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct RequestToken(String);
+
+impl RequestToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for RequestToken {
+    fn from(token: String) -> Self {
+        Self(token)
+    }
+}
+
+impl std::str::FromStr for RequestToken {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(s.to_string().into())
+    }
+}
+
+impl std::fmt::Debug for RequestToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestToken(<redacted>)")
+    }
+}
+
+/// The token one pull or transfer sends to the Hub: a nonblank request token,
+/// else [`token`]. It also remembers which, for the 401/403 hint.
+pub(crate) struct PullToken {
+    value: Option<String>,
+    from_request: bool,
+}
+
+impl PullToken {
+    pub(crate) fn resolve(request: Option<&str>) -> Self {
+        Self::resolve_with(request, token)
+    }
+
+    fn resolve_with(request: Option<&str>, stored: impl FnOnce() -> Option<String>) -> Self {
+        let given = request
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        let from_request = given.is_some();
+        Self {
+            value: given.or_else(stored),
+            from_request,
+        }
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
+
+    /// `err` with a hint when the Hub answered 401 or 403: whether a token was
+    /// sent and from where, never the token.
+    pub(crate) fn explain(&self, err: anyhow::Error) -> anyhow::Error {
+        let denied = err
+            .chain()
+            .filter_map(|e| e.downcast_ref::<client::HttpStatusError>())
+            .map(|e| e.status)
+            .find(|s| matches!(s, 401 | 403));
+        match denied {
+            Some(status) => err.context(self.denied_hint(status)),
+            None => err,
+        }
+    }
+
+    fn denied_hint(&self, status: u16) -> String {
+        const HOW: &str = "pass one with --hf-token or --hf-token-file, set HF_TOKEN in the \
+                           environment of the command, run `llmman login hf.co`, or fill in the \
+                           Hugging Face token field in the Web UI";
+        match (&self.value, self.from_request) {
+            (None, _) => format!(
+                "Hugging Face answered {status} and no token was sent: the repository is gated \
+                 or private (or does not exist); {HOW}"
+            ),
+            (Some(_), true) => format!(
+                "Hugging Face answered {status} to the token given with this request: it may be \
+                 invalid, or its account may lack access to this gated or private repository"
+            ),
+            (Some(_), false) => format!(
+                "Hugging Face answered {status} to the token taken from HF_TOKEN or `llmman \
+                 login hf.co`: it may be invalid, or its account may lack access to this gated \
+                 or private repository; to use another, {HOW}"
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -959,6 +1062,67 @@ mod tests {
                 "env {pairs:?}, file {on_disk:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_token_beats_the_environment_and_the_file_for_that_pull_only() {
+        let stored = || resolve_token(|_| Some("hf_env".to_string()), || Some("hf_file".into()));
+        assert_eq!(stored().as_deref(), Some("hf_env"));
+        let given = PullToken::resolve_with(Some(" hf_request \n"), stored);
+        assert_eq!(given.as_deref(), Some("hf_request"));
+        for blank in [None, Some(""), Some("  \n")] {
+            let t = PullToken::resolve_with(blank, stored);
+            assert_eq!(t.as_deref(), Some("hf_env"), "{blank:?}");
+        }
+        assert_eq!(PullToken::resolve_with(None, || None).as_deref(), None);
+    }
+
+    #[test]
+    fn a_denied_pull_says_whether_a_token_was_sent_and_never_shows_it() {
+        let denied = |status| {
+            anyhow::Error::new(client::HttpStatusError::new(
+                "GET x",
+                status,
+                &reqwest::header::HeaderMap::new(),
+            ))
+        };
+        let none = PullToken::resolve_with(None, || None);
+        let shown = format!("{:#}", none.explain(denied(401)));
+        assert!(
+            shown.contains("no token was sent") && shown.contains("gated or private"),
+            "{shown}"
+        );
+        for way in [
+            "--hf-token",
+            "--hf-token-file",
+            "HF_TOKEN",
+            "llmman login hf.co",
+            "Web UI",
+        ] {
+            assert!(shown.contains(way), "{way}: {shown}");
+        }
+        let request = PullToken::resolve_with(Some("hf_secret_request"), || None);
+        let shown = format!("{:#}", request.explain(denied(403)));
+        assert!(
+            shown.contains("403") && shown.contains("token given with this request"),
+            "{shown}"
+        );
+        let stored = PullToken::resolve_with(None, || Some("hf_secret_stored".to_string()));
+        let shown = format!("{:#}", stored.explain(denied(401)));
+        assert!(
+            shown.contains("HF_TOKEN or `llmman login hf.co`"),
+            "{shown}"
+        );
+        assert!(!shown.contains("hf_secret"), "{shown}");
+        let other = format!("{:#}", none.explain(denied(500)));
+        assert_eq!(other, "GET x: HTTP 500");
+    }
+
+    #[test]
+    fn the_env_token_ignores_the_token_file() {
+        let env = |var: &str| (var == "HUGGING_FACE_HUB_TOKEN").then(|| "hf_legacy".to_string());
+        assert_eq!(resolve_token(env, || None).as_deref(), Some("hf_legacy"));
+        assert_eq!(resolve_token(|_| None, || None), None);
     }
 
     #[test]

@@ -852,6 +852,9 @@ pub(super) struct OllamaPullRequest {
     // already do.
     #[serde(default)]
     pub(super) name: String,
+    /// A Hugging Face token for this pull only, used before the daemon's own.
+    #[serde(default)]
+    pub(super) hf_token: Option<crate::hf::RequestToken>,
 }
 
 pub(super) async fn handle_pull(
@@ -883,8 +886,14 @@ pub(super) async fn handle_pull(
     // existed, or under `warn`. With no policy configured this is an
     // in-memory lookup and a store hit, as before.
     let model_for_task = model.clone();
-    let pull_task =
-        tokio::task::spawn_blocking(move || pull_serialized(&store_path, &model_for_task));
+    let hf_token = req.hf_token;
+    let pull_task = tokio::task::spawn_blocking(move || {
+        pull_serialized(
+            &store_path,
+            &model_for_task,
+            hf_token.as_ref().map(|t| t.as_str()),
+        )
+    });
 
     Ok(stream_ffi_progress(
         model,
@@ -2489,6 +2498,20 @@ mod tests {
                 .expect("a name-only body must still deserialize");
         assert_eq!(req.model, "");
         assert_eq!(req.name, "docker.io/ai/gemma4:E2B");
+    }
+
+    #[test]
+    fn ollama_pull_request_takes_an_optional_redacted_hf_token() {
+        let req: OllamaPullRequest =
+            serde_json::from_str(r#"{"model":"hf.co/o/r","hf_token":"hf_secret"}"#).unwrap();
+        assert_eq!(req.hf_token.as_ref().unwrap().as_str(), "hf_secret");
+        let shown = format!("{req:?}");
+        assert!(
+            !shown.contains("hf_secret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+        let req: OllamaPullRequest = serde_json::from_str(r#"{"model":"hf.co/o/r"}"#).unwrap();
+        assert!(req.hf_token.is_none());
     }
 
     #[test]

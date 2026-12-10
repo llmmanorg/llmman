@@ -7,6 +7,8 @@
 
 import { fetch as expoFetch } from "expo/fetch";
 
+import { isLoopbackUrl } from "@/api/pairing";
+
 /** A hosted model is addressed as `llmman.provider/<provider>/<model>`. */
 export const REMOTE_PREFIX = "llmman.provider/";
 
@@ -324,6 +326,12 @@ export interface ChatResult {
   finishReason: string | null;
 }
 
+/** Whether a secret may be sent to `url`: https, or http to this machine. A relative `url` is the page's own origin. */
+function travelsSafely(url: string): boolean {
+  const origin = /^https?:\/\//i.test(url) ? url : typeof location === "undefined" ? "" : location.href;
+  return /^https:\/\//i.test(origin) || (isLoopbackUrl(origin) && !/^[^/]*\/\/[^/]*@/.test(origin));
+}
+
 // ---- Client --------------------------------------------------------------
 
 export class ApiClient {
@@ -619,10 +627,29 @@ export class ApiClient {
   /**
    * `POST /api/pull`; `onProgress` gets each NDJSON `{status, digest?,
    * total?, completed?}` line. Rejects on the daemon's `{error}` line, a
-   * transport failure, or a stream that ends before `success`.
+   * transport failure, or a stream that ends before `success`. `hfToken`,
+   * when not blank, is sent for this pull only, and never over plain http
+   * to another machine.
    */
-  async pull(model: string, onProgress?: (p: PullProgress) => void, signal?: AbortSignal): Promise<void> {
-    const r = await this.postJson("api/pull", { model, stream: true }, { signal });
+  async pull(
+    model: string,
+    onProgress?: (p: PullProgress) => void,
+    signal?: AbortSignal,
+    hfToken?: string,
+  ): Promise<void> {
+    const token = hfToken?.trim();
+    if (token && !travelsSafely(this.urlFor("api/pull"))) {
+      throw new ApiError(
+        `Not sending the Hugging Face token to ${this.url} over plain http. Use an https address, or pull on the computer that runs llmman.`,
+        0,
+        "protocol",
+      );
+    }
+    const r = await this.postJson(
+      "api/pull",
+      { model, stream: true, ...(token ? { hf_token: token } : {}) },
+      { signal },
+    );
     for await (const line of lines(r.body, signal)) {
       let event: PullProgress & { error?: unknown };
       try {

@@ -251,6 +251,27 @@ mod tests {
         assert!(err.to_string().contains("after `--`"));
     }
 
+    #[test]
+    fn the_fetching_commands_take_hf_token_flags() {
+        for argv in [
+            &["llmman", "pull", "hf.co/o/r", "--hf-token", "hf_x"][..],
+            &["llmman", "pull", "hf.co/o/r", "--hf-token", "-"],
+            &["llmman", "run", "hf.co/o/r", "--hf-token-file", "/t"],
+            &["llmman", "launch", "opencode", "--hf-token", "hf_x"],
+            &[
+                "llmman",
+                "transfer",
+                "hf.co/o/r",
+                "r.io/o/r",
+                "--hf-token-file",
+                "/t",
+            ],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
+        assert!(Cli::try_parse_from(["llmman", "push", "m", "--hf-token", "a"]).is_err());
+    }
+
     /// `tk` is an internal command: absent from the list, but it has its
     /// own `--help` and runs anything after its name.
     #[test]

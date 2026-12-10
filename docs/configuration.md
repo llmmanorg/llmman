@@ -580,15 +580,27 @@ llmman pull hf.co/<org>/<gated-repo>
 llmman logout hf.co
 ```
 
-`llmman pull` runs in the daemon, so the variables that count are the
-daemon's: export `HF_TOKEN` before `llmman serve`, or before the first
-command that starts the daemon. Setting it for one `llmman pull` against
-a daemon that is already running has no effect. An uncached pull reads
-the token file again, so `llmman login hf.co` works without restarting
-the daemon, provided neither `HF_TOKEN` nor `HUGGING_FACE_HUB_TOKEN` is
-set to a nonblank value in the daemon's environment and both processes
-resolve the same token file (`HF_TOKEN_PATH`, else `HF_HOME`, else
-`XDG_CACHE_HOME`, else the home directory).
+`llmman pull` runs in the daemon, so the variables and token file above
+are the daemon's. To give one command its own token, pass `--hf-token`,
+`--hf-token-file <path>` or set `HF_TOKEN` in the command's own environment
+(`pull`, `run`, `launch` and `transfer` take both flags). It wins over the
+daemon's environment and token file for that pull and is not stored or
+logged. A value typed after `--hf-token` shows in `ps` and shell history;
+prefer `--hf-token -` (stdin, read before anything else so it is never taken
+as a chat prompt), an owner-only `--hf-token-file`, or `HF_TOKEN`. The command
+refuses to send a token to a daemon over plain http on another machine, and
+sends `HF_TOKEN` only to a daemon on this computer. `llmman transfer` fetches in its own process, so
+the flags override its `HF_TOKEN`.
+
+An uncached pull without such a token reads the daemon's token file again,
+so `llmman login hf.co` works without restarting the daemon, provided
+neither `HF_TOKEN` nor `HUGGING_FACE_HUB_TOKEN` is set to a nonblank value
+in the daemon's environment and both processes resolve the same token file
+(`HF_TOKEN_PATH`, else `HF_HOME`, else `XDG_CACHE_HOME`, else the home
+directory).
+
+A 401 or 403 from the Hub says whether a token was sent (never the token) and
+how to give one.
 
 A new Hugging Face pull records the commit the Hub reports, when it
 reports one, in the model config `descriptor.revision` field and in the

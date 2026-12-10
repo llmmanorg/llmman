@@ -48,11 +48,15 @@ pub async fn head_metadata(
     mut url: String,
     token: Option<&str>,
 ) -> Result<FileMetadata> {
+    let origin = reqwest::Url::parse(&url)?.origin();
     for _ in 0..MAX_HOPS {
         let mut req = client
             .head(&url)
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
-        if let Some(t) = token {
+        // A redirect to another origin does not get the token.
+        if let Some(t) =
+            token.filter(|_| reqwest::Url::parse(&url).is_ok_and(|u| u.origin() == origin))
+        {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await.with_context(|| format!("HEAD {url}"))?;
@@ -243,5 +247,52 @@ mod tests {
             "xet_hash must also be read from the same intermediate hop"
         );
         assert_eq!(meta.size, 453864);
+    }
+
+    #[tokio::test]
+    async fn head_metadata_does_not_send_the_token_to_another_origin() {
+        use axum::{http::HeaderMap, routing::head, Router};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let bind = || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            (listener, addr)
+        };
+        let (other, other_addr) = bind().await;
+        let log = seen.clone();
+        let other_app = Router::new().route(
+            "/file",
+            head(move |headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                log.lock().unwrap().push(auth.unwrap_or_default());
+                ([("x-linked-size", "3")], "")
+            }),
+        );
+        tokio::spawn(async move { axum::serve(other, other_app).await.unwrap() });
+        let (hub, hub_addr) = bind().await;
+        let target = format!("http://{other_addr}/file");
+        let hub_app = Router::new().route(
+            "/file",
+            head(move |headers: HeaderMap| {
+                let target = target.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer hf_x");
+                    (axum::http::StatusCode::FOUND, [("location", target)], "")
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(hub, hub_app).await.unwrap() });
+
+        let client = super::super::head_client().unwrap();
+        let url = format!("http://{hub_addr}/file");
+        let meta = head_metadata(&client, url, Some("hf_x")).await.unwrap();
+        assert_eq!(meta.size, 3);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [String::new()],
+            "no token at the other origin"
+        );
     }
 }

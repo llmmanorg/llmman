@@ -23,6 +23,9 @@ pub struct TransferArgs {
     /// Set LLMMAN_SIGN_PASSWORD (or COSIGN_PASSWORD) for an encrypted key.
     #[arg(long, value_name = "PATH")]
     pub sign_key: Option<String>,
+
+    #[command(flatten)]
+    pub hf_token: super::hf_token::HfTokenArgs,
 }
 
 /// `llmman transfer` transfers an image directly from one location to
@@ -65,6 +68,9 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
         .map(crate::verify::check_signing_key)
         .transpose()?;
 
+    // This process fetches, so a token from the environment needs no help.
+    let hf_token = args.hf_token.explicit()?;
+
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     let (outcome, source_confirmed) = rt.block_on(async {
         let classified = crate::hf::classify(&source).await;
@@ -75,9 +81,13 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
             }
         }
         match classified {
-            ClassifiedRef::Hf(reference) => crate::hf::transfer::transfer(&reference, &destination)
-                .await
-                .map(|o| (o, true)),
+            ClassifiedRef::Hf(reference) => crate::hf::transfer::transfer(
+                &reference,
+                &destination,
+                hf_token.as_ref().map(|t| t.as_str()),
+            )
+            .await
+            .map(|o| (o, true)),
             ClassifiedRef::Source(reference) => crate::sources::transfer(&reference, &destination)
                 .await
                 .map(|o| (o, true)),

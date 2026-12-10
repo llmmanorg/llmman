@@ -2,6 +2,7 @@ pub mod build;
 pub mod config;
 pub mod cp;
 pub mod gpu_discover;
+pub mod hf_token;
 pub mod launch;
 pub mod list;
 pub mod llama_cpp_assets;

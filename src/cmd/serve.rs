@@ -920,14 +920,18 @@ fn ffi_pull_ref<'a>(progress_key: &'a str, classified: &str) -> &'a str {
 /// `crate::verify::check_source` (here, and for a model already stored).
 /// `llmman transfer --sign-key` is the supported way to bring one of those
 /// into a registry as something signed; see `cmd::transfer`.
-fn pull_serialized(store_path: &std::path::Path, model: &str) -> anyhow::Result<Vec<String>> {
+fn pull_serialized(
+    store_path: &std::path::Path,
+    model: &str,
+    hf_token: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let lock = model_lock(model);
     let result = {
         let _guard = lock.blocking_lock();
         // Safe from a spawn_blocking'd OS thread: this reuses the
         // current (already-running) tokio runtime rather than trying to
         // start a second, nested one.
-        tokio::runtime::Handle::current().block_on(pull_checked(store_path, model))
+        tokio::runtime::Handle::current().block_on(pull_checked(store_path, model, hf_token))
     };
     drop(lock);
     release_model_lock(model);
@@ -939,8 +943,9 @@ fn pull_serialized(store_path: &std::path::Path, model: &str) -> anyhow::Result<
 pub(crate) async fn pull_checked(
     store_path: &std::path::Path,
     model: &str,
+    hf_token: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
-    pull_unexplained(store_path, model)
+    pull_unexplained(store_path, model, hf_token)
         .await
         .map_err(|e| crate::shortnames::explain_missing(model, e))
 }
@@ -949,6 +954,7 @@ pub(crate) async fn pull_checked(
 async fn pull_unexplained(
     store_path: &std::path::Path,
     model: &str,
+    hf_token: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let existing = OciStore::open(store_path)
         .and_then(|s| s.find(model).map(|desc| (s, desc)))
@@ -996,7 +1002,11 @@ async fn pull_unexplained(
                 ))
                 .context(model.to_string()));
             }
-            checked_source_pull(model, crate::hf::pull::pull(&reference, store_path, model)).await
+            checked_source_pull(
+                model,
+                crate::hf::pull::pull(&reference, store_path, model, hf_token),
+            )
+            .await
         }
         crate::hf::ClassifiedRef::Source(reference) => {
             checked_source_pull(model, crate::sources::pull(&reference, store_path, model)).await
@@ -2583,11 +2593,12 @@ async fn resolve_target(
         }
         let store_path = state.0.store_path.clone();
         let model_ref_owned = model_ref.to_owned();
-        let notices =
-            tokio::task::spawn_blocking(move || pull_serialized(&store_path, &model_ref_owned))
-                .await
-                .context("pull task panicked")?
-                .map_err(|e| pull_failure(requested, e))?;
+        let notices = tokio::task::spawn_blocking(move || {
+            pull_serialized(&store_path, &model_ref_owned, None)
+        })
+        .await
+        .context("pull task panicked")?
+        .map_err(|e| pull_failure(requested, e))?;
         // No progress stream to relay over on this path — an inference
         // request triggered it, not `llmman pull` — so the daemon log is
         // the only place left. Better there than nowhere.

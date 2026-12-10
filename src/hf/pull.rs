@@ -22,13 +22,29 @@ use crate::xet_fetch::{XetFileRef, XetPull};
 /// scheme prefix) into `layout_dir`. `progress_key` is the exact,
 /// original ref the daemon's `/api/pull` handler was given, for
 /// `progress::poll` — see that module's own doc comment.
-pub async fn pull(reference: &str, layout_dir: &Path, progress_key: &str) -> Result<()> {
-    pull_from(reference, layout_dir, progress_key, super::hf_endpoint).await
+///
+/// `token`, when given, is used instead of [`super::token`].
+pub async fn pull(
+    reference: &str,
+    layout_dir: &Path,
+    progress_key: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    pull_with(
+        reference,
+        layout_dir,
+        progress_key,
+        super::hf_endpoint,
+        super::pickle_policy,
+        token,
+    )
+    .await
 }
 
 /// [`pull`] with the Hub resolved by `endpoint(host)` instead of the
 /// environment, so a test can point a pull at a local mock hub without
 /// touching the process-wide `MODEL_ENDPOINT`/`HF_ENDPOINT`.
+#[cfg(test)]
 async fn pull_from(
     reference: &str,
     layout_dir: &Path,
@@ -41,11 +57,12 @@ async fn pull_from(
         progress_key,
         endpoint,
         super::pickle_policy,
+        None,
     )
     .await
 }
 
-/// [`pull_from`] with the pickle policy from `pickle`, asked only when a
+/// [`pull`] with the pickle policy from `pickle`, asked only when a
 /// pull falls back to non-GGUF weights.
 async fn pull_with(
     reference: &str,
@@ -53,21 +70,27 @@ async fn pull_with(
     progress_key: &str,
     endpoint: impl FnOnce(&str) -> String,
     pickle: impl FnOnce() -> Result<PicklePolicy>,
+    token: Option<&str>,
 ) -> Result<()> {
+    let token = super::PullToken::resolve(token);
+    let sent = token.as_deref();
     progress::scoped(
         progress_key,
-        pull_from_scoped(reference, layout_dir, progress_key, endpoint, pickle),
+        sent.is_some(),
+        pull_from_scoped(reference, layout_dir, progress_key, endpoint, pickle, sent),
     )
     .await
+    .map_err(|e| token.explain(e))
 }
 
-/// [`pull_from`]'s body, scoped so rate limits reach `progress_key`.
+/// [`pull_with`]'s body, scoped so rate limits reach `progress_key`.
 async fn pull_from_scoped(
     reference: &str,
     layout_dir: &Path,
     progress_key: &str,
     endpoint: impl FnOnce(&str) -> String,
     pickle: impl FnOnce() -> Result<PicklePolicy>,
+    token: Option<&str>,
 ) -> Result<()> {
     let _guard = progress::DoneGuard(progress_key);
     let hf = api::parse_hf_ref(reference)?;
@@ -87,22 +110,13 @@ async fn pull_from_scoped(
     }
 
     let endpoint = endpoint(&host);
-    let token = super::token();
     let api_client = super::api_client()?;
     let dl_client = super::download_client()?;
     let head_client = super::head_client()?;
-    let fetcher = Fetcher::new(
-        &dl_client,
-        &head_client,
-        token.as_deref(),
-        layout_dir,
-        progress_key,
-    );
+    let fetcher = Fetcher::new(&dl_client, &head_client, token, layout_dir, progress_key);
 
     progress::set_status(progress_key, "pulling");
-    let info = hf
-        .model_info(&api_client, &endpoint, token.as_deref())
-        .await?;
+    let info = hf.model_info(&api_client, &endpoint, token).await?;
     let commit = info.commit().to_string();
     fetcher.xet.warm(XetFileRef {
         endpoint: endpoint.clone(),
@@ -112,7 +126,7 @@ async fn pull_from_scoped(
         hash: String::new(),
         size: 0,
         sha256: None,
-        hf_token: token.clone(),
+        hf_token: token.map(str::to_string),
     });
     // The recorded revision is the raw sha: "" when the Hub gives none,
     // never the "main" branch name the URLs fall back to.
@@ -122,15 +136,7 @@ async fn pull_from_scoped(
         ..Default::default()
     };
 
-    let files = api::fetch_files(
-        &api_client,
-        &endpoint,
-        &owner,
-        &repo,
-        &commit,
-        token.as_deref(),
-    )
-    .await?;
+    let files = api::fetch_files(&api_client, &endpoint, &owner, &repo, &commit, token).await?;
 
     let diffusion = api::is_diffusion_repo(&files);
     let selected = if diffusion {
@@ -169,21 +175,12 @@ async fn pull_from_scoped(
             let mut borrowed: Vec<(&str, super::RepoFile)> = Vec::new();
             if let Some(plan) = &plan {
                 for &(role, from, path) in &plan.external {
-                    let f = super::resolve_external(
-                        &api_client,
-                        &host,
-                        from,
-                        path,
-                        role,
-                        token.as_deref(),
-                    )
-                    .await?;
+                    let f = super::resolve_external(&api_client, &host, from, path, role, token)
+                        .await?;
                     borrowed.push((role, f));
                 }
                 if let Some(te_ref) = plan.text_encoder {
-                    let f =
-                        super::resolve_text_encoder(&api_client, &host, te_ref, token.as_deref())
-                            .await?;
+                    let f = super::resolve_text_encoder(&api_client, &host, te_ref, token).await?;
                     borrowed.push(("text_encoder", f));
                 }
             }
@@ -268,7 +265,7 @@ async fn pull_from_scoped(
                     &owner,
                     &repo,
                     &commit,
-                    token.as_deref(),
+                    token,
                 )
                 .await
                 {
@@ -972,6 +969,13 @@ mod tests {
     }
 
     async fn mock_repo_owned(files: Vec<(String, Vec<u8>)>) -> String {
+        mock_repo_requiring(files, None).await
+    }
+
+    /// [`mock_repo_owned`] that answers 401 to a request without
+    /// `Authorization: Bearer <token>`, when `token` is given.
+    async fn mock_repo_requiring(files: Vec<(String, Vec<u8>)>, token: Option<&str>) -> String {
+        let want = token.map(|t| format!("Bearer {t}"));
         let files = std::sync::Arc::new(files);
         let tree = serde_json::Value::Array(
             files
@@ -1006,11 +1010,74 @@ mod tests {
                         None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
                     }
                 }
-            });
+            })
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let allowed = want.as_deref().is_none_or(|want| {
+                        req.headers()
+                            .get("authorization")
+                            .is_some_and(|v| v == want)
+                    });
+                    async move {
+                        if allowed {
+                            next.run(req).await
+                        } else {
+                            axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::UNAUTHORIZED,
+                            )
+                        }
+                    }
+                },
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         endpoint
+    }
+
+    /// The request's token gets the tree, model info and file past a Hub that
+    /// refuses everything else, and is kept nowhere; a missing or wrong one is
+    /// reported without being shown.
+    #[tokio::test]
+    async fn a_request_token_pulls_from_a_gated_hub_and_is_not_stored() {
+        let files = vec![("model.gguf".to_string(), WEIGHTS.to_vec())];
+        let endpoint = mock_repo_requiring(files, Some("hf_right")).await;
+        let pull = |dir: &tempfile::TempDir, token: Option<&'static str>| {
+            let dir = dir.path().to_path_buf();
+            let endpoint = endpoint.clone();
+            async move {
+                pull_with(
+                    "hf.co/o/r:latest",
+                    &dir,
+                    "hf-pull-gated",
+                    |_| endpoint,
+                    super::super::pickle_policy,
+                    token,
+                )
+                .await
+            }
+        };
+        for (token, says) in [
+            (None, "no token was sent"),
+            (Some("hf_wrong"), "token given with this request"),
+        ] {
+            let err = pull(&tempfile::tempdir().unwrap(), token).await;
+            let shown = format!("{:#}", err.unwrap_err());
+            assert!(shown.contains("401") && shown.contains(says), "{shown}");
+            assert!(
+                !shown.contains("hf_wrong") && !shown.contains("hf_right"),
+                "{shown}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        pull(&dir, Some("  hf_right\n")).await.unwrap();
+        for entry in walkdir::WalkDir::new(dir.path()).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                let held = String::from_utf8_lossy(&bytes).contains("hf_right");
+                assert!(!held, "{} holds the token", entry.path().display());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2109,6 +2176,7 @@ mod tests {
             "hf-pull-pickle",
             |_| endpoint.clone(),
             || Ok(pickle),
+            None,
         )
         .await;
         let mut paths: Vec<String> = oci::read_manifest_ref(dir.path(), reference)
@@ -2158,6 +2226,7 @@ mod tests {
             "hf-pull-pickle-gguf",
             |_| endpoint.clone(),
             || anyhow::bail!("the pickle policy was read"),
+            None,
         )
         .await
         .unwrap();

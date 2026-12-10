@@ -118,7 +118,7 @@ pub(crate) fn pull_if_absent(
     pull_if_absent_with(store_path, reference, refuse, stored, |store, reference| {
         tokio::runtime::Runtime::new()
             .context("start tokio runtime")?
-            .block_on(crate::cmd::serve::pull_checked(store, reference))
+            .block_on(crate::cmd::serve::pull_checked(store, reference, None))
     })
 }
 
