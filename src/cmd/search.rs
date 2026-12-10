@@ -406,6 +406,16 @@ pub struct Variant {
     pub size: Option<u64>,
     /// What `pull` takes when no tag is given.
     pub default: bool,
+    /// This computer cannot run it (an MLX build off Apple silicon).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported: bool,
+}
+
+/// Whether `tag` names an MLX build (`4b-mlx`, `MLX-q4`), which only
+/// Apple silicon runs.
+fn is_mlx_tag(tag: &str) -> bool {
+    tag.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case("mlx"))
 }
 
 pub async fn model_card(name: &str) -> Result<ModelCard> {
@@ -520,6 +530,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             tag: "latest".into(),
             size,
             default: true,
+            unsupported: false,
         }]
     };
     if hf::api::is_diffusion_repo(files) {
@@ -552,6 +563,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
                 default: picked.first().map(|f| &f.path) == default.first().map(|f| &f.path),
                 size: Some(size(&picked) + projector),
                 tag: label,
+                unsupported: false,
             })
         })
         .collect();
@@ -657,6 +669,8 @@ async fn docker_hub_card(client: &reqwest::Client, name: &str, repo: &str) -> Re
             .map(|t| Variant {
                 name: format!("{name}:{}", t.name),
                 default: t.name == "latest",
+                unsupported: is_mlx_tag(&t.name)
+                    && !cfg!(all(target_os = "macos", target_arch = "aarch64")),
                 size: t.full_size,
                 tag: t.name,
             })
@@ -852,6 +866,16 @@ fn render_json(hits: &[Hit]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_tags_are_found_by_word() {
+        for tag in ["4b-mlx", "MLX-q4", "4b_mlx_8bit"] {
+            assert!(is_mlx_tag(tag), "{tag}");
+        }
+        for tag in ["latest", "4b-Q4_K_M", "xmlxy"] {
+            assert!(!is_mlx_tag(tag), "{tag}");
+        }
+    }
 
     /// Relevance order buries `ai/qwen3.8` under `<user>/qwen` images;
     /// both pages must ask for pull-count order.

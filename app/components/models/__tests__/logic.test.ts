@@ -201,6 +201,14 @@ describe("variants", () => {
       expect(initialVariant([variant("unknown", 0), variant("small", 20)], 100)?.tag).toBe("small");
       expect(initialVariant([], 100)).toBeUndefined();
     });
+
+    it("skips builds this computer cannot run", () => {
+      const mlx = { ...variant("4b-mlx", 40, true), unsupported: true };
+      expect(initialVariant([mlx, variant("4b", 30)], 100)?.tag).toBe("4b");
+      expect(initialVariant([mlx], 100)?.tag).toBe("4b-mlx");
+      // An explicit pick still wins.
+      expect(initialVariant([mlx, variant("4b", 30)], 100, mlx.name)?.tag).toBe("4b-mlx");
+    });
   });
 });
 
