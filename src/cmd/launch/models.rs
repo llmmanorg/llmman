@@ -525,7 +525,31 @@ pub(super) fn remember_rows(
 /// system should it die. Whoever leaves last takes the rows out ([`SharedUse::release_if_last`]); a
 /// launch starting meanwhile waits.
 pub(super) struct SharedUse {
+    file: Option<std::fs::File>,
+}
+
+impl Drop for SharedUse {
+    fn drop(&mut self) {
+        // Closing one descriptor does not release a Unix flock while a
+        // concurrently forked child still holds an inherited O_CLOEXEC copy
+        // before exec; an explicit unlock drops the lock on the shared open
+        // file description immediately.
+        if let Some(file) = self.file.as_ref() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Exclusive claim returned by [`SharedUse::release_if_last`] while the last
+/// launch cleans up shared state; unlocks explicitly on drop.
+pub(super) struct ExclusiveUse {
     file: std::fs::File,
+}
+
+impl Drop for ExclusiveUse {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl SharedUse {
@@ -542,15 +566,16 @@ impl SharedUse {
             .with_context(|| format!("open {}", lock.display()))?;
         file.lock_shared()
             .with_context(|| format!("lock {}", lock.display()))?;
-        Ok(Self { file })
+        Ok(Self { file: Some(file) })
     }
 
     /// Lets go of this launch's claim; `Some` while no other launch holds
     /// one, which then cannot start until the result is dropped.
-    pub(super) fn release_if_last(self) -> Option<std::fs::File> {
-        self.file.unlock().ok()?;
-        self.file.try_lock().ok()?;
-        Some(self.file)
+    pub(super) fn release_if_last(mut self) -> Option<ExclusiveUse> {
+        let file = self.file.take()?;
+        file.unlock().ok()?;
+        file.try_lock().ok()?;
+        Some(ExclusiveUse { file })
     }
 }
 
@@ -668,6 +693,19 @@ fn sweep_private_dirs(prefix: &str, stem: &str, ext: &str) {
     }
 }
 
+/// Whether no running launch holds a lock on `file`. A probe that wins the
+/// lock unlocks at once: closing its descriptor would not release the lock
+/// while a forked child still holds an inherited copy.
+fn is_unclaimed(file: &std::fs::File) -> bool {
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Removes what a killed launch left in `dir`: files of the name
 /// [`write_transient`] gives that are old and that no running launch holds
 /// the lock of (one that has run for a day is not a stale one).
@@ -686,7 +724,7 @@ fn sweep(dir: &Path, stem: &str, ext: &str) {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > STALE_AFTER);
         if old && name.starts_with(&prefix) && name.ends_with(&suffix) {
-            let unclaimed = std::fs::File::open(entry.path()).is_ok_and(|f| f.try_lock().is_ok());
+            let unclaimed = std::fs::File::open(entry.path()).is_ok_and(|f| is_unclaimed(&f));
             if unclaimed {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -700,6 +738,7 @@ fn sweep(dir: &Path, stem: &str, ext: &str) {
 pub(super) fn finish() {
     super::claude::forget_approved_key();
     for (path, held) in WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let _ = held.unlock();
         drop(held);
         let _ = std::fs::remove_file(path);
     }
@@ -710,10 +749,21 @@ pub(super) fn finish() {
 /// [`finish`] for one file, so a test does not end every other test's.
 #[cfg(test)]
 pub(super) fn finish_file(path: &Path) {
-    WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(p, _)| p != path);
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut released = Vec::new();
+    let mut i = 0;
+    while i < written.len() {
+        if written[i].0 == path {
+            released.push(written.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    drop(written);
+    for (_, held) in released {
+        let _ = held.unlock();
+        drop(held);
+    }
     let _ = std::fs::remove_file(path);
 }
 
@@ -1213,6 +1263,66 @@ mod tests {
         drop(last);
         // And it can be claimed again once the cleaner is done.
         assert!(SharedUse::claim(&lock).unwrap().release_if_last().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Simulates a concurrently forked child that inherited an O_CLOEXEC copy
+    /// of the probe descriptor before exec: `is_unclaimed` must unlock on the
+    /// shared open file description immediately instead of leaving the flock
+    /// held until the inherited descriptor closes.
+    #[cfg(unix)]
+    #[test]
+    fn unclaimed_probe_unlocks_immediately_despite_inherited_descriptor() {
+        let dir = super::super::test_temp_dir("models-probe-unlock");
+        let path = dir.join("llmman-models-1.json");
+        std::fs::write(&path, "{}").unwrap();
+
+        let probe = std::fs::File::open(&path).unwrap();
+        let _inherited_probe_fd = probe.try_clone().unwrap();
+        assert!(is_unclaimed(&probe));
+        drop(probe);
+
+        // Even while `_inherited_probe_fd` is still open, another opener must
+        // not see the stale-file probe's exclusive lock still held.
+        let holder = std::fs::File::open(&path).unwrap();
+        assert!(
+            holder.try_lock_shared().is_ok(),
+            "is_unclaimed must unlock the shared open file description immediately"
+        );
+        assert!(
+            !is_unclaimed(&std::fs::File::open(&path).unwrap()),
+            "a file with a shared lock must still report claimed"
+        );
+        let _ = holder.unlock();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping `SharedUse` or `ExclusiveUse` must release the flock on the
+    /// shared open file description even if a duplicate descriptor is open.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_shared_and_exclusive_use_releases_flock_despite_inherited_descriptor() {
+        let dir = super::super::test_temp_dir("models-shared-unlock");
+        let lock = dir.join(".lock");
+
+        let first = SharedUse::claim(&lock).unwrap();
+        let _inherited_shared_fd = first.file.as_ref().unwrap().try_clone().unwrap();
+        drop(first);
+
+        let last = SharedUse::claim(&lock)
+            .unwrap()
+            .release_if_last()
+            .expect("dropping SharedUse must unlock even with an inherited descriptor");
+        let _inherited_exclusive_fd = last.file.try_clone().unwrap();
+        drop(last);
+
+        let probe = std::fs::File::open(&lock).unwrap();
+        assert!(
+            probe.try_lock_shared().is_ok(),
+            "dropping ExclusiveUse must unlock even with an inherited descriptor"
+        );
+        let _ = probe.unlock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
