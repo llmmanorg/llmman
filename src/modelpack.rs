@@ -1610,25 +1610,36 @@ pub fn gguf_info_checked(
         .collect();
     let weight_layers = if weights.is_empty() { layers } else { weights };
 
-    let mut parsed = Vec::new();
+    let mut sources: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
     let mut total_sources = 0usize;
     let mut pending_extraction = false;
     let mut has_unreadable = false;
     for layer in weight_layers {
+        let hex = digest_hex(&layer.digest).ok();
+        let default_name = || -> std::ffi::OsString {
+            layer_filepath(layer)
+                .and_then(|p| Path::new(p).file_name())
+                .map(std::ffi::OsStr::to_owned)
+                .unwrap_or_else(|| {
+                    if layer.media_type == HF_GGUF_MEDIA_TYPE
+                        || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+                    {
+                        std::ffi::OsString::from(hex.unwrap_or(""))
+                    } else {
+                        std::ffi::OsString::from("model.gguf")
+                    }
+                })
+        };
         if let Some(path) = raw_blob_path(store_path, layer)
             .ok()
             .filter(|p| blob_is_gguf(p))
         {
             total_sources += 1;
-            match crate::gguf::read_info(&path) {
-                Ok(info) => parsed.push(info),
-                Err(_) => has_unreadable = true,
-            }
+            sources.push((default_name(), path));
             continue;
         }
-        let cached = digest_hex(&layer.digest)
-            .ok()
-            .map(|hex| cached_weight_ggufs(cache_path, hex))
+        let cached = hex
+            .map(|h| cached_weight_ggufs(cache_path, h))
             .unwrap_or_default();
         if cached.is_empty() {
             total_sources += 1;
@@ -1637,12 +1648,41 @@ pub fn gguf_info_checked(
         } else {
             total_sources += cached.len();
             for path in cached {
-                match crate::gguf::read_info(&path) {
-                    Ok(info) => parsed.push(info),
-                    Err(_) => has_unreadable = true,
+                let name = path
+                    .file_name()
+                    .map(std::ffi::OsStr::to_owned)
+                    .unwrap_or_else(default_name);
+                sources.push((name, path));
+            }
+        }
+    }
+
+    // Order candidate sources by `(filename, path)` to match `resolve_gguf`
+    // (`validate_and_order_gguf_shards`), so manifests with non-split layers
+    // listed out of filename order (e.g. `b.gguf` before `a.gguf`) return the
+    // same primary file's metadata that `resolve_gguf` serves.
+    sources.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+
+    let mut parsed = Vec::with_capacity(sources.len());
+    let mut first_unreadable = false;
+    for (idx, (_, path)) in sources.into_iter().enumerate() {
+        match crate::gguf::read_info(&path) {
+            Ok(info) => parsed.push(info),
+            Err(_) => {
+                has_unreadable = true;
+                if idx == 0 {
+                    first_unreadable = true;
                 }
             }
         }
+    }
+
+    if first_unreadable
+        && !parsed
+            .iter()
+            .any(|info| info.u64("split.count").is_some_and(|c| c > 1))
+    {
+        return (None, pending_extraction);
     }
 
     (
@@ -6402,5 +6442,82 @@ mod tests {
             Some("extra-tmpl")
         );
         assert_eq!(named_malformed_info.parameter_count, 0);
+
+        // 21. Unsorted non-split manifest (`b.gguf` listed before `a.gguf`):
+        // `resolve_gguf` sorts candidates by filename and serves `a.gguf`, so
+        // `gguf_info` and `chat_template` must also report `a.gguf`'s metadata
+        // (architecture, context length, license, chat template) with
+        // `parameter_count == 0`, rather than `b.gguf`'s. And if `a.gguf` is
+        // corrupt/unreadable, `gguf_info` returns `None` instead of falling
+        // back to `b.gguf`'s metadata.
+        let plain_a = crate::gguf::test_gguf_bytes_raw(
+            &[("qwen2.context_length", 8192)],
+            &[
+                ("general.architecture", "qwen2"),
+                ("general.license", "Apache-2.0"),
+                ("tokenizer.chat_template", "a-chat-tmpl"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let plain_b = crate::gguf::test_gguf_bytes_raw(
+            &[("llama.context_length", 4096)],
+            &[
+                ("general.architecture", "llama"),
+                ("general.license", "MIT"),
+                ("tokenizer.chat_template", "b-chat-tmpl"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let d_plain_b = add_layer(&store, &plain_b, "b.gguf");
+        let d_plain_a = add_layer(&store, &plain_a, "a.gguf");
+        let mut unsorted_manifest = manifest.clone();
+        unsorted_manifest.layers = vec![d_plain_b.clone(), d_plain_a];
+
+        let unsorted_cache = tempfile::tempdir().unwrap();
+        let unsorted_digest = format!("sha256:{:064x}", 0x21u64);
+        let (unsorted_resolved, _) = resolve_gguf(
+            store.root(),
+            unsorted_cache.path(),
+            &unsorted_digest,
+            &unsorted_manifest,
+        )
+        .expect("unsorted non-split resolve_gguf succeeds")
+        .expect("unsorted non-split resolves primary path");
+        let resolved_header = crate::gguf::read_info(&unsorted_resolved).unwrap();
+        assert_eq!(resolved_header.architecture(), Some("qwen2"));
+        assert_eq!(resolved_header.context_length(), Some(8192));
+        assert_eq!(resolved_header.str("general.license"), Some("Apache-2.0"));
+
+        let unsorted_info = gguf_info(store.root(), unsorted_cache.path(), &unsorted_manifest)
+            .expect("unsorted non-split gguf_info returns resolved a.gguf metadata");
+        assert_eq!(unsorted_info.architecture(), Some("qwen2"));
+        assert_eq!(unsorted_info.context_length(), Some(8192));
+        assert_eq!(unsorted_info.str("general.license"), Some("Apache-2.0"));
+        assert_eq!(
+            unsorted_info.str("tokenizer.chat_template"),
+            Some("a-chat-tmpl")
+        );
+        assert_eq!(unsorted_info.parameter_count, 0);
+        assert_eq!(
+            chat_template(
+                &store,
+                store.root(),
+                unsorted_cache.path(),
+                &unsorted_manifest
+            )
+            .as_deref(),
+            Some("a-chat-tmpl")
+        );
+
+        let corrupt_a = b"GGUF\x03\x00\x00\x00";
+        let d_corrupt_a = add_layer(&store, corrupt_a, "a.gguf");
+        let mut corrupt_first_manifest = manifest.clone();
+        corrupt_first_manifest.layers = vec![d_plain_b, d_corrupt_a];
+        assert!(
+            gguf_info(store.root(), unsorted_cache.path(), &corrupt_first_manifest).is_none(),
+            "corrupt resolved a.gguf must not display b.gguf metadata"
+        );
     }
 }
