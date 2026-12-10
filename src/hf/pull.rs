@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 
-use super::api::{self, HfFile};
+use super::api::{self, HfFile, PicklePolicy};
 use super::download::{self, FetchRequest};
 use super::oci::{self, Descriptor, ModelMeta};
 use super::progress;
@@ -35,9 +35,28 @@ async fn pull_from(
     progress_key: &str,
     endpoint: impl FnOnce(&str) -> String,
 ) -> Result<()> {
+    pull_with(
+        reference,
+        layout_dir,
+        progress_key,
+        endpoint,
+        super::pickle_policy,
+    )
+    .await
+}
+
+/// [`pull_from`] with the pickle policy from `pickle`, asked only when a
+/// pull falls back to non-GGUF weights.
+async fn pull_with(
+    reference: &str,
+    layout_dir: &Path,
+    progress_key: &str,
+    endpoint: impl FnOnce(&str) -> String,
+    pickle: impl FnOnce() -> Result<PicklePolicy>,
+) -> Result<()> {
     progress::scoped(
         progress_key,
-        pull_from_scoped(reference, layout_dir, progress_key, endpoint),
+        pull_from_scoped(reference, layout_dir, progress_key, endpoint, pickle),
     )
     .await
 }
@@ -48,9 +67,17 @@ async fn pull_from_scoped(
     layout_dir: &Path,
     progress_key: &str,
     endpoint: impl FnOnce(&str) -> String,
+    pickle: impl FnOnce() -> Result<PicklePolicy>,
 ) -> Result<()> {
     let _guard = progress::DoneGuard(progress_key);
-    let (host, owner, repo, tag) = api::parse_hf_ref(reference)?;
+    let hf = api::parse_hf_ref(reference)?;
+    let api::HfRef {
+        host,
+        owner,
+        repo,
+        tag,
+        ..
+    } = hf.clone();
 
     oci::ensure_layout(layout_dir)?;
     if !cached_primary_is_skipped(layout_dir, reference)
@@ -73,8 +100,9 @@ async fn pull_from_scoped(
     );
 
     progress::set_status(progress_key, "pulling");
-    let info =
-        api::fetch_model_info(&api_client, &endpoint, &owner, &repo, token.as_deref()).await?;
+    let info = hf
+        .model_info(&api_client, &endpoint, token.as_deref())
+        .await?;
     let commit = info.commit().to_string();
     fetcher.xet.warm(XetFileRef {
         endpoint: endpoint.clone(),
@@ -247,7 +275,7 @@ async fn pull_from_scoped(
                     return Err(api::nemo_asr_without_gguf(&owner, &repo, &model_type));
                 }
             }
-            let to_download = api::select_downloadable_hf_files(&files);
+            let to_download = hf.select_files(&files, pickle()?)?;
             if to_download.is_empty() {
                 anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
             }
@@ -1923,5 +1951,215 @@ mod tests {
             .expect("openvino_model.xml layer must be downloaded");
         assert_eq!(xml_layer.media_type, oci::MEDIA_TYPE_MODEL_WEIGHT_RAW);
         assert_eq!(oci::read_blob(dir.path(), &xml_layer.digest).unwrap(), xml);
+    }
+
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    /// A Hub whose `o/r` has `OLD` (tagged `v1`) and `NEW` (`main`, what an
+    /// unpinned request gets), each with its own `model.gguf`. Revision
+    /// `nosha` is answered without a commit and `3333...` with `OLD`.
+    async fn mock_two_commit_hub() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let info = |sha: &str| format!("{{\"sha\":\"{sha}\"}}").into_bytes();
+        let tree = |sha: &str, body: &str| {
+            let tree = serde_json::json!([{
+                "type": "file", "path": "model.gguf", "size": body.len()
+            }]);
+            [
+                (
+                    format!("/api/models/o/r/tree/{sha}"),
+                    tree.to_string().into_bytes(),
+                ),
+                (
+                    format!("/o/r/resolve/{sha}/model.gguf"),
+                    body.as_bytes().to_vec(),
+                ),
+            ]
+        };
+        let mut routes = vec![
+            ("/api/models/o/r".to_string(), info(NEW)),
+            ("/api/models/o/r/revision/main".to_string(), info(NEW)),
+            ("/api/models/o/r/revision/v1".to_string(), info(OLD)),
+            (format!("/api/models/o/r/revision/{OLD}"), info(OLD)),
+            (
+                format!("/api/models/o/r/revision/{}", "3".repeat(40)),
+                info(OLD),
+            ),
+            ("/api/models/o/r/revision/nosha".to_string(), b"{}".to_vec()),
+        ];
+        routes.extend(tree(OLD, "old weights"));
+        routes.extend(tree(NEW, "new weights"));
+        super::super::mock_routes(routes).await
+    }
+
+    /// The bytes of the one layer stored for `reference`, and the revision
+    /// the manifest and the config record for it.
+    fn stored_weights(dir: &Path, reference: &str) -> (Vec<u8>, Option<String>, Option<String>) {
+        let (manifest, config) = oci::read_manifest_and_config(dir, reference);
+        let annotated = manifest
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(oci::ANNOTATION_REVISION))
+            .cloned();
+        let described = config["descriptor"]["revision"].as_str().map(str::to_owned);
+        let weights = oci::read_blob(dir, &manifest.layers[0].digest).unwrap();
+        (weights, annotated, described)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_pull_fetches_exactly_that_commit_and_records_it() {
+        let by_sha = format!("hf.co/o/r:latest@{OLD}");
+        for (reference, weights, commit, other) in [
+            ("hf.co/o/r:latest@v1", "old weights", OLD, NEW),
+            (by_sha.as_str(), "old weights", OLD, NEW),
+            // A branch records the commit it resolved to, not its name.
+            ("hf.co/o/r:latest@main", "new weights", NEW, OLD),
+        ] {
+            let (endpoint, seen) = mock_two_commit_hub().await;
+            let dir = tempfile::tempdir().unwrap();
+            pull_from(reference, dir.path(), "hf-pull-pinned", |_| {
+                endpoint.clone()
+            })
+            .await
+            .unwrap();
+
+            let (bytes, annotated, described) = stored_weights(dir.path(), reference);
+            assert_eq!(bytes, weights.as_bytes(), "{reference}");
+            assert_eq!(annotated.as_deref(), Some(commit), "{reference}");
+            assert_eq!(described.as_deref(), Some(commit), "{reference}");
+            let seen = seen.lock().unwrap();
+            assert!(seen.iter().all(|p| !p.contains(other)), "{seen:?}");
+            assert!(seen.iter().all(|p| p != "/api/models/o/r"), "{seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pins_and_the_unpinned_reference_are_stored_side_by_side() {
+        let (endpoint, _) = mock_two_commit_hub().await;
+        let dir = tempfile::tempdir().unwrap();
+        for reference in [
+            "hf.co/o/r:latest",
+            "hf.co/o/r:latest@v1",
+            "hf.co/o/r:latest@main",
+        ] {
+            pull_from(reference, dir.path(), "hf-pull-side", |_| endpoint.clone())
+                .await
+                .unwrap();
+        }
+        let revision = |reference| stored_weights(dir.path(), reference).1;
+        assert_eq!(revision("hf.co/o/r:latest").as_deref(), Some(NEW));
+        assert_eq!(revision("hf.co/o/r:latest@main").as_deref(), Some(NEW));
+        assert_eq!(revision("hf.co/o/r:latest@v1").as_deref(), Some(OLD));
+        let store = crate::storage::OciStore::open(dir.path()).unwrap();
+        assert_eq!(store.list().unwrap().len(), 3);
+        // Found by the spelling a user types, without `:latest`, as well.
+        assert_ne!(
+            store.find("hf.co/o/r@v1").unwrap().digest,
+            store.find("hf.co/o/r").unwrap().digest
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pin_the_hub_cannot_resolve_fails_and_stores_nothing() {
+        let wrong_sha = format!("hf.co/o/r:latest@{}", "3".repeat(40));
+        for (reference, expect) in [
+            ("hf.co/o/r:latest@gone", "gone"),
+            ("hf.co/o/r:latest@nosha", "which commit"),
+            (wrong_sha.as_str(), "answered with"),
+        ] {
+            let (endpoint, seen) = mock_two_commit_hub().await;
+            let dir = tempfile::tempdir().unwrap();
+            let err = pull_from(reference, dir.path(), "hf-pull-bad-pin", |_| {
+                endpoint.clone()
+            })
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(expect), "{reference}: {err:#}");
+            assert_eq!(
+                crate::storage::oci::is_source_not_found(&err),
+                expect == "gone"
+            );
+            assert!(oci::read_manifest_ref(dir.path(), reference).is_err());
+            assert!(seen.lock().unwrap().iter().all(|p| !p.contains("/tree/")));
+        }
+    }
+
+    const PICKLE_AND_SAFE: &[(&str, &[u8])] = &[
+        ("config.json", b"{}"),
+        ("model.safetensors", b"safe"),
+        ("pytorch_model.bin", b"pickle"),
+        ("training_args.bin", b"pickle"),
+    ];
+
+    const PICKLE_ONLY: &[(&str, &[u8])] =
+        &[("config.json", b"{}"), ("pytorch_model.bin", b"pickle")];
+
+    /// Pulls `o/r` serving `files` under `pickle`: the result and the sorted
+    /// file paths stored.
+    async fn pull_pickle(
+        files: &'static [(&'static str, &'static [u8])],
+        pickle: PicklePolicy,
+    ) -> (Result<()>, Vec<String>) {
+        let endpoint = mock_repo(files).await;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = "hf.co/o/r:latest";
+        let pulled = pull_with(
+            reference,
+            dir.path(),
+            "hf-pull-pickle",
+            |_| endpoint.clone(),
+            || Ok(pickle),
+        )
+        .await;
+        let mut paths: Vec<String> = oci::read_manifest_ref(dir.path(), reference)
+            .map(|_| oci::read_manifest_and_config(dir.path(), reference).0)
+            .map(|m| {
+                m.layers
+                    .iter()
+                    .filter_map(|l| l.annotation(oci::ANNOTATION_FILEPATH).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        paths.sort();
+        (pulled, paths)
+    }
+
+    #[tokio::test]
+    async fn pickle_deny_skips_pickle_that_allow_keeps() {
+        let (pulled, paths) = pull_pickle(PICKLE_AND_SAFE, PicklePolicy::Deny).await;
+        pulled.unwrap();
+        assert_eq!(paths, ["config.json", "model.safetensors"]);
+        let (pulled, paths) = pull_pickle(PICKLE_AND_SAFE, PicklePolicy::Allow).await;
+        pulled.unwrap();
+        assert_eq!(
+            paths,
+            ["config.json", "model.safetensors", "training_args.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pickle_deny_refuses_a_repository_with_only_pickle_weights() {
+        let (pulled, paths) = pull_pickle(PICKLE_ONLY, PicklePolicy::Deny).await;
+        let msg = format!("{:#}", pulled.unwrap_err());
+        assert!(
+            msg.contains("o/r") && msg.contains("pytorch_model.bin"),
+            "{msg}"
+        );
+        assert!(paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pickle_policy_is_not_read_for_a_gguf_pull() {
+        let endpoint = mock_hub().await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_with(
+            "hf.co/o/r:latest",
+            dir.path(),
+            "hf-pull-pickle-gguf",
+            |_| endpoint.clone(),
+            || anyhow::bail!("the pickle policy was read"),
+        )
+        .await
+        .unwrap();
     }
 }

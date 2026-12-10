@@ -614,7 +614,7 @@ fn reload_model(description: &str) -> Result<std::process::Output, String> {
         llmman::daemon::unload(&model_reference())
             .map_err(|error| format!("unloading {MODEL} failed: {error:#}"))?;
     }
-    run_model_prompt(TIMEOUT, description).map_err(|timed_out| timed_out.message)
+    run_model_prompt(TIMEOUT, description, true).map_err(|timed_out| timed_out.message)
 }
 
 /// Reloads `MODEL` unless it has at least the window `warm_model` gave it.
@@ -654,10 +654,11 @@ fn restore_model_window() {
 }
 
 /// `llmman run MODEL PROMPT` with `warm_model`'s guard flags, bounded by
-/// `timeout`. Shared by `warm_model` and `daemon_still_answers`.
+/// `timeout`. Without `autostart` it only talks to a running daemon.
 fn run_model_prompt(
     timeout: Duration,
     description: &str,
+    autostart: bool,
 ) -> Result<std::process::Output, TimedOut> {
     let mut cmd = Command::new(llmman_bin());
     cmd.arg("run")
@@ -667,17 +668,21 @@ fn run_model_prompt(
         .arg("--num-predict")
         .arg("64")
         .arg(PROMPT);
+    if !autostart {
+        cmd.env(llmman::daemon::NO_AUTOSTART_VAR, "1");
+    }
     try_spawn_with_timeout(cmd, timeout, description)
 }
 
-/// After a launch was killed at `TIMEOUT`: does the daemon still answer
-/// our own client? Yes means the third-party CLI was the slow party (a
-/// slow runner or a degenerate sampling loop); no means a daemon stall,
-/// which a strict test must report.
+/// Does the daemon that is running answer our own client? Yes means the
+/// third-party CLI was the slow or failing party; no means a daemon stall
+/// or death, which a test must report. It never starts a daemon, or a dead
+/// one would look alive; `warm_model`'s run is the one that starts it.
 fn daemon_still_answers(integration: &str) -> bool {
     match run_model_prompt(
         Duration::from_secs(180),
-        &format!("llmman run (daemon probe after {integration} timed out)"),
+        &format!("llmman run (daemon probe after {integration} failed or timed out)"),
+        false,
     ) {
         Ok(output) if output.status.success() => true,
         Ok(output) => {
@@ -910,8 +915,53 @@ fn launch_command(
         .env("CLINE_NO_AUTO_UPDATE", "1")
         // Muse Code's `muse` script updates its binary in the background,
         // so a retry could run a different one.
-        .env("MUSE_NO_AUTO_UPDATE", "1");
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        // uv's cache lives under `$HOME`, so a fresh `HOME` meant a cold one.
+        .env("UV_CACHE_DIR", shared_uv_cache());
     cmd
+}
+
+/// The uv package cache every launch shares: `UV_CACHE_DIR` if set, else a
+/// fixed directory under the temp dir.
+fn shared_uv_cache() -> PathBuf {
+    let dir = std::env::var_os("UV_CACHE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("llmman-e2e-shared-cache")
+                .join("uv")
+        });
+    std::fs::create_dir_all(&dir).expect("create the shared uv cache");
+    dir
+}
+
+/// Hermes builds an isolated Python runtime for each fresh data root. This
+/// runs it once, before the first attempt, under a throwaway `HOME`, so the
+/// download lands in `shared_uv_cache` and not in an attempt's `TIMEOUT`.
+/// The outcome is logged and ignored.
+fn warm_integration_runtime(integration: &str, extra_args: &[&str]) {
+    static HERMES: Once = Once::new();
+    if integration != "hermes" {
+        return;
+    }
+    warm_model();
+    HERMES.call_once(|| {
+        let home = fresh_home(&format!("{integration}-warmup"));
+        let started = Instant::now();
+        match run_launch(&home, integration, extra_args) {
+            Ok(output) => eprintln!(
+                "[test] {integration}: runtime warm-up took {:?} (status {:?})",
+                started.elapsed(),
+                output.status
+            ),
+            Err(timed_out) => eprintln!(
+                "[test] {integration}: runtime warm-up timed out\n{}",
+                timed_out.message
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    });
 }
 
 /// Runs `llmman launch <integration> --model qwen3.5:0.8b -- <extra_args>`
@@ -965,7 +1015,9 @@ const MAX_ATTEMPTS: u32 = 3;
 /// A real regression (non-zero exit: a crash, a rejected request, a 500)
 /// is never retried — it panics immediately via the `assert!` below, on
 /// the first attempt, so a deterministic bug can't be masked or slowed
-/// down by retries.
+/// down by retries. The exception is a known agent-side failure the
+/// daemon's output shows llmman did not cause (`known_agent_flake`), which
+/// is retried like a missing "pong".
 ///
 /// Exhausting attempts via only the two shapes above (never the
 /// `assert!`) is logged loudly but does not panic: it's the model's own
@@ -1094,6 +1146,73 @@ fn retry_on_stderr(
     }
 }
 
+/// A nonzero exit that is the agent's own failure, not llmman's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentFlake {
+    /// Hermes could not reach its own gateway and has no local fallback.
+    GatewayUnreachable,
+    /// The agent says the provider returned "an empty or unparsable
+    /// response" (Cline, on tool calls it cannot process).
+    UnparsableReply,
+}
+
+impl AgentFlake {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GatewayUnreachable => "the agent's own gateway connection failed",
+            Self::UnparsableReply => "the agent could not parse the model's reply",
+        }
+    }
+}
+
+/// Which known agent-side failure `stdout` and `stderr` show, if any.
+fn agent_flake_shape(stdout: &str, stderr: &str) -> Option<AgentFlake> {
+    if stderr.contains("Gateway connection failed; no local fallback") {
+        return Some(AgentFlake::GatewayUnreachable);
+    }
+    let unparsable = |text: &str| {
+        text.contains("Invalid API Response") && text.contains("empty or unparsable response")
+    };
+    (unparsable(stdout) || unparsable(stderr)).then_some(AgentFlake::UnparsableReply)
+}
+
+/// Whether the daemon's output shows llmman failing: a backend exit, a failed
+/// pre-load, a panic, or an error from llama-server or llmman.
+fn daemon_reported_failure(log: &str) -> bool {
+    log.lines().any(|line| {
+        let llmman = line.trim_start().starts_with("[llmman]");
+        line.contains("panicked at")
+            || line.contains(" E srv ")
+            || line.contains(" E slot ")
+            || (llmman
+                && ["failed", "error", "exited"]
+                    .iter()
+                    .any(|word| line.to_lowercase().contains(word)))
+    })
+}
+
+/// `Some(why)` when a nonzero exit its test would reject is a known
+/// [`AgentFlake`] and the daemon's output shows llmman was not the cause: no
+/// failure of its own, and either llama-server served a request or, for the
+/// gateway shape only, `daemon_answers` finds the daemon up.
+fn known_agent_flake(
+    stdout: &str,
+    stderr: &str,
+    daemon_log: &str,
+    daemon_answers: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    let shape = agent_flake_shape(stdout, stderr)?;
+    if daemon_reported_failure(daemon_log) {
+        return None;
+    }
+    let served = timing_summary(daemon_log).is_some();
+    let proven = match shape {
+        AgentFlake::UnparsableReply => served,
+        AgentFlake::GatewayUnreachable => served || daemon_answers(),
+    };
+    proven.then(|| shape.label())
+}
+
 fn reply_contains_pong(stdout: &str) -> bool {
     stdout.to_lowercase().contains("pong")
 }
@@ -1112,6 +1231,7 @@ fn launch_and_assert_with(
     strict: bool,
     inspect_home: impl Fn(&Path),
 ) {
+    warm_integration_runtime(integration, extra_args);
     let mut last_failure = None;
     // Set when the loop gives up on a timeout (not retried) rather than
     // exhausting MAX_ATTEMPTS via "missing pong"/a tolerated nonzero
@@ -1139,7 +1259,19 @@ fn launch_and_assert_with(
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
-            match nonzero_disposition(&stdout, &stderr) {
+            let mut disposition = nonzero_disposition(&stdout, &stderr);
+            if matches!(disposition, NonzeroDisposition::Reject) {
+                if let Some(why) = known_agent_flake(&stdout, &stderr, &daemon_log.since(), || {
+                    daemon_still_answers(integration)
+                }) {
+                    eprintln!(
+                        "[test] {integration}: the nonzero exit is a known agent-side failure \
+                         ({why}) and the daemon's output shows llmman was not the cause"
+                    );
+                    disposition = NonzeroDisposition::Retry;
+                }
+            }
+            match disposition {
                 NonzeroDisposition::Accept if accept_stdout(&stdout) => {
                     print_timing_summary(integration, &daemon_log);
                     inspect_home(&home);
@@ -1828,6 +1960,88 @@ fn cline_nonzero_is_a_malformed_tool_call(stdout: &str, stderr: &str) -> bool {
 /// proves the launch worked, and the fresh HOME is still inspected.
 fn cline_nonzero_follows_a_pong_reply(stdout: &str, stderr: &str) -> bool {
     cline_json_reply_is_exact_pong(stdout) || cline_nonzero_is_a_malformed_tool_call(stdout, stderr)
+}
+
+const HERMES_GATEWAY_STDERR: &str = "hermes: preparing dependencies for this data root\n\
+Preparing the isolated Hermes runtime\u{2026}\nError: Gateway connection failed; no local \
+fallback\n";
+
+const HERMES_DAEMON_LOG: &str = "[llmman] /api/show model=\"docker.io/ai/qwen3.5:0.8b\"\n";
+
+const CLINE_UNPARSABLE_STDOUT: &str = r#"{"type":"error","message":"Invalid API Response: The provider returned an empty or unparsable response. This is a provider-side issue."}
+"#;
+
+const CLINE_DAEMON_LOG: &str = "\
+[llmman] /api/chat model=\"docker.io/ai/qwen3.5:0.8b\" messages=10
+1.41.667.686 I slot print_timing: id  0 | task 349 | prompt eval time =    3077.76 ms /   329 tokens (    9.35 ms per token,   106.90 tokens per second)
+1.41.667.690 I slot print_timing: id  0 | task 349 |        eval time =    6122.52 ms /    97 tokens (   63.78 ms per token,    15.68 tokens per second)
+";
+
+#[test]
+fn the_ci_failure_shapes_are_recognized_as_agent_side() {
+    assert_eq!(
+        agent_flake_shape("", HERMES_GATEWAY_STDERR),
+        Some(AgentFlake::GatewayUnreachable)
+    );
+    assert_eq!(
+        agent_flake_shape(CLINE_UNPARSABLE_STDOUT, ""),
+        Some(AgentFlake::UnparsableReply)
+    );
+    for (stdout, stderr) in [
+        ("", ""),
+        ("", "Error: Gateway connection failed"),
+        (
+            "",
+            "Error: 500 Internal Server Error from http://127.0.0.1:17434/v1",
+        ),
+        (
+            r#"{"type":"error","message":"Invalid API Response: HTTP 500"}"#,
+            "",
+        ),
+    ] {
+        assert_eq!(agent_flake_shape(stdout, stderr), None, "{stdout} {stderr}");
+    }
+}
+
+#[test]
+fn a_known_flake_is_retried_only_when_the_daemon_is_shown_not_to_be_the_cause() {
+    let never = || -> bool { panic!("the probe is for the gateway shape only") };
+    // Cline: llama-server finished a request through llmman.
+    assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", CLINE_DAEMON_LOG, never).is_some());
+    assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", HERMES_DAEMON_LOG, never).is_none());
+
+    // Hermes: nothing served, so the daemon must answer the probe.
+    assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, HERMES_DAEMON_LOG, || true).is_some());
+    assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, HERMES_DAEMON_LOG, || false).is_none());
+    assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, CLINE_DAEMON_LOG, never).is_some());
+
+    // A failure the daemon itself logged withdraws it.
+    for failure in [
+        "[llmman] inference server on port 8081 exited: exit status: 1\n",
+        "thread 'tokio-runtime-worker' panicked at src/cmd/serve.rs:1:1:\n",
+        "0.01.000.000 E srv  send_error: task id = 1, error: request exceeds the context\n",
+    ] {
+        let log = format!("{CLINE_DAEMON_LOG}{failure}");
+        assert!(daemon_reported_failure(&log), "{failure}");
+        assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", &log, never).is_none());
+        assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, &log, || true).is_none());
+    }
+    assert!(!daemon_reported_failure(CLINE_DAEMON_LOG));
+    assert!(known_agent_flake("", "Error: model not found", CLINE_DAEMON_LOG, never).is_none());
+}
+
+#[test]
+fn the_uv_cache_is_shared_and_outside_the_fresh_home() {
+    let home = fresh_home("uv-cache-test");
+    let cmd = launch_command(&home, "hermes", &[], &[]);
+    let cache = cmd
+        .get_envs()
+        .find(|(name, _)| *name == "UV_CACHE_DIR")
+        .and_then(|(_, value)| value)
+        .expect("UV_CACHE_DIR is set");
+    assert!(!Path::new(cache).starts_with(&home), "{cache:?}");
+    assert_eq!(Path::new(cache), shared_uv_cache());
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Real llama-server b11429 lines: two finished requests are totalled, the

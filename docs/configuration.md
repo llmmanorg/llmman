@@ -75,6 +75,7 @@ base_url = "http://inferencebox:8000/v1"
 [verify]
 default      = "off"
 layers       = "off"               # hash stored layers on a cold load
+sources      = "allow"             # "deny": refuse Hugging Face, s3://, ... under "enforce"
 trusted_root = "sigstore/trusted_root.json"   # for keyless rules, relative to this file
 
 [[verify.trust]]
@@ -93,6 +94,9 @@ pattern = "mirror.corp/**"         # pulled reference selects the rule
 claims  = "docker.io/myorg/**"     # repository the signature may name
 keys    = ["keys/myorg.pub"]
 mode    = "enforce"
+
+[pull]
+pickle = "allow"                   # "deny": no .bin/.pt/.pth weights from Hugging Face
 
 [aggregation]
 peers = "asahi, spark:17434"
@@ -454,8 +458,23 @@ cold load, not per request, and the cost is one sequential read and
 hash of every blob. Later config files override earlier ones, and
 `LLMMAN_VERIFY_LAYERS` overrides them all.
 
+`verify.sources` is `allow` (the default) or `deny`. Hugging Face, `ms://`,
+`ngc://`, `s3://`, `gs://` and paths publish no signature, so a pull from one
+is not verified. `deny` refuses it where the mode for it is `enforce`, and
+prints a notice under `warn`. Later files override earlier ones, and
+`LLMMAN_VERIFY_SOURCES` overrides them all.
+
 See [verification.md](verification.md) for the format, what is checked,
 and the limitations.
+
+### Pull settings
+
+`pull.pickle` is `allow` (the default) or `deny`. `deny` makes a Hugging Face
+pull or transfer skip PyTorch pickle weights (`.bin`, `.pt`, `.pth`) and
+refuse a repository that has no other weights; an OpenVINO `.bin` beside its
+`.xml` is kept. Later files override earlier ones, and `LLMMAN_PULL_PICKLE`
+overrides them all. An unparsable value is an error, not `allow`. See
+[verification.md](verification.md#refuse-pickle-weights).
 
 ### Aggregation peers
 
@@ -576,6 +595,10 @@ reports one, in the model config `descriptor.revision` field and in the
 manifest annotation `org.llmman.revision`, which `llmman show` prints
 under Labels. A model pulled before this was recorded is not backfilled.
 
+A reference can pin a revision: `hf.co/owner/repo@<commit>` or
+`owner/repo:Q4_K_M@<branch-or-tag>`. See
+[verification.md](verification.md#pin-a-hugging-face-commit).
+
 A Hugging Face file that the Hub stores on Xet (its listing carries `xetHash`)
 is downloaded in process through the Xet protocol at any size, hashed as it is
 written, and stored only if its sha256 matches the listing. The files of a pull
@@ -641,6 +664,8 @@ setting may not behave identically.
 | `LLMMAN_TMPDIR` | Staging directory for `llama-server` release downloads, overriding the default `tmp` subdirectory of the install root. |
 | `GITHUB_TOKEN`, `GH_TOKEN` | A GitHub token (the first non-blank of the two) that `--runtime bin` sends to `api.github.com` only, when looking up a llama.cpp release. Raises the limit from 60 to 5000 requests per hour; any token works, no scopes. A rate limit that lifts within 30 seconds is waited out, a longer one fails with the reset time, and only an unpinned `latest` lookup falls back to a previously downloaded build. See [backends.md](backends.md). |
 | `LLMMAN_VERIFY` | Overrides the signature-verification mode (`off`, `warn`, or `enforce`) for every reference, ignoring what `[verify]` selected. Does *not* supply trusted keys — those still come from `llmman.conf`, so `enforce` with no configured keys fails every check rather than passing them. Intended for CI, which can demand `enforce` without editing config files. See [verification.md](verification.md). |
+| `LLMMAN_VERIFY_SOURCES` | Overrides `[verify] sources` (`allow` or `deny`). An unparsable value is an error, not `allow`. See [verification.md](verification.md#refuse-sources-that-cannot-be-checked). |
+| `LLMMAN_PULL_PICKLE` | Overrides `[pull] pickle` (`allow` or `deny`). An unparsable value is an error, not `allow`. See [verification.md](verification.md#refuse-pickle-weights). |
 | `LLMMAN_VERIFY_LAYERS` | Overrides `[verify] layers` (`off`, `warn`, or `enforce`): whether a cold load re-hashes the stored manifest and layer blobs against the digests the manifest records. Independent of `LLMMAN_VERIFY` and of the trust rules. Resolved once when the policy loads; an unparsable value is an error, not a downgrade to `off`. See [verification.md](verification.md#layer-verification-at-load). |
 | `LLMMAN_SIGN_PASSWORD` | Passphrase for the `--sign-key` private key used by `push`/`transfer`, when it is an encrypted PEM. Falls back to `COSIGN_PASSWORD`. Read by the CLI process, which does the signing itself; neither key nor passphrase reaches the daemon. |
 | `LLMMAN_NOHISTORY` | When set (to anything other than `0`/`false`/`no`/`off`), `llmman serve` stops recording prompts for `llmman log`. Otherwise each request to a generation route (`/api/chat`, `/api/generate`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`) appends its time, route, model, `User-Agent` and the last user message's text — not the transcript or the reply — to `prompts.jsonl` beside the store (`~/.local/share/llmman/prompts.jsonl` by default), readable only by its owner. Delete the file to clear the history. |

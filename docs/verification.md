@@ -79,6 +79,8 @@ files win — see [configuration.md](configuration.md#llmmanconf)):
 [verify]
 # Applies to any reference no rule below matches. Default "off".
 default = "off"
+# "deny" refuses Hugging Face, ms://, s3://, paths under "enforce". Default "allow".
+sources = "allow"
 
 [[verify.trust]]
 pattern = "docker.io/myorg/**"
@@ -251,9 +253,11 @@ makes that safe.
 |---|---|
 | `pull` from an OCI registry | Policy applied. Checked *before* any layer is fetched, so a rejected model costs one manifest lookup instead of a multi-gigabyte download, then re-confirmed against the digest actually stored — a tag repointed mid-pull cannot slip past the check that just passed. Under `enforce`, a failure removes the reference again. |
 | A model already in the store | Re-checked against the digest held locally, on every `pull` and on the auto-pull an inference request triggers. Being on disk is not the same as being trusted: it may have arrived before the policy existed, or under `warn`. Costs nothing when no policy applies. |
-| `pull` from HuggingFace, `ms://`, `ngc://`, `s3://`, `gs://`, a local path | Not checked. There is no signature to find, and failing every such pull under `enforce` would only get the policy switched off. Use `llmman transfer --sign-key` to bring one of these into a registry as something you vouch for. |
+| `pull` from HuggingFace, `ms://`, `ngc://`, `s3://`, `gs://`, a local path | Not checked: there is no signature to find. `[verify] sources = "deny"` refuses it where the mode is `enforce`. See [Sources with no signature](#sources-with-no-signature). |
 | `resolve` (the vLLM plugin, `llmman-csi`) | The same as `pull`, to a model it pulls and to one already in the store. |
 | `transfer` from an OCI registry | Source checked under the same policy as `pull`: re-publishing an unverified model under your own name is how a supply-chain problem propagates, and a transfer that skipped the check would launder one past a policy `pull` enforces. |
+| `transfer` from one of the sources above | The same `sources` rule as `pull`. |
+| A model from one of those sources already in the store | The `sources` rule is applied again on every `pull` and auto-pull. Nothing is removed. |
 | `push --sign-key` / `transfer --sign-key` | Signs the digest that was actually pushed, never one re-resolved from the destination tag afterwards. |
 | A cold load under `[verify] layers` | The stored manifest, its config blob and every stored layer blob are re-hashed and compared with the digests the manifest records. `warn` logs a notice per mismatch; `enforce` fails the load. Off by default; the signature policy never turns it on. See below. |
 | `verify` | Always checks and always reports, whatever the policy says — it is the diagnostic, so its exit status reflects the signature, not the policy. |
@@ -262,6 +266,86 @@ Signing twice with different keys **appends**, so key rotation works:
 publish under the new key while the old one is still trusted, then
 withdraw the old key from the policy. Re-signing with a key that already
 signed a digest is a no-op.
+
+## Sources with no signature
+
+Hugging Face, ModelScope (`ms://`), NGC, S3, GCS and local paths publish no
+signature, so a pull from one is **not verified**, whatever `default` or a
+`[[verify.trust]]` rule says. Three opt-in settings narrow what such a pull
+can do. None verifies who published the model.
+
+### Pin a Hugging Face commit
+
+A Hugging Face reference takes a revision after an `@`, after the quant if
+there is one:
+
+```console
+$ llmman pull hf.co/owner/repo@7ae557604adf67be50417f59c2c2f167def9a775
+$ llmman pull owner/repo:Q4_K_M@main
+```
+
+It works in every spelling (`owner/repo@rev`, `hf.co/...`, `huggingface.co/...`,
+`hf://...`), in an `[aliases]` target and in `llmman transfer`.
+
+* A revision is a commit sha, a branch or a tag: one path segment of letters,
+  digits, `_`, `.` and `-`. A name with `/` is refused; give the commit sha.
+* The pull fetches exactly the commit the Hub resolves it to and never falls
+  back to `main`. It fails if the Hub does not know the revision or does not
+  answer with a full commit sha, or answers a full sha with another one.
+* That commit is recorded as `org.llmman.revision` (`llmman show` prints it).
+  For a branch it is the commit at pull time, not the branch.
+* A pin is stored as `hf.co/owner/repo:latest@rev`, beside the unpinned model
+  and other pins. `@sha256:...` is still a digest.
+* Files a pipeline borrows from other repositories come from their current
+  commits; the pin covers the repository you named.
+
+A pin gives integrity of a commit: the same reference gets the same bytes. It
+does not say who wrote that commit.
+
+### Refuse pickle weights
+
+PyTorch `.bin`, `.pt` and `.pth` files are pickle, and loading one can run
+code. By default a Hugging Face pull drops one only where a complete
+safetensors set replaces it.
+
+```toml
+[pull]
+pickle = "deny"      # or LLMMAN_PULL_PICKLE=deny; default "allow"
+```
+
+Under `deny`, no pickle weight is stored, and a repository whose only weights
+are pickle is refused with an error naming the files. The decision is by file
+name: an OpenVINO `.bin` with a `.xml` of the same name beside it is kept, any
+other `.bin` counts as pickle. A pipeline component that exists only as pickle
+is stored without it, so the engine fails to load it instead of unpickling it.
+It applies to Hugging Face pulls and transfers, not to `ms://`, `s3://` or a
+local directory, and a model already stored is not re-checked.
+
+### Refuse sources that cannot be checked
+
+```toml
+[verify]
+default = "enforce"
+sources = "deny"     # or LLMMAN_VERIFY_SOURCES=deny; default "allow"
+```
+
+Under `deny`, a pull from a source with no signature is refused, with an error
+naming the source and the setting, wherever the mode for it is `enforce`:
+`default`, a `[[verify.trust]]` rule whose `pattern` matches it, or
+`LLMMAN_VERIFY`. A Hugging Face reference is matched as `hf.co/owner/repo`,
+with the host case-folded and any tag or revision dropped; `ms://owner/repo`,
+`s3://bucket/key` and paths are matched as written. Under `warn` the pull goes
+ahead and prints a notice; under `off` or `allow` nothing changes.
+
+One check, `verify::check_source`, covers `pull`, `run`, `launch`, `resolve`,
+`/api/pull`, the auto-pull an inference request triggers, a model already in
+the store, and `transfer`. A model mounted with `LLMMAN_MODEL_DIRS` is not
+pulled and not checked. An unreadable configuration refuses the pull.
+
+`deny` with `enforce` loads only what a trusted key signed. To bring a
+Hugging Face model in, publish it to a registry and sign it (`llmman transfer
+... --sign-key`, with `LLMMAN_VERIFY=off` or `LLMMAN_VERIFY_SOURCES=allow` set
+for that command), then pull the signed copy.
 
 ## Layer verification at load
 
@@ -303,6 +387,11 @@ blob, once per cold load.
 ## Limitations
 
 These are real and worth stating plainly.
+
+- **Hugging Face, ModelScope, the object stores and local paths are not
+  verified.** A pinned commit, `sources = "deny"` and `pickle = "deny"` limit
+  what you load from them; none says who published it. See
+  [Sources with no signature](#sources-with-no-signature).
 
 - **Layers are checked in the store, not where they are served from.**
   The check hashes the blobs under `blobs/sha256/`. Several layer kinds

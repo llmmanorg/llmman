@@ -170,14 +170,19 @@ fn price(value: Option<f64>) -> String {
 /// matching the tag-detection rule used by `storage::oci::tag_from_ref`:
 /// a `:` that appears after the last `/` is a tag separator. Returns
 /// `None` for the tag when none is present, so callers can distinguish
-/// "no tag given" from "explicitly tagged `:latest`".
+/// "no tag given" from "explicitly tagged `:latest`". A Hugging Face
+/// revision stays in the tag (`Q4_K_M@7ae5576`, or `@7ae5576` with no tag),
+/// so two pins list as two tags.
 fn split_repo_tag(reference: &str) -> (&str, Option<&str>) {
-    if let Some(pos) = reference.rfind(':') {
-        if pos > reference.rfind('/').unwrap_or(0) {
-            return (&reference[..pos], Some(&reference[pos + 1..]));
-        }
+    let (base, revision) = crate::storage::split_ref_revision(reference);
+    let colon = base
+        .rfind(':')
+        .filter(|&pos| pos > base.rfind('/').unwrap_or(0));
+    match (colon, revision) {
+        (Some(pos), _) => (&reference[..pos], Some(&reference[pos + 1..])),
+        (None, Some(_)) => (base, Some(&reference[base.len()..])),
+        (None, None) => (reference, None),
     }
-    (reference, None)
 }
 
 /// Returns true if a stored image `reference` should be included given a
@@ -191,7 +196,7 @@ fn split_repo_tag(reference: &str) -> (&str, Option<&str>) {
 /// The resolved filter matches either the full stored reference verbatim,
 /// or (when the filter carried no explicit tag) just its repository part.
 fn matches_filter(reference: &str, resolved_filter: &str) -> bool {
-    if reference == resolved_filter {
+    if reference == resolved_filter || reference == crate::storage::default_tag(resolved_filter) {
         return true;
     }
     let (ref_repo, _) = split_repo_tag(reference);
@@ -278,11 +283,29 @@ mod tests {
     }
 
     #[test]
+    fn split_repo_tag_keeps_a_revision_in_the_tag() {
+        assert_eq!(
+            split_repo_tag("hf.co/o/r:Q4_K_M@abc"),
+            ("hf.co/o/r", Some("Q4_K_M@abc"))
+        );
+        assert_eq!(split_repo_tag("hf.co/o/r@abc"), ("hf.co/o/r", Some("@abc")));
+    }
+
+    #[test]
     fn split_repo_tag_returns_none_without_a_tag() {
         assert_eq!(
             split_repo_tag("unsloth/Qwen3.5-0.8B"),
             ("unsloth/Qwen3.5-0.8B", None)
         );
+    }
+
+    #[test]
+    fn matches_filter_finds_a_pin_spelled_without_latest() {
+        let stored = "hf.co/o/r:latest@v1";
+        assert!(matches(stored, "hf.co/o/r@v1"));
+        assert!(matches(stored, "hf.co/o/r"));
+        assert!(!matches(stored, "hf.co/o/r@v2"));
+        assert!(!matches("hf.co/o/r:latest", "hf.co/o/r@v1"));
     }
 
     #[test]

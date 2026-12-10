@@ -451,8 +451,8 @@ pub async fn is_oci_host(host: &str) -> bool {
 /// Which of llmman's three pull/transfer implementations owns a given
 /// reference.
 pub enum ClassifiedRef {
-    /// A bare "host/owner/repo[:tag]" ref (`hf://`/`huggingface://`
-    /// prefix already stripped, if present) whose host is
+    /// A bare "host/owner/repo[:tag][@revision]" ref (`hf://`/
+    /// `huggingface://` prefix already stripped, if present) whose host is
     /// HuggingFace-compatible — handled by [`pull`]/[`transfer`].
     Hf(String),
     /// One of the `ms://`/`ngc://`/`s3://`/`gs://`/local-path sources —
@@ -500,11 +500,7 @@ pub async fn classify(reference: &str) -> ClassifiedRef {
         return ClassifiedRef::Other(reference.to_string());
     }
 
-    let normalized = if reference.rfind(':').unwrap_or(0) <= reference.rfind('/').unwrap_or(0) {
-        format!("{reference}:latest")
-    } else {
-        reference.to_string()
-    };
+    let normalized = crate::storage::default_tag(reference);
     let host = normalized.split('/').next().unwrap_or(&normalized);
     if !is_oci_host(host).await {
         ClassifiedRef::Hf(normalized)
@@ -540,7 +536,16 @@ pub async fn resolve_repo_file(
     pick: impl FnOnce(&[api::HfFile], &str) -> anyhow::Result<api::HfFile>,
 ) -> anyhow::Result<RepoFile> {
     use anyhow::Context;
-    let (_, owner, repo, tag) = api::parse_hf_ref(&format!("{host}/{reference}"))?;
+    let api::HfRef {
+        owner,
+        repo,
+        tag,
+        revision,
+        ..
+    } = api::parse_hf_ref(&format!("{host}/{reference}"))?;
+    if revision.is_some() {
+        anyhow::bail!("{what} {reference}: a revision is not supported here");
+    }
     let endpoint = hf_endpoint(host);
     let info = api::fetch_model_info(client, &endpoint, &owner, &repo, token)
         .await
@@ -608,6 +613,11 @@ fn hf_endpoint_from(env: impl Fn(&str) -> Option<std::ffi::OsString>, host: &str
     }
 }
 
+/// `[pull] pickle` / `LLMMAN_PULL_PICKLE`, see [`crate::config::pull_pickle`].
+pub(crate) fn pickle_policy() -> Result<crate::config::PicklePolicy> {
+    crate::config::pull_pickle().map_err(|e| anyhow!(e))
+}
+
 /// Sent by every download and metadata client: ModelScope's CDN answers a
 /// request without a `User-Agent` with 403.
 const USER_AGENT: &str = concat!("llmman/", env!("CARGO_PKG_VERSION"));
@@ -654,6 +664,29 @@ pub(crate) fn head_client() -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build no-redirect HTTP client")
+}
+
+/// A mock Hub for tests: each exact `path` answers its body, anything else
+/// is a 404. Returns the endpoint and every path asked.
+#[cfg(test)]
+pub(crate) async fn mock_routes(
+    routes: Vec<(String, Vec<u8>)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let body = routes.iter().find(|(path, _)| path == uri.path());
+        log.lock().unwrap().push(uri.path().to_string());
+        let reply = match body {
+            Some((_, body)) => (axum::http::StatusCode::OK, body.clone()),
+            None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+        };
+        async move { reply }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (endpoint, seen)
 }
 
 #[cfg(test)]

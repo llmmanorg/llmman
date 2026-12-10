@@ -310,6 +310,32 @@ fn openvino_paired_xml_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Ve
         .collect()
 }
 
+/// Safe `.bin` paths with a matching `.xml` sibling (same directory and
+/// stem): the weights half of an OpenVINO IR pair. The mirror of
+/// [`openvino_paired_xml_paths`].
+pub(crate) fn openvino_paired_bin_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashSet<&'a str> {
+    let mut xmls = std::collections::HashSet::new();
+    let mut bins = Vec::new();
+    for p in paths {
+        if !crate::sources::is_safe_relative_path(p) {
+            continue;
+        }
+        match split_openvino_file(p) {
+            Some((dir, stem, true)) => {
+                xmls.insert((dir, stem));
+            }
+            Some((dir, stem, false)) => bins.push((dir, stem, p)),
+            None => {}
+        }
+    }
+    bins.into_iter()
+        .filter(|(dir, stem, _)| xmls.contains(&(*dir, *stem)))
+        .map(|(_, _, p)| p)
+        .collect()
+}
+
 /// Returns the paths in `paths` with any `.xml` file dropped unless it has a
 /// safe sibling `.bin` (same directory and stem), matching [`has_openvino_ir_pair`].
 pub(crate) fn keep_paired_xml_paths<'a>(

@@ -913,13 +913,13 @@ fn ffi_pull_ref<'a>(progress_key: &'a str, classified: &str) -> &'a str {
 /// (`crate::sources`); only an actual OCI registry still goes through
 /// the Go shim.
 ///
-/// Signature policy (`crate::verify`) is applied to that last case only.
-/// The other sources have no signature to find — HuggingFace and the
-/// object stores publish nothing in cosign's format — so subjecting them
-/// to the same policy would fail every such pull under `enforce`, which
-/// in practice means the policy gets turned off. `llmman transfer
-/// --sign-key` is the supported way to bring one of those into a
-/// registry as something signed; see `cmd::transfer`.
+/// Signature policy (`crate::verify`) checks a signature only in that last
+/// case. The other sources have no signature to find (HuggingFace and the
+/// object stores publish nothing in cosign's format), so they are pulled
+/// unchecked unless `[verify] sources = "deny"` refuses them, through
+/// `crate::verify::check_source` (here, and for a model already stored).
+/// `llmman transfer --sign-key` is the supported way to bring one of those
+/// into a registry as something signed; see `cmd::transfer`.
 fn pull_serialized(store_path: &std::path::Path, model: &str) -> anyhow::Result<Vec<String>> {
     let lock = model_lock(model);
     let result = {
@@ -959,14 +959,13 @@ async fn pull_unexplained(
         });
     // In the store is not the same as trusted or valid: it may predate the
     // policy, have come in under `warn`, or have been stored before
-    // import-time split GGUF validation existed. Classification first so
-    // a malformed llmman.conf can't break a cached non-OCI model no
-    // policy could apply to; then an in-memory policy lookup, which
-    // returns immediately when nothing is configured.
+    // import-time split GGUF validation existed. Classification first, then
+    // an in-memory policy lookup, which returns immediately when nothing is
+    // configured.
     if let Some((store, desc)) = existing {
-        let notices = if crate::verify::is_registry_reference(model)
-            && crate::verify::is_enabled_for(model)?
-        {
+        let notices = if !crate::verify::is_registry_reference(model) {
+            crate::verify::check_source(model)?
+        } else if crate::verify::is_enabled_for(model)? {
             verify_stored(store_path, model, &desc.digest)?
         } else {
             Vec::new()
@@ -997,14 +996,10 @@ async fn pull_unexplained(
                 ))
                 .context(model.to_string()));
             }
-            crate::hf::pull::pull(&reference, store_path, model)
-                .await
-                .map(|()| Vec::new())
+            checked_source_pull(model, crate::hf::pull::pull(&reference, store_path, model)).await
         }
         crate::hf::ClassifiedRef::Source(reference) => {
-            crate::sources::pull(&reference, store_path, model)
-                .await
-                .map(|()| Vec::new())
+            checked_source_pull(model, crate::sources::pull(&reference, store_path, model)).await
         }
         crate::hf::ClassifiedRef::Other(normalized) => {
             // Checked before a single layer is fetched, so a
@@ -1030,6 +1025,17 @@ async fn pull_unexplained(
             Ok(notices)
         }
     }
+}
+
+/// Runs `pull` of a source with no signature once `[verify] sources` has
+/// allowed it. The notices go back to the caller.
+async fn checked_source_pull(
+    model: &str,
+    pull: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Vec<String>> {
+    let notices = crate::verify::check_source(model)?;
+    pull.await?;
+    Ok(notices)
 }
 
 /// Validates split GGUF shards for a stored or freshly pulled OCI image
