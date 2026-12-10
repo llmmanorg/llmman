@@ -1199,7 +1199,7 @@ pub fn login_with(ctx: &Ctx<'_>, provider: &str, opts: &Options) -> anyhow::Resu
 }
 
 /// Reads a line from the terminal without echoing it when `secret`.
-fn prompt(question: &str, secret: bool) -> anyhow::Result<String> {
+pub(crate) fn prompt(question: &str, secret: bool) -> anyhow::Result<String> {
     eprint!("{question}");
     let _ = std::io::Write::flush(&mut std::io::stderr());
     let line = if secret && std::io::stdin().is_terminal() {

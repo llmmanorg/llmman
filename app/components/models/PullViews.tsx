@@ -5,9 +5,11 @@
 
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
+import { hfDenied } from "@/api/errors";
 import { Button } from "@/components/ui";
 import { ErrorBox } from "./ErrorBox";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
+import { HfTokenField, useHfToken } from "./HfTokenField";
 import { formatBytes, pullPercent, shortName, tagOf } from "./logic";
 import type { Pull } from "./ModelsTabContext";
 
@@ -38,20 +40,26 @@ export function PullPanel({
 }: {
   pull: Pull;
   onStop: () => void;
-  onRetry: () => void;
+  onRetry: (hfToken?: string) => void;
   onDismiss: () => void;
 }) {
   const c = useTheme();
+  const hf = useHfToken();
   const percent = pullPercent(pull);
   if (pull.error) {
+    const gated = hfDenied(pull.error);
     return (
       <View style={styles.panel}>
         <ErrorBox
           error={pull.error}
           title={`Pulling ${tagOf(pull.ref)} failed`}
-          onRetry={onRetry}
+          onRetry={() => {
+            onRetry(hf.text);
+            hf.clear();
+          }}
           onDismiss={onDismiss}
         />
+        {gated ? <HfTokenField {...hf} /> : null}
       </View>
     );
   }

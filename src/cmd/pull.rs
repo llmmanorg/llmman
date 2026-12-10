@@ -6,6 +6,9 @@ pub struct PullArgs {
     /// for Hugging Face, owner/repo[:quant][@commit-or-branch] pins a revision
     #[arg(value_name = "REFERENCE")]
     pub reference: String,
+
+    #[command(flatten)]
+    pub hf_token: super::hf_token::HfTokenArgs,
 }
 
 /// `llmman pull` is a thin client of the local daemon's Ollama-protocol
@@ -19,7 +22,7 @@ pub struct PullArgs {
 pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     crate::shortnames::validate_reference(&args.reference)?;
     crate::daemon::ensure_data_server()?;
-    crate::daemon::stream_progress("/api/pull", &args.reference)?;
+    args.hf_token.pull(&args.reference)?;
     println!("Pulled {}", args.reference);
     Ok(())
 }

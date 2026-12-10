@@ -4680,7 +4680,7 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
         "/models/cached-bad-split",
     ] {
         let desc = tag_layers(reference, vec![raw_layer("m-00001-of-00002.gguf", &s0)]);
-        let err = pull_checked(dir.path(), reference).await.unwrap_err();
+        let err = pull_checked(dir.path(), reference, None).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("declares 2 shards"),
             "{reference}: {err:#}"
@@ -4698,7 +4698,9 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
         corrupt_ref,
         vec![raw_layer("m-00001-of-00002.gguf", b"GGUF truncated")],
     );
-    let err = pull_checked(dir.path(), corrupt_ref).await.unwrap_err();
+    let err = pull_checked(dir.path(), corrupt_ref, None)
+        .await
+        .unwrap_err();
     assert!(
         format!("{err:#}").contains("m-00001-of-00002.gguf"),
         "{err:#}"
@@ -4714,7 +4716,7 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
             raw_layer("m-00002-of-00002.gguf", &s1),
         ],
     );
-    let notices = pull_checked(dir.path(), ok_ref).await.unwrap();
+    let notices = pull_checked(dir.path(), ok_ref, None).await.unwrap();
     assert!(notices.is_empty());
 
     // 4. Cached OCI image index and omitted-mediaType manifest keep compatibility,
@@ -4731,10 +4733,12 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
     store
         .tag(index_desc, "example.invalid/cached-index:v1")
         .unwrap();
-    assert!(pull_checked(dir.path(), "example.invalid/cached-index:v1")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        pull_checked(dir.path(), "example.invalid/cached-index:v1", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let non_gguf = store
         .write_blob("application/vnd.oci.image.layer.v1.tar", b"hello")
@@ -4752,7 +4756,7 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
         .tag(omit_ok_desc, "example.invalid/cached-omit-mt-ok:v1")
         .unwrap();
     assert!(
-        pull_checked(dir.path(), "example.invalid/cached-omit-mt-ok:v1")
+        pull_checked(dir.path(), "example.invalid/cached-omit-mt-ok:v1", None)
             .await
             .unwrap()
             .is_empty()
@@ -4772,7 +4776,9 @@ async fn pull_checked_validates_cached_stored_refs_without_removing_them() {
         .unwrap();
     let omit_bad_ref = "example.invalid/cached-omit-mt-bad:v1";
     store.tag(omit_bad_desc.clone(), omit_bad_ref).unwrap();
-    let err = pull_checked(dir.path(), omit_bad_ref).await.unwrap_err();
+    let err = pull_checked(dir.path(), omit_bad_ref, None)
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("declares 2 shards"), "{err:#}");
     assert_eq!(
         store.find(omit_bad_ref).unwrap().digest,
@@ -4815,7 +4821,10 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
         "model.gguf",
         &gguf,
     );
-    assert!(pull_checked(dir.path(), ok_ref).await.unwrap().is_empty());
+    assert!(pull_checked(dir.path(), ok_ref, None)
+        .await
+        .unwrap()
+        .is_empty());
 
     // 2. Layer blob replaced by a directory fails with "regular file" and keeps the ref.
     let dir_layer_ref = "example.invalid/cached-dir-layer:v1";
@@ -4828,7 +4837,9 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
     let dir_blob_path = store.blob_path(&dir_layer.digest).unwrap();
     std::fs::remove_file(&dir_blob_path).unwrap();
     std::fs::create_dir(&dir_blob_path).unwrap();
-    let err = pull_checked(dir.path(), dir_layer_ref).await.unwrap_err();
+    let err = pull_checked(dir.path(), dir_layer_ref, None)
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("regular file"), "{err:#}");
     assert_eq!(store.find(dir_layer_ref).unwrap().digest, dir_desc.digest);
 
@@ -4843,7 +4854,7 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
     let dir_mpath = store.blob_path(&dir_mdesc.digest).unwrap();
     std::fs::remove_file(&dir_mpath).unwrap();
     std::fs::create_dir(&dir_mpath).unwrap();
-    let err = pull_checked(dir.path(), dir_manifest_ref)
+    let err = pull_checked(dir.path(), dir_manifest_ref, None)
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("regular file"), "{err:#}");
@@ -4874,7 +4885,7 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
         let sym_path = store.blob_path(&sym_layer.digest).unwrap();
         std::fs::remove_file(&sym_path).unwrap();
         std::os::unix::fs::symlink(&link_target, &sym_path).unwrap();
-        let err = pull_checked(dir.path(), sym_ref).await.unwrap_err();
+        let err = pull_checked(dir.path(), sym_ref, None).await.unwrap_err();
         assert!(format!("{err:#}").contains("regular file"), "{err:#}");
         assert_eq!(store.find(sym_ref).unwrap().digest, sym_desc.digest);
 
@@ -4887,7 +4898,9 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
             &crate::gguf::test_gguf_bytes_with(&[("llama.context_length", 4096)]),
         );
         replace_with_fifo(&store.blob_path(&fifo_layer.digest).unwrap());
-        let err = pull_checked(dir.path(), fifo_layer_ref).await.unwrap_err();
+        let err = pull_checked(dir.path(), fifo_layer_ref, None)
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("regular file"), "{err:#}");
         assert_eq!(store.find(fifo_layer_ref).unwrap().digest, fifo_desc.digest);
 
@@ -4907,7 +4920,7 @@ async fn pull_checked_rejects_non_regular_cached_blobs_promptly() {
                 &gguf,
             );
             replace_with_fifo(&store.blob_path(&mdesc.digest).unwrap());
-            let err = pull_checked(dir.path(), mref).await.unwrap_err();
+            let err = pull_checked(dir.path(), mref, None).await.unwrap_err();
             assert!(
                 format!("{err:#}").contains("regular file"),
                 "{mref}: {err:#}"
@@ -10586,6 +10599,7 @@ async fn a_mounted_model_cannot_be_pulled_pushed_removed_copied_or_created_over(
         Json(ollama::OllamaPullRequest {
             model: "qwen".into(),
             name: String::new(),
+            hf_token: None,
         }),
     )
     .await

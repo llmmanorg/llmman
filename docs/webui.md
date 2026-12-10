@@ -113,8 +113,13 @@ start another chat or open another page.
   (`/llmman/search/model`): each tag or quantization with its size, a
   rough fit against this machine's model memory (`/llmman/node`; weights
   only, not context), *Pull*, which streams `/api/pull`'s progress, and
-  the repo's README. *Stop watching* only stops following a pull: the
-  daemon finishes the download. The README's HTML is reduced to its
+  the repo's README. A Hugging Face card has an optional, masked *Hugging
+  Face token* field for a gated or private repository: it goes with that
+  one pull over https or to this computer (never plain http to another one)
+  and is kept nowhere. It is also offered, with *Pull*, when the card cannot
+  load (401, 403, 404) and when a pull is refused with 401 or 403. *Stop
+  watching* only stops following a pull: the daemon finishes the download.
+  The README's HTML is reduced to its
   links, headings and text, and its images are left out, so it renders
   like a reply. A model already here can be chatted with, loaded,
   unloaded or deleted. The search box also takes a full reference, with

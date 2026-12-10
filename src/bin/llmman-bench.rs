@@ -173,7 +173,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
         let model = shortnames::resolve(raw_model)?;
         // Fail fast on a bad/unresolvable reference rather than only
         // discovering it partway through warmup below.
-        daemon::ensure_model_pulled(&model)?;
+        daemon::ensure_model_pulled(&model, || Ok(None))?;
 
         let samples = bench_one_model(&rt, &client, &model, args);
         // Unload unconditionally — including on a failed/short-circuited

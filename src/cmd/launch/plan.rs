@@ -263,7 +263,7 @@ fn stored_facts(
     args: &LaunchArgs,
     reference: &str,
 ) -> anyhow::Result<(Option<Thinking>, bool, Option<u64>)> {
-    let info = daemon::ensure_model_pulled(reference)?;
+    let info = args.hf_token.ensure_pulled(reference)?;
     let window = (declares_context_window(integration)
         && (!integration.eq_ignore_ascii_case("claude")
             || claude::runs_model(reference, &args.extra_args)))

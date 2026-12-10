@@ -1120,7 +1120,28 @@ jobs:
           LLMMAN_ANDROID_KEYSTORE_PASSWORD: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.LLMMAN_ANDROID_KEYSTORE_PASSWORD || '' }}
           LLMMAN_ANDROID_KEY_ALIAS: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.LLMMAN_ANDROID_KEY_ALIAS || '' }}
           LLMMAN_ANDROID_KEY_PASSWORD: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.LLMMAN_ANDROID_KEY_PASSWORD || '' }}
-        run: ./gradlew --no-daemon assembleRelease
+        shell: bash
+        run: |
+          # Retry only a failed dependency or network fetch; any other failure,
+          # a compile error included, ends the step at once.
+          transient='could not resolve plugin artifact|Could not resolve |Could not (GET|HEAD|download)|Connection (reset|refused)|(Read|Connect) timed out|UnknownHostException|SSLHandshakeException|Remote host terminated|Premature end of Content-Length|Received status code 5[0-9][0-9]'
+          log="$RUNNER_TEMP/assemble-release.log"
+          max_attempts=3
+          for attempt in $(seq 1 "$max_attempts"); do
+            if ./gradlew --no-daemon assembleRelease 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -Eq "$transient" "$log"; then
+              echo "::error::assembleRelease failed with no dependency or network error in its output; not retrying"
+              exit 1
+            fi
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "::error::assembleRelease never resolved its dependencies after $max_attempts attempts"
+              exit 1
+            fi
+            echo "::warning::assembleRelease could not resolve or fetch a dependency (attempt $attempt/$max_attempts); retrying"
+            sleep "$((10 * attempt))"
+          done
 
       # The APK must carry this commit's version and the full native
       # payload: the daemon, its shim, and llama-server with its libraries.

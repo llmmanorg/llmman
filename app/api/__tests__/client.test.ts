@@ -372,6 +372,67 @@ describe("pull", () => {
     expect(seen[1]).toEqual({ status: "pulling sha256:ab", digest: "sha256:ab", total: 100, completed: 40 });
   });
 
+  it("sends a Hugging Face token in the body only when one is given, and nowhere else", async () => {
+    const { fetch, calls } = fakeFetch(() => response('{"status":"success"}\n'));
+    const client = new ApiClient({ url: "https://llmman.example" }, fetch);
+    await client.pull("m");
+    await client.pull("m", undefined, undefined, "  ");
+    await client.pull("m", undefined, undefined, " hf_secret ");
+    expect(calls.map((c) => JSON.parse(c.init.body!))).toEqual([
+      { model: "m", stream: true },
+      { model: "m", stream: true },
+      { model: "m", stream: true, hf_token: "hf_secret" },
+    ]);
+    for (const c of calls) {
+      expect(c.url).not.toMatch(/hf_/);
+      expect(JSON.stringify(c.init.headers)).not.toMatch(/hf_secret/);
+    }
+  });
+
+  it.each([
+    ["https://10.0.0.5:17434", true],
+    ["http://localhost:17434", true],
+    ["http://127.0.0.1:17434", true],
+    ["http://127.8.0.2", true],
+    ["http://[::1]:17434", true],
+    ["http://10.0.0.5:17434", false],
+    ["http://llmman.example", false],
+    ["http://localhost.example.com", false],
+    ["http://localhost:80@10.0.0.5", false],
+  ])("sends a token to %s: %s", async (url, sent) => {
+    const { fetch, calls } = fakeFetch(() => response('{"status":"success"}\n'));
+    const pulled = new ApiClient({ url }, fetch).pull("m", undefined, undefined, "hf_secret");
+    if (sent) {
+      await pulled;
+    } else {
+      const err = await pulled.catch((e) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.message).toMatch(/Not sending the Hugging Face token to .* plain http/);
+      expect(err.message).not.toContain("hf_secret");
+    }
+    expect(calls).toHaveLength(sent ? 1 : 0);
+  });
+
+  it("applies the same rule to the page's own origin when the server URL is relative", async () => {
+    const page = (href?: string) => Object.assign(globalThis, { location: href ? { href } : undefined });
+    try {
+      for (const [href, sent] of [
+        ["https://llmman.example/models", true],
+        ["http://localhost:17434/", true],
+        ["http://10.0.0.5:17434/", false],
+        [undefined, false],
+      ] as const) {
+        page(href);
+        const { fetch, calls } = fakeFetch(() => response('{"status":"success"}\n'));
+        const pulled = new ApiClient({ url: "" }, fetch).pull("m", undefined, undefined, "hf_secret");
+        await (sent ? pulled : expect(pulled).rejects.toThrow(/plain http/));
+        expect(calls).toHaveLength(sent ? 1 : 0);
+      }
+    } finally {
+      delete (globalThis as { location?: unknown }).location;
+    }
+  });
+
   it("rejects on the daemon's error line", async () => {
     const { fetch } = fakeFetch(() => response(fixture("pull-error.ndjson")));
     const err = await new ApiClient({ url: URL }, fetch).pull("m").catch((e) => e);

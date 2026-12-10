@@ -43,8 +43,8 @@ export interface ModelsTabState {
   pick(name: string, variant: string): void;
 
   pull: Pull | null;
-  /** Starts pulling `ref`; false when another pull is running. */
-  startPull(ref: string): boolean;
+  /** Starts pulling `ref`; false when another pull is running. `hfToken` is for a gated repository. */
+  startPull(ref: string, hfToken?: string): boolean;
   /** Stops following the pull. The computer keeps downloading. */
   stopWatching(): void;
   /** Forgets a failed or finished pull. */
@@ -125,7 +125,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
   );
 
   const startPullFn = useCallback(
-    (ref: string) => {
+    (ref: string, hfToken?: string) => {
       if (!client || pullRunning.current) return false;
       pullRunning.current = true;
       const abort = new AbortController();
@@ -152,6 +152,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
                   setPull((p) => p && { ...p, ...now });
                 },
                 abort.signal,
+                hfToken,
               );
               // Notices outlive the banner: they are about the model now on this computer.
               const said = progress.notices;

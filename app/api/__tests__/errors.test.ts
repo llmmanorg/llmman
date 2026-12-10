@@ -1,7 +1,7 @@
 /** @jest-environment node */
 
 import { ApiClient, ApiError } from "../client";
-import { explain } from "../errors";
+import { explain, hfCardUnreadable, hfDenied } from "../errors";
 import { fakeFetch, fixture, llmman401, response } from "@/test/fakeFetch";
 
 const server = { name: "studio", url: "http://10.0.0.77:17435" };
@@ -48,4 +48,41 @@ it("keeps the daemon's own words for its other errors", async () => {
     .catch((x) => x);
   expect(explain(e, server)).toEqual({ title: expect.stringMatching(/^pull failed/), keyRejected: false });
   expect(explain(new Error("plain"), server).title).toBe("plain");
+});
+
+describe("a pull Hugging Face refused", () => {
+  const refused = (message: string) => new ApiError(message, 200, "protocol");
+  const none = refused(
+    "Hugging Face answered 403 and no token was sent: the repository is gated or private (or does not exist); pass one with --hf-token",
+  );
+  const sent = refused(
+    "Hugging Face answered 401 to the token given with this request: it may be invalid: HF model info: HTTP 401",
+  );
+
+  it("says the repository is gated or private and where to put a token", () => {
+    expect(hfDenied(none)).toBe(true);
+    const out = explain(none, server);
+    expect(out.title).toMatch(/gated or private/);
+    expect(out.title).toMatch(/Hugging Face token field/);
+    expect(out).toMatchObject({ keyRejected: false, detail: none.message });
+  });
+
+  it("says a token that was sent was refused", () => {
+    expect(explain(sent, server).title).toMatch(/refused the token you entered/);
+  });
+
+  it("leaves other failures alone", () => {
+    expect(hfDenied(refused("HF model info: HTTP 500"))).toBe(false);
+    expect(hfDenied(new Error("Hugging Face answered 401"))).toBe(false);
+  });
+
+  it("tells a card the daemon could not read for want of a token from other card failures", () => {
+    for (const status of [401, 403, 404]) {
+      expect(
+        hfCardUnreadable(new ApiError(`HF model info: GET https://x/api/models/o/r: HTTP ${status}`, 502)),
+      ).toBe(true);
+    }
+    expect(hfCardUnreadable(new ApiError("HF model info: HTTP 500", 502))).toBe(false);
+    expect(hfCardUnreadable(new Error("HTTP 404"))).toBe(false);
+  });
 });

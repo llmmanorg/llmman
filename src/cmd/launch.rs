@@ -124,6 +124,9 @@ pub struct LaunchArgs {
     #[arg(long, value_enum, value_name = "OPTIMIZER", default_value = "none")]
     pub optimizer: Optimizer,
 
+    #[command(flatten)]
+    pub hf_token: super::hf_token::HfTokenArgs,
+
     /// Extra arguments forwarded to the integration binary (after --)
     #[arg(last = true, value_name = "ARGS")]
     pub extra_args: Vec<String>,

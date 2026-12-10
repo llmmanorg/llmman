@@ -199,6 +199,10 @@ and sign it with cosign so `pull` can refuse anything unsigned.
 llmman pull qwen3.8
 ```
 
+A gated or private Hugging Face repository takes a token for that pull:
+`llmman pull --hf-token-file ~/hf-token hf.co/org/gated`. See
+[configuration.md](docs/configuration.md#hugging-face-token).
+
 ### Transfer a model between locations
 
 Transfer an image directly from a source to a destination without adding it

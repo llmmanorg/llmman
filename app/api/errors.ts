@@ -17,9 +17,26 @@ export interface Explained {
   keyRejected: boolean;
 }
 
+/** Hugging Face refused a pull with a 401 or 403 (the daemon's wording; it never repeats the token). */
+export function hfDenied(e: unknown): boolean {
+  return e instanceof ApiError && /Hugging Face answered (401|403)\b/.test(e.message);
+}
+
+/** The daemon could not read a Hugging Face repo's card (401, 403 or 404): gated or private, so a token may help. */
+export function hfCardUnreadable(e: unknown): boolean {
+  return e instanceof ApiError && /\bHTTP (401|403|404)\b/.test(e.message);
+}
+
+function hfDeniedTitle(message: string): string {
+  return message.includes("token given with this request")
+    ? "Hugging Face refused the token you entered. Check that it is valid and that its account has access to this repository, then pull again."
+    : "This Hugging Face repository is gated or private. If it is gated, accept its terms on huggingface.co, then enter an access token that can read it in the Hugging Face token field and pull again.";
+}
+
 export function explain(e: unknown, server: { name?: string; url: string }): Explained {
   const name = server.name || hostLabel(server.url);
   const message = e instanceof Error ? e.message : String(e);
+  if (hfDenied(e)) return { title: hfDeniedTitle(message), detail: message, keyRejected: false };
   if (e instanceof ApiError) {
     if (e.unauthorized) {
       return {

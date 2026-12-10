@@ -100,6 +100,15 @@ via `/api/blobs/{digest}`, as `ollama create` does). Modelfile fields such
 as `system` or `quantize` are refused with a 400: the GGUF's own chat
 template applies.
 
+### Pulling a gated Hugging Face model
+
+`/api/pull` takes an optional `hf_token` beside `model`: a Hugging Face access
+token for that pull's Hub calls, used in place of the daemon's `HF_TOKEN` and
+`llmman login hf.co` token. It is not stored, logged or echoed, and is ignored
+for a model that is not on Hugging Face. A 401 or 403 from the Hub comes back
+in the stream's `{"error"}` line, saying whether a token was sent. Send it
+only over https or loopback.
+
 ## Errors
 
 These are not `500`s:
