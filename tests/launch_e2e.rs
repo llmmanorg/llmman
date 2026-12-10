@@ -2542,6 +2542,24 @@ fn launch_muse_with_model() {
     launch_and_assert_strict("muse", &["exec", "--disable-reminders", PROMPT]);
 }
 
+#[test]
+fn launch_pool_with_model() {
+    eprintln!("[test] launch_pool_with_model: acquiring SERIAL");
+    let _guard = lock_serial();
+    eprintln!("[test] launch_pool_with_model: acquired SERIAL");
+    if !on_path("llama-server") {
+        eprintln!("skipping: llama-server not on PATH (required to serve any model)");
+        return;
+    }
+    if !on_path("pool") {
+        eprintln!("skipping: pool not on PATH — https://github.com/poolsideai/pool");
+        return;
+    }
+
+    // `exec -p` is Pool's one-shot mode.
+    launch_and_assert_strict("pool", &["exec", "-p", PROMPT]);
+}
+
 /// goose exits 0 even when no request reached a model — verified against
 /// 1.50.0 at a dead port ("Network error: ...") and at a 500 ("Ran into
 /// this error: ..."). Without this a broken `goose_env` would read as the
