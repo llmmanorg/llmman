@@ -23,6 +23,10 @@ func TestIsHTTP4xx(t *testing.T) {
 		{"containerd typed 415 is permanent", remoteerrors.ErrUnexpectedStatus{Status: "415 Unsupported Media Type", StatusCode: 415}, true},
 		{"wrapped containerd typed 415 is permanent", fmt.Errorf("push failed: %w", remoteerrors.ErrUnexpectedStatus{Status: "415 Unsupported Media Type", StatusCode: 415}), true},
 		{"podman status spelling is permanent", errors.New("uploading manifest: StatusCode: 415"), true},
+		{"HTTP 413 is permanent", errors.New("PUT https://example.com/f: HTTP 413"), true},
+		{"containerd typed 405 is permanent", remoteerrors.ErrUnexpectedStatus{Status: "405 Method Not Allowed", StatusCode: 405}, true},
+		{"HTTP 429 stays retryable", errors.New("GET https://example.com/f: HTTP 429"), false},
+		{"HTTP 408 stays retryable", errors.New("GET https://example.com/f: HTTP 408"), false},
 		{"HTTP 500 stays retryable", errors.New("GET https://example.com/f: HTTP 500"), false},
 		{"plain error stays retryable", errors.New("connection refused"), false},
 	}

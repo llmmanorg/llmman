@@ -119,6 +119,19 @@ func progressAddCompleted(key string, delta int64) {
 	entryLocked(key).completed += delta
 }
 
+// progressRollback undoes what a failed blob attempt credited to key (completed
+// bytes and total size) so the retry counts the blob once.
+func progressRollback(key string, completed, total int64) {
+	if key == "" {
+		return
+	}
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	e := entryLocked(key)
+	e.completed = max(e.completed-completed, 0)
+	e.total = max(e.total-total, 0)
+}
+
 // progressDone removes key's entry once its pull/push has finished
 // (successfully or not) — called via defer from llmman_pull/llmman_push,
 // so a long-running daemon doesn't accumulate one stale entry per

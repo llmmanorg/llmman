@@ -19,8 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	digest "github.com/opencontainers/go-digest"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/vbauerster/mpb/v8"
 )
 
@@ -34,32 +32,10 @@ func newTestPushSession(t *testing.T, ref string) *pushSession {
 	return &pushSession{ctx: ctx, pusher: pusher}
 }
 
-func blobDescriptor(data []byte) ocispec.Descriptor {
-	return ocispec.Descriptor{
-		MediaType: "application/vnd.cncf.model.weight.v1.raw",
-		Digest:    digest.FromBytes(data),
-		Size:      int64(len(data)),
-	}
-}
-
 func openStreams() int {
 	pushStreamMu.Lock()
 	defer pushStreamMu.Unlock()
 	return len(pushStreams)
-}
-
-func fetchBlob(t *testing.T, host, repo string, dgst digest.Digest) (string, int) {
-	t.Helper()
-	resp, err := http.Get("http://" + host + "/v2/" + repo + "/blobs/" + dgst.String())
-	if err != nil {
-		t.Fatalf("GET blob: %v", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read blob: %v", err)
-	}
-	return string(body), resp.StatusCode
 }
 
 // An already-present blob is reported synchronously, with nothing

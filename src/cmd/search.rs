@@ -1045,6 +1045,7 @@ mod tests {
             size,
             kind: "file".into(),
             lfs: None,
+            xet_hash: None,
         }
     }
 

@@ -87,8 +87,9 @@ pub fn add_total(key: &str, delta: i64) {
         .total += delta;
 }
 
+/// Adjusts key's completed bytes by delta; negative when a restart discards counted bytes.
 pub fn add_completed(key: &str, delta: i64) {
-    if key.is_empty() || delta <= 0 {
+    if key.is_empty() || delta == 0 {
         return;
     }
     STATE

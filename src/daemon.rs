@@ -131,6 +131,9 @@ pub fn connects_securely() -> bool {
 /// header ([`crate::auth::client_headers`]) plus `LLMMAN_TLS_CA`'s roots.
 /// Every client of `server()` is built here or in
 /// [`async_client_builder`], so none can forget either.
+///
+/// The usual trust roots stay on even for a cleartext daemon URL: an HTTPS
+/// proxy or redirect can still need them.
 pub fn client_builder() -> anyhow::Result<reqwest::blocking::ClientBuilder> {
     Ok(crate::auth::trusted_blocking_client()?.default_headers(crate::auth::client_headers()?))
 }
@@ -724,6 +727,17 @@ fn taskkill(pid: u32, force: bool) {
 /// instead of a spawn: whoever manages the daemon (sbx) must never get a
 /// second one with this process's environment.
 pub fn ensure_server(preload_model: &str) -> anyhow::Result<()> {
+    ensure_server_with(preload_model, &[])
+}
+
+/// [`ensure_server`] for clients that run no model (`pull`, `push`): a daemon
+/// it starts sets up its inference runtime after listening
+/// (`llmman serve --defer-runtime`), so the command is not held up by it.
+pub fn ensure_data_server() -> anyhow::Result<()> {
+    ensure_server_with("", &["--defer-runtime"])
+}
+
+fn ensure_server_with(preload_model: &str, serve_args: &[&str]) -> anyhow::Result<()> {
     if crate::env_flag_set(NO_AUTOSTART_VAR) {
         let alive = server_alive();
         if !alive {
@@ -731,7 +745,7 @@ pub fn ensure_server(preload_model: &str) -> anyhow::Result<()> {
         }
         return require_server(alive, &server());
     }
-    ensure_server_with_args(preload_model, &[])
+    ensure_server_with_args(preload_model, serve_args)
 }
 
 /// `LLMMAN_NO_AUTOSTART`: client commands only talk to a running server.
@@ -847,8 +861,10 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     // budget to bind afterwards.
     let mut idle_since = std::time::Instant::now();
     let mut fetch_notice = FetchNotice::new(pull_relay);
+    let mut polls = 0;
     loop {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(startup_poll_interval(polls));
+        polls += 1;
         if server_alive() {
             // The connect proves the daemon was alive an instant ago, not
             // that it survived: if it died right after accepting, report
@@ -873,7 +889,7 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
         }
     }
     drop(fetch_notice);
-    // The last in-loop probe is up to 500ms stale by now; a daemon that
+    // The last in-loop probe may be stale by now; a daemon that
     // bound in that window is a healthy start, not a timeout. Same shape
     // as the in-loop success path: prove the daemon survived the accept
     // before reporting Ok.
@@ -913,6 +929,12 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
         STARTUP_BUDGET.as_secs(),
         log_tail(log_path.as_deref())
     )
+}
+
+/// How long [`ensure_server_with_args`] waits before its `polls`-th probe of
+/// the spawned daemon: exponential backoff from 5 ms, capped at 500 ms.
+fn startup_poll_interval(polls: u32) -> Duration {
+    Duration::from_millis(5u64.saturating_mul(1 << polls.min(7)).min(500))
 }
 
 /// Where a spawned daemon's output goes: `serve.log` beside the store, else
@@ -2451,6 +2473,45 @@ mod tests {
         let err = check_child_startup(&mut child, None, || false).unwrap_err();
         assert!(err.to_string().contains("exited during startup"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Answers one request with a 200 `pong`; returns the address.
+    fn one_shot_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+                );
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn a_daemon_client_trusts_the_usual_roots_and_reaches_a_cleartext_daemon() {
+        let addr = one_shot_server();
+        let client = client_builder().unwrap().build().unwrap();
+        let body = client
+            .get(format!("http://{addr}/api/version"))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(body, "pong");
+    }
+
+    #[test]
+    fn the_spawned_daemon_is_looked_at_soon_and_then_less_and_less_often() {
+        let ms: Vec<u128> = (0..10)
+            .map(|n| startup_poll_interval(n).as_millis())
+            .collect();
+        assert_eq!(ms, [5, 10, 20, 40, 80, 160, 320, 500, 500, 500]);
+        assert_eq!(startup_poll_interval(u32::MAX).as_millis(), 500);
     }
 
     #[test]

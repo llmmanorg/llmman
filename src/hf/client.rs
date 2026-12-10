@@ -70,7 +70,10 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// True for permanent HTTP client errors (no point retrying).
 fn is_permanent_status(status: u16) -> bool {
-    matches!(status, 400 | 401 | 403 | 404)
+    matches!(
+        status,
+        400 | 401 | 403 | 404 | 405 | 406 | 410 | 411 | 413 | 414 | 415 | 422
+    )
 }
 
 /// True if `err` is an [`HttpStatusError`] (possibly wrapped via
@@ -190,10 +193,36 @@ fn median_speed() -> Option<f64> {
 /// throttled/degraded path a plain stall timeout would miss, since bytes
 /// are still trickling in, just far slower than they should be) — mirrors
 /// `stallReader`/`speedTracker`. Returns the total bytes written.
-pub async fn copy_with_stall_detection(
-    mut body: impl Stream<Item = reqwest::Result<Bytes>> + Unpin,
+pub async fn copy_with_stall_detection<E>(
+    body: impl Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<u64>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    copy_stream(body, on_chunk, true).await
+}
+
+/// Like [`copy_with_stall_detection`] but aborts only after [`STALL_TIMEOUT`]
+/// with no bytes; slow-but-steady transfers are not judged against speed history.
+pub async fn copy_with_idle_timeout<E>(
+    body: impl Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<u64>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    copy_stream(body, on_chunk, false).await
+}
+
+async fn copy_stream<E>(
+    mut body: impl Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     mut on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
-) -> Result<u64> {
+    check_relative_speed: bool,
+) -> Result<u64>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
     let mut total = 0u64;
     let start = Instant::now();
     let mut window_start = start;
@@ -209,7 +238,10 @@ pub async fn copy_with_stall_detection(
         total += chunk.len() as u64;
         window_bytes += chunk.len() as u64;
 
-        if window_bytes >= MIN_SPEED_SAMPLE_SIZE && window_start.elapsed() >= SLOW_CHECK_INTERVAL {
+        if check_relative_speed
+            && window_bytes >= MIN_SPEED_SAMPLE_SIZE
+            && window_start.elapsed() >= SLOW_CHECK_INTERVAL
+        {
             let rate = window_bytes as f64 / window_start.elapsed().as_secs_f64();
             if let Some(median) = median_speed() {
                 if rate < median * SLOW_SPEED_RATIO {
@@ -223,7 +255,7 @@ pub async fn copy_with_stall_detection(
         }
     }
 
-    if total >= MIN_SPEED_SAMPLE_SIZE {
+    if check_relative_speed && total >= MIN_SPEED_SAMPLE_SIZE {
         record_speed(total as f64 / start.elapsed().as_secs_f64());
     }
     Ok(total)
@@ -281,7 +313,7 @@ mod tests {
 
     #[test]
     fn is_permanent_matches_4xx_client_errors() {
-        for status in [400, 401, 403, 404] {
+        for status in [400, 401, 403, 404, 405, 410, 413, 415, 422] {
             let err = anyhow::Error::new(HttpStatusError::new("GET x", status, &HeaderMap::new()));
             assert!(is_permanent(&err), "status {status} should be permanent");
         }

@@ -8,8 +8,11 @@
 
 use anyhow::{Context, Result};
 use aws_config::BehaviorVersion;
+use aws_sdk_s3::error::{DisplayErrorContext, SdkError};
+use aws_sdk_s3::operation::get_object::GetObjectError;
 
-use super::Target;
+use super::{Body, Target};
+use crate::hf::client::HttpStatusError;
 
 /// `reference` is the full `s3://…` reference (kept verbatim as the
 /// stored ref); `rest` is it with the scheme stripped.
@@ -69,27 +72,37 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
             .map(|(_, size)| *size),
     )?;
 
-    let mut packed = Vec::new();
-    for (key, size) in &keys {
-        let Some(rel_path) = super::relative_to_prefix(key, prefix) else {
-            continue;
-        };
-        if !packable.contains(rel_path) {
-            continue;
-        }
-        let object = client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(anyhow::Error::from)
-            .with_context(|| format!("S3 download {key}"))?;
-        // ByteStream → AsyncRead → Bytes stream, so this shares the one
-        // staging/progress loop every other source uses.
-        let body = tokio_util::io::ReaderStream::new(object.body.into_async_read());
-        packed.push(super::download_to_pack_file(target, "s3", "S3", rel_path, *size, body).await?);
-    }
+    let wanted: Vec<(&str, &str, i64)> = keys
+        .iter()
+        .filter_map(|(key, size)| {
+            let rel_path = super::relative_to_prefix(key, prefix)?;
+            packable
+                .contains(rel_path)
+                .then_some((key.as_str(), rel_path, *size))
+        })
+        .collect();
+    let client = &client;
+    // Bounded by LLMMAN_MAX_TRANSFER_STREAMS; the manifest keeps the listing's order.
+    let packed = super::download_all(wanted, |(key, rel_path, size)| async move {
+        super::download_to_pack_file(target, "s3", "S3", rel_path, size, |_| async move {
+            let object = client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(|e| status_error(format!("S3 download {key}"), e))?;
+            // Always from the start: a retry fetches the whole object again.
+            let total = object.content_length.and_then(|n| u64::try_from(n).ok());
+            Ok(Body::new(
+                0,
+                tokio_util::io::ReaderStream::new(object.body.into_async_read()),
+            )
+            .with_total(total))
+        })
+        .await
+    })
+    .await?;
 
     super::pack_as_model_pack(
         target,
@@ -98,4 +111,18 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
         packed,
         format!("no model files found at s3://{bucket}/{prefix}"),
     )
+}
+
+/// `err` as an [`HttpStatusError`] when the service answered, so a 403 or 404 is not retried.
+/// An error without an answer is returned as it is.
+fn status_error(prefix: String, err: SdkError<GetObjectError>) -> anyhow::Error {
+    match err.raw_response().map(|r| r.status().as_u16()) {
+        Some(status) => HttpStatusError::new(
+            format!("{prefix}: {}", DisplayErrorContext(&err)),
+            status,
+            &reqwest::header::HeaderMap::new(),
+        )
+        .into(),
+        None => anyhow::Error::from(err).context(prefix),
+    }
 }

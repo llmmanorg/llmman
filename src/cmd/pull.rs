@@ -17,7 +17,7 @@ pub struct PullArgs {
 /// `llmman serve` to change the daemon's store for every client.
 pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     crate::shortnames::validate_reference(&args.reference)?;
-    crate::daemon::ensure_server("")?;
+    crate::daemon::ensure_data_server()?;
     crate::daemon::stream_progress("/api/pull", &args.reference)?;
     println!("Pulled {}", args.reference);
     Ok(())

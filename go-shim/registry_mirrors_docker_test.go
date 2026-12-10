@@ -7,54 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
-
-// requestLog records what a registry was asked, so a test can tell
-// whether a pull went to the mirror or to the registry itself.
-type requestLog struct {
-	mu   sync.Mutex
-	reqs []string // "METHOD /path"
-}
-
-func (l *requestLog) record(r *http.Request) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.reqs = append(l.reqs, r.Method+" "+r.URL.Path)
-}
-
-func (l *requestLog) count(method, pathPrefix string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	n := 0
-	for _, req := range l.reqs {
-		m, p, _ := strings.Cut(req, " ")
-		if (method == "" || m == method) && strings.HasPrefix(p, pathPrefix) {
-			n++
-		}
-	}
-	return n
-}
-
-// startLoggedRegistry is startRegistryWithFault that also records every
-// request. fail, when set, makes the registry answer 503 to everything
-// (reachable but broken) — how a mirror that is down looks to a pull.
-func startLoggedRegistry(t *testing.T, log *requestLog, fail func() bool) string {
-	t.Helper()
-	return startRegistryWithFault(t, func(w http.ResponseWriter, r *http.Request) bool {
-		log.record(r)
-		if fail != nil && fail() {
-			http.Error(w, "mirror is down", http.StatusServiceUnavailable)
-			return true
-		}
-		return false
-	})
-}
 
 // withMirror configures mirror as the one mirror of registry for the
 // rest of the test.

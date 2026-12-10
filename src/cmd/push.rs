@@ -36,7 +36,7 @@ pub fn run(args: &PushArgs) -> anyhow::Result<()> {
         .map(crate::verify::check_signing_key)
         .transpose()?;
 
-    crate::daemon::ensure_server("")?;
+    crate::daemon::ensure_data_server()?;
     let pushed = crate::daemon::push(&args.reference)?;
     println!("Pushed {}", args.reference);
 

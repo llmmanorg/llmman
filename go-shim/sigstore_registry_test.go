@@ -32,11 +32,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,54 +41,10 @@ import (
 	"testing"
 
 	"github.com/containerd/errdefs"
-	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sigstore/sigstore/pkg/signature"
 )
-
-// startRegistry brings up an in-memory OCI registry and returns its
-// host:port. containerd's resolver talks plain HTTP to a loopback host,
-// which is what makes this work without TLS.
-func startRegistry(t *testing.T) string {
-	t.Helper()
-	return startRegistryWithFault(t, nil)
-}
-
-// startRegistryWithFault is startRegistry with an optional interceptor.
-// Returning true from fault means it has written the response itself and
-// the registry must not see the request — used to simulate a registry
-// that is reachable but failing, as distinct from one that simply has
-// nothing at the requested tag.
-func startRegistryWithFault(t *testing.T, fault func(http.ResponseWriter, *http.Request) bool) string {
-	t.Helper()
-	return startRegistryWithOptions(t, fault)
-}
-
-func startRegistryWithOptions(t *testing.T, fault func(http.ResponseWriter, *http.Request) bool, opts ...registry.Option) string {
-	t.Helper()
-	opts = append(opts, registry.Logger(nopLogger(t)))
-	reg := registry.New(opts...)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if fault != nil && fault(w, r) {
-			return
-		}
-		reg.ServeHTTP(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse registry URL: %v", err)
-	}
-	return u.Host
-}
-
-// nopLogger silences the registry's per-request logging, which is
-// several hundred lines of noise for a passing test.
-func nopLogger(t *testing.T) *log.Logger {
-	t.Helper()
-	return log.New(io.Discard, "", 0)
-}
 
 // writeKeyPair generates a P-256 key pair and writes both halves as PEM,
 // returning their paths. Plain (unencrypted) PKCS#8 and PKIX, which is

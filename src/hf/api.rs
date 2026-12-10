@@ -24,6 +24,9 @@ pub struct HfFile {
     /// blob it is stored as.
     #[serde(default)]
     pub lfs: Option<HfLfs>,
+    /// Xet hash of a Xet-stored file (the `X-Xet-Hash` a `HEAD` would return).
+    #[serde(default, rename = "xetHash")]
+    pub xet_hash: Option<String>,
 }
 
 /// The `lfs` object of an [`HfFile`].
@@ -1124,6 +1127,7 @@ mod tests {
             size,
             kind: "file".to_string(),
             lfs: None,
+            xet_hash: None,
         }
     }
 
@@ -1610,6 +1614,7 @@ mod tests {
                 size: 0,
                 kind: "directory".to_string(),
                 lfs: None,
+                xet_hash: None,
             },
             file("config.json", 32),
             file("README.md", 16),
@@ -1620,6 +1625,7 @@ mod tests {
                 size: 0,
                 kind: "directory".to_string(),
                 lfs: None,
+                xet_hash: None,
             },
         ];
         let picked = select_downloadable_hf_files(&ov_files);

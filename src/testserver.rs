@@ -184,3 +184,37 @@ pub fn server() -> Server {
         thread: Some(thread),
     }
 }
+
+const RENDEZVOUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Holds every caller of [`Rendezvous::meet`] until `want` are waiting at once, then
+/// releases all, now and later. After [`RENDEZVOUS_TIMEOUT`] callers go anyway and the
+/// test's own count check reports the shortfall.
+pub struct Rendezvous {
+    want: usize,
+    arrived: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Rendezvous {
+    pub fn new(want: usize) -> Arc<Self> {
+        Arc::new(Self {
+            want,
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            open: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    pub async fn meet(&self) {
+        let mut open = self.open.subscribe();
+        if self
+            .arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+            >= self.want
+        {
+            self.open.send_replace(true);
+        }
+        let _ = tokio::time::timeout(RENDEZVOUS_TIMEOUT, open.wait_for(|open| *open)).await;
+    }
+}

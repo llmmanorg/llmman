@@ -131,7 +131,7 @@ Environment Variables:
       LLMMAN_HYBRID_LOCAL_BYTES      Largest request a hybrid pair serves locally, in bytes (0 disables; default: from the context length)
       LLMMAN_KEEP_ALIVE              The duration that models stay loaded in memory (default \"5m\")
       LLMMAN_MAX_LOADED_MODELS       Maximum number of loaded models (default: unbounded)
-      LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel transfer streams for safetensors model pulls (default 4)
+      LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
       LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
       LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics (default: off)
       LLMMAN_MODELS                  The path to the models directory
@@ -249,6 +249,11 @@ pub struct ServeArgs {
     /// this first and the daemon then starts instantly.
     #[arg(long)]
     pub pull_only: bool,
+
+    /// Set the inference runtime up in the background once listening, not
+    /// before binding. Used by `llmman pull` and `push`, which run no model.
+    #[arg(long, hide = true, conflicts_with_all = ["pull_only", "detach", "port"])]
+    pub defer_runtime: bool,
 
     /// Run as the backend for MODEL on this port, the way `llama-server
     /// --port` is for a GGUF: the media backend of a diffusion model or
@@ -5603,21 +5608,25 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         _args.no_hardened,
         std::env::var("LLMMAN_NO_HARDENED").ok().as_deref(),
     );
-    let resolved = {
-        let pin = llama_cpp_version.clone();
-        tokio::task::spawn_blocking(move || runtime::resolve(requested, &pin, hardened))
-            .await
-            .context("resolve runtime task panicked")?
-    };
-    let resolved = match resolved {
-        Ok(resolved) => Some(resolved),
-        Err(e) if _args.pull_only => return Err(e),
-        Err(e) => {
-            eprintln!(
-                "[llmman] warning: could not set up the llama.cpp runtime at startup ({e:#}); \
-                 the first model load that needs it will retry"
-            );
-            None
+    let resolved = if _args.defer_runtime {
+        None
+    } else {
+        let resolved = {
+            let pin = llama_cpp_version.clone();
+            tokio::task::spawn_blocking(move || runtime::resolve(requested, &pin, hardened))
+                .await
+                .context("resolve runtime task panicked")?
+        };
+        match resolved {
+            Ok(resolved) => Some(resolved),
+            Err(e) if _args.pull_only => return Err(e),
+            Err(e) => {
+                eprintln!(
+                    "[llmman] warning: could not set up the llama.cpp runtime at startup ({e:#}); \
+                     the first model load that needs it will retry"
+                );
+                None
+            }
         }
     };
     let runtime = runtime::Lazy::new(
@@ -5627,8 +5636,9 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         resolved.clone(),
     );
 
-    // Likewise uv and mlx-lm, with the same failure policy.
-    if let Some(fallback) = installs_mlx {
+    // Likewise uv and mlx-lm, with the same failure policy; deferred with
+    // the runtime.
+    if let Some(fallback) = installs_mlx.filter(|_| !_args.defer_runtime) {
         let installed =
             tokio::task::spawn_blocking(move || crate::mlx_release::ensure_mlx_server(fallback))
                 .await
@@ -5930,6 +5940,20 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
 
     // Background idle-unload reaper — see reap_idle_models's doc comment.
     tokio::spawn(reap_idle_models(state.clone()));
+
+    // `--defer-runtime`: the skipped setup. Runtime::Lazy runs one setup at
+    // a time, so a model load arriving meanwhile waits for this one.
+    if _args.defer_runtime {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = state.0.runtime.resolve().await {
+                eprintln!(
+                    "[llmman] warning: could not set up the llama.cpp runtime ({e:#}); \
+                     the first model load that needs it will retry"
+                );
+            }
+        });
+    }
 
     // If a model was given on the command line, start loading it immediately
     // so the first request finds it already warm.

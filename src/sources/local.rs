@@ -65,6 +65,8 @@ pub(crate) fn pull(local_path: &str, target: &Target<'_>) -> Result<()> {
             local_path: canonical_entry,
             relative_path: rel,
             owned: false,
+            stored: None,
+            hashed: None,
         });
     }
 

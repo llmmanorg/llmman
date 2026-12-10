@@ -18,22 +18,23 @@
 //! normal function call, no subprocess/FFI, since the caller is
 //! already Rust).
 //!
+//! A pull reads every Xet-stored file this way ([`XetPull`]); only a file
+//! not on Xet goes over plain HTTP.
+//!
 //! `hf-xet`'s `xet_session` module is the only dependency needed: it
 //! re-exports `XetFileInfo`/`HeaderMap` directly, no need to depend on
 //! `xet-client`/`xet-data`/`xet-runtime` separately.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use xet::xet_session::{
-    header, HeaderMap, XetFileDownloadGroup, XetFileInfo, XetSession, XetSessionBuilder,
+    header, HeaderMap, XetConfig, XetDownloadStreamGroup, XetFileInfo, XetSession,
+    XetSessionBuilder,
 };
-
-/// How often [`download_to_path`] samples hf-xet's network-byte counter.
-/// Matches the daemon's own poll cadence (`cmd::serve::ollama::stream_ffi_progress`).
-const PROGRESS_POLL: Duration = Duration::from_millis(200);
 
 /// Identifies and authenticates one Xet-backed HuggingFace file — just
 /// the fields the Go shim's own header-parsing already extracts
@@ -104,9 +105,41 @@ impl XetFileRef {
 
 /// A session on the ambient tokio runtime.
 fn new_session() -> Result<XetSession> {
-    XetSessionBuilder::new()
+    XetSessionBuilder::new_with_config(config())
         .build()
         .context("create xet session")
+}
+
+/// hf-xet's configuration, except: no wait for the telemetry flush at the
+/// end of a transfer, and eight initial concurrent range requests. Any set
+/// `HF_XET_*` variable, or `HF_XET_HIGH_PERFORMANCE`/`HF_XET_HP`, wins.
+fn config() -> XetConfig {
+    tuned(XetConfig::new(), |var| std::env::var_os(var).is_some())
+}
+
+/// [`config`] with the environment given as `is_set`.
+fn tuned(config: XetConfig, is_set: impl Fn(&str) -> bool) -> XetConfig {
+    let high_performance = is_set("HF_XET_HIGH_PERFORMANCE") || is_set("HF_XET_HP");
+    let changes = [
+        (
+            "HF_XET_TELEMETRY_FINAL_FLUSH_TIMEOUT",
+            "telemetry.final_flush_timeout",
+            "0s",
+            false,
+        ),
+        (
+            "HF_XET_CLIENT_AC_INITIAL_DOWNLOAD_CONCURRENCY",
+            "client.ac_initial_download_concurrency",
+            "8",
+            high_performance,
+        ),
+    ];
+    changes
+        .into_iter()
+        .filter(|(var, _, _, skip)| !skip && !is_set(var))
+        .fold(config, |config, (_, path, value, _)| {
+            config.clone().with_config(path, value).unwrap_or(config)
+        })
 }
 
 /// Streams `file`'s reconstructed content to `w`, chunk by chunk, with no
@@ -117,8 +150,7 @@ fn new_session() -> Result<XetSession> {
 ///
 /// Chunks arrive in file order while hf-xet fetches many ~64 MiB terms
 /// in parallel, so `w` sees long pauses then bursts. Fine for a pipe; a
-/// caller writing to a local file should prefer [`download_to_path`],
-/// whose progress tracks the wire instead.
+/// caller writing local files should use [`XetPull`].
 pub async fn stream_to_writer(file: &XetFileRef, w: &mut impl Write) -> Result<()> {
     let session = new_session()?;
 
@@ -142,100 +174,122 @@ pub async fn stream_to_writer(file: &XetFileRef, w: &mut impl Write) -> Result<(
     Ok(())
 }
 
-/// Downloads `file` to `dest` (created or truncated), reporting progress
-/// as bytes received from CAS rather than bytes written — via hf-xet's
-/// file-download API, the only one exposing its network-side counter.
-///
-/// `on_progress(delta)` deltas sum to exactly `file.size` on `Ok`: wire
-/// bytes are capped at the file size (chunks are compressed on the wire)
-/// and any shortfall is reported once the download completes.
-///
-/// Unlike [`stream_to_writer`] this hashes nothing; verify `dest` after.
-pub async fn download_to_path(
-    file: &XetFileRef,
-    dest: &Path,
-    mut on_progress: impl FnMut(u64),
-) -> Result<()> {
-    let session = new_session()?;
-
-    let group = session
-        .new_file_download_group()
-        .context("create xet file download group")?
-        .with_token_refresh_url(file.refresh_route(), file.refresh_headers()?)
-        .build()
-        .await
-        .context("authenticate xet download")?;
-    // hf-xet's download runs detached from this future; make sure
-    // dropping it (a sibling in a buffer_unordered failing, say) stops
-    // the transfer rather than leaving it writing to `dest`.
-    let guard = AbortOnDrop(Some(group.clone()));
-
-    // hf-xet resolves a relative `dest` against the process cwd, which
-    // for a daemon is arbitrary.
-    let dest = std::path::absolute(dest).context("absolute path of download destination")?;
-    group
-        .download_file_to_path(file.file_info(), dest)
-        .await
-        .context("start xet download")?;
-
-    // `finish` consumes the group; poll a clone (lock-free) while it runs.
-    let poller = group.clone();
-    report_while(
-        async { group.finish().await.context("xet download").map(|_| ()) },
-        file.size,
-        || poller.progress().total_transfer_bytes_completed,
-        &mut on_progress,
-    )
-    .await?;
-    guard.disarm();
-    Ok(())
+/// The Xet downloads of one pull: one hf-xet session, and one connection
+/// pool and read token per repository revision, shared by all its files.
+pub struct XetPull {
+    session: tokio::sync::OnceCell<XetSession>,
+    groups: tokio::sync::Mutex<HashMap<String, XetDownloadStreamGroup>>,
+    on_progress: Box<dyn Fn(i64) + Send + Sync>,
 }
 
-/// Drives `on_progress` from `wire_bytes()` every [`PROGRESS_POLL`] until
-/// `finish` resolves, then tops up so the deltas sum to exactly `size`.
-async fn report_while(
-    finish: impl std::future::Future<Output = Result<()>>,
-    size: u64,
-    mut wire_bytes: impl FnMut() -> u64,
-    mut on_progress: impl FnMut(u64),
-) -> Result<()> {
-    let mut finish = std::pin::pin!(finish);
-    let mut reported: u64 = 0;
-    loop {
-        tokio::select! {
-            result = &mut finish => {
-                result?;
-                break;
+/// Chunks the writer and the hasher may each lag by; bounds memory on a slow disk.
+const CHUNKS_IN_FLIGHT: usize = 4;
+
+impl XetPull {
+    /// `on_progress(delta)` gets bytes as they are handed over; a failed
+    /// download reports back a negative delta for what it had reported.
+    pub fn new(on_progress: impl Fn(i64) + Send + Sync + 'static) -> Self {
+        Self {
+            session: tokio::sync::OnceCell::new(),
+            groups: Default::default(),
+            on_progress: Box::new(on_progress),
+        }
+    }
+
+    /// Prefetches the session and read token for `like`'s revision in the
+    /// background; an error is left for the download that needs them.
+    pub fn warm(self: &Arc<Self>, like: XetFileRef) {
+        let pull = self.clone();
+        tokio::spawn(async move {
+            let _ = pull.group(&like).await;
+        });
+    }
+
+    async fn session(&self) -> Result<&XetSession> {
+        self.session
+            .get_or_try_init(|| async { new_session() })
+            .await
+    }
+
+    async fn group(&self, file: &XetFileRef) -> Result<XetDownloadStreamGroup> {
+        let key = format!("{}\n{:?}", file.refresh_route(), file.hf_token);
+        let mut groups = self.groups.lock().await;
+        if let Some(group) = groups.get(&key) {
+            return Ok(group.clone());
+        }
+        let group = self
+            .session()
+            .await?
+            .new_download_stream_group()
+            .context("create xet download stream group")?
+            .with_token_refresh_url(file.refresh_route(), file.refresh_headers()?)
+            .build()
+            .await
+            .context("authenticate xet download")?;
+        groups.insert(key, group.clone());
+        Ok(group)
+    }
+
+    /// Downloads `file` to `dest` (created or truncated) through hf-xet's
+    /// ordered stream, writing and hashing each chunk on its own thread.
+    /// Returns the lowercase hex sha256 of the `file.size` bytes written.
+    pub async fn download(&self, file: &XetFileRef, dest: &Path) -> Result<String> {
+        let group = self.group(file).await?;
+        let mut stream = group
+            .download_stream(file.file_info(), None)
+            .await
+            .context("start xet download stream")?;
+
+        let (to_disk, mut for_disk) = tokio::sync::mpsc::channel::<bytes::Bytes>(CHUNKS_IN_FLIGHT);
+        let (to_hash, mut for_hash) = tokio::sync::mpsc::channel::<bytes::Bytes>(CHUNKS_IN_FLIGHT);
+        let path = dest.to_path_buf();
+        let writer = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut out = std::fs::File::create(&path)
+                .with_context(|| format!("create {}", path.display()))?;
+            while let Some(chunk) = for_disk.blocking_recv() {
+                out.write_all(&chunk).context("write downloaded chunk")?;
             }
-            _ = tokio::time::sleep(PROGRESS_POLL) => {
-                let wire = wire_bytes().min(size);
-                if wire > reported {
-                    on_progress(wire - reported);
-                    reported = wire;
+            out.flush().context("write downloaded chunk")
+        });
+        let hasher = tokio::task::spawn_blocking(move || {
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha256::new();
+            while let Some(chunk) = for_hash.blocking_recv() {
+                hasher.update(&chunk);
+            }
+            hex::encode(hasher.finalize())
+        });
+
+        let mut credited = 0u64;
+        let pumped: Result<()> = async {
+            while let Some(chunk) = stream.next().await.context("read xet download stream")? {
+                let len = chunk.len() as u64;
+                // A closed channel means the writer or hasher failed; reported below.
+                if to_hash.send(chunk.clone()).await.is_err() || to_disk.send(chunk).await.is_err()
+                {
+                    break;
                 }
+                credited += len;
+                (self.on_progress)(len as i64);
             }
+            Ok(())
         }
-    }
-    if reported < size {
-        on_progress(size - reported);
-    }
-    Ok(())
-}
-
-/// Aborts an in-flight download group unless disarmed first.
-struct AbortOnDrop(Option<XetFileDownloadGroup>);
-
-impl AbortOnDrop {
-    fn disarm(mut self) {
-        self.0.take();
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(group) = self.0.take() {
-            let _ = group.abort();
+        .await;
+        drop((to_disk, to_hash));
+        let written = writer.await.context("xet writer task panicked")?;
+        let hashed = hasher.await.context("sha256 hashing task panicked")?;
+        let result = pumped.and(written).and_then(|()| {
+            anyhow::ensure!(
+                credited == file.size,
+                "xet download delivered {credited} of {} bytes",
+                file.size
+            );
+            Ok(hashed)
+        });
+        if result.is_err() {
+            (self.on_progress)(-(credited as i64));
         }
+        result
     }
 }
 
@@ -248,6 +302,29 @@ pub fn strip_etag_quotes(etag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[test]
+    fn the_tuned_config_changes_what_is_not_set_and_leaves_the_rest() {
+        let get = |c: &XetConfig, key: &str| c.get(key).unwrap();
+        let unset = tuned(XetConfig::default(), |_| false);
+        assert_eq!(get(&unset, "telemetry.final_flush_timeout"), "0s");
+        assert_eq!(get(&unset, "client.ac_initial_download_concurrency"), "8");
+        let base = XetConfig::default();
+        let set = tuned(XetConfig::default(), |var| var.starts_with("HF_XET_"));
+        for key in [
+            "telemetry.final_flush_timeout",
+            "client.ac_initial_download_concurrency",
+        ] {
+            assert_eq!(get(&set, key), get(&base, key), "{key} is the user's");
+        }
+        let hp = tuned(XetConfig::default(), |var| var == "HF_XET_HP");
+        assert_eq!(
+            get(&hp, "client.ac_initial_download_concurrency"),
+            get(&base, "client.ac_initial_download_concurrency")
+        );
+        assert_eq!(get(&hp, "telemetry.final_flush_timeout"), "0s");
+    }
 
     #[test]
     fn refresh_route_matches_huggingface_hub_xet_read_token_url_shape() {
@@ -294,56 +371,32 @@ mod tests {
         assert_eq!(strip_etag_quotes("unquoted"), "unquoted");
     }
 
-    /// Progress must be reported *while* the download runs, not just as
-    /// one top-up at the end; the wire count is capped at the file size.
-    /// Paused tokio time makes the poll cadence deterministic.
-    #[tokio::test(start_paused = true)]
-    async fn report_while_emits_deltas_during_the_download_and_caps_at_size() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        let wire = Rc::new(Cell::new(0u64));
-        let deltas = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let finish = {
-            let wire = wire.clone();
-            async move {
-                // Bytes arrive across ~5 polls; the wire count then
-                // overshoots the file size (compressed-chunk bookkeeping).
-                for step in [100u64, 200, 300, 400, 550] {
-                    tokio::time::sleep(PROGRESS_POLL).await;
-                    wire.set(step);
-                }
-                tokio::time::sleep(PROGRESS_POLL).await;
-                Ok(())
-            }
+    /// A failed download takes back the progress it reported.
+    #[tokio::test]
+    async fn a_download_that_fails_takes_back_the_progress_it_reported() {
+        let file = XetFileRef {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            repo_type: "models".to_string(),
+            owner_repo: "o/r".to_string(),
+            revision: "c".to_string(),
+            hash: "f8accece953fd366d4ce30597b97acc1ccedc3c785187a5ef6ecb4a8e1755122".to_string(),
+            size: 10,
+            sha256: None,
+            hf_token: None,
         };
-        report_while(finish, 500, || wire.get(), |n| deltas.borrow_mut().push(n))
+        let reported = std::sync::Arc::new(AtomicI64::new(0));
+        let pull = {
+            let reported = reported.clone();
+            XetPull::new(move |n| {
+                reported.fetch_add(n, Ordering::SeqCst);
+            })
+        };
+        let dest = std::env::temp_dir().join(format!("llmman-xet-refused-{}", std::process::id()));
+        pull.download(&file, &dest)
             .await
-            .expect("report_while");
-
-        let deltas = deltas.borrow();
-        assert!(
-            deltas.len() >= 3,
-            "expected several in-flight updates, got {deltas:?}"
-        );
-        assert_eq!(deltas.iter().sum::<u64>(), 500, "deltas must sum to size");
-        assert!(deltas.iter().all(|&d| d > 0), "no zero deltas: {deltas:?}");
-    }
-
-    /// A failing download must not be topped up to look complete.
-    #[tokio::test(start_paused = true)]
-    async fn report_while_propagates_the_error_without_a_top_up() {
-        let mut reported = 0u64;
-        let err = report_while(
-            async { anyhow::bail!("boom") },
-            500,
-            || 0,
-            |n| reported += n,
-        )
-        .await
-        .expect_err("must fail");
-        assert!(err.to_string().contains("boom"));
-        assert_eq!(reported, 0);
+            .expect_err("no Hub is listening");
+        assert_eq!(reported.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_file(&dest);
     }
 
     /// Real streaming download of a small (~450KB), genuinely Xet-backed
@@ -385,7 +438,7 @@ mod tests {
     /// Same file via the to-path API: content must match, and progress
     /// deltas must sum to exactly the file size.
     #[tokio::test]
-    async fn download_to_path_downloads_a_real_small_xet_backed_file_and_reports_its_size() {
+    async fn download_writes_and_hashes_a_real_small_xet_backed_file_and_reports_its_size() {
         let file = XetFileRef {
             endpoint: crate::hf::endpoint(),
             repo_type: "models".to_string(),
@@ -404,12 +457,21 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&dest);
-        let mut reported = 0u64;
-        download_to_path(&file, &dest, |n| reported += n)
-            .await
-            .expect("download_to_path");
+        let reported = std::sync::Arc::new(AtomicI64::new(0));
+        let pull = {
+            let reported = reported.clone();
+            XetPull::new(move |n| {
+                reported.fetch_add(n, Ordering::SeqCst);
+            })
+        };
+        let sha256 = pull.download(&file, &dest).await.expect("download");
         assert_eq!(
-            reported, 453_864,
+            sha256,
+            "8111d5afb0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e500"
+        );
+        assert_eq!(
+            reported.load(Ordering::SeqCst),
+            453_864,
             "progress deltas must sum to the file size"
         );
 

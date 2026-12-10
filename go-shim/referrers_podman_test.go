@@ -98,7 +98,7 @@ func TestPodmanArtifactPushRefusesManifestDigestRewrite(t *testing.T) {
 	}
 
 	destinationCtx := &types.SystemContext{DockerInsecureSkipTLSVerify: types.OptionalBoolTrue}
-	if _, err := pushDescriptorToRegistryWithDestinationContext(context.Background(), dir, ref, desc, destinationCtx, true); err == nil {
+	if _, err := pushDescriptorToRegistryWithDestinationContext(context.Background(), dir, ref, desc, destinationCtx); err == nil {
 		t.Fatal("push succeeded by rewriting an OCI artifact the registry rejected")
 	}
 	if ociPuts.Load() == 0 {
@@ -137,7 +137,7 @@ func TestPodmanPushesFallbackIndexWithoutArtifactBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pushDescriptorToRegistryWithDestinationContext(context.Background(), artifactDir, u.Host+"/org/model:artifact", artifact, sys, true); err != nil {
+	if _, err := pushDescriptorToRegistryWithDestinationContext(context.Background(), artifactDir, u.Host+"/org/model:artifact", artifact, sys); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
