@@ -59,13 +59,18 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
     // Labels section below don't depend on GGUF metadata at all, and
     // still deserve to print even when it can't be read.
     let gguf_info = match &resolved {
-        ModelPath::Gguf(path, _) => match crate::gguf::read_info(path) {
-            Ok(info) => Some(info),
-            Err(e) => {
-                eprintln!("[llmman] reading GGUF metadata for {reference}: {e:#}");
-                None
+        ModelPath::Gguf(path, _) => {
+            match crate::modelpack::gguf_info(&store_path, &cache_path, &manifest) {
+                Some(info) => Some(info),
+                None => match crate::gguf::read_info(path) {
+                    Ok(info) => Some(info),
+                    Err(e) => {
+                        eprintln!("[llmman] reading GGUF metadata for {reference}: {e:#}");
+                        None
+                    }
+                },
             }
-        },
+        }
         ModelPath::SafeTensors(_)
         | ModelPath::Diffusion(_)
         | ModelPath::Omni(_)
@@ -183,10 +188,10 @@ fn print_parameters_block(
         if let Some(arch) = info.architecture() {
             println!("    architecture         {arch}");
         }
-        if info.parameter_count > 0 {
+        if let Some(params) = info.reported_parameter_count() {
             println!(
                 "    parameters           {}",
-                crate::fmt::human_count(info.parameter_count)
+                crate::fmt::human_count(params)
             );
         }
         if let Some(ctx) = info.context_length() {

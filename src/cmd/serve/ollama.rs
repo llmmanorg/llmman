@@ -70,25 +70,16 @@ struct HeaderDetails {
 }
 
 impl HeaderDetails {
-    fn read(gguf: Option<&crate::gguf::Info>, manifest: &crate::storage::oci::Manifest) -> Self {
-        Self::from_gguf(gguf, crate::modelpack::gguf_shard_count(manifest))
-    }
-
-    /// `shards` is how many files the model's GGUF is split into.
-    fn from_gguf(gguf: Option<&crate::gguf::Info>, shards: usize) -> Self {
+    fn from_gguf(gguf: Option<&crate::gguf::Info>) -> Self {
         Self {
             family: gguf
                 .and_then(|i| i.architecture())
                 .unwrap_or_default()
                 .to_string(),
-            // The header's figure, else this file's tensors, which is the
-            // whole model only when it is not a split set.
+            // The header's explicit figure, else the tensor element count
+            // summed across all shards (zero when a split set is incomplete).
             parameter_size: gguf
-                .and_then(|i| {
-                    i.u64("general.parameter_count")
-                        .or_else(|| (shards == 1).then_some(i.parameter_count))
-                })
-                .filter(|n| *n > 0)
+                .and_then(crate::gguf::Info::reported_parameter_count)
                 .map(crate::fmt::human_count)
                 .unwrap_or_default(),
             // The declared file type keeps the mixed-quant variant (the
@@ -186,8 +177,8 @@ impl ModelFacts {
             return (Self::default(), None, None);
         };
         let (gguf, projector) = match &path {
-            crate::modelpack::ModelPath::Gguf(file, projector) => (
-                crate::gguf::read_info(file).ok(),
+            crate::modelpack::ModelPath::Gguf(_, projector) => (
+                crate::modelpack::dir_gguf_info(dir),
                 projector
                     .as_ref()
                     .and_then(|p| crate::gguf::read_info(p).ok()),
@@ -204,7 +195,7 @@ impl ModelFacts {
         }
         let facts = Self::from_headers(
             path.format().to_string(),
-            HeaderDetails::from_gguf(gguf.as_ref(), crate::modelpack::dir_gguf_shard_count(dir)),
+            HeaderDetails::from_gguf(gguf.as_ref()),
             base,
             gguf.as_ref(),
             projector.as_ref(),
@@ -373,7 +364,8 @@ pub(super) fn listed_model_facts(
             let Ok(manifest) = store.read_manifest(&img.digest) else {
                 return Arc::default();
             };
-            let gguf = crate::modelpack::gguf_info(store_path, cache_path, &manifest);
+            let (gguf, weights_pending) =
+                crate::modelpack::gguf_info_checked(store_path, cache_path, &manifest);
             let projector = crate::modelpack::projector_info(store_path, cache_path, &manifest);
             let template = match &gguf {
                 Some(info) => info.str("tokenizer.chat_template").map(str::to_string),
@@ -381,16 +373,16 @@ pub(super) fn listed_model_facts(
             };
             let facts = Arc::new(ModelFacts::from_headers(
                 served_format(store, &manifest),
-                HeaderDetails::read(gguf.as_ref(), &manifest),
+                HeaderDetails::from_gguf(gguf.as_ref()),
                 crate::modelpack::capabilities(store, &manifest),
                 gguf.as_ref(),
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer projector is unextracted.
+            // Not cached while a tar-layer weight shard or projector is unextracted.
             let projector_pending =
                 projector.is_none() && crate::modelpack::has_projector_layer(&manifest);
-            if gguf.is_some() && !projector_pending {
+            if gguf.is_some() && !weights_pending && !projector_pending {
                 MODEL_FACTS
                     .lock()
                     .unwrap()
@@ -745,8 +737,7 @@ pub(super) async fn handle_show(
         model_info: gguf
             .as_ref()
             .map_or_else(|| serde_json::json!({}), model_info_json),
-        details: HeaderDetails::read(gguf.as_ref(), &manifest)
-            .details(served_format(&store, &manifest)),
+        details: HeaderDetails::from_gguf(gguf.as_ref()).details(served_format(&store, &manifest)),
         capabilities,
         template,
         thinking,
