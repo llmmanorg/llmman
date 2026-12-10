@@ -1485,18 +1485,31 @@ fn combine_gguf_shards(
     if parsed.is_empty() {
         return None;
     }
-    let candidate_primary_idx = parsed
-        .iter()
-        .position(|i| i.u64("split.no") == Some(0))
-        .unwrap_or(0);
-    // Only promote a later `split.no == 0` shard over `parsed[0]` when its
-    // declared model identity does not conflict with `parsed[0]`.
-    let primary_idx = if candidate_primary_idx != 0
-        && !headers_compatible(&[&parsed[0], &parsed[candidate_primary_idx]], false)
-    {
+    let primary_idx = if parsed[0].u64("split.no") == Some(0) {
         0
+    } else if let Some(expected) = parsed[0].u64("split.count").filter(|&c| c > 1) {
+        // Only promote a later `split.no == 0` shard over `parsed[0]` when it
+        // uniquely declares the same `split.count > 1` and its model identity
+        // does not conflict with `parsed[0]`.
+        let mut candidates = parsed.iter().enumerate().skip(1).filter(|(_, i)| {
+            i.u64("split.no") == Some(0) && i.u64("split.count") == Some(expected)
+        });
+        match (candidates.next(), candidates.next()) {
+            (Some((idx, cand)), None) if headers_compatible(&[&parsed[0], cand], false) => idx,
+            _ => 0,
+        }
     } else {
-        candidate_primary_idx
+        // When `parsed[0]` is a non-split extra (e.g. `imatrix.gguf` ahead of
+        // split layers in a stored manifest), only promote a unique
+        // `split.no == 0` shard declaring `split.count > 1` with compatible
+        // headers.
+        let mut candidates = parsed.iter().enumerate().skip(1).filter(|(_, i)| {
+            i.u64("split.no") == Some(0) && i.u64("split.count").is_some_and(|c| c > 1)
+        });
+        match (candidates.next(), candidates.next()) {
+            (Some((idx, cand)), None) if headers_compatible(&[&parsed[0], cand], false) => idx,
+            _ => 0,
+        }
     };
     let mut primary = parsed.remove(primary_idx);
 
@@ -6135,5 +6148,110 @@ mod tests {
             dir_gguf_info(compat_suffixless.path()).expect("compatible suffixless pair");
         assert_eq!(compat_info.architecture(), Some("llama"));
         assert_eq!(compat_info.parameter_count, 64);
+
+        // 16. Selected suffixless shard 1 (`a.gguf`, split.count=2) next to a
+        // same-architecture file with `split.no=0, split.count=1` (`b.gguf`):
+        // must NOT promote `b.gguf`; preserves `a.gguf` metadata and zero count.
+        let sel_s1 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 1),
+                ("split.count", 2),
+                ("llama.context_length", 4096),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "a-tmpl"),
+            ],
+            &[],
+            &["blk.1.weight"],
+        );
+        let single_s0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 1),
+                ("llama.context_length", 8192),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "b-tmpl"),
+            ],
+            &[],
+            &["blk.extra.weight"],
+        );
+        let count1_sibling = tempfile::tempdir().unwrap();
+        std::fs::write(count1_sibling.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(count1_sibling.path().join("b.gguf"), &single_s0).unwrap();
+        let count1_info =
+            dir_gguf_info(count1_sibling.path()).expect("selected shard1 vs split.count=1");
+        assert_eq!(count1_info.architecture(), Some("llama"));
+        assert_eq!(count1_info.context_length(), Some(4096));
+        assert_eq!(count1_info.str("tokenizer.chat_template"), Some("a-tmpl"));
+        assert_eq!(count1_info.parameter_count, 0);
+
+        // 17. Selected suffixless shard 1 (`a.gguf`, split.count=2) next to a
+        // same-architecture shard 0 from a different split count (`split.count=3`):
+        // must NOT promote `b.gguf`; preserves `a.gguf` metadata and zero count.
+        let count3_s0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 3),
+                ("llama.context_length", 16384),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "c3-tmpl"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let count3_sibling = tempfile::tempdir().unwrap();
+        std::fs::write(count3_sibling.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(count3_sibling.path().join("b.gguf"), &count3_s0).unwrap();
+        let count3_info =
+            dir_gguf_info(count3_sibling.path()).expect("selected shard1 vs split.count=3");
+        assert_eq!(count3_info.context_length(), Some(4096));
+        assert_eq!(count3_info.str("tokenizer.chat_template"), Some("a-tmpl"));
+        assert_eq!(count3_info.parameter_count, 0);
+
+        // 18. Compatible suffixless shard 0 (`split.no=0, split.count=2`) IS
+        // promoted over selected shard 1 (`a.gguf`) and sums cleanly — both on
+        // its own and when a `split.count=1` sibling is also present.
+        let matching_s0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 2),
+                ("llama.context_length", 8192),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "s0-tmpl"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let rev_compat = tempfile::tempdir().unwrap();
+        std::fs::write(rev_compat.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(rev_compat.path().join("b.gguf"), &matching_s0).unwrap();
+        let rev_compat_info =
+            dir_gguf_info(rev_compat.path()).expect("selected shard1 promotes matching shard0");
+        assert_eq!(rev_compat_info.context_length(), Some(8192));
+        assert_eq!(
+            rev_compat_info.str("tokenizer.chat_template"),
+            Some("s0-tmpl")
+        );
+        assert_eq!(rev_compat_info.parameter_count, 64);
+
+        let rev_with_single = tempfile::tempdir().unwrap();
+        std::fs::write(rev_with_single.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(rev_with_single.path().join("b.gguf"), &single_s0).unwrap();
+        std::fs::write(rev_with_single.path().join("c.gguf"), &matching_s0).unwrap();
+        let rev_with_single_info = dir_gguf_info(rev_with_single.path())
+            .expect("selected shard1 skips split.count=1 and promotes matching shard0");
+        assert_eq!(rev_with_single_info.context_length(), Some(8192));
+        assert_eq!(
+            rev_with_single_info.str("tokenizer.chat_template"),
+            Some("s0-tmpl")
+        );
+        assert_eq!(rev_with_single_info.parameter_count, 64);
     }
 }
