@@ -1466,6 +1466,15 @@ fn headers_compatible(shards: &[&crate::gguf::Info], check_tensor_total: bool) -
 /// Combines parsed headers from a model's primary GGUF file(s) into one
 /// [`crate::gguf::Info`] anchored on shard 0 (preferring `split.no == 0`).
 ///
+/// When `prefer_split_over_plain` is true (stored manifests, matching
+/// [`validate_and_order_gguf_shards`], which drops non-split extras whenever
+/// split shards exist), a leading non-split file (`split.count` absent or `1`)
+/// yields to a unique `split.no == 0` shard declaring `split.count > 1`. When
+/// false (mounted directories, matching [`resolve_model_dir`], which serves
+/// `files[0]` directly), metadata stays anchored on `parsed[0]` unless
+/// `parsed[0]` itself declares `split.count > 1` and a unique compatible shard
+/// 0 shares that `split.count`.
+///
 /// When a split set is complete, unambiguous, and metadata-compatible (every
 /// declared shard `0..split.count` was parsed once with matching `split.count`,
 /// agreeing `general.architecture` / `general.file_type` / `split.tensors.count`,
@@ -1481,11 +1490,14 @@ fn combine_gguf_shards(
     mut parsed: Vec<crate::gguf::Info>,
     total_sources: usize,
     has_unreadable: bool,
+    prefer_split_over_plain: bool,
 ) -> Option<crate::gguf::Info> {
     if parsed.is_empty() {
         return None;
     }
-    let primary_idx = if parsed[0].u64("split.no") == Some(0) {
+    let primary_idx = if parsed[0].u64("split.no") == Some(0)
+        && parsed[0].u64("split.count").is_some_and(|c| c > 1)
+    {
         0
     } else if let Some(expected) = parsed[0].u64("split.count").filter(|&c| c > 1) {
         // Only promote a later `split.no == 0` shard over `parsed[0]` when it
@@ -1498,18 +1510,20 @@ fn combine_gguf_shards(
             (Some((idx, cand)), None) if headers_compatible(&[&parsed[0], cand], false) => idx,
             _ => 0,
         }
-    } else {
-        // When `parsed[0]` is a non-split extra (e.g. `imatrix.gguf` ahead of
-        // split layers in a stored manifest), only promote a unique
-        // `split.no == 0` shard declaring `split.count > 1` with compatible
-        // headers.
+    } else if prefer_split_over_plain {
+        // Stored manifests drop non-split extras (`split.count` absent or `1`,
+        // such as `imatrix.gguf` or a standalone auxiliary GGUF) in favour of
+        // the split set (`validate_and_order_gguf_shards`), so promote a unique
+        // `split.no == 0` shard declaring `split.count > 1`.
         let mut candidates = parsed.iter().enumerate().skip(1).filter(|(_, i)| {
             i.u64("split.no") == Some(0) && i.u64("split.count").is_some_and(|c| c > 1)
         });
         match (candidates.next(), candidates.next()) {
-            (Some((idx, cand)), None) if headers_compatible(&[&parsed[0], cand], false) => idx,
+            (Some((idx, _)), None) => idx,
             _ => 0,
         }
+    } else {
+        0
     };
     let mut primary = parsed.remove(primary_idx);
 
@@ -1632,7 +1646,7 @@ pub fn gguf_info_checked(
     }
 
     (
-        combine_gguf_shards(parsed, total_sources, has_unreadable),
+        combine_gguf_shards(parsed, total_sources, has_unreadable, true),
         pending_extraction,
     )
 }
@@ -2149,7 +2163,7 @@ pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
                 Err(_) => has_unreadable = true,
             }
         }
-        return combine_gguf_shards(parsed, total_sources, has_unreadable);
+        return combine_gguf_shards(parsed, total_sources, has_unreadable, false);
     }
 
     let first = crate::gguf::read_info(&files[0]).ok()?;
@@ -2172,9 +2186,9 @@ pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
                 Err(_) => has_unreadable = true,
             }
         }
-        combine_gguf_shards(parsed, selected_sources, has_unreadable)
+        combine_gguf_shards(parsed, selected_sources, has_unreadable, false)
     } else {
-        combine_gguf_shards(vec![first], total_sources, false)
+        combine_gguf_shards(vec![first], total_sources, false, false)
     }
 }
 
@@ -6253,5 +6267,140 @@ mod tests {
             Some("s0-tmpl")
         );
         assert_eq!(rev_with_single_info.parameter_count, 64);
+
+        // 19. Stored build vs mounted directory with a standalone `a-extra.gguf`
+        // (`split.no=0, split.count=1`, even with a different architecture)
+        // placed before a complete 2-shard set (`m-00001`, `m-00002`):
+        // - Stored build: `resolve_gguf` drops `a-extra.gguf` and serves the
+        //   2-shard set, so `gguf_info` also promotes shard 0 and sums `64`.
+        // - Mounted directory: `resolve_model_dir` serves `a-extra.gguf`
+        //   directly, so `dir_gguf_info` keeps `a-extra.gguf`'s metadata and
+        //   clears `parameter_count` to `0`.
+        let same_arch_extra = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 1),
+                ("llama.context_length", 1024),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "same-extra-tmpl"),
+            ],
+            &[],
+            &["blk.extra.weight"],
+        );
+        let other_arch_extra = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 1),
+                ("other.context_length", 2048),
+            ],
+            &[
+                ("general.architecture", "other"),
+                ("tokenizer.chat_template", "extra-tmpl"),
+            ],
+            &[],
+            &["blk.extra.weight"],
+        );
+        for (tag, extra_bytes, expected_dir_arch, expected_dir_ctx, expected_dir_tmpl) in [
+            (
+                "same-arch",
+                &same_arch_extra,
+                "llama",
+                1024u64,
+                "same-extra-tmpl",
+            ),
+            (
+                "other-arch",
+                &other_arch_extra,
+                "other",
+                2048u64,
+                "extra-tmpl",
+            ),
+        ] {
+            let d_extra = add_layer(&store, extra_bytes, "a-extra.gguf");
+            let d_s0 = add_layer(&store, &matching_s0, "m-00001-of-00002.gguf");
+            let d_s1 = add_layer(&store, &sel_s1, "m-00002-of-00002.gguf");
+            let mut stored_extra_manifest = manifest.clone();
+            stored_extra_manifest.layers = vec![d_extra, d_s0, d_s1];
+
+            let resolve_cache = tempfile::tempdir().unwrap();
+            let digest = format!("sha256:{:064x}", tag.len());
+            let (served_path, _) = resolve_gguf(
+                store.root(),
+                resolve_cache.path(),
+                &digest,
+                &stored_extra_manifest,
+            )
+            .expect("stored resolve_gguf accepts standalone split.count=1 extra")
+            .expect("stored resolve_gguf returns split primary");
+            let served_header = crate::gguf::read_info(&served_path).unwrap();
+            assert_eq!(served_header.architecture(), Some("llama"));
+            assert_eq!(served_header.context_length(), Some(8192));
+            assert_eq!(
+                served_header.str("tokenizer.chat_template"),
+                Some("s0-tmpl")
+            );
+
+            let stored_info = gguf_info(store.root(), resolve_cache.path(), &stored_extra_manifest)
+                .expect("stored gguf_info promotes split shard 0 over split.count=1 extra");
+            assert_eq!(stored_info.architecture(), Some("llama"));
+            assert_eq!(stored_info.context_length(), Some(8192));
+            assert_eq!(stored_info.str("tokenizer.chat_template"), Some("s0-tmpl"));
+            assert_eq!(stored_info.parameter_count, 64);
+
+            let mounted_extra = tempfile::tempdir().unwrap();
+            std::fs::write(mounted_extra.path().join("a-extra.gguf"), extra_bytes).unwrap();
+            std::fs::write(
+                mounted_extra.path().join("m-00001-of-00002.gguf"),
+                &matching_s0,
+            )
+            .unwrap();
+            std::fs::write(mounted_extra.path().join("m-00002-of-00002.gguf"), &sel_s1).unwrap();
+            let ModelPath::Gguf(mounted_served, None) =
+                resolve_model_dir(mounted_extra.path()).unwrap()
+            else {
+                panic!("expected mounted GGUF");
+            };
+            assert_eq!(
+                mounted_served.file_name().and_then(|n| n.to_str()),
+                Some("a-extra.gguf")
+            );
+            let mounted_info = dir_gguf_info(mounted_extra.path())
+                .expect("mounted dir_gguf_info keeps served a-extra.gguf");
+            assert_eq!(mounted_info.architecture(), Some(expected_dir_arch));
+            assert_eq!(mounted_info.context_length(), Some(expected_dir_ctx));
+            assert_eq!(
+                mounted_info.str("tokenizer.chat_template"),
+                Some(expected_dir_tmpl)
+            );
+            assert_eq!(mounted_info.parameter_count, 0);
+        }
+
+        // 20. Mounted directory with malformed named `alpha-00001-of-00002.gguf`
+        // declaring `split.no=0, split.count=1` next to `alpha-00002-of-00002.gguf`
+        // declaring `split.no=0, split.count=2`: `resolve_model_dir` serves
+        // `alpha-00001`, so `dir_gguf_info` preserves `alpha-00001`'s metadata
+        // and clears `parameter_count` to `0`.
+        let named_malformed = tempfile::tempdir().unwrap();
+        std::fs::write(
+            named_malformed.path().join("alpha-00001-of-00002.gguf"),
+            &other_arch_extra,
+        )
+        .unwrap();
+        std::fs::write(
+            named_malformed.path().join("alpha-00002-of-00002.gguf"),
+            &matching_s0,
+        )
+        .unwrap();
+        let named_malformed_info =
+            dir_gguf_info(named_malformed.path()).expect("named malformed keeps files[0]");
+        assert_eq!(named_malformed_info.architecture(), Some("other"));
+        assert_eq!(named_malformed_info.context_length(), Some(2048));
+        assert_eq!(
+            named_malformed_info.str("tokenizer.chat_template"),
+            Some("extra-tmpl")
+        );
+        assert_eq!(named_malformed_info.parameter_count, 0);
     }
 }
