@@ -623,6 +623,7 @@ installed:
 | `docker-agent` | Docker Agent | yes |
 | `vibe` | Mistral Vibe CLI | yes |
 | `muse` | Meta Muse Code (also `muse-code`; its session, `resume` and `exec`; run its other subcommands with `muse` directly; offered the first 300 models, or as many as fit on its command line) | yes |
+| `pool` | Poolside Pool (its standalone mode, so no `pool login`) | yes |
 | `hermes` | Hermes Agent | yes, but the daemon holds the key (below) |
 | `agy` | Antigravity CLI (offered in the list's order: the launched provider's models first) | yes |
 | `gemini` | Gemini CLI (one model: `/model` does not change it) | yes: its model calls go to `llmman serve`, and it holds a session token or the daemon's own key, never a provider key |
@@ -715,7 +716,7 @@ such as one models.dev does not list yet, takes any effort level.
 
 `thinking` goes to all but opencode as `medium`, which llmman serves as
 thinking on. `kimi`, `openclaw`, `gemini`, `agy`, `goose`,
-`goose-desktop`, `docker-agent` and `vibe` cannot carry a variant here, so they
+`goose-desktop`, `docker-agent`, `vibe` and `pool` cannot carry a variant here, so they
 refuse one.
 
 ## Wire formats

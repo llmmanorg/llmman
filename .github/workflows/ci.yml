@@ -88,6 +88,10 @@ env:
   # Bumping this means new SHA-256s in "Install Muse Code (e2e)"; the
   # release's `&file=manifest.json` lists them.
   MUSE_CLI_VERSION: "1.4.25-R9361.1"
+  # Poolside's Pool for launch_e2e's real `launch pool` test. Bumping this
+  # means new SHA-256s in "Install Pool (e2e)"; the release's
+  # checksums.txt lists them.
+  POOL_CLI_VERSION: "1.0.16"
 
 jobs:
   # --------------------------------------------------------------------------
@@ -1618,7 +1622,7 @@ jobs:
   # --------------------------------------------------------------------------
   # E2E: `llmman launch
   # <claude|agy|opencode|pi|omp|codex|copilot|droid|cline|grok|qwen|hermes|openclaw|dsh|
-  # goose|goose-desktop|docker-agent|muse> --model
+  # goose|goose-desktop|docker-agent|muse|pool> --model
   # qwen3.5:0.8b` (tests/launch_e2e.rs) against a real `llmman serve`, a
   # real pulled model, a real llama-server, and the real third-party CLIs
   # — not mocks, except goose-desktop, a GUI whose test supplies its own
@@ -1660,14 +1664,14 @@ jobs:
     # that reason, and its own identical `if:` condition below — or when
     # dispatched by hand on a branch (see `workflow_dispatch` above).
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-    # 17 tests run serialized (--test-threads=1 + lock_serial(); vibe is an
-    # 18th that skips, as nothing here installs it), so the
-    # worst case sums all 17's own retry budgets: MAX_ATTEMPTS * TIMEOUT
+    # 18 tests run serialized (--test-threads=1 + lock_serial(); vibe is a
+    # 19th that skips, as nothing here installs it), so the
+    # worst case sums all 18's own retry budgets: MAX_ATTEMPTS * TIMEOUT
     # (3 * 600s = 30 min) each — a timeout itself never retries (see
     # launch_and_assert's own doc comment), so 30 min/test is only hit if
     # every attempt fails via a missing "pong" instead. Plus warm_model()'s
     # own separate TIMEOUT budget (10 min), paid at most once across all
-    # tests (guarded by WARM's own Once). 17*30 + 10 = 520 min.
+    # tests (guarded by WARM's own Once). 18*30 + 10 = 550 min.
     # `launch_goose_desktop_env` runs serialized with them but multiplies
     # by nothing: its shim exits at once, so it carries a single TIMEOUT
     # budget like the safetensors tests below rather than a retry one.
@@ -1676,16 +1680,16 @@ jobs:
     # launch_and_assert's own doc comment) — a run can still legitimately
     # take this long in wall-clock time before giving up.
     #
-    # +90 (610) for the vllm-plugin steps' own per-step budgets below: up
+    # +90 (640) for the vllm-plugin steps' own per-step budgets below: up
     # to 60 min for "Install vLLM (e2e)" (wheel downloads, but a
     # slow/retried one on a bad connection) plus up to 30 min for
     # "pytest -m e2e (vllm-plugin)".
     #
-    # +10 (620) for `serve_mlx_safetensors_model`'s own single TIMEOUT
+    # +10 (650) for `serve_mlx_safetensors_model`'s own single TIMEOUT
     # budget (10 min, same 600s as warm_model's) — it doesn't go through
     # launch_and_assert's retry loop at all (a real failure there is
     # always a deterministic llmman bug worth failing loudly on, not
-    # small-model sampling variance), so unlike the 17 launch tests above
+    # small-model sampling variance), so unlike the 18 launch tests above
     # it never multiplies by MAX_ATTEMPTS.
     #
     # +10 for the one-off `launch hermes` runtime warm-up
@@ -1696,7 +1700,7 @@ jobs:
     # `serve_sglang_safetensors_model` (20 min each, no retries, like the
     # mlx test) and "Install SGLang (e2e)"'s 40-minute budget.
     #
-    # 680 in total, but 360 is GitHub's own hard limit for a hosted-runner
+    # 710 in total, but 360 is GitHub's own hard limit for a hosted-runner
     # job and kills a run past it regardless, so the number here stays at
     # 400 rather than chasing a budget neither it nor GitHub can grant.
     timeout-minutes: 400
@@ -2117,6 +2121,69 @@ jobs:
             exit 1
           fi
           echo "$bin_dir" >> "$GITHUB_PATH"
+
+      # Pool's GitHub release has a tarball per platform, covering every E2E
+      # target; taking it directly pins POOL_CLI_VERSION by SHA-256. No
+      # login needed: launch_pool selects Pool's standalone mode.
+      - name: Install Pool (e2e)
+        shell: bash
+        run: |
+          set -o pipefail
+          case "${{ runner.os }}-${{ runner.arch }}" in
+            Linux-X64)     platform=linux-amd64;   exe=pool;     digest=e86aa8c9feef003540673ab494e91bfadc273218d531c43d662cafb69e464146 ;;
+            Linux-ARM64)   platform=linux-arm64;   exe=pool;     digest=466343b66b03ee4e66476fcc69be1eb5bf8e9155a4ab73e0e72a232d1f8d2a12 ;;
+            macOS-ARM64)   platform=darwin-arm64;  exe=pool;     digest=0932af3eb2b57a863acacb664ec8b2b1d3a76c2570a788b086001608cc585f74 ;;
+            Windows-X64)   platform=windows-amd64; exe=pool.exe; digest=3e324f1a4b5855ba5363232c06461ec9d6d2ae1a341c827221e79779f8f2bc6f ;;
+            Windows-ARM64) platform=windows-arm64; exe=pool.exe; digest=8dc7d014ced3e9d3ced240bbc7dabaf696bf59f118bd271d9f4e8561e415d75b ;;
+            *) echo "::error::no pinned Pool build for ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
+          esac
+          tarball="pool-$platform.tar.gz"
+          url="https://github.com/poolsideai/pool/releases/download/v$POOL_CLI_VERSION/$tarball"
+          bin_dir="$RUNNER_TEMP/pool"
+          mkdir -p "$bin_dir"
+
+          max_attempts=6
+          for attempt in $(seq 1 "$max_attempts"); do
+            # Not `--max-time`: a stalled transfer ends and is retried, but a
+            # slow one that is still moving finishes.
+            if curl -fsSL --connect-timeout 20 --speed-time 60 --speed-limit 1000 -o "$bin_dir/$tarball" "$url"; then
+              break
+            elif [ "$attempt" -eq "$max_attempts" ]; then
+              echo "::error::pool download failed on ${{ runner.os }} ${{ runner.arch }} after $max_attempts attempts"
+              exit 1
+            fi
+            echo "::warning::pool download failed on ${{ runner.os }} ${{ runner.arch }} (attempt $attempt/$max_attempts); retrying"
+            sleep "$((5 * 2 ** (attempt - 1)))"
+          done
+          if ! (cd "$bin_dir" && if command -v sha256sum >/dev/null 2>&1; then
+                  echo "$digest  $tarball" | sha256sum -c -
+                else
+                  echo "$digest  $tarball" | shasum -a 256 -c -
+                fi); then
+            echo "::error::pool $tarball did not match its pinned SHA-256"
+            exit 1
+          fi
+          # The tarball holds one file, `pool-<platform>[.exe]`. Extracted by
+          # its bare name: on Windows $RUNNER_TEMP is a native `D:\...` path,
+          # and tar reads the colon in it as a remote host.
+          if ! (cd "$bin_dir" && tar -xzf "$tarball"); then
+            echo "::error::pool $tarball did not extract on ${{ runner.os }} ${{ runner.arch }}"
+            exit 1
+          fi
+          mv "$bin_dir/pool-$platform${exe#pool}" "$bin_dir/$exe"
+          rm "$bin_dir/$tarball"
+          chmod +x "$bin_dir/$exe"
+          if ! version_output=$("$bin_dir/$exe" --version 2>&1); then
+            echo "::error::pool --version failed on ${{ runner.os }} ${{ runner.arch }}: $version_output"
+            exit 1
+          fi
+          # Later steps read $GITHUB_PATH outside this bash; cygpath gives
+          # them a native path.
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$bin_dir" >> "$GITHUB_PATH"
+          else
+            echo "$bin_dir" >> "$GITHUB_PATH"
+          fi
 
       # One static binary per platform, covering every E2E target. Onto
       # PATH rather than ~/.docker/cli-plugins, which run_launch's fresh

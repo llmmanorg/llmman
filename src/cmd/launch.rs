@@ -52,6 +52,7 @@ mod opencode;
 mod optimizer;
 mod pi;
 mod plan;
+mod pool;
 mod qwen;
 mod sandbox;
 mod vibe;
@@ -202,6 +203,7 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
         || name.eq_ignore_ascii_case("copilot-cli")
         || name.eq_ignore_ascii_case("droid")
         || name.eq_ignore_ascii_case("muse")
+        || name.eq_ignore_ascii_case("pool")
     {
         common::check_daemon_key_transport(name)?;
     }
@@ -327,6 +329,7 @@ fn integration_key() -> String {
 /// Droid's `exec` argument builder does the same for its custom model id;
 /// interactive Droid reads the generated session default instead.
 /// claude: `claude::claude_args` likewise drops the generated `--model`.
+/// pool: `pool::pool_env` puts a forwarded one in its model variable too.
 /// Not docker-agent: its `--model` replaces the whole model entry
 /// `docker_agent::docker_agent_document` wrote, `base_url` included, so
 /// a forwarded one reaches api.openai.com.
@@ -351,6 +354,7 @@ const MODEL_FLAG_FORWARDED: &[&str] = &[
     "copilot-cli",
     "droid",
     "muse",
+    "pool",
 ];
 
 /// Says so when a `--model` after `--` is the one an integration in
@@ -447,6 +451,7 @@ fn declares_context_window(integration: &str) -> bool {
             | "openclaw"
             | "vibe"
             | "muse"
+            | "pool"
             | "copilot"
             | "copilot-cli"
     )
@@ -672,6 +677,11 @@ const INTEGRATIONS: &[Integration] = &[
         description: "Meta Muse Code",
         binary: "muse",
     },
+    Integration {
+        name: "pool",
+        description: "Poolside Pool",
+        binary: "pool",
+    },
 ];
 
 /// The registered name for a launch name (any case, or an alias): what
@@ -782,6 +792,7 @@ fn test_temp_dir(tag: &str) -> PathBuf {
 fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     match i.name {
         "copilot" | "droid" | "muse" => common::find_on_path_or_local_bin(i.binary),
+        "pool" => pool::find_pool(),
         "opencode" => opencode::find_opencode(),
         "omp" => omp::find_omp(),
         "qwen" => qwen::find_qwen(),
@@ -838,6 +849,10 @@ const VARIANT_UNSUPPORTED: &[(&str, &str)] = &[
     ("goose-desktop", "it sends effort only for OpenAI's models"),
     ("docker-agent", "it ignores thinking_budget here"),
     ("vibe", "llmman does not set its thinking yet"),
+    (
+        "pool",
+        "Pool offers no thinking level for an OpenAI-compatible endpoint",
+    ),
 ];
 
 const LOW_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -1029,6 +1044,7 @@ fn launch(
         "docker-agent" => docker_agent::launch_docker_agent(model, api_key, models, extra_args),
         "vibe" => vibe::launch_vibe(model, api_key, context_window, models, extra_args),
         "muse" => muse::launch_muse(model, api_key, effort, models, extra_args),
+        "pool" => pool::launch_pool(model, api_key, context_window, models, extra_args),
         other => Err(unknown_integration(other)),
     }
 }
@@ -1111,6 +1127,7 @@ fn sandbox_state(name: &str) -> anyhow::Result<Vec<sandbox::State>> {
             env_dir("VIBE_HOME").unwrap_or_else(|| home.join(".vibe"))
         )],
         "muse" => vec![Dir(config.join("muse")), Dir(data.join("muse"))],
+        "pool" => pool::pool_state(&home, &config, &data, &state),
         "gemini" => vec![Dir(home.join(".gemini"))],
         "agy" => vec![Dir(agy::agy_settings_dir()?)],
         "hermes" => vec![Dir(hermes::hermes_home()?)],
@@ -1807,6 +1824,8 @@ mod tests {
         assert!(declares_context_window("pi"));
         assert!(declares_context_window("omp"));
         assert!(declares_context_window("muse"));
+        // pool is told it through POOLSIDE_STANDALONE_CONTEXT_LENGTH
+        assert!(declares_context_window("pool"));
         assert!(declares_context_window("kimi"));
         assert!(declares_context_window("openclaw"));
         // claude is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS
@@ -1927,6 +1946,22 @@ mod tests {
             none.contains("muse cannot start at --variant none"),
             "{none}"
         );
+    }
+
+    #[test]
+    fn pool_is_an_env_configured_integration_provider_can_drive() {
+        let entry = INTEGRATIONS
+            .iter()
+            .find(|i| i.name == "pool")
+            .expect("pool is not an integration");
+        assert_eq!(entry.binary, "pool");
+        assert!(MODEL_FLAG_FORWARDED.contains(&"pool"));
+        assert!(check_provider_supported("pool").is_ok());
+        assert!(!PROVIDER_NEEDS_DAEMON_KEY.contains(&"pool"));
+        assert!(!CONFIGURED_BY_FILE.contains(&"pool"));
+        let err = spell_variant("pool", "high").unwrap_err().to_string();
+        assert!(err.contains("--variant does not work with pool"), "{err}");
+        assert_eq!(canonical_integration("Pool"), Some("pool"));
     }
 
     #[test]
