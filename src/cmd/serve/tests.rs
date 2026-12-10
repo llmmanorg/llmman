@@ -10880,7 +10880,8 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
         mount_dir.path(),
     );
 
-    // Before shard 0 is extracted, facts must not be cached yet.
+    // Before shard 0 is extracted, facts must not be cached yet and /api/show
+    // must not surface shard 1's keys as model_info.
     let (before_tags, _) = both_lists(&state).await;
     let pending = before_tags
         .iter()
@@ -10889,6 +10890,11 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
     assert_eq!(pending["details"]["family"], "");
     assert_eq!(pending["details"]["parameter_size"], "");
     assert_eq!(ollama::cached_model_facts(&store_dir), 0);
+    let (status, show_pending) = show_mounted(&state, "docker.io/ai/split-pending:latest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show_pending["model_info"], serde_json::json!({}));
+    assert_eq!(show_pending["details"]["family"], "");
+    assert_eq!(show_pending["details"]["parameter_size"], "");
 
     // Mounted directory with two distinct split sets reports `alpha`'s 64.
     let mounted = before_tags

@@ -1112,11 +1112,6 @@ fn find_ggufs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The first `.gguf` (or `.gguf_v2`) file under `dir`, in name order.
-fn find_gguf(dir: &Path) -> Option<PathBuf> {
-    find_ggufs(dir).into_iter().next()
-}
-
 /// True if the file at `path` starts with the GGUF magic.
 fn blob_is_gguf(path: &Path) -> bool {
     use std::io::Read as _;
@@ -1371,6 +1366,20 @@ pub fn resolve_speculative_draft(
     )
 }
 
+/// Whether a split shard 0 header still needs sibling shards read to populate
+/// `reported_parameter_count` or `quantization`. When shard 0 already declares
+/// a non-zero `general.parameter_count` and either carries tensors or a
+/// recognised `general.file_type`, sibling shards are not opened.
+fn shard_zero_needs_siblings(info: &crate::gguf::Info) -> bool {
+    let has_params = info.u64("general.parameter_count").is_some_and(|n| n > 0);
+    let has_quant = info.quantization.is_some()
+        || info
+            .u64("general.file_type")
+            .and_then(crate::gguf::file_type_name)
+            .is_some();
+    !(has_params && has_quant)
+}
+
 /// Validates and summarizes candidate GGUF shards in one pass via
 /// [`validate_and_order_gguf_shards`].
 ///
@@ -1379,10 +1388,10 @@ pub fn resolve_speculative_draft(
 ///   `quantization` falling back to later shards for `--split-no-tensor-first`);
 ///   for non-split files, returns the first ordered header (zeroing
 ///   `parameter_count` when more than one file is present).
-/// - On `Err`: returns `fallback()` (if any) with `parameter_count = 0`.
+/// - On `Err`: returns `fallback` (if any) with `parameter_count = 0`.
 fn sum_gguf_shards<T: Ord>(
     shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, T)>,
-    fallback: impl FnOnce() -> Option<crate::gguf::Info>,
+    fallback: Option<crate::gguf::Info>,
 ) -> Option<crate::gguf::Info> {
     match validate_and_order_gguf_shards(shards) {
         Ok(ordered) => {
@@ -1407,25 +1416,25 @@ fn sum_gguf_shards<T: Ord>(
             Some(primary)
         }
         Err(_) => {
-            let mut info = fallback()?;
+            let mut info = fallback?;
             info.parameter_count = 0;
             Some(info)
         }
     }
 }
 
-/// Like [`gguf_info`], also reporting whether any primary weight layer is not
-/// a raw GGUF blob and has not been extracted into `cache_path` yet (so
-/// callers that cache `ModelFacts` defer caching until all weight shards are
-/// available).
-pub fn gguf_info_checked(
+/// Collects candidate primary GGUF weight files for `manifest` sorted by
+/// `(filename, path)` to match `resolve_gguf`, without reading any GGUF
+/// headers. Also reports whether any non-raw weight layer has not been
+/// extracted into `cache_path` yet.
+fn gguf_weight_sources(
     store_path: &Path,
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
-) -> (Option<crate::gguf::Info>, bool) {
+) -> (Vec<(std::ffi::OsString, Option<PathBuf>)>, bool) {
     let weight_layers = gguf_weight_layers(manifest);
     if weight_layers.is_empty() {
-        return (None, false);
+        return (Vec::new(), false);
     }
 
     let mut sources: Vec<(std::ffi::OsString, Option<PathBuf>)> = Vec::new();
@@ -1473,50 +1482,156 @@ pub fn gguf_info_checked(
     // Order candidate sources by `(filename, path)` to match `resolve_gguf`
     // (`validate_and_order_gguf_shards`).
     sources.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    (sources, pending_extraction)
+}
 
-    let fallback_sources: Vec<Option<PathBuf>> = sources.iter().map(|(_, p)| p.clone()).collect();
-    let shards = sources
+/// Reads the primary GGUF header from sorted candidate `sources`, opening
+/// sibling shards only when needed.
+///
+/// - Probes shard 0 first (preferring a unique `00001-of-NNNNN` filename suffix
+///   so non-split extras sorting earlier do not trigger extra reads).
+/// - When shard 0 declares `split.count > 1` and either `sum_siblings` is
+///   `false` (e.g. `chat_template`) or shard 0 already has a non-zero
+///   `general.parameter_count` and quantization metadata, returns shard 0
+///   immediately without reading sibling shards.
+/// - When a split set is present but shard 0 is unavailable, returns `None`
+///   rather than substituting a later shard's header.
+fn read_gguf_info_from_sources(
+    sources: Vec<(std::ffi::OsString, Option<PathBuf>)>,
+    sum_siblings: bool,
+    mut read_info: impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+) -> Option<crate::gguf::Info> {
+    if sources.is_empty() {
+        return None;
+    }
+
+    let mut read_source = |path: &Option<PathBuf>| match path {
+        Some(p) => read_info(p),
+        None => Err(anyhow!("GGUF layer not extracted")),
+    };
+
+    if sources.len() == 1 {
+        let mut info = read_source(&sources[0].1).ok()?;
+        if info.u64("split.count").is_some_and(|c| c > 1) {
+            if info.u64("split.no") != Some(0) {
+                return None;
+            }
+            info.parameter_count = 0;
+        } else if split_suffix(&sources[0].0)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, total)| total > 1)
+        {
+            info.parameter_count = 0;
+        }
+        return Some(info);
+    }
+
+    // Prefer a unique filename-identified shard 0 (`-00001-of-NNNNN`) so a
+    // split model with a leading non-split extra still probes shard 0 first.
+    let mut shard0_hint: Option<usize> = None;
+    let mut multiple_hints = false;
+    for (idx, (name, _)) in sources.iter().enumerate() {
+        if let Ok(Some((1, total))) = split_suffix(name) {
+            if total > 1 {
+                if shard0_hint.is_some() {
+                    multiple_hints = true;
+                    break;
+                }
+                shard0_hint = Some(idx);
+            }
+        }
+    }
+    let probe_idx = if !multiple_hints {
+        shard0_hint.unwrap_or(0)
+    } else {
+        0
+    };
+
+    let probe_res = read_source(&sources[probe_idx].1);
+    if let Ok(ref info) = probe_res {
+        let is_split_zero = info.u64("split.no") == Some(0)
+            && info.u64("split.count").is_some_and(|count| {
+                count > 1
+                    && match split_suffix(&sources[probe_idx].0) {
+                        Ok(Some((idx, total))) if total > 1 => idx == 1 && total == count,
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
+            });
+        if is_split_zero && (!sum_siblings || !shard_zero_needs_siblings(info)) {
+            let mut info = probe_res.ok()?;
+            info.parameter_count = 0;
+            return Some(info);
+        }
+    }
+
+    let mut probe_res = Some(probe_res);
+    let shards: Vec<(
+        std::ffi::OsString,
+        anyhow::Result<crate::gguf::Info>,
+        Option<PathBuf>,
+    )> = sources
         .into_iter()
-        .map(|(name, path)| {
-            let info = match &path {
-                Some(p) => crate::gguf::read_info(p),
-                None => Err(anyhow!("GGUF layer not extracted")),
+        .enumerate()
+        .map(|(idx, (name, path))| {
+            let info = if idx == probe_idx {
+                probe_res.take().unwrap()
+            } else {
+                read_source(&path)
             };
             (name, info, path)
         })
         .collect();
 
-    let info = sum_gguf_shards(shards, || {
-        let mut first_split = None;
-        let mut first_source = None;
-        for (idx, path) in fallback_sources.iter().enumerate() {
-            let Some(path) = path else { continue };
-            let Ok(info) = crate::gguf::read_info(path) else {
-                continue;
-            };
-            if info.u64("split.count").is_some_and(|c| c > 1) {
-                if info.u64("split.no") == Some(0) {
-                    return Some(info);
-                }
-                if first_split.is_none() {
-                    first_split = Some(info);
-                }
-            } else if idx == 0 {
-                first_source = Some(info);
+    // Fallback when shard validation fails: keep shard 0 if any split shard is
+    // present (returning `None` if shard 0 itself is unavailable rather than
+    // exposing a later shard's keys as model_info), or keep `sources[0]` when
+    // no split shard was found.
+    let mut saw_split = false;
+    let mut shard0_fallback = None;
+    let mut plain0_fallback = None;
+    for (idx, (_, res, _)) in shards.iter().enumerate() {
+        let Ok(info) = res else { continue };
+        if info.u64("split.count").is_some_and(|c| c > 1) {
+            saw_split = true;
+            if info.u64("split.no") == Some(0) && shard0_fallback.is_none() {
+                shard0_fallback = Some(info.clone());
             }
+        } else if idx == 0 {
+            plain0_fallback = Some(info.clone());
         }
-        first_split.or(first_source)
-    });
+    }
+    let fallback = if saw_split {
+        shard0_fallback
+    } else {
+        plain0_fallback
+    };
 
+    sum_gguf_shards(shards, fallback)
+}
+
+/// Like [`gguf_info`], also reporting whether any primary weight layer is not
+/// a raw GGUF blob and has not been extracted into `cache_path` yet (so
+/// callers that cache `ModelFacts` defer caching until all weight shards are
+/// available).
+pub fn gguf_info_checked(
+    store_path: &Path,
+    cache_path: &Path,
+    manifest: &crate::storage::oci::Manifest,
+) -> (Option<crate::gguf::Info>, bool) {
+    let (sources, pending_extraction) = gguf_weight_sources(store_path, cache_path, manifest);
+    let info = read_gguf_info_from_sources(sources, true, crate::gguf::read_info);
     (info, pending_extraction)
 }
 
 /// The model's parsed GGUF header: the blob as stored, or a tar layer
-/// already extracted. For split GGUF sets, metadata comes from shard 0 and
-/// `parameter_count` is summed across every shard when all shards are
-/// readable (or zeroed when incomplete). Like [`chat_template`] it extracts
-/// nothing itself, so a read-only caller never copies a checkout into the
-/// cache. `None` for a checkout-layout model, or a header that will not parse.
+/// already extracted. For split GGUF sets, metadata comes from shard 0 (or
+/// `None` if shard 0 is unavailable) and `parameter_count` is summed across
+/// sibling shards only when shard 0 lacks a non-zero `general.parameter_count`
+/// (or quantization metadata). Like [`chat_template`] it extracts nothing
+/// itself, so a read-only caller never copies a checkout into the cache.
+/// `None` for a checkout-layout model, or a header that will not parse.
 pub fn gguf_info(
     store_path: &Path,
     cache_path: &Path,
@@ -1545,7 +1660,7 @@ pub fn projector_info(
 /// Ollama's `api.ShowResponse.Template`: the model's chat template, read
 /// without extracting anything (a read-only `/api/show` must not copy a
 /// checkout into the cache). A GGUF's `tokenizer.chat_template`, from
-/// the blob as stored or a tar layer already extracted; else a
+/// shard 0 as stored or a tar layer already extracted; else a
 /// checkout's `chat_template.jinja`, or `tokenizer_config.json`'s
 /// `chat_template` (the `default` of Transformers' named templates).
 pub fn chat_template(
@@ -1555,7 +1670,8 @@ pub fn chat_template(
     manifest: &crate::storage::oci::Manifest,
 ) -> Option<String> {
     if gguf_layers(manifest).is_some() {
-        return gguf_info(store_path, cache_path, manifest)?
+        let (sources, _) = gguf_weight_sources(store_path, cache_path, manifest);
+        return read_gguf_info_from_sources(sources, false, crate::gguf::read_info)?
             .str("tokenizer.chat_template")
             .map(str::to_string);
     }
@@ -1637,23 +1753,11 @@ pub fn read_layer_text(
 /// The most [`read_layer_text`] reads out of a compressed layer.
 const MAX_COMPRESSED_TEXT: u64 = 64 << 20;
 
-/// The GGUF a tar layer was already extracted to, if any.
-fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
-    let layer_dir = cache_path.join(layer_hex);
-    std::fs::read_dir(&layer_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| is_gguf_fs_path(p))
-        .or_else(|| find_gguf(&layers::extracted_files(&layer_dir)?))
-}
-
-/// Every primary weight GGUF a tar layer was already extracted to (falling
-/// back to all GGUF files if every one looks like mmproj), if any.
-fn cached_weight_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
+/// Every GGUF a tar layer was already extracted to: the files directly in
+/// its cache directory, else those of its extracted tree.
+fn cached_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
     let layer_dir = cache_path.join(layer_hex);
     let direct: Vec<PathBuf> = std::fs::read_dir(&layer_dir)
-        .ok()
         .into_iter()
         .flatten()
         .flatten()
@@ -1663,10 +1767,20 @@ fn cached_weight_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
     if !direct.is_empty() {
         return direct;
     }
-    let Some(extracted) = layers::extracted_files(&layer_dir) else {
-        return Vec::new();
-    };
-    let ggufs = find_ggufs(&extracted);
+    layers::extracted_files(&layer_dir)
+        .map(|dir| find_ggufs(&dir))
+        .unwrap_or_default()
+}
+
+/// The GGUF a tar layer was already extracted to, if any.
+fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
+    cached_ggufs(cache_path, layer_hex).into_iter().next()
+}
+
+/// Every primary weight GGUF a tar layer was already extracted to (falling
+/// back to all GGUF files if every one looks like mmproj), if any.
+fn cached_weight_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
+    let ggufs = cached_ggufs(cache_path, layer_hex);
     let weights: Vec<PathBuf> = ggufs
         .iter()
         .filter(|p| !is_mmproj_path(p))
@@ -2008,8 +2122,17 @@ fn split_gguf_prefix(path: &Path) -> Option<String> {
 /// [`gguf_info`] of a mounted model directory on disk: reuses the primary file
 /// [`resolve_model_dir`] picks and, when it belongs to a split set, validates
 /// and sums `parameter_count` across its sibling shards via
-/// [`validate_and_order_gguf_shards`].
+/// [`validate_and_order_gguf_shards`] only when shard 0 lacks a non-zero
+/// `general.parameter_count` (or quantization metadata). Returns `None` when
+/// the split set's shard 0 is unavailable.
 pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
+    dir_gguf_info_with_reader(dir, crate::gguf::read_info)
+}
+
+fn dir_gguf_info_with_reader(
+    dir: &Path,
+    mut read_info: impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+) -> Option<crate::gguf::Info> {
     let ModelPath::Gguf(primary, mmproj) = resolve_model_dir(dir).ok()? else {
         return None;
     };
@@ -2022,15 +2145,20 @@ pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
     } else {
         ggufs.into_iter().filter(|p| !is_mmproj_path(p)).collect()
     };
-    let mut first = crate::gguf::read_info(&primary).ok()?;
+    let mut first = read_info(&primary).ok()?;
     if first.u64("split.count").is_none_or(|c| c <= 1) {
         if files.len() > 1 {
             first.parameter_count = 0;
         }
         return Some(first);
     }
+    if first.u64("split.no") == Some(0) && !shard_zero_needs_siblings(&first) {
+        first.parameter_count = 0;
+        return Some(first);
+    }
 
     let prefix = split_gguf_prefix(&primary);
+    let fallback = (first.u64("split.no") == Some(0)).then(|| first.clone());
     let mut first = Some(first);
     let shards = files
         .into_iter()
@@ -2038,17 +2166,14 @@ pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
         .map(|p| {
             let name = p.file_name().unwrap_or_default().to_os_string();
             let info = if p == primary {
-                first
-                    .take()
-                    .map(Ok)
-                    .unwrap_or_else(|| crate::gguf::read_info(&p))
+                first.take().map(Ok).unwrap_or_else(|| read_info(&p))
             } else {
-                crate::gguf::read_info(&p)
+                read_info(&p)
             };
             (name, info, p)
         })
         .collect();
-    sum_gguf_shards(shards, || crate::gguf::read_info(&primary).ok())
+    sum_gguf_shards(shards, fallback)
 }
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
@@ -5712,8 +5837,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gguf_info_and_dir_gguf_info_sum_parameter_count_across_split_shards() {
+    fn split_fixture_layer(
+        store: &OciStore,
+        bytes: &[u8],
+        name: &str,
+    ) -> crate::storage::oci::Descriptor {
+        let mut d = store.write_blob(HF_GGUF_MEDIA_TYPE, bytes).unwrap();
+        d.annotations
+            .get_or_insert_with(Default::default)
+            .insert("org.cncf.model.filepath".to_string(), name.to_string());
+        d
+    }
+
+    fn split_fixture_shards() -> (Vec<u8>, Vec<u8>) {
         // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
         // architecture and carries 2 tensors (64 params).
         let shard0 = crate::gguf::test_gguf_bytes_raw(
@@ -5732,23 +5868,21 @@ mod tests {
             &[],
             &["blk.1.weight", "blk.2.weight"],
         );
+        (shard0, shard1)
+    }
+
+    #[test]
+    fn gguf_info_sums_complete_stored_and_extracted_tar_split_shards() {
+        let (shard0, shard1) = split_fixture_shards();
         let projector = crate::gguf::test_projector_gguf_bytes();
-
-        // 1. Complete 2-shard raw manifest (stored shard 1 before shard 0) + mmproj:
-        // anchors metadata on shard 0 and sums only the primary weight shards (32 + 64 = 96).
         let (store, mut manifest) = manifest_with(vec![]);
-        let add_layer = |store: &OciStore, bytes: &[u8], name: &str| {
-            let mut d = store.write_blob(HF_GGUF_MEDIA_TYPE, bytes).unwrap();
-            d.annotations
-                .get_or_insert_with(Default::default)
-                .insert("org.cncf.model.filepath".to_string(), name.to_string());
-            d
-        };
-        let d1 = add_layer(&store, &shard1, "m-00002-of-00002.gguf");
-        let d0 = add_layer(&store, &shard0, "m-00001-of-00002.gguf");
-        let dproj = add_layer(&store, &projector, "mmproj-F16.gguf");
-        manifest.layers = vec![d1.clone(), d0.clone(), dproj.clone()];
+        let d1 = split_fixture_layer(&store, &shard1, "m-00002-of-00002.gguf");
+        let d0 = split_fixture_layer(&store, &shard0, "m-00001-of-00002.gguf");
+        let dproj = split_fixture_layer(&store, &projector, "mmproj-F16.gguf");
+        manifest.layers = vec![d1.clone(), d0, dproj];
 
+        // Complete 2-shard raw manifest (stored shard 1 before shard 0) + mmproj:
+        // anchors metadata on shard 0 and sums only the primary weight shards (32 + 64 = 96).
         let cache = tempfile::tempdir().unwrap();
         let info = gguf_info(store.root(), cache.path(), &manifest).expect("split info");
         assert_eq!(info.architecture(), Some("llama"));
@@ -5756,7 +5890,7 @@ mod tests {
         assert_eq!(info.parameter_count, 96);
         assert_eq!(info.reported_parameter_count(), Some(96));
 
-        // 2. `--split-no-tensor-first`: shard 0 has 0 tensors; sum and quantization come from shard 1.
+        // `--split-no-tensor-first`: shard 0 has 0 tensors; sum and quantization come from shard 1.
         let meta_only_shard0 = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("llama.context_length", 4096),
@@ -5767,24 +5901,16 @@ mod tests {
             &[],
             &[],
         );
-        let d0_empty = add_layer(&store, &meta_only_shard0, "m-00001-of-00002.gguf");
+        let d0_empty = split_fixture_layer(&store, &meta_only_shard0, "m-00001-of-00002.gguf");
         let mut meta_first_manifest = manifest.clone();
-        meta_first_manifest.layers = vec![d0_empty, d1.clone()];
+        meta_first_manifest.layers = vec![d0_empty, d1];
         let info =
             gguf_info(store.root(), cache.path(), &meta_first_manifest).expect("meta-first info");
         assert_eq!(info.architecture(), Some("llama"));
         assert_eq!(info.parameter_count, 64);
         assert_eq!(info.quantization.as_deref(), Some("Q4_K"));
 
-        // 3. Incomplete split set (missing shard 1): keeps shard 0 metadata, zeroes parameter_count.
-        let mut incomplete = manifest.clone();
-        incomplete.layers = vec![d0.clone(), dproj];
-        let info = gguf_info(store.root(), cache.path(), &incomplete).expect("partial info");
-        assert_eq!(info.architecture(), Some("llama"));
-        assert_eq!(info.parameter_count, 0);
-        assert_eq!(info.reported_parameter_count(), None);
-
-        // 4. Single multi-shard tar layer after extraction sums across every unpacked shard.
+        // Single multi-shard tar layer after extraction sums across every unpacked shard.
         let mut tar_buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_buf);
@@ -5819,8 +5945,217 @@ mod tests {
             gguf_info(store.root(), cache.path(), &tar_manifest).expect("extracted tar info");
         assert_eq!(tar_info.architecture(), Some("llama"));
         assert_eq!(tar_info.parameter_count, 96);
+    }
 
-        // 5. Mounted directory with selected split shards + mmproj + unrelated
+    #[test]
+    fn gguf_info_handles_incomplete_corrupt_and_missing_shard_zero_stored_splits() {
+        let (shard0, shard1) = split_fixture_shards();
+        let projector = crate::gguf::test_projector_gguf_bytes();
+        let (store, manifest) = manifest_with(vec![]);
+        let d0 = split_fixture_layer(&store, &shard0, "m-00001-of-00002.gguf");
+        let d1 = split_fixture_layer(&store, &shard1, "m-00002-of-00002.gguf");
+        let dproj = split_fixture_layer(&store, &projector, "mmproj-F16.gguf");
+        let cache = tempfile::tempdir().unwrap();
+
+        // Incomplete split set (missing shard 1): keeps shard 0 metadata, zeroes parameter_count.
+        let mut incomplete = manifest.clone();
+        incomplete.layers = vec![d0.clone(), dproj.clone()];
+        let info = gguf_info(store.root(), cache.path(), &incomplete).expect("partial info");
+        assert_eq!(info.architecture(), Some("llama"));
+        assert_eq!(info.parameter_count, 0);
+        assert_eq!(info.reported_parameter_count(), None);
+
+        // Truncated extra raw GGUF layer suppresses parameter_count while keeping shard 0.
+        let d_corrupt = split_fixture_layer(&store, b"GGUF\x03\x00", "m-00003-of-00002.gguf");
+        let mut corrupt_manifest = manifest.clone();
+        corrupt_manifest.layers = vec![d0, d1.clone(), d_corrupt];
+        let corrupt_info =
+            gguf_info(store.root(), cache.path(), &corrupt_manifest).expect("stored corrupt extra");
+        assert_eq!(corrupt_info.architecture(), Some("llama"));
+        assert_eq!(corrupt_info.parameter_count, 0);
+
+        // Missing shard 0 (only shard 1 present) returns None rather than shard 1's keys.
+        let mut shard1_only = manifest.clone();
+        shard1_only.layers = vec![d1.clone(), dproj];
+        assert!(
+            gguf_info(store.root(), cache.path(), &shard1_only).is_none(),
+            "missing shard 0 must not surface shard 1 as model_info"
+        );
+
+        // Corrupt shard 0 alongside readable shard 1 also returns None.
+        let d0_corrupt = split_fixture_layer(&store, b"GGUF\x03\x00", "m-00001-of-00002.gguf");
+        let mut corrupt_s0_manifest = manifest.clone();
+        corrupt_s0_manifest.layers = vec![d0_corrupt, d1.clone()];
+        assert!(
+            gguf_info(store.root(), cache.path(), &corrupt_s0_manifest).is_none(),
+            "corrupt shard 0 must not fall back to shard 1"
+        );
+
+        // Unextracted tar shard 0 alongside readable raw shard 1 returns (None, true).
+        let mut tar_s0 = store
+            .write_blob("application/vnd.oci.image.layer.v1.tar", b"not-extracted")
+            .unwrap();
+        tar_s0
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                "org.cncf.model.filepath".to_string(),
+                "m-00001-of-00002.gguf".to_string(),
+            );
+        let mut pending_s0_manifest = manifest;
+        pending_s0_manifest.layers = vec![tar_s0, d1];
+        let (pending_info, pending_flag) =
+            gguf_info_checked(store.root(), cache.path(), &pending_s0_manifest);
+        assert!(pending_info.is_none());
+        assert!(pending_flag);
+    }
+
+    #[test]
+    fn gguf_info_and_chat_template_read_only_shard_zero_when_siblings_unneeded() {
+        let shard0_explicit = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("general.parameter_count", 700_000_000),
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 3),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "{{ explicit_tmpl }}"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 3),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "{{ no_explicit_tmpl }}"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
+        let shard1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 3)],
+            &[],
+            &[],
+            &["blk.1.weight"],
+        );
+        let shard2 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 2), ("split.count", 3)],
+            &[],
+            &[],
+            &["blk.2.weight"],
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let p0_exp = dir.path().join("m-00001-of-00003.gguf");
+        let p1 = dir.path().join("m-00002-of-00003.gguf");
+        let p2 = dir.path().join("m-00003-of-00003.gguf");
+        std::fs::write(&p0_exp, &shard0_explicit).unwrap();
+        std::fs::write(&p1, &shard1).unwrap();
+        std::fs::write(&p2, &shard2).unwrap();
+
+        // 1. Stored path with non-zero general.parameter_count: reads only shard 0 (1 read).
+        let sources_exp = vec![
+            (
+                std::ffi::OsString::from("m-00001-of-00003.gguf"),
+                Some(p0_exp.clone()),
+            ),
+            (
+                std::ffi::OsString::from("m-00002-of-00003.gguf"),
+                Some(p1.clone()),
+            ),
+            (
+                std::ffi::OsString::from("m-00003-of-00003.gguf"),
+                Some(p2.clone()),
+            ),
+        ];
+        let mut reads = 0usize;
+        let info = read_gguf_info_from_sources(sources_exp, true, |p| {
+            reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("explicit param count info");
+        assert_eq!(
+            reads, 1,
+            "sibling shards must not be read when general.parameter_count > 0"
+        );
+        assert_eq!(info.reported_parameter_count(), Some(700_000_000));
+        assert_eq!(info.parameter_count, 0);
+
+        // 2. Mounted dir with non-zero general.parameter_count: reads only shard 0 (1 read).
+        let mut dir_reads = 0usize;
+        let dir_info = dir_gguf_info_with_reader(dir.path(), |p| {
+            dir_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("mounted explicit param count info");
+        assert_eq!(
+            dir_reads, 1,
+            "mounted dir must not read sibling shards when general.parameter_count > 0"
+        );
+        assert_eq!(dir_info.reported_parameter_count(), Some(700_000_000));
+
+        // 3. `chat_template` path (`sum_siblings = false`) WITHOUT general.parameter_count:
+        // reads only shard 0 (1 read).
+        let no_exp_dir = tempfile::tempdir().unwrap();
+        let p0_no = no_exp_dir.path().join("m-00001-of-00003.gguf");
+        let p1_no = no_exp_dir.path().join("m-00002-of-00003.gguf");
+        let p2_no = no_exp_dir.path().join("m-00003-of-00003.gguf");
+        std::fs::write(&p0_no, &shard0_no_explicit).unwrap();
+        std::fs::write(&p1_no, &shard1).unwrap();
+        std::fs::write(&p2_no, &shard2).unwrap();
+        let sources_no = || {
+            vec![
+                (
+                    std::ffi::OsString::from("m-00001-of-00003.gguf"),
+                    Some(p0_no.clone()),
+                ),
+                (
+                    std::ffi::OsString::from("m-00002-of-00003.gguf"),
+                    Some(p1_no.clone()),
+                ),
+                (
+                    std::ffi::OsString::from("m-00003-of-00003.gguf"),
+                    Some(p2_no.clone()),
+                ),
+            ]
+        };
+        let mut tmpl_reads = 0usize;
+        let tmpl_info = read_gguf_info_from_sources(sources_no(), false, |p| {
+            tmpl_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("chat_template shard 0 info");
+        assert_eq!(tmpl_reads, 1, "chat_template must read only shard 0");
+        assert_eq!(
+            tmpl_info.str("tokenizer.chat_template"),
+            Some("{{ no_explicit_tmpl }}")
+        );
+
+        // 4. Stored path WITHOUT general.parameter_count: reads each shard exactly once (3 reads)
+        // and sums all three shards (32 + 32 + 32 = 96).
+        let mut sum_reads = 0usize;
+        let sum_info = read_gguf_info_from_sources(sources_no(), true, |p| {
+            sum_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("summed split info");
+        assert_eq!(sum_reads, 3, "each shard must be read at most once");
+        assert_eq!(sum_info.parameter_count, 96);
+    }
+
+    #[test]
+    fn dir_gguf_info_sums_complete_mounted_split_sets_and_ignores_unrelated_files() {
+        let (shard0, shard1) = split_fixture_shards();
+        let projector = crate::gguf::test_projector_gguf_bytes();
+
+        // Mounted directory with selected split shards + mmproj + unrelated
         // excluded files (including a truncated unrelated file): sums the
         // selected prefix and ignores deliberately excluded files.
         let mount = tempfile::tempdir().unwrap();
@@ -5837,7 +6172,7 @@ mod tests {
         assert_eq!(mounted_info.architecture(), Some("llama"));
         assert_eq!(mounted_info.parameter_count, 96);
 
-        // 6. Mounted directory containing two distinct split sets: selects the
+        // Mounted directory containing two distinct split sets: selects the
         // first set (`alpha`, 32 + 32 = 64) rather than mixing `alpha0` with `beta1`.
         let alpha0 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 0), ("split.count", 2)],
@@ -5872,8 +6207,51 @@ mod tests {
         assert_eq!(two_sets_info.architecture(), Some("llama"));
         assert_eq!(two_sets_info.parameter_count, 64);
 
-        // 7. Incomplete primary split prefix (`alpha0`) alongside another prefix's
-        // shard (`beta1`): must not combine across prefixes.
+        // Compatible suffixless complete pair (`a0.gguf` llama + `a1.gguf`) sums cleanly.
+        let compat_suffixless = tempfile::tempdir().unwrap();
+        std::fs::write(compat_suffixless.path().join("a0.gguf"), &alpha0).unwrap();
+        std::fs::write(compat_suffixless.path().join("a1.gguf"), &alpha1).unwrap();
+        let compat_info =
+            dir_gguf_info(compat_suffixless.path()).expect("compatible suffixless pair");
+        assert_eq!(compat_info.architecture(), Some("llama"));
+        assert_eq!(compat_info.parameter_count, 64);
+    }
+
+    #[test]
+    fn dir_gguf_info_suppresses_sum_for_incomplete_ambiguous_or_corrupt_mounted_splits() {
+        let (shard0, shard1) = split_fixture_shards();
+        let alpha0 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 0), ("split.count", 2)],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let alpha1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[],
+            &[],
+            &["blk.1.weight"],
+        );
+        let beta0 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 0), ("split.count", 2)],
+            &[("general.architecture", "qwen2")],
+            &[],
+            &["blk.0.weight", "blk.1.weight"],
+        );
+        let beta1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[],
+            &[],
+            &["blk.2.weight", "blk.3.weight", "blk.4.weight"],
+        );
+        let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[("general.architecture", "qwen2")],
+            &[],
+            &["blk.1.weight"],
+        );
+
+        // Incomplete primary split prefix (`alpha0`) alongside another prefix's shard (`beta1`).
         let cross_prefix = tempfile::tempdir().unwrap();
         std::fs::write(
             cross_prefix.path().join("alpha-00001-of-00002.gguf"),
@@ -5885,8 +6263,7 @@ mod tests {
         assert_eq!(cross_info.architecture(), Some("llama"));
         assert_eq!(cross_info.parameter_count, 0);
 
-        // 8. Suffixless duplicate split indices in one directory: ambiguous set
-        // suppresses parameter_count rather than silently discarding duplicates.
+        // Suffixless duplicate split indices in one directory suppress parameter_count.
         let dup_indices = tempfile::tempdir().unwrap();
         std::fs::write(dup_indices.path().join("a0.gguf"), &alpha0).unwrap();
         std::fs::write(dup_indices.path().join("a1.gguf"), &alpha1).unwrap();
@@ -5896,7 +6273,56 @@ mod tests {
         assert_eq!(dup_info.architecture(), Some("llama"));
         assert_eq!(dup_info.parameter_count, 0);
 
-        // 9. Selected non-split file (`a.gguf`) next to a complete split set (`z-*`):
+        // Truncated extra shard matching the selected split prefix suppresses parameter_count.
+        let truncated_extra = tempfile::tempdir().unwrap();
+        std::fs::write(
+            truncated_extra.path().join("m-00001-of-00002.gguf"),
+            &shard0,
+        )
+        .unwrap();
+        std::fs::write(
+            truncated_extra.path().join("m-00002-of-00002.gguf"),
+            &shard1,
+        )
+        .unwrap();
+        std::fs::write(
+            truncated_extra.path().join("m-00003-of-00002.gguf"),
+            b"GGUF\x03\x00",
+        )
+        .unwrap();
+        let truncated_info =
+            dir_gguf_info(truncated_extra.path()).expect("selected prefix with truncated shard");
+        assert_eq!(truncated_info.architecture(), Some("llama"));
+        assert_eq!(truncated_info.parameter_count, 0);
+
+        // Suffixless shard 0 next to a named shard 1 from another model.
+        let suffixless_vs_named = tempfile::tempdir().unwrap();
+        std::fs::write(suffixless_vs_named.path().join("a.gguf"), &alpha0).unwrap();
+        std::fs::write(
+            suffixless_vs_named.path().join("beta-00002-of-00002.gguf"),
+            &qwen_s1,
+        )
+        .unwrap();
+        let mixed_named_info =
+            dir_gguf_info(suffixless_vs_named.path()).expect("suffixless vs named");
+        assert_eq!(mixed_named_info.architecture(), Some("llama"));
+        assert_eq!(mixed_named_info.parameter_count, 0);
+
+        // Two suffixless shards with conflicting architectures preserve shard 0 and zero count.
+        let suffixless_conflict = tempfile::tempdir().unwrap();
+        std::fs::write(suffixless_conflict.path().join("a.gguf"), &alpha0).unwrap();
+        std::fs::write(suffixless_conflict.path().join("b.gguf"), &qwen_s1).unwrap();
+        let conflict_info =
+            dir_gguf_info(suffixless_conflict.path()).expect("conflicting suffixless shards");
+        assert_eq!(conflict_info.architecture(), Some("llama"));
+        assert_eq!(conflict_info.parameter_count, 0);
+    }
+
+    #[test]
+    fn dir_gguf_info_preserves_standalone_primary_next_to_split_siblings() {
+        let (shard0, shard1) = split_fixture_shards();
+
+        // Selected non-split file (`a.gguf`) next to a complete split set (`z-*`):
         // metadata stays tied to `a.gguf` (never replaced by `z`'s shard 0).
         let standalone_a = crate::gguf::test_gguf_bytes_raw(
             &[("qwen2.context_length", 8192)],
@@ -5928,93 +6354,58 @@ mod tests {
         );
         assert_eq!(non_split_info.parameter_count, 0);
 
-        // 10. Truncated extra shard matching the selected split prefix suppresses
-        // parameter_count (matching a readable out-of-range third shard).
-        let truncated_extra = tempfile::tempdir().unwrap();
+        // Malformed named `alpha-00001-of-00002.gguf` declaring `split.no=0, split.count=1`
+        // next to `alpha-00002-of-00002.gguf` declaring `split.no=0, split.count=2`:
+        // `resolve_model_dir` serves `alpha-00001`, so `dir_gguf_info` preserves it with count 0.
+        let other_arch_extra = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 1),
+                ("other.context_length", 2048),
+            ],
+            &[
+                ("general.architecture", "other"),
+                ("tokenizer.chat_template", "extra-tmpl"),
+            ],
+            &[],
+            &["blk.extra.weight"],
+        );
+        let named_malformed = tempfile::tempdir().unwrap();
         std::fs::write(
-            truncated_extra.path().join("m-00001-of-00002.gguf"),
+            named_malformed.path().join("alpha-00001-of-00002.gguf"),
+            &other_arch_extra,
+        )
+        .unwrap();
+        std::fs::write(
+            named_malformed.path().join("alpha-00002-of-00002.gguf"),
             &shard0,
         )
         .unwrap();
-        std::fs::write(
-            truncated_extra.path().join("m-00002-of-00002.gguf"),
-            &shard1,
-        )
-        .unwrap();
-        std::fs::write(
-            truncated_extra.path().join("m-00003-of-00002.gguf"),
-            b"GGUF\x03\x00",
-        )
-        .unwrap();
-        let truncated_info =
-            dir_gguf_info(truncated_extra.path()).expect("selected prefix with truncated shard");
-        assert_eq!(truncated_info.architecture(), Some("llama"));
-        assert_eq!(truncated_info.parameter_count, 0);
+        let named_malformed_info =
+            dir_gguf_info(named_malformed.path()).expect("named malformed keeps files[0]");
+        assert_eq!(named_malformed_info.architecture(), Some("other"));
+        assert_eq!(named_malformed_info.context_length(), Some(2048));
+        assert_eq!(
+            named_malformed_info.str("tokenizer.chat_template"),
+            Some("extra-tmpl")
+        );
+        assert_eq!(named_malformed_info.parameter_count, 0);
+    }
 
-        // 11. Stored manifest with a truncated extra raw GGUF layer also suppresses
-        // parameter_count.
-        let d_corrupt = add_layer(&store, b"GGUF\x03\x00", "m-00003-of-00002.gguf");
-        let mut corrupt_manifest = manifest.clone();
-        corrupt_manifest.layers = vec![d0, d1, d_corrupt];
-        let corrupt_info =
-            gguf_info(store.root(), cache.path(), &corrupt_manifest).expect("stored corrupt extra");
-        assert_eq!(corrupt_info.architecture(), Some("llama"));
-        assert_eq!(corrupt_info.parameter_count, 0);
-
-        // 12. Suffixless shard 0 (`a.gguf`, llama) next to a named shard 1 from
-        // another model (`beta-00002-of-00002.gguf`, qwen2 or arch-less): preserves
-        // `a.gguf`'s metadata and suppresses parameter_count.
+    #[test]
+    fn dir_gguf_info_requires_compatible_shard_zero_when_later_shard_sorts_first() {
+        let alpha0 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 0), ("split.count", 2)],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
         let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 1), ("split.count", 2)],
             &[("general.architecture", "qwen2")],
             &[],
             &["blk.1.weight"],
         );
-        let suffixless_vs_named = tempfile::tempdir().unwrap();
-        std::fs::write(suffixless_vs_named.path().join("a.gguf"), &alpha0).unwrap();
-        std::fs::write(
-            suffixless_vs_named.path().join("beta-00002-of-00002.gguf"),
-            &qwen_s1,
-        )
-        .unwrap();
-        let mixed_named_info =
-            dir_gguf_info(suffixless_vs_named.path()).expect("suffixless vs named");
-        assert_eq!(mixed_named_info.architecture(), Some("llama"));
-        assert_eq!(mixed_named_info.parameter_count, 0);
-
-        // 13. Two suffixless shards with conflicting architectures (`a.gguf` llama
-        // shard 0 + `b.gguf` qwen2 shard 1): preserves `a.gguf` and suppresses sum.
-        let suffixless_conflict = tempfile::tempdir().unwrap();
-        std::fs::write(suffixless_conflict.path().join("a.gguf"), &alpha0).unwrap();
-        std::fs::write(suffixless_conflict.path().join("b.gguf"), &qwen_s1).unwrap();
-        let conflict_info =
-            dir_gguf_info(suffixless_conflict.path()).expect("conflicting suffixless shards");
-        assert_eq!(conflict_info.architecture(), Some("llama"));
-        assert_eq!(conflict_info.parameter_count, 0);
-
-        // 14. Selected suffixless shard 1 (`a.gguf`, qwen2) next to suffixless
-        // shard 0 (`b.gguf`, llama): keeps selected `a.gguf` metadata and zero count.
-        let reverse_conflict = tempfile::tempdir().unwrap();
-        std::fs::write(reverse_conflict.path().join("a.gguf"), &qwen_s1).unwrap();
-        std::fs::write(reverse_conflict.path().join("b.gguf"), &alpha0).unwrap();
-        let rev_info =
-            dir_gguf_info(reverse_conflict.path()).expect("selected shard1 conflicting shard0");
-        assert_eq!(rev_info.architecture(), Some("qwen2"));
-        assert_eq!(rev_info.parameter_count, 0);
-
-        // 15. Compatible suffixless complete pair (`a0.gguf` llama + `a1.gguf`)
-        // still sums cleanly.
-        let compat_suffixless = tempfile::tempdir().unwrap();
-        std::fs::write(compat_suffixless.path().join("a0.gguf"), &alpha0).unwrap();
-        std::fs::write(compat_suffixless.path().join("a1.gguf"), &alpha1).unwrap();
-        let compat_info =
-            dir_gguf_info(compat_suffixless.path()).expect("compatible suffixless pair");
-        assert_eq!(compat_info.architecture(), Some("llama"));
-        assert_eq!(compat_info.parameter_count, 64);
-
-        // 16. Selected suffixless shard 1 (`a.gguf`, split.count=2) next to a
-        // same-architecture file with `split.no=0, split.count=1` (`b.gguf`):
-        // must NOT promote `b.gguf`; preserves `a.gguf` metadata and zero count.
         let sel_s1 = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("split.no", 1),
@@ -6041,19 +6432,6 @@ mod tests {
             &[],
             &["blk.extra.weight"],
         );
-        let count1_sibling = tempfile::tempdir().unwrap();
-        std::fs::write(count1_sibling.path().join("a.gguf"), &sel_s1).unwrap();
-        std::fs::write(count1_sibling.path().join("b.gguf"), &single_s0).unwrap();
-        let count1_info =
-            dir_gguf_info(count1_sibling.path()).expect("selected shard1 vs split.count=1");
-        assert_eq!(count1_info.architecture(), Some("llama"));
-        assert_eq!(count1_info.context_length(), Some(4096));
-        assert_eq!(count1_info.str("tokenizer.chat_template"), Some("a-tmpl"));
-        assert_eq!(count1_info.parameter_count, 0);
-
-        // 17. Selected suffixless shard 1 (`a.gguf`, split.count=2) next to a
-        // same-architecture shard 0 from a different split count (`split.count=3`):
-        // must NOT promote `b.gguf`; preserves `a.gguf` metadata and zero count.
         let count3_s0 = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("split.no", 0),
@@ -6067,18 +6445,6 @@ mod tests {
             &[],
             &["blk.0.weight"],
         );
-        let count3_sibling = tempfile::tempdir().unwrap();
-        std::fs::write(count3_sibling.path().join("a.gguf"), &sel_s1).unwrap();
-        std::fs::write(count3_sibling.path().join("b.gguf"), &count3_s0).unwrap();
-        let count3_info =
-            dir_gguf_info(count3_sibling.path()).expect("selected shard1 vs split.count=3");
-        assert_eq!(count3_info.context_length(), Some(4096));
-        assert_eq!(count3_info.str("tokenizer.chat_template"), Some("a-tmpl"));
-        assert_eq!(count3_info.parameter_count, 0);
-
-        // 18. Compatible suffixless shard 0 (`split.no=0, split.count=2`) IS
-        // promoted over selected shard 1 (`a.gguf`) and sums cleanly — both on
-        // its own and when a `split.count=1` sibling is also present.
         let matching_s0 = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("split.no", 0),
@@ -6092,6 +6458,32 @@ mod tests {
             &[],
             &["blk.0.weight"],
         );
+
+        // Standalone shard 1 with no shard 0 returns None.
+        let only_s1 = tempfile::tempdir().unwrap();
+        std::fs::write(only_s1.path().join("m-00002-of-00002.gguf"), &sel_s1).unwrap();
+        assert!(dir_gguf_info(only_s1.path()).is_none());
+
+        // Selected suffixless shard 1 next to conflicting / mismatched shard 0 returns None
+        // rather than exposing shard 1's keys or promoting an incompatible shard 0.
+        let reverse_conflict = tempfile::tempdir().unwrap();
+        std::fs::write(reverse_conflict.path().join("a.gguf"), &qwen_s1).unwrap();
+        std::fs::write(reverse_conflict.path().join("b.gguf"), &alpha0).unwrap();
+        assert!(dir_gguf_info(reverse_conflict.path()).is_none());
+
+        let count1_sibling = tempfile::tempdir().unwrap();
+        std::fs::write(count1_sibling.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(count1_sibling.path().join("b.gguf"), &single_s0).unwrap();
+        assert!(dir_gguf_info(count1_sibling.path()).is_none());
+
+        let count3_sibling = tempfile::tempdir().unwrap();
+        std::fs::write(count3_sibling.path().join("a.gguf"), &sel_s1).unwrap();
+        std::fs::write(count3_sibling.path().join("b.gguf"), &count3_s0).unwrap();
+        assert!(dir_gguf_info(count3_sibling.path()).is_none());
+
+        // Compatible suffixless shard 0 (`split.no=0, split.count=2`) IS promoted over
+        // selected shard 1 (`a.gguf`) and sums cleanly — both on its own and alongside
+        // a `split.count=1` sibling.
         let rev_compat = tempfile::tempdir().unwrap();
         std::fs::write(rev_compat.path().join("a.gguf"), &sel_s1).unwrap();
         std::fs::write(rev_compat.path().join("b.gguf"), &matching_s0).unwrap();
@@ -6116,15 +6508,36 @@ mod tests {
             Some("s0-tmpl")
         );
         assert_eq!(rev_with_single_info.parameter_count, 64);
+    }
 
-        // 19. Stored build vs mounted directory with a standalone `a-extra.gguf`
-        // (`split.no=0, split.count=1`, even with a different architecture)
-        // placed before a complete 2-shard set (`m-00001`, `m-00002`):
-        // - Stored build: `resolve_gguf` drops `a-extra.gguf` and serves the
-        //   2-shard set, so `gguf_info` also promotes shard 0 and sums `64`.
-        // - Mounted directory: `resolve_model_dir` serves `a-extra.gguf`
-        //   directly, so `dir_gguf_info` keeps `a-extra.gguf`'s metadata and
-        //   clears `parameter_count` to `0`.
+    #[test]
+    fn stored_and_mounted_gguf_info_match_served_primary_with_split_count_one_extra() {
+        let sel_s1 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 1),
+                ("split.count", 2),
+                ("llama.context_length", 4096),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "a-tmpl"),
+            ],
+            &[],
+            &["blk.1.weight"],
+        );
+        let matching_s0 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("split.no", 0),
+                ("split.count", 2),
+                ("llama.context_length", 8192),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "s0-tmpl"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
         let same_arch_extra = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("split.no", 0),
@@ -6151,6 +6564,8 @@ mod tests {
             &[],
             &["blk.extra.weight"],
         );
+
+        let (store, manifest) = manifest_with(vec![]);
         for (tag, extra_bytes, expected_dir_arch, expected_dir_ctx, expected_dir_tmpl) in [
             (
                 "same-arch",
@@ -6167,9 +6582,9 @@ mod tests {
                 "extra-tmpl",
             ),
         ] {
-            let d_extra = add_layer(&store, extra_bytes, "a-extra.gguf");
-            let d_s0 = add_layer(&store, &matching_s0, "m-00001-of-00002.gguf");
-            let d_s1 = add_layer(&store, &sel_s1, "m-00002-of-00002.gguf");
+            let d_extra = split_fixture_layer(&store, extra_bytes, "a-extra.gguf");
+            let d_s0 = split_fixture_layer(&store, &matching_s0, "m-00001-of-00002.gguf");
+            let d_s1 = split_fixture_layer(&store, &sel_s1, "m-00002-of-00002.gguf");
             let mut stored_extra_manifest = manifest.clone();
             stored_extra_manifest.layers = vec![d_extra, d_s0, d_s1];
 
@@ -6225,40 +6640,10 @@ mod tests {
             );
             assert_eq!(mounted_info.parameter_count, 0);
         }
+    }
 
-        // 20. Mounted directory with malformed named `alpha-00001-of-00002.gguf`
-        // declaring `split.no=0, split.count=1` next to `alpha-00002-of-00002.gguf`
-        // declaring `split.no=0, split.count=2`: `resolve_model_dir` serves
-        // `alpha-00001`, so `dir_gguf_info` preserves `alpha-00001`'s metadata
-        // and clears `parameter_count` to `0`.
-        let named_malformed = tempfile::tempdir().unwrap();
-        std::fs::write(
-            named_malformed.path().join("alpha-00001-of-00002.gguf"),
-            &other_arch_extra,
-        )
-        .unwrap();
-        std::fs::write(
-            named_malformed.path().join("alpha-00002-of-00002.gguf"),
-            &matching_s0,
-        )
-        .unwrap();
-        let named_malformed_info =
-            dir_gguf_info(named_malformed.path()).expect("named malformed keeps files[0]");
-        assert_eq!(named_malformed_info.architecture(), Some("other"));
-        assert_eq!(named_malformed_info.context_length(), Some(2048));
-        assert_eq!(
-            named_malformed_info.str("tokenizer.chat_template"),
-            Some("extra-tmpl")
-        );
-        assert_eq!(named_malformed_info.parameter_count, 0);
-
-        // 21. Unsorted non-split manifest (`b.gguf` listed before `a.gguf`):
-        // `resolve_gguf` sorts candidates by filename and serves `a.gguf`, so
-        // `gguf_info` and `chat_template` must also report `a.gguf`'s metadata
-        // (architecture, context length, license, chat template) with
-        // `parameter_count == 0`, rather than `b.gguf`'s. And if `a.gguf` is
-        // corrupt/unreadable, `gguf_info` returns `None` instead of falling
-        // back to `b.gguf`'s metadata.
+    #[test]
+    fn gguf_info_matches_resolve_gguf_filename_order_for_unsorted_non_split_layers() {
         let plain_a = crate::gguf::test_gguf_bytes_raw(
             &[("qwen2.context_length", 8192)],
             &[
@@ -6279,8 +6664,9 @@ mod tests {
             &[],
             &["blk.0.weight"],
         );
-        let d_plain_b = add_layer(&store, &plain_b, "b.gguf");
-        let d_plain_a = add_layer(&store, &plain_a, "a.gguf");
+        let (store, manifest) = manifest_with(vec![]);
+        let d_plain_b = split_fixture_layer(&store, &plain_b, "b.gguf");
+        let d_plain_a = split_fixture_layer(&store, &plain_a, "a.gguf");
         let mut unsorted_manifest = manifest.clone();
         unsorted_manifest.layers = vec![d_plain_b.clone(), d_plain_a];
 
@@ -6321,8 +6707,8 @@ mod tests {
         );
 
         let corrupt_a = b"GGUF\x03\x00\x00\x00";
-        let d_corrupt_a = add_layer(&store, corrupt_a, "a.gguf");
-        let mut corrupt_first_manifest = manifest.clone();
+        let d_corrupt_a = split_fixture_layer(&store, corrupt_a, "a.gguf");
+        let mut corrupt_first_manifest = manifest;
         corrupt_first_manifest.layers = vec![d_plain_b, d_corrupt_a];
         assert!(
             gguf_info(store.root(), unsorted_cache.path(), &corrupt_first_manifest).is_none(),
