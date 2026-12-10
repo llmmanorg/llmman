@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -284,24 +287,29 @@ func (sw *stallWriter) Write(p []byte) (int, error) {
 
 func (sw *stallWriter) stop() { sw.timer.Stop() }
 
+// permanentStatuses are the HTTP client errors a retry cannot fix (not 408/429).
+var permanentStatuses = []int{400, 401, 403, 404, 405, 406, 410, 411, 413, 414, 415, 422}
+
+// isPermanentRequestErr is isHTTP4xx or a missing local file.
+func isPermanentRequestErr(err error) bool {
+	return isHTTP4xx(err) || errors.Is(err, fs.ErrNotExist)
+}
+
 // isHTTP4xx returns true for permanent HTTP client errors (no point retrying).
 func isHTTP4xx(err error) bool {
 	if err == nil {
 		return false
 	}
 	var unexpected remoteerrors.ErrUnexpectedStatus
-	if errors.As(err, &unexpected) {
-		switch unexpected.StatusCode {
-		case 400, 401, 403, 404, 415:
-			return true
-		}
+	if errors.As(err, &unexpected) && slices.Contains(permanentStatuses, unexpected.StatusCode) {
+		return true
 	}
 	s := err.Error()
-	for _, code := range []string{"400", "401", "403", "404", "415"} {
+	for _, code := range permanentStatuses {
 		// containerd and go.podman.io/image spell registry status errors
 		// differently; both forms represent a permanent request rejection.
 		for _, prefix := range []string{"HTTP ", "StatusCode: "} {
-			if strings.Contains(s, prefix+code) {
+			if strings.Contains(s, prefix+strconv.Itoa(code)) {
 				return true
 			}
 		}
@@ -321,6 +329,7 @@ func isHTTP4xx(err error) bool {
 // OCI registry copies, which never carried one.
 func retryStream(ctx context.Context, label string, isPermanent func(error) bool, attempt func() error) error {
 	var lastErr error
+	attempts := 0
 	for i := 0; i < dlMaxAttempts; i++ {
 		if i > 0 {
 			delay := retryDelay(i)
@@ -332,6 +341,7 @@ func retryStream(ctx context.Context, label string, isPermanent func(error) bool
 			}
 		}
 		err := attempt()
+		attempts++
 		if err == nil {
 			return nil
 		}
@@ -341,7 +351,7 @@ func retryStream(ctx context.Context, label string, isPermanent func(error) bool
 		}
 		fmt.Fprintf(os.Stderr, "[llmman] %s error: %v\n", label, err)
 	}
-	return fmt.Errorf("%s failed after %d attempts: %w", label, dlMaxAttempts, lastErr)
+	return fmt.Errorf("%s failed after %d attempts: %w", label, attempts, lastErr)
 }
 
 // progressTrackingReadCloser wraps an io.ReadCloser, feeding every

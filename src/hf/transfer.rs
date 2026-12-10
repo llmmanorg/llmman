@@ -100,7 +100,7 @@ mod docker {
         // One resolver/pusher for every blob (and the manifest) in this
         // transfer — see push_stream.go's own doc comment for why
         // resolving a destination is too expensive to redo per blob.
-        let session = crate::ffi::push_session_open(destination)?;
+        let session = std::sync::Arc::new(crate::ffi::push_session_open(destination)?);
 
         progress::set_status(destination, "pushing");
         let info =
@@ -331,26 +331,44 @@ mod docker {
                     anyhow::bail!("no model weight files (GGUF or safetensors) found in repository {owner}/{repo}");
                 }
                 meta.format = api::non_gguf_format(&to_download).to_string();
+                // Bounded by LLMMAN_MAX_TRANSFER_STREAMS; each file gets its own
+                // task so blocking pipe writes do not stall the others.
+                let jobs = to_download.iter().cloned().map(|f| {
+                    let (dl_client, head_client) = (dl_client.clone(), head_client.clone());
+                    let (endpoint, owner, repo, commit) = (
+                        endpoint.clone(),
+                        owner.clone(),
+                        repo.clone(),
+                        commit.clone(),
+                    );
+                    let (token, session) = (token.clone(), session.clone());
+                    async move {
+                        let mut pushed = false;
+                        let mut d = transfer_layer(
+                            &dl_client,
+                            &head_client,
+                            &endpoint,
+                            &owner,
+                            &repo,
+                            &commit,
+                            &f,
+                            token.as_deref(),
+                            &session,
+                            &mut pushed,
+                        )
+                        .await?;
+                        d.media_type = crate::sources::classify_file(&f.path).to_string();
+                        d.annotations = Some(std::collections::BTreeMap::from([(
+                            oci::ANNOTATION_FILEPATH.to_string(),
+                            f.path.clone(),
+                        )]));
+                        Ok((d, pushed))
+                    }
+                });
                 let mut layers = Vec::new();
-                for f in &to_download {
-                    let mut d = transfer_layer(
-                        &dl_client,
-                        &head_client,
-                        &endpoint,
-                        &owner,
-                        &repo,
-                        &commit,
-                        f,
-                        token.as_deref(),
-                        &session,
-                        &mut changed,
-                    )
-                    .await?;
-                    d.media_type = crate::sources::classify_file(&f.path).to_string();
-                    d.annotations = Some(std::collections::BTreeMap::from([(
-                        oci::ANNOTATION_FILEPATH.to_string(),
-                        f.path.clone(),
-                    )]));
+                for (d, pushed) in spawn_bounded(super::super::max_transfer_streams(), jobs).await?
+                {
+                    changed |= pushed;
                     layers.push(d);
                 }
                 // See the same step in pull.rs.
@@ -381,6 +399,118 @@ mod docker {
         )
         .await?;
         Ok(super::TransferOutcome::new(changed, manifest_digest))
+    }
+
+    /// Runs jobs on separate tasks, at most `limit` at once; results are in job
+    /// order. After the first failure no job starts, running ones finish (no open
+    /// push stream is abandoned), and that failure is returned.
+    async fn spawn_bounded<T, Fut>(
+        limit: usize,
+        jobs: impl IntoIterator<Item = Fut>,
+    ) -> Result<Vec<T>>
+    where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        fn take<T>(
+            done: Option<std::result::Result<Result<(usize, T)>, tokio::task::JoinError>>,
+            out: &mut [Option<T>],
+            first_err: &mut Option<anyhow::Error>,
+        ) {
+            match done {
+                Some(Ok(Ok((i, value)))) => out[i] = Some(value),
+                Some(Ok(Err(e))) => {
+                    first_err.get_or_insert(e);
+                }
+                Some(Err(e)) => {
+                    first_err.get_or_insert(anyhow::Error::new(e).context("transfer task"));
+                }
+                None => {}
+            }
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        let mut out: Vec<Option<T>> = Vec::new();
+        let mut first_err = None;
+        for job in jobs {
+            while set.len() >= limit.max(1) {
+                take(set.join_next().await, &mut out, &mut first_err);
+            }
+            if first_err.is_some() {
+                break;
+            }
+            let i = out.len();
+            out.push(None);
+            set.spawn(async move { job.await.map(|value| (i, value)) });
+        }
+        while !set.is_empty() {
+            take(set.join_next().await, &mut out, &mut first_err);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(out.into_iter().flatten().collect()),
+        }
+    }
+
+    /// Runs blocking `f` so the runtime can move other tasks off this worker
+    /// (plain call outside a multi-thread runtime).
+    fn blocking<R>(f: impl FnOnce() -> R) -> R {
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+            _ => f(),
+        }
+    }
+
+    struct BlockingPipe(std::fs::File);
+
+    impl Write for BlockingPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            blocking(|| self.0.write(buf))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            blocking(|| self.0.flush())
+        }
+    }
+
+    type DigestLocks =
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>;
+
+    static PUSHING: std::sync::LazyLock<DigestLocks> = std::sync::LazyLock::new(Default::default);
+
+    /// Held while a blob is pushed so a same-digest file waits instead of
+    /// uploading concurrently (a registry shares upload state per digest).
+    struct DigestGuard {
+        digest: String,
+        _held: tokio::sync::OwnedMutexGuard<()>,
+    }
+
+    impl DigestGuard {
+        async fn acquire(digest: &str) -> Self {
+            let lock = PUSHING
+                .lock()
+                .unwrap()
+                .entry(digest.to_string())
+                .or_default()
+                .clone();
+            Self {
+                digest: digest.to_string(),
+                _held: lock.lock_owned().await,
+            }
+        }
+    }
+
+    impl Drop for DigestGuard {
+        fn drop(&mut self) {
+            let mut locks = PUSHING.lock().unwrap();
+            // 2 = the map's handle plus this guard's: nobody else waits.
+            if locks
+                .get(&self.digest)
+                .is_some_and(|lock| std::sync::Arc::strong_count(lock) == 2)
+            {
+                locks.remove(&self.digest);
+            }
+        }
     }
 
     fn basename(path: &str) -> String {
@@ -481,6 +611,7 @@ mod docker {
                     xet,
                     label,
                 };
+                let _digest = DigestGuard::acquire(&desc.digest).await;
                 let pushed = fetch_and_push_stream(client, &req, session, &desc).await?;
                 (desc, pushed)
             }
@@ -508,6 +639,7 @@ mod docker {
                     annotations,
                     ..Default::default()
                 };
+                let _digest = DigestGuard::acquire(&desc.digest).await;
                 let pushed = push_bytes(session, &desc, &buf).await?;
                 (desc, pushed)
             }
@@ -616,16 +748,16 @@ mod docker {
         write: F,
     ) -> Result<bool>
     where
-        F: FnOnce(std::fs::File) -> Fut,
+        F: FnOnce(BlockingPipe) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let Some((writer, stream)) = open_push_stream(session, desc)? else {
+        let Some((writer, stream)) = blocking(|| open_push_stream(session, desc))? else {
             return Ok(false);
         };
-        let write_result = write(writer).await;
+        let write_result = write(BlockingPipe(writer)).await;
         // The goroutine's error is more informative than a local write
         // symptom like "broken pipe", so it takes priority.
-        let pushed = crate::ffi::push_stream_wait(stream)?;
+        let pushed = blocking(|| crate::ffi::push_stream_wait(stream))?;
         write_result?;
         Ok(pushed)
     }
@@ -918,6 +1050,87 @@ mod docker {
             let pushed = push_bytes(&session, &desc_of(b"{}"), b"{}").await.unwrap();
             assert!(pushed);
             assert_eq!(count(&reg_log, "POST", "/blobs/uploads/"), 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn spawn_bounded_overlaps_jobs_up_to_the_limit_and_keeps_their_order() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let together = crate::testserver::Rendezvous::new(3);
+            let jobs = (0..8usize).map(|i| {
+                let (now, peak, together) = (now.clone(), peak.clone(), together.clone());
+                async move {
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    together.meet().await;
+                    let ms = if i == 0 { 150 } else { 30 };
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    Ok(i)
+                }
+            });
+            let got = spawn_bounded(3, jobs).await.unwrap();
+            assert_eq!(got, (0..8).collect::<Vec<_>>());
+            assert_eq!(peak.load(Ordering::SeqCst), 3);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn spawn_bounded_returns_the_first_failure() {
+            let jobs = (0..4usize).map(|i| async move {
+                if i == 1 {
+                    anyhow::bail!("job {i} failed")
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok(i)
+            });
+            let err = spawn_bounded(2, jobs).await.unwrap_err();
+            assert!(err.to_string().contains("job 1 failed"), "{err:#}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn spawn_bounded_lets_started_jobs_finish_and_starts_no_more() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let (started, finished) =
+                (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let jobs = (0..6usize).map(|i| {
+                let (started, finished) = (started.clone(), finished.clone());
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if i == 0 {
+                        anyhow::bail!("job 0 failed")
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    Ok(i)
+                }
+            });
+            let err = spawn_bounded(2, jobs).await.unwrap_err();
+            assert!(err.to_string().contains("job 0 failed"), "{err:#}");
+            assert_eq!(
+                started.load(Ordering::SeqCst) - 1,
+                finished.load(Ordering::SeqCst),
+                "every job that started besides the failed one ran to the end"
+            );
+            assert!(
+                started.load(Ordering::SeqCst) < 6,
+                "no job starts after the failure"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn digest_guard_serializes_one_digest_and_forgets_it_afterwards() {
+            let first = DigestGuard::acquire("sha256:aa").await;
+            let other = DigestGuard::acquire("sha256:bb").await;
+            let waiter = tokio::spawn(DigestGuard::acquire("sha256:aa"));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                !waiter.is_finished(),
+                "a second push of the digest must wait"
+            );
+            drop(first);
+            drop(waiter.await.unwrap());
+            drop(other);
+            assert!(!PUSHING.lock().unwrap().contains_key("sha256:aa"));
+            assert!(!PUSHING.lock().unwrap().contains_key("sha256:bb"));
         }
     }
 }

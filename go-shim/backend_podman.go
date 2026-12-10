@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/distribution/registry/api/errcode"
@@ -31,6 +32,7 @@ import (
 	"github.com/vbauerster/mpb/v8/decor"
 	commonauth "go.podman.io/common/pkg/auth"
 	"go.podman.io/image/v5/copy"
+	dockertransport "go.podman.io/image/v5/docker"
 	"go.podman.io/image/v5/docker/reference"
 	"go.podman.io/image/v5/manifest"
 	dockerconfig "go.podman.io/image/v5/pkg/docker/config"
@@ -166,14 +168,14 @@ func pushToRegistryWithDestinationContext(ctx context.Context, layoutDir, ref st
 	if err != nil {
 		return false, err
 	}
-	return pushDescriptorToRegistryWithDestinationContext(ctx, layoutDir, ref, manifestDesc, destinationCtx, false)
+	return pushDescriptorToRegistryWithDestinationContext(ctx, layoutDir, ref, manifestDesc, destinationCtx)
 }
 
 func pushDescriptorToRegistry(ctx context.Context, layoutDir, ref string, manifestDesc ocispec.Descriptor) (bool, error) {
-	return pushDescriptorToRegistryWithDestinationContext(ctx, layoutDir, ref, manifestDesc, nil, true)
+	return pushDescriptorToRegistryWithDestinationContext(ctx, layoutDir, ref, manifestDesc, nil)
 }
 
-func pushDescriptorToRegistryWithDestinationContext(ctx context.Context, layoutDir, ref string, manifestDesc ocispec.Descriptor, destinationCtx *types.SystemContext, preserveDigest bool) (changed bool, err error) {
+func pushDescriptorToRegistryWithDestinationContext(ctx context.Context, layoutDir, ref string, manifestDesc ocispec.Descriptor, destinationCtx *types.SystemContext) (changed bool, err error) {
 
 	scratchDir, cleanup, err := buildScratchOCILayout(layoutDir, manifestDesc)
 	if err != nil {
@@ -182,10 +184,11 @@ func pushDescriptorToRegistryWithDestinationContext(ctx context.Context, layoutD
 	defer cleanup()
 
 	srcStr := fmt.Sprintf("oci:%s:%s", scratchDir, scratchTag)
-	srcRef, err := alltransports.ParseImageName(srcStr)
+	layoutRef, err := alltransports.ParseImageName(srcStr)
 	if err != nil {
 		return false, fmt.Errorf("parse src ref %q: %w", srcStr, err)
 	}
+	srcRef := concurrentReadsRef{layoutRef}
 
 	// Destination: Docker registry. go.podman.io/image's docker transport
 	// already defaults a tagless ref to :latest internally, but
@@ -205,15 +208,30 @@ func pushDescriptorToRegistryWithDestinationContext(ctx context.Context, layoutD
 	defer pctx.Destroy()
 
 	progressSetStatus(ref, "pushing")
-	if _, err := copyImageWithProgress(ctx, pctx, dstRef, srcRef, "Pushing", "Pushed", &copy.Options{
-		SourceCtx:       sharedBlobDirOpts(layoutDir),
-		DestinationCtx:  destinationCtx,
-		PreserveDigests: preserveDigest,
-	}, &changed, ref); err != nil {
+	opts := registryCopyOptions()
+	opts.SourceCtx = sharedBlobDirOpts(layoutDir)
+	opts.DestinationCtx = destinationCtx
+	if _, err := copyImageWithProgress(ctx, pctx, dstRef, srcRef, "Pushing", "Pushed", "Copied", &opts, &changed, ref); err != nil {
 		return false, fmt.Errorf("copy image: %w", err)
 	}
 	return changed, nil
 }
+
+// concurrentReadsRef wraps an "oci:" reference so its image source reports
+// concurrent GetBlob as safe; otherwise copy.Image copies one blob at a time.
+type concurrentReadsRef struct{ types.ImageReference }
+
+func (r concurrentReadsRef) NewImageSource(ctx context.Context, sys *types.SystemContext) (types.ImageSource, error) {
+	src, err := r.ImageReference.NewImageSource(ctx, sys)
+	if err != nil {
+		return nil, err
+	}
+	return concurrentReadsSource{src}, nil
+}
+
+type concurrentReadsSource struct{ types.ImageSource }
+
+func (concurrentReadsSource) HasThreadSafeGetBlob() bool { return true }
 
 func pushIndexToRegistry(ctx context.Context, layoutDir, ref string, desc ocispec.Descriptor) error {
 	return pushIndexToRegistryWithDestinationContext(ctx, layoutDir, ref, desc, nil)
@@ -277,7 +295,12 @@ func buildScratchOCILayout(layoutDir string, manifestDesc ocispec.Descriptor) (d
 // restoring the pre-scratch-layout "already present"/Cached behavior for
 // pulls — without ever staging a copy of it under a scratch directory.
 func sharedBlobDirOpts(layoutDir string) *types.SystemContext {
-	return &types.SystemContext{OCISharedBlobDirPath: filepath.Join(layoutDir, "blobs")}
+	// OCIAcceptUncompressedLayers: without it uncompressed layers are gzipped
+	// on the way in, changing the layer and manifest digests.
+	return &types.SystemContext{
+		OCISharedBlobDirPath:        filepath.Join(layoutDir, "blobs"),
+		OCIAcceptUncompressedLayers: true,
+	}
 }
 
 // llmman_pull pulls an image from a registry into a local OCI layout directory.
@@ -329,10 +352,11 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 	defer os.RemoveAll(scratchDir)
 
 	dstStr := fmt.Sprintf("oci:%s:%s", scratchDir, scratchTag)
-	dstRef, err := alltransports.ParseImageName(dstStr)
+	layoutRef, err := alltransports.ParseImageName(dstStr)
 	if err != nil {
 		return fmt.Errorf("parse dst ref %q: %w", dstStr, err)
 	}
+	dstRef := unsyncedBlobsRef{ImageReference: layoutRef, dir: scratchDir}
 
 	pctx, err := insecurePolicy()
 	if err != nil {
@@ -340,30 +364,35 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 	}
 	defer pctx.Destroy()
 
-	// copy.Image never shows the layers before fetching them, so the
-	// manifest is read once more for their sizes. An index (or anything
-	// unreadable) is left to copy.Image, except a missing image, which it
-	// would retry for its whole budget before failing the same way.
-	raw, err := fetchManifestRaw(ctx, ref)
-	if err != nil && isImageNotFound(err, ref) {
-		return markImageNotFound(err)
-	}
-	if err == nil {
+	// copy.Image gives no hook before fetching layers, so check each manifest
+	// as the source reads it: free disk space, and fail fast on a missing image.
+	srcRef = &guardedPullRef{ImageReference: srcRef, check: func(raw []byte, err error) error {
+		if err != nil {
+			if isImageNotFound(err, ref) {
+				return stopRetry{markImageNotFound(err)}
+			}
+			return err
+		}
 		var m ocispec.Manifest
 		if json.Unmarshal(raw, &m) == nil && len(m.Layers) > 0 {
 			if err := ensureRoom(progressKey, layoutDir, layersMissing(layoutDir, m.Layers)); err != nil {
-				return err
+				return stopRetry{err}
 			}
 		}
-	}
+		return nil
+	}}
 
 	progressSetStatus(progressKey, "pulling")
-	manifestData, err := copyImageWithProgress(ctx, pctx, dstRef, srcRef, "Pulling", "Pulled", &copy.Options{
+	manifestData, err := copyImageWithProgress(ctx, pctx, dstRef, srcRef, "Pulling", "Pulled", "", &copy.Options{
 		MaxParallelDownloads: 6,
 		SourceCtx:            registrySourceCtx(ctx),
 		DestinationCtx:       sharedBlobDirOpts(layoutDir),
 	}, nil, progressKey)
 	if err != nil {
+		var stop stopRetry
+		if errors.As(err, &stop) {
+			return stop.error
+		}
 		return fmt.Errorf("copy image: %w", err)
 	}
 
@@ -377,6 +406,89 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		Size:      int64(len(manifestData)),
 	}
 	return writeManifestRef(layoutDir, ref, manifestDesc)
+}
+
+// copyRetryPolicy is copyErrorIsPermanent plus a stop on the second
+// consecutive credential refusal (a token can expire mid-blob; a retry gets a fresh one).
+func copyRetryPolicy() func(error) bool {
+	refusals := 0
+	return func(err error) bool {
+		if copyErrorIsPermanent(err) {
+			return true
+		}
+		if !isCredentialError(err) {
+			refusals = 0
+			return false
+		}
+		refusals++
+		return refusals >= 2
+	}
+}
+
+// isCredentialError reports whether a registry refused the credentials or their permission.
+func isCredentialError(err error) bool {
+	var unauthorized dockertransport.ErrUnauthorizedForCredentials
+	if errors.As(err, &unauthorized) {
+		return true
+	}
+	var ec errcode.ErrorCoder
+	if errors.As(err, &ec) {
+		switch ec.ErrorCode() {
+		case errcode.ErrorCodeUnauthorized, errcode.ErrorCodeDenied:
+			return true
+		}
+	}
+	return false
+}
+
+// copyErrorIsPermanent reports whether retrying a copy cannot help.
+func copyErrorIsPermanent(err error) bool {
+	var stop stopRetry
+	return isPermanentRequestErr(err) || errors.As(err, &stop)
+}
+
+// stopRetry marks an error no further attempt can fix.
+type stopRetry struct{ error }
+
+func (e stopRetry) Unwrap() error { return e.error }
+
+// guardedPullRef passes every manifest its source reads (or fails to read)
+// through check; an error from check ends the copy.
+type guardedPullRef struct {
+	types.ImageReference
+	check func(manifest []byte, err error) error
+}
+
+func (r *guardedPullRef) NewImageSource(ctx context.Context, sys *types.SystemContext) (types.ImageSource, error) {
+	src, err := r.ImageReference.NewImageSource(ctx, sys)
+	if err != nil {
+		if err := r.check(nil, err); err != nil {
+			return nil, err
+		}
+		return nil, err
+	}
+	return &guardedPullSource{ImageSource: src, check: r.check}, nil
+}
+
+type guardedPullSource struct {
+	types.ImageSource
+	check func(manifest []byte, err error) error
+}
+
+func (s *guardedPullSource) GetManifest(ctx context.Context, instance *digest.Digest) ([]byte, string, error) {
+	data, mimeType, err := s.ImageSource.GetManifest(ctx, instance)
+	if err != nil {
+		if instance == nil {
+			if err := s.check(nil, err); err != nil {
+				return nil, "", err
+			}
+		}
+		return nil, "", err
+	}
+	if err := s.check(data, nil); err != nil {
+		return nil, "", err
+	}
+	return data, mimeType, nil
 }
 
 // scratchIndex builds the minimal, valid OCI image index go.podman.io/image's
@@ -444,7 +556,7 @@ var copyImageMu sync.Mutex
 // ever reading dst's own index.json back out again (see
 // adoptScratchPull). Callers that don't need it (pushToRegistry,
 // podmanTransferOCI) simply discard it.
-func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, dst, src types.ImageReference, present, pastTense string, opts *copy.Options, changed *bool, progressKey string) ([]byte, error) {
+func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, dst, src types.ImageReference, present, pastTense, summaryVerb string, opts *copy.Options, changed *bool, progressKey string) ([]byte, error) {
 	// Held for the whole retry sequence, not just one attempt — see this
 	// mutex's own doc comment on why the actual data transfer is kept
 	// fully serialized across every concurrent pull/push in this process.
@@ -459,8 +571,8 @@ func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, d
 	// as a follow-up. Malformed refs never reach this path: validate_reference
 	// (Rust, Layer B) rejects them up front.
 	var manifestData []byte
-	err := retryStream(ctx, progressKey, isHTTP4xx, func() error {
-		data, err := copyImageAttempt(ctx, pctx, dst, src, present, pastTense, opts, changed, progressKey)
+	err := retryStream(ctx, progressKey, copyRetryPolicy(), func() error {
+		data, err := copyImageAttempt(ctx, pctx, dst, src, present, pastTense, summaryVerb, opts, changed, progressKey)
 		if err == nil {
 			manifestData = data
 		}
@@ -468,6 +580,10 @@ func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, d
 	})
 	return manifestData, err
 }
+
+// copyProgressRefresh is the bar redraw interval; the bar pool waits for one
+// redraw before finishing, so a short interval keeps copy teardown fast.
+const copyProgressRefresh = 40 * time.Millisecond
 
 // copyImageAttempt runs a single copy.Image call with an mpb bar per
 // artifact (for direct/foreground FFI callers, e.g. `llmman transfer`'s
@@ -479,12 +595,9 @@ func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, d
 // go.podman.io/image progress channel. present/pastTense label each
 // artifact's bar (e.g. "Pulling"/"Pulled", "Pushing"/"Pushed").
 //
-// If changed is non-nil, it's set to true whenever at least one artifact
-// actually completes a copy (types.ProgressEventDone) rather than turning
-// out to already exist at the destination (types.ProgressEventSkipped,
-// which never leads to a Done for that same artifact) — letting a caller
-// like pushToRegistry/podmanTransferOCI tell whether anything was really
-// pushed, e.g. to report "already up to date" for a no-op re-transfer.
+// If changed is non-nil it is set once copy.Image names any artifact; an image
+// the destination already holds identically returns before that (see
+// registryCopyOptions). summaryVerb, when set, prints one summary line.
 //
 // Stall detection: copy.Image is a single opaque call into
 // go.podman.io/image with no per-blob hooks of its own — unlike a plain
@@ -511,16 +624,27 @@ func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, d
 // full expected size on disk, yet the pull never returned, which a
 // per-artifact check (rather than the aggregate one) is what's actually
 // needed to catch.
-func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, src types.ImageReference, present, pastTense string, opts *copy.Options, changed *bool, progressKey string) ([]byte, error) {
+func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, src types.ImageReference, present, pastTense, summaryVerb string, opts *copy.Options, changed *bool, progressKey string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	prog := mpb.New(mpb.WithOutput(os.Stderr))
+	prog := mpb.New(mpb.WithOutput(os.Stderr), mpb.WithRefreshRate(copyProgressRefresh))
 	ch := make(chan types.ProgressProperties)
 	bars := make(map[string]*mpb.Bar)
 	progDone := make(chan struct{})
 
 	var mu sync.Mutex
+	var tally blobTally
+	// Credited to progressKey by this attempt; rolled back on failure (see progressRollback).
+	var credited struct{ total, completed atomic.Int64 }
+	addTotal := func(n int64) {
+		credited.total.Add(n)
+		progressAddTotal(progressKey, n)
+	}
+	addCompleted := func(n int64) {
+		credited.completed.Add(n)
+		progressAddCompleted(progressKey, n)
+	}
 	callStart := time.Now()
 	// Last-event time for each artifact copy.Image has told us about via
 	// ProgressEventNewArtifact but not yet finished (Done/Skipped) —
@@ -540,16 +664,16 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				mu.Lock()
 				openArtifacts[key] = now
 				mu.Unlock()
+				if changed != nil {
+					*changed = true
+				}
 
 				total := p.Artifact.Size
 				if total < 0 {
 					total = 0
 				}
-				progressAddTotal(progressKey, total)
-				short := p.Artifact.Digest.Hex()
-				if len(short) > 12 {
-					short = short[:12]
-				}
+				addTotal(total)
+				short := shortDigest(p.Artifact.Digest)
 				bar := prog.AddBar(total,
 					mpb.BarFillerClearOnComplete(),
 					mpb.PrependDecorators(
@@ -572,7 +696,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				}
 				mu.Unlock()
 
-				progressAddCompleted(progressKey, int64(p.OffsetUpdate))
+				addCompleted(int64(p.OffsetUpdate))
 				if bar, ok := bars[key]; ok {
 					bar.IncrInt64(int64(p.OffsetUpdate))
 				}
@@ -596,11 +720,9 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				// forever, however long the rest of the pull took: a
 				// correctly-sized, permanently-empty-looking bar, not
 				// merely a delayed one.
-				progressAddCompleted(progressKey, int64(p.OffsetUpdate))
+				addCompleted(int64(p.OffsetUpdate))
 
-				if changed != nil {
-					*changed = true
-				}
+				tally.add(p.Artifact.Size, false)
 				if bar, ok := bars[key]; ok {
 					// SetTotal with triggerComplete forces current=total regardless of
 					// timing, then fires done() — the OnComplete decorators take over.
@@ -652,12 +774,16 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				// picture of the whole pull's bytes while marking this
 				// artifact's share instantly done, exactly like a real
 				// transfer that finished the moment it started.
-				progressAddTotal(progressKey, p.Artifact.Size)
-				progressAddCompleted(progressKey, p.Artifact.Size)
+				addTotal(p.Artifact.Size)
+				addCompleted(p.Artifact.Size)
+				tally.add(p.Artifact.Size, true)
+				if changed != nil {
+					*changed = true
+				}
 				if bar, ok := bars[key]; ok {
 					bar.Abort(true)
 					delete(bars, key)
-					fmt.Fprintf(prog, "Cached   %s\n", p.Artifact.Digest.Hex()[:12])
+					fmt.Fprintf(prog, "Cached   %s\n", shortDigest(p.Artifact.Digest))
 				}
 			}
 		}
@@ -782,8 +908,16 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 	mu.Lock()
 	stalled := stalledArtifact
 	mu.Unlock()
+	if err != nil {
+		progressRollback(progressKey, credited.completed.Load(), credited.total.Load())
+	}
 	if err != nil && stalled != "" {
 		return nil, fmt.Errorf("stalled: artifact %s made no progress for over %v: %w", stalled, dlStallTimeout, err)
+	}
+	if err == nil && summaryVerb != "" {
+		if line := tally.summary(summaryVerb); line != "" {
+			fmt.Fprintln(os.Stderr, line)
+		}
 	}
 	return manifestData, err
 }

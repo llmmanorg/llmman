@@ -10,7 +10,9 @@
 // one directly into the other. This file implements that property for
 // OCI registry → OCI registry (dockerTransferOCI): trivial — the source
 // manifest already gives every blob's digest/size, so it's a straight
-// Fetcher → Pusher stream per blob.
+// Fetcher -> Pusher stream per blob. Blobs of all platforms move together, up
+// to LLMMAN_MAX_TRANSFER_STREAMS at a time, with a mount attempted first
+// within one registry.
 //
 // No other source kind reaches this file. A HuggingFace source is
 // handled in Rust (src/hf/transfer.rs), and so are the ms://, ngc://,
@@ -23,12 +25,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"github.com/containerd/containerd/v2/core/remotes"
+	"github.com/containerd/containerd/v2/pkg/reference"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/vbauerster/mpb/v8"
@@ -85,27 +88,21 @@ func dockerTransferOCI(ctx context.Context, source, destination string) (changed
 		return false, "", fmt.Errorf("create pusher: %w", err)
 	}
 
-	rc, err := fetcher.Fetch(ctx, manifestDesc)
-	if err != nil {
-		return false, "", fmt.Errorf("fetch manifest: %w", err)
-	}
-	manifestData, err := io.ReadAll(rc)
-	rc.Close()
-	if err != nil {
-		return false, "", fmt.Errorf("read manifest: %w", err)
-	}
-
 	// The destination ends up with the source's manifest bytes verbatim,
 	// so the digest that will be at destination is the one already
 	// resolved from source — no separate re-resolve, and nothing to race.
 	pushed = manifestDesc.Digest
 
-	var manifest ocispec.Manifest
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		// An image index (manifest list): push it as-is. Per-instance
-		// (multi-arch) selection isn't implemented here.
-		alreadyExists, err := pushBytes(ctx, pusher, manifestDesc, manifestData)
-		return !alreadyExists, pushed, err
+	// Skip everything if the destination already holds this image.
+	if manifestAlreadyThere(ctx, pusher, manifestDesc) {
+		return false, pushed, nil
+	}
+
+	// Plan all manifests first so blobs of every platform share one bound.
+	streams := maxTransferStreams()
+	plan, err := planTransfer(ctx, fetcher, manifestDesc, streams)
+	if err != nil {
+		return false, "", err
 	}
 
 	// "Transferring blob/config <digest>" progress bars — "Transferring",
@@ -117,63 +114,81 @@ func dockerTransferOCI(ctx context.Context, source, destination string) (changed
 	// is already sitting on local disk beforehand — an actual
 	// one-directional copy, not a simultaneous transfer.
 	//
-	// Each blob gets its own progress pool (rather than one pool shared
-	// across the whole manifest) because retryStream may need to restart
-	// a blob's transfer from scratch after a transient failure — see
-	// streamBlobFromFetcher — and a bar that's already partway through
-	// can't be rewound back to zero for a retry; a fresh pool per attempt
-	// sidesteps that instead of fighting it.
-	changed = false
-	streamOne := func(desc ocispec.Descriptor, kind string) error {
+	// One pool, a fresh bar per attempt: a bar partway through can't be
+	// rewound when retryStream restarts a blob.
+	prog := newProgressPool(40)
+	hint := mountHintFor(name, destination)
+	var (
+		anyChanged atomic.Bool
+		tally      blobTally
+	)
+	err = forEachBounded(ctx, streams, plan.blobs, func(ctx context.Context, blob planBlob) error {
+		desc, kind := hint.apply(blob.desc), blob.kind
 		short := shortDigest(desc.Digest)
-		var alreadyExists bool
-		err := retryStream(ctx, kind+" "+short, isHTTP4xx, func() error {
-			prog := newProgressPool(40)
-			newBar := func() *mpb.Bar {
+		alreadyExists, err := moveBlobWithRetry(ctx, kind+" "+short, "", desc.Size,
+			func() *mpb.Bar {
 				return addLayerBar(prog, "Transferring "+kind+" "+short, "Transferred  "+kind+" "+short, desc.Size, "")
-			}
-			exists, err := streamBlobFromFetcher(ctx, fetcher, pusher, desc, newBar)
-			prog.Wait()
-			if err != nil {
-				return err
-			}
-			alreadyExists = exists
-			return nil
-		})
+			},
+			func(newBar func() *mpb.Bar) (bool, error) {
+				return streamBlobFromFetcher(ctx, fetcher, pusher, desc, newBar)
+			})
 		if err != nil {
 			return fmt.Errorf("push %s: %w", desc.Digest, err)
 		}
+		tally.add(desc.Size, alreadyExists)
 		if alreadyExists {
 			fmt.Fprintf(os.Stderr, "Transferred %s %s (already present)\n", kind, short)
 		} else {
-			changed = true
+			anyChanged.Store(true)
 		}
 		return nil
-	}
-
-	for _, layer := range manifest.Layers {
-		if err := streamOne(layer, "blob"); err != nil {
-			return false, "", err
-		}
-	}
-	if err := streamOne(manifest.Config, "config"); err != nil {
-		return false, "", err
-	}
-
-	// Manifest push: no progress bar (a few hundred bytes of JSON) — just
-	// a plain "Writing manifest to image destination" message instead of
-	// a bar for this step.
-	manifestAlreadyExists, err := pushBytes(ctx, pusher, manifestDesc, manifestData)
+	})
+	prog.Wait()
 	if err != nil {
 		return false, "", err
 	}
-	if !manifestAlreadyExists {
-		changed = true
+	if s := tally.summary("Transferred"); s != "" {
+		fmt.Fprintln(os.Stderr, s)
 	}
+
+	// Manifests last, after every blob they name: children by digest, then
+	// the root under the destination's tag. No progress bar (tiny JSON).
+	if err := forEachBounded(ctx, streams, plan.manifests[:len(plan.manifests)-1], func(ctx context.Context, m planManifest) error {
+		childPusher, err := resolver.Pusher(ctx, destinationByDigest(destination, m.desc.Digest))
+		if err != nil {
+			return fmt.Errorf("create pusher: %w", err)
+		}
+		alreadyExists, err := pushBytes(ctx, childPusher, m.desc, m.data)
+		if err != nil {
+			return fmt.Errorf("push manifest %s: %w", m.desc.Digest, err)
+		}
+		if !alreadyExists {
+			anyChanged.Store(true)
+		}
+		return nil
+	}); err != nil {
+		return false, "", err
+	}
+	root := plan.manifests[len(plan.manifests)-1]
+	manifestAlreadyExists, err := pushBytes(ctx, pusher, root.desc, root.data)
+	if err != nil {
+		return false, "", err
+	}
+	changed = anyChanged.Load() || !manifestAlreadyExists
 	if changed {
 		fmt.Fprintln(os.Stderr, "Writing manifest to image destination")
 	}
 	return changed, pushed, nil
+}
+
+// destinationByDigest names dgst in destination's repository without a tag:
+// the pusher writes to the reference's tag, which a child manifest must not overwrite.
+func destinationByDigest(destination string, dgst digest.Digest) string {
+	spec, err := reference.Parse(destination)
+	if err != nil {
+		return destination
+	}
+	return spec.Locator + "@" + dgst.String()
 }
 
 // streamBlobFromFetcher streams one blob from an OCI registry fetcher

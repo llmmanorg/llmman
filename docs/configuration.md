@@ -33,6 +33,26 @@ even if the registry supports the native API, because its backend does not
 expose an authenticated request for that endpoint. Consequently, Podman
 listing does not include artifacts published only through the native API.
 
+A Docker-backed `pull` from an HTTPS registry opens its blob connections while
+it asks for the manifest, and remembers each registry's token challenge (realm
+and service) in `<user cache directory>/llmman/registry-challenges.json`, so
+the next pull asks for its token without being refused first. The file holds
+no credentials and an entry is used for a day at most; deleting it only costs
+a round trip.
+
+Credentials go only to the registry's own token realm and are never sent to
+another `host:port` that a download redirects to: the Docker-backed build drops
+the `Authorization` header there and authorizes the target only with what it
+holds for that host. The Podman-backed build uses the library's HTTP client,
+which forwards credentials only within the same host name.
+
+A `transfer` inside one registry asks it to mount each blob from the source
+repository instead of copying it, on both builds; a registry that will not gets
+a normal upload. The Podman-backed build still copies the image config. It
+stops a `pull`, `push` or `transfer` on the second credential refusal in a row
+(a token that ran out during a long upload gets one retry) rather than after
+the full retry budget.
+
 ## llmman.conf
 
 Everything that needs a file rather than an environment variable lives in
@@ -556,6 +576,13 @@ reports one, in the model config `descriptor.revision` field and in the
 manifest annotation `org.llmman.revision`, which `llmman show` prints
 under Labels. A model pulled before this was recorded is not backfilled.
 
+A Hugging Face file that the Hub stores on Xet (its listing carries `xetHash`)
+is downloaded in process through the Xet protocol at any size, hashed as it is
+written, and stored only if its sha256 matches the listing. The files of a pull
+share one Xet session and read token. hf-xet's own `HF_XET_*` variables apply.
+Only a file that is not on Xet, such as a licence or `README`, is read over the
+plain `resolve` URL.
+
 ## Environment variables
 
 Daemon-wide settings, set before `llmman serve` starts. llmman is a very
@@ -573,14 +600,15 @@ setting may not behave identically.
 | `LLMMAN_API_KEY` | The key the `llmman` CLI (and `llmman launch`'s integrations) present to the daemon. Defaults to the first of `LLMMAN_API_KEYS`/`auth.api_keys` (unless `LLMMAN_AUTH=off`), so a CLI and the daemon it manages need only one setting. Sent to a remote `http://` daemon with a one-time warning: prefer TLS. |
 | `LLMMAN_PEER_API_KEY` | The key `llmman serve` presents to its [aggregation](aggregation.md) peers, overriding `[aggregation] api_key`. Defaults to the first of its own keys, so a pool sharing one key set needs nothing more. |
 | `LLMMAN_TLS_CERT` / `LLMMAN_TLS_KEY` | PEM certificate chain and private key; set both and `llmman serve` terminates TLS itself (rustls). Set `LLMMAN_HOST=https://...` too, so the CLI in the same environment connects accordingly. |
-| `LLMMAN_TLS_CA` | A PEM bundle of extra roots to trust, for a private CA, on top of the bundled Mozilla roots and the OS store: for peers, the daemon, hosted providers and model downloads over plain HTTP (Hugging Face, ModelScope, llama.cpp releases). The managed Codex/Claude transport ([providers](providers.md)), Xet-backed Hugging Face transfers (hf-xet's own client, which takes no extra roots), the AWS SDK's own requests (S3 pulls, STS/SSO credentials) and the `uv` that installs mlx-lm do not use it; they rely on the OS store. A TLS-intercepting proxy such as Zscaler needs nothing here when its root is in the OS store (the macOS Keychain, or `SSL_CERT_FILE`/`SSL_CERT_DIR`). |
+| `LLMMAN_TLS_CA` | A PEM bundle of extra roots to trust, for a private CA, on top of the bundled Mozilla roots and the OS store: for peers, the daemon, hosted providers and model downloads over plain HTTP (Hugging Face's API and its files that are not on Xet, ModelScope, llama.cpp releases). The managed Codex/Claude transport ([providers](providers.md)), the Hugging Face files stored on Xet, which is every weight file (hf-xet's own client, which takes no extra roots), the AWS SDK's own requests (S3 pulls, STS/SSO credentials) and the `uv` that installs mlx-lm do not use it; they rely on the OS store. A TLS-intercepting proxy such as Zscaler needs nothing here when its root is in the OS store (the macOS Keychain, or `SSL_CERT_FILE`/`SSL_CERT_DIR`). |
 | `LLMMAN_CONTEXT_LENGTH` | Context size for llama-server/vLLM/SGLang/ds4 when set. Defaults to `262144` (256k) for llama-server, capped to each model's trained context; backend-specific forwarding is below. A llama-server model can be given its own with `options.num_ctx` on `/api/chat` and `/api/generate`, which wins over this (see [Ollama API notes](api.md#ollama-api-notes)). |
 | `LLMMAN_EMBEDDING_CONTEXT_LENGTH` | Context size for embedding models, in place of `LLMMAN_CONTEXT_LENGTH`. An embedding model reads its whole input in one batch as large as its context, so at the default it costs memory in proportion to its trained context (3.6 GiB for a 0.6B model trained to 32768); this lets one daemon serve a large-context chat model and a small embedder. Capped to the model's trained context, and `0` means that context. Unset, embedding models follow `LLMMAN_CONTEXT_LENGTH`. |
 | `LLMMAN_HYBRID_LOCAL_BYTES` | Largest request body, in bytes, that a [hybrid model pair](providers.md#hybrid-model-pairs) serves locally; anything larger goes to the hosted half. `0` disables the size rule; a request the local half then refuses as over its context is still retried on the hosted half. Set, it is never overridden by a load; unset, the budget is four bytes per token of the window the local half loaded with, falling back to the daemon's context size until then. |
 | `LLMMAN_KEEP_ALIVE` | The daemon-wide default `keep_alive` (how long an idle, unused model stays loaded before being unloaded). Defaults to 5 minutes. A negative value (`-1`) never unloads it and `0` unloads it as soon as a request finishes. Overridden per-request by `/api/chat`/`/api/generate`'s own `keep_alive` field. |
 | `LLMMAN_MAX_LOADED_MODELS` | Caps how many models this daemon keeps loaded at once, as one flat daemon-wide total (llmman has no per-model memory estimate to size an automatic per-GPU figure against). Once at the cap, the least-recently-used idle model is evicted to make room; if every loaded model is busy, the request gets a `503` instead. Defaults to `0` (unbounded, today's behavior, unchanged). |
 | `LLMMAN_MAX_QUEUE` | Caps how many requests `llmman serve` admits into scheduling at once; anything beyond that gets an immediate `503` (`server busy, please try again.  maximum pending requests exceeded`, two spaces included). Defaults to `512`. |
-| `LLMMAN_MAX_TRANSFER_STREAMS` | Maximum number of a HuggingFace safetensors repo's files downloaded concurrently during `pull`. Has no effect on GGUF transfers, and is not read by `transfer`'s own `docker`-feature registry-push path, which streams files sequentially. Defaults to `4`. |
+| `LLMMAN_MAX_TRANSFER_STREAMS` | Maximum files or blobs moved at once: the files of a `pull` (Hugging Face, `ms://`, `ngc://`, `s3://`, `gs://`) and the blobs, all platforms together, of a registry `push` or `transfer`. A Podman-build registry `pull` keeps its own limit of 6. Unset or unparseable means `4` for files and `8` for registry blobs; `0` means one at a time. |
+| `LLMMAN_RANGE_STREAMS` | Connections used to read one large file (64 MiB or more) over plain HTTP, each asking for its own byte range, all hashed as they arrive: a Hugging Face file that is not on Xet, and ModelScope files with a listed sha256. A host that does not serve ranges is read with one connection. Unset or unparseable means `4`; `0` and `1` mean one connection; values above `16` are `16`. |
 | `LLMMAN_METRICS` | Serves the Prometheus scrape endpoint at `/metrics`. Accepts `1`/`true`/`yes`/`on`. Off by default: a daemon without keys has no authentication, so an upgrade should not start publishing this daemon's version, route mix, model names and model churn to whoever can reach the port. With keys, the scrape route requires one like every other. Unset, the route is absent and answers `404`. |
 | `LLMMAN_MODELS` | Local store directory, overriding the default above. `pull`/`push`/`run`/etc. go through the daemon and always use whichever store it was started with. |
 | `LLMMAN_MODEL_DIRS` | Model directories `llmman serve` serves where they are, as comma-separated `NAME=/absolute/directory` (`qwen3.8:27b-nvfp4=/models/qwen`; `C:\models\qwen` on Windows), for a directory something else filled, such as a read-only [`llmman-csi`](kubernetes.md#serving-a-mounted-model-with-llmman-serve) volume. Nothing is imported or copied, and the directory is only read. The name is listed on `/api/tags` and `/v1/models`, loads and unloads like a stored model, and matches in any spelling the store accepts; it wins over a stored model of the same name. A root `config.json` is served as safetensors by the engine `LLMMAN_SAFETENSORS_ENGINE` picks, a root `.gguf` file as GGUF. A Diffusers pipeline or a speech model is refused: those run from the store. Not pulled, pushed, copied or removed, not shown by `llmman list`, and not checked against `verify`. Under a container runtime, a symlink out of the directory is refused (the container sees only the directory). Every directory must exist at start, and a malformed value stops `llmman serve`. |

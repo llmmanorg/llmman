@@ -52,7 +52,9 @@ only when nothing does (with `LLMMAN_NO_AUTOSTART` set, never: a command
 that finds no server fails instead of starting one, for a daemon someone
 else manages). `serve`'s options (`--runtime`, `--llama-cpp-version`,
 `--vllm-version`, ...) apply only to a daemon that `serve` starts; a running
-daemon keeps its build and options until it is restarted.
+daemon keeps its build and options until it is restarted. A daemon that
+`pull` or `push` has to start checks the inference runtime only once it is
+listening; a model loaded meanwhile waits for that.
 
 `resolve` is not listed above because `--help` hides it: it is the hook other
 programs call. `llmman resolve REFERENCE` pulls the reference if needed (under

@@ -44,6 +44,7 @@ fn detached_serve_forwards_configuration_without_detaching_the_child() {
         vllm_image: Some("example/vllm:1".into()),
         sglang_version: Some("v0.5".into()),
         pull_only: false,
+        defer_runtime: false,
         port: None,
         host: "127.0.0.1".parse().unwrap(),
     };
@@ -86,6 +87,26 @@ fn hardened_is_on_by_default_and_the_opt_out_reaches_the_detached_child() {
         off.detached_child_args(),
         ["--runtime", "auto", "--no-hardened"]
     );
+}
+
+/// `--defer-runtime` parses, is hidden from `--help`, and conflicts with the options that need the runtime first.
+#[test]
+fn defer_runtime_parses_stays_hidden_and_excludes_what_needs_the_runtime() {
+    use clap::{CommandFactory, Parser};
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ServeArgs,
+    }
+    let parse = |argv: &[&str]| Cli::try_parse_from(["serve"].iter().chain(argv));
+    assert!(!parse(&[]).unwrap().args.defer_runtime);
+    let deferred = parse(&["--defer-runtime"]).unwrap().args;
+    assert!(deferred.defer_runtime);
+    assert_eq!(deferred.detached_child_args(), ["--runtime", "auto"]);
+    assert!(parse(&["--defer-runtime", "--pull-only"]).is_err());
+    assert!(parse(&["--defer-runtime", "--detach"]).is_err());
+    let help = Cli::command().render_long_help().to_string();
+    assert!(!help.contains("defer-runtime"), "{help}");
 }
 
 /// `LLMMAN_NO_HARDENED` reads like `LLMMAN_NOHISTORY` (`yes` is set,

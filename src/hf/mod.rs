@@ -32,6 +32,7 @@ pub mod download;
 pub mod oci;
 pub mod progress;
 pub mod pull;
+pub(crate) mod ranged;
 pub mod transfer;
 
 use std::path::PathBuf;
@@ -113,10 +114,7 @@ fn hf_home_from(
 /// Matches Ollama's own default for `OLLAMA_MAX_TRANSFER_STREAMS`.
 const DEFAULT_MAX_TRANSFER_STREAMS: usize = 4;
 
-/// Maximum number of a safetensors repo's files [`pull::pull`] downloads
-/// concurrently, from `LLMMAN_MAX_TRANSFER_STREAMS` (mirrors Ollama's
-/// `OLLAMA_MAX_TRANSFER_STREAMS`). No effect on GGUF transfers, which
-/// stay sequential.
+/// Files [`pull::pull`] downloads concurrently (`LLMMAN_MAX_TRANSFER_STREAMS`).
 pub fn max_transfer_streams() -> usize {
     parse_max_transfer_streams(std::env::var("LLMMAN_MAX_TRANSFER_STREAMS").ok().as_deref())
 }
@@ -363,38 +361,72 @@ pub(crate) fn is_known_hf_host(host: &str) -> bool {
     matches!(host, "hf.co" | "huggingface.co" | "modelscope.cn")
 }
 
-/// Probes the OCI Distribution `/v2/` endpoint, trying HTTPS then plain
-/// HTTP (a local/insecure registry, like the one used to test this
-/// migration, only ever answers on HTTP), and returns true if either
-/// response looks like a real OCI registry: the standard
-/// `Docker-Distribution-Api-Version` header, or a bare `401` challenge
-/// (`WWW-Authenticate`) some registries send without it.
+/// Probes `/v2/` over HTTPS and plain HTTP concurrently (insecure local
+/// registries only answer on HTTP). True once either answer has
+/// `Docker-Distribution-Api-Version` or a bare `401` with `WWW-Authenticate`.
+///
+/// Registries are remembered for the process; other hosts are re-probed, as
+/// they may only have been unreachable.
 async fn is_oci_registry(host: &str) -> bool {
-    let Ok(client) = crate::auth::trusted_client()
-        .and_then(|b| Ok(b.timeout(Duration::from_secs(5)).build()?))
+    static FOUND: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(Default::default);
+    if found.lock().is_ok_and(|set| set.contains(host)) {
+        return true;
+    }
+    let https = tokio::spawn(probe_registry(host.to_string(), "https"));
+    let http = tokio::spawn(probe_registry(host.to_string(), "http"));
+    tokio::pin!(https, http);
+    let (mut https_open, mut http_open) = (true, true);
+    let mut is_registry = false;
+    while https_open || http_open {
+        tokio::select! {
+            r = &mut https, if https_open => {
+                https_open = false;
+                is_registry = r.unwrap_or(false);
+            }
+            r = &mut http, if http_open => {
+                http_open = false;
+                is_registry = r.unwrap_or(false);
+            }
+        }
+        if is_registry {
+            break;
+        }
+    }
+    if is_registry {
+        if let Ok(mut set) = found.lock() {
+            set.insert(host.to_string());
+        }
+    }
+    is_registry
+}
+
+/// One probe of [`is_oci_registry`] over `scheme`; plain HTTP skips loading the OS trust store.
+async fn probe_registry(host: String, scheme: &'static str) -> bool {
+    let Ok(builder) = crate::auth::trusted_client() else {
+        return false;
+    };
+    let builder = if scheme == "http" {
+        builder.tls_built_in_root_certs(false)
+    } else {
+        builder
+    };
+    let Ok(client) = builder.timeout(Duration::from_secs(5)).build() else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(format!("{scheme}://{host}/v2/"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
     else {
         return false;
     };
-    for scheme in ["https", "http"] {
-        let Ok(resp) = client
-            .get(format!("{scheme}://{host}/v2/"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let headers = resp.headers();
-        if headers.contains_key("docker-distribution-api-version") {
-            return true;
-        }
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            && headers.contains_key("www-authenticate")
-        {
-            return true;
-        }
-    }
-    false
+    let headers = resp.headers();
+    headers.contains_key("docker-distribution-api-version")
+        || (resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && headers.contains_key("www-authenticate"))
 }
 
 /// Reports whether `host` should be treated as an OCI Distribution
@@ -576,12 +608,17 @@ fn hf_endpoint_from(env: impl Fn(&str) -> Option<std::ffi::OsString>, host: &str
     }
 }
 
+/// Sent by every download and metadata client: ModelScope's CDN answers a
+/// request without a `User-Agent` with 403.
+const USER_AGENT: &str = concat!("llmman/", env!("CARGO_PKG_VERSION"));
+
 /// The HTTP client used for HuggingFace metadata requests (model info,
 /// file listing, HEAD digest probes) — a short total timeout suffices
 /// since these responses are small. Shared with `crate::sources`, whose
 /// own listing APIs (ModelScope, NGC, GCS) have the same shape.
 pub(crate) fn api_client() -> Result<reqwest::Client> {
     crate::auth::trusted_client()?
+        .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(120))
         .build()
         .context("build HF API client")
@@ -593,8 +630,13 @@ pub(crate) fn api_client() -> Result<reqwest::Client> {
 /// stalls, and `connect_timeout` a stalled connection attempt. Shared
 /// with `crate::sources` — a ModelScope/NGC/GCS weight file needs the
 /// same "no total deadline, but do notice a stalled read" treatment.
+///
+/// HTTP/1.1 only: concurrent bodies must not share an HTTP/2 connection, where
+/// a body whose consumer is blocked holds flow-control window the others need.
 pub(crate) fn download_client() -> Result<reqwest::Client> {
     crate::auth::trusted_client()?
+        .user_agent(USER_AGENT)
+        .http1_only()
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
@@ -608,6 +650,7 @@ pub(crate) fn download_client() -> Result<reqwest::Client> {
 /// host can reuse a connection.
 pub(crate) fn head_client() -> Result<reqwest::Client> {
     crate::auth::trusted_client()?
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build no-redirect HTTP client")
@@ -914,6 +957,63 @@ mod tests {
         assert!(is_known_oci_host("docker.io"));
         assert!(is_known_oci_host("ghcr.io"));
         assert!(!is_known_oci_host("huggingface.co"));
+    }
+
+    /// A server replying `response` (a full HTTP reply) to every connection, and counting them.
+    async fn canned_server(
+        response: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if stream.read(&mut buf).await.unwrap_or(0) > 0 && buf.starts_with(b"GET ") {
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (host, hits)
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_only_speaks_plain_http_is_found_and_remembered() {
+        let (host, hits) = canned_server(
+            "HTTP/1.1 200 OK\r\nDocker-Distribution-Api-Version: registry/2.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(is_oci_registry(&host).await);
+        let after_first = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after_first >= 1);
+        assert!(is_oci_registry(&host).await);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), after_first);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_not_a_registry_is_not_one_and_is_asked_again() {
+        let (host, hits) = canned_server(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!is_oci_registry(&host).await);
+        let after_first = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!is_oci_registry(&host).await);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > after_first);
+    }
+
+    #[tokio::test]
+    async fn a_registry_answering_with_a_bare_challenge_counts() {
+        let (host, _) = canned_server(
+            "HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Bearer realm=\"https://auth.example/token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(is_oci_registry(&host).await);
     }
 
     #[tokio::test]

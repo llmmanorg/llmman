@@ -29,6 +29,17 @@ import (
 	"go.podman.io/image/v5/transports/alltransports"
 )
 
+// registryCopyOptions are the base options for every copy to a registry.
+// PreserveDigests keeps manifests and blobs byte for byte (copy.Image would
+// otherwise gzip uncompressed layers, changing digests).
+func registryCopyOptions() copy.Options {
+	return copy.Options{
+		PreserveDigests:                       true,
+		OptimizeDestinationImageAlreadyExists: true,
+		MaxParallelDownloads:                  uint(maxTransferStreams()),
+	}
+}
+
 // podmanTransfer returns whether anything was actually pushed to
 // destination — see dockerTransfer's doc comment (transfer_docker.go) for
 // why this matters for a re-run against an unchanged source, and for why
@@ -68,13 +79,20 @@ func podmanTransferOCI(ctx context.Context, source, destination string) (changed
 	}
 	defer pctx.Destroy()
 
-	// "" — llmman transfer doesn't go through the daemon's per-model
-	// progress poll (see progress_state.go), so there's no key to credit
-	// these bytes to.
-	copied, err := copyImageWithProgress(ctx, pctx, dstRef, srcRef, "Transferring", "Transferred", &copy.Options{
-		ReportWriter: os.Stderr,
-		SourceCtx:    registrySourceCtx(ctx),
-	}, &changed, "")
+	// CopyAllImages: move a multi-platform source whole, index included.
+	opts := registryCopyOptions()
+	opts.ReportWriter = os.Stderr
+	opts.SourceCtx = registrySourceCtx(ctx)
+	opts.ImageListSelection = copy.CopyAllImages
+	target := mountSeedFor(srcRef, dstRef)
+	if sys, cleanup, ok := mountSeedCache(target); ok {
+		defer cleanup()
+		opts.DestinationCtx = sys
+	} else {
+		target = dstRef
+	}
+	// Empty progressKey: transfer has no per-model daemon progress entry.
+	copied, err := copyImageWithProgress(ctx, pctx, target, srcRef, "Transferring", "Transferred", "Transferred", &opts, &changed, "")
 	if err != nil {
 		return false, "", fmt.Errorf("transfer image: %w", err)
 	}

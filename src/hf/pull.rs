@@ -14,8 +14,9 @@ use super::api::{self, HfFile};
 use super::download::{self, FetchRequest};
 use super::oci::{self, Descriptor, ModelMeta};
 use super::progress;
+use super::ranged;
 use crate::fsutil::HashingWriter;
-use crate::xet_fetch::{self, XetFileRef};
+use crate::xet_fetch::{XetFileRef, XetPull};
 
 /// Pulls `reference` (already stripped of any `hf://`/`huggingface://`
 /// scheme prefix) into `layout_dir`. `progress_key` is the exact,
@@ -63,11 +64,28 @@ async fn pull_from_scoped(
     let api_client = super::api_client()?;
     let dl_client = super::download_client()?;
     let head_client = super::head_client()?;
+    let fetcher = Fetcher::new(
+        &dl_client,
+        &head_client,
+        token.as_deref(),
+        layout_dir,
+        progress_key,
+    );
 
     progress::set_status(progress_key, "pulling");
     let info =
         api::fetch_model_info(&api_client, &endpoint, &owner, &repo, token.as_deref()).await?;
     let commit = info.commit().to_string();
+    fetcher.xet.warm(XetFileRef {
+        endpoint: endpoint.clone(),
+        repo_type: "models".to_string(),
+        owner_repo: format!("{owner}/{repo}"),
+        revision: commit.clone(),
+        hash: String::new(),
+        size: 0,
+        sha256: None,
+        hf_token: token.clone(),
+    });
     // The recorded revision is the raw sha: "" when the Hub gives none,
     // never the "main" branch name the URLs fall back to.
     let revision = info.sha().to_string();
@@ -151,132 +169,55 @@ async fn pull_from_scoped(
                 .collect();
             ensure_room(reference, layout_dir, &wanted)?;
 
-            let mut layers = Vec::new();
-            for f in &shards {
-                layers.push(
-                    download_layer(
-                        &dl_client,
-                        &head_client,
-                        &endpoint,
-                        &owner,
-                        &repo,
-                        &commit,
-                        f,
-                        token.as_deref(),
-                        layout_dir,
-                        progress_key,
-                    )
-                    .await?,
+            // All files start at once (capped by LLMMAN_MAX_TRANSFER_STREAMS);
+            // layers keep the order the files are named here.
+            let here = Place {
+                endpoint: &endpoint,
+                owner: &owner,
+                repo: &repo,
+                commit: &commit,
+            };
+            let mut jobs: Vec<Job<'_>> = Vec::new();
+            jobs.extend(shards.iter().map(|f| Job::new(here, f, Layer::Shard)));
+            if let Some(plan) = &plan {
+                meta.diffusion_outputs = plan.outputs.clone();
+                jobs.extend(
+                    plan.sidecars
+                        .iter()
+                        .map(|(role, f)| Job::new(here, f, Layer::Sidecar(role))),
                 );
-            }
-            if let Some(plan) = plan {
-                meta.diffusion_outputs = plan.outputs;
-                for (role, file) in &plan.sidecars {
-                    let d = download_layer(
-                        &dl_client,
-                        &head_client,
-                        &endpoint,
-                        &owner,
-                        &repo,
-                        &commit,
-                        file,
-                        token.as_deref(),
-                        layout_dir,
-                        progress_key,
-                    )
-                    .await?;
-                    layers.push(api::sidecar_layer(d, file, role));
-                }
-                for (role, b) in &borrowed {
-                    let d = download_layer(
-                        &dl_client,
-                        &head_client,
-                        &b.endpoint,
-                        &b.owner,
-                        &b.repo,
-                        &b.commit,
-                        &b.file,
-                        token.as_deref(),
-                        layout_dir,
-                        progress_key,
-                    )
-                    .await?;
-                    layers.push(api::borrowed_layer(d, &b.file, role));
-                }
-            } else if let Some(mmproj) = mmproj {
-                layers.push(
-                    download_layer(
-                        &dl_client,
-                        &head_client,
-                        &endpoint,
-                        &owner,
-                        &repo,
-                        &commit,
-                        &mmproj,
-                        token.as_deref(),
-                        layout_dir,
-                        progress_key,
-                    )
-                    .await?,
-                );
+                jobs.extend(borrowed.iter().map(|(role, b)| {
+                    let at = Place {
+                        endpoint: &b.endpoint,
+                        owner: &b.owner,
+                        repo: &b.repo,
+                        commit: &b.commit,
+                    };
+                    Job::new(at, &b.file, Layer::Borrowed(role))
+                }));
+            } else if let Some(mmproj) = &mmproj {
+                jobs.push(Job::new(here, mmproj, Layer::Shard));
                 meta.vision = true;
             }
-            if let Some(enc) = encoder {
-                let d = download_layer(
-                    &dl_client,
-                    &head_client,
-                    &endpoint,
-                    &owner,
-                    &repo,
-                    &commit,
-                    &enc,
-                    token.as_deref(),
-                    layout_dir,
-                    progress_key,
-                )
-                .await?;
-                layers.push(api::borrowed_layer(d, &enc, oci::ROLE_AUDIO_ENCODER));
+            if let Some(enc) = &encoder {
+                jobs.push(Job::new(
+                    here,
+                    enc,
+                    Layer::Borrowed(oci::ROLE_AUDIO_ENCODER),
+                ));
             }
             // optional: a failed download leaves the model without its draft
-            if let Some(dft) = draft {
-                match download_layer(
-                    &dl_client,
-                    &head_client,
-                    &endpoint,
-                    &owner,
-                    &repo,
-                    &commit,
-                    &dft,
-                    token.as_deref(),
-                    layout_dir,
-                    progress_key,
-                )
-                .await
-                {
-                    Ok(d) => layers.push(api::borrowed_layer(d, &dft, oci::ROLE_SPECULATIVE_DRAFT)),
-                    Err(e) => eprintln!(
-                        "[llmman] the optional draft model {} was not stored: {e:#}",
-                        dft.path
-                    ),
-                }
+            if let Some(dft) = &draft {
+                jobs.push(Job::new(
+                    here,
+                    dft,
+                    Layer::OptionalBorrowed(oci::ROLE_SPECULATIVE_DRAFT),
+                ));
             }
-            if let Some(lic) = license {
-                let mut d = download_layer(
-                    &dl_client,
-                    &head_client,
-                    &endpoint,
-                    &owner,
-                    &repo,
-                    &commit,
-                    &lic,
-                    token.as_deref(),
-                    layout_dir,
-                    progress_key,
-                )
-                .await?;
-                d.media_type = oci::MEDIA_TYPE_MODEL_DOC_RAW.to_string();
-                layers.push(d);
+            if let Some(lic) = &license {
+                jobs.push(Job::new(here, lic, Layer::License));
             }
+            let layers = download_jobs(&fetcher, jobs).await?;
             oci::build_cncf_manifest(
                 layout_dir,
                 &meta,
@@ -316,47 +257,25 @@ async fn pull_from_scoped(
                 layout_dir,
                 &to_download.iter().collect::<Vec<_>>(),
             )?;
-            // Concurrent, bounded by LLMMAN_MAX_TRANSFER_STREAMS (the
-            // GGUF branch above stays sequential). Indexed so `layers`'
-            // order doesn't depend on finish order.
-            let max_streams = super::max_transfer_streams();
-            let mut indexed_layers: Vec<(usize, Descriptor)> =
-                stream::iter(to_download.iter().enumerate())
-                    .map(|(i, f)| {
-                        let dl_client = &dl_client;
-                        let head_client = &head_client;
-                        let endpoint = &endpoint;
-                        let owner = &owner;
-                        let repo = &repo;
-                        let commit = &commit;
-                        let token = token.as_deref();
-                        async move {
-                            let mut d = download_layer(
-                                dl_client,
-                                head_client,
-                                endpoint,
-                                owner,
-                                repo,
-                                commit,
-                                f,
-                                token,
-                                layout_dir,
-                                progress_key,
-                            )
-                            .await?;
-                            d.media_type = crate::sources::classify_file(&f.path).to_string();
-                            d.annotations = Some(BTreeMap::from([(
-                                oci::ANNOTATION_FILEPATH.to_string(),
-                                f.path.clone(),
-                            )]));
-                            Ok::<(usize, Descriptor), anyhow::Error>((i, d))
-                        }
-                    })
-                    .buffer_unordered(max_streams)
-                    .try_collect()
-                    .await?;
-            indexed_layers.sort_by_key(|(i, _)| *i);
-            let layers: Vec<Descriptor> = indexed_layers.into_iter().map(|(_, d)| d).collect();
+            let here = Place {
+                endpoint: &endpoint,
+                owner: &owner,
+                repo: &repo,
+                commit: &commit,
+            };
+            let jobs: Vec<Job<'_>> = to_download
+                .iter()
+                .map(|f| Job::new(here, f, Layer::Shard))
+                .collect();
+            let mut layers = Vec::with_capacity(jobs.len());
+            for (job, mut d) in jobs.iter().zip(download_all(&fetcher, &jobs).await?) {
+                d.media_type = crate::sources::classify_file(&job.file.path).to_string();
+                d.annotations = Some(BTreeMap::from([(
+                    oci::ANNOTATION_FILEPATH.to_string(),
+                    job.file.path.clone(),
+                )]));
+                layers.push(d);
+            }
             // A Diffusers pipeline (served by vLLM-Omni) generates media,
             // not text: say so in the config, as a GGUF diffusion pull does.
             if api::is_diffusers_repo(&files) {
@@ -467,25 +386,136 @@ impl Drop for TmpFileGuard<'_> {
     }
 }
 
-/// Moves `tmp_path` to `dest` in the content-addressed blob store.
-/// Returns `false` (not moved) if `dest` already had this content — a
-/// concurrent sibling download of identical bytes can win the rename
-/// first now that safetensors files download in parallel; POSIX
-/// overwrites silently, but Windows can error, so `dest` is rechecked
-/// rather than failing the whole pull over that race.
-fn move_into_place(tmp_path: &Path, dest: &Path) -> Result<bool> {
-    if dest.exists() {
-        crate::fsutil::touch(dest);
-        return Ok(false);
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    endpoint: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    commit: &'a str,
+}
+
+/// How a downloaded file becomes a layer of the model.
+#[derive(Clone, Copy)]
+enum Layer<'a> {
+    /// A GGUF shard or the vision projector, stored as downloaded.
+    Shard,
+    Sidecar(&'a str),
+    Borrowed(&'a str),
+    /// [`Layer::Borrowed`] whose failure is reported, not fatal.
+    OptionalBorrowed(&'a str),
+    License,
+}
+
+struct Job<'a> {
+    at: Place<'a>,
+    file: &'a HfFile,
+    layer: Layer<'a>,
+}
+
+impl<'a> Job<'a> {
+    fn new(at: Place<'a>, file: &'a HfFile, layer: Layer<'a>) -> Self {
+        Self { at, file, layer }
     }
-    match std::fs::rename(tmp_path, dest) {
-        Ok(()) => Ok(true),
-        Err(_) if dest.exists() => {
-            crate::fsutil::touch(dest);
-            Ok(false)
+}
+
+/// What the downloads of one pull share: clients, Xet session, concurrency limits.
+struct Fetcher<'a> {
+    client: &'a reqwest::Client,
+    head_client: &'a reqwest::Client,
+    token: Option<&'a str>,
+    layout_dir: &'a Path,
+    progress_key: &'a str,
+    xet: std::sync::Arc<XetPull>,
+    heads: tokio::sync::Semaphore,
+    slots: tokio::sync::Semaphore,
+}
+
+/// Cap on concurrent `HEAD`s in one pull.
+const MAX_HEADS: usize = 16;
+
+impl<'a> Fetcher<'a> {
+    fn new(
+        client: &'a reqwest::Client,
+        head_client: &'a reqwest::Client,
+        token: Option<&'a str>,
+        layout_dir: &'a Path,
+        progress_key: &'a str,
+    ) -> Self {
+        let key = progress_key.to_string();
+        Self {
+            client,
+            head_client,
+            token,
+            layout_dir,
+            progress_key,
+            xet: std::sync::Arc::new(XetPull::new(move |n| progress::add_completed(&key, n))),
+            heads: tokio::sync::Semaphore::new(MAX_HEADS),
+            slots: tokio::sync::Semaphore::new(super::max_transfer_streams()),
         }
-        Err(e) => Err(e).with_context(|| format!("move downloaded blob to {}", dest.display())),
     }
+}
+
+/// Downloads every job's file; layers come back in job order. A required
+/// file's failure aborts the rest, an optional one is skipped.
+async fn download_jobs(fetcher: &Fetcher<'_>, jobs: Vec<Job<'_>>) -> Result<Vec<Descriptor>> {
+    let optional = |job: &Job<'_>| matches!(job.layer, Layer::OptionalBorrowed(_));
+    let got = download_each(fetcher, &jobs, optional).await?;
+    Ok(got
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let (job, mut d) = (&jobs[i], d?);
+            match job.layer {
+                Layer::Shard => {}
+                Layer::Sidecar(role) => d = api::sidecar_layer(d, job.file, role),
+                Layer::Borrowed(role) | Layer::OptionalBorrowed(role) => {
+                    d = api::borrowed_layer(d, job.file, role)
+                }
+                Layer::License => d.media_type = oci::MEDIA_TYPE_MODEL_DOC_RAW.to_string(),
+            }
+            Some(d)
+        })
+        .collect())
+}
+
+async fn download_all(fetcher: &Fetcher<'_>, jobs: &[Job<'_>]) -> Result<Vec<Descriptor>> {
+    Ok(download_each(fetcher, jobs, |_| false)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Starts every job at once, largest first. Results are in `jobs` order;
+/// `None` for an optional file that failed.
+async fn download_each(
+    fetcher: &Fetcher<'_>,
+    jobs: &[Job<'_>],
+    optional: impl Fn(&Job<'_>) -> bool,
+) -> Result<Vec<Option<Descriptor>>> {
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].file.size));
+    let optional = &optional;
+    let mut downloaded: Vec<(usize, Option<Descriptor>)> = stream::iter(order)
+        .map(|i| async move {
+            let job = &jobs[i];
+            match download_layer(fetcher, job.at, job.file).await {
+                Ok(d) => Ok((i, Some(d))),
+                Err(e) if optional(job) => {
+                    eprintln!(
+                        "[llmman] the optional file {} was not stored: {e:#}",
+                        job.file.path
+                    );
+                    Ok((i, None))
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .buffer_unordered(jobs.len().max(1))
+        .try_collect()
+        .await?;
+    downloaded.sort_by_key(|(i, _)| *i);
+    Ok(downloaded.into_iter().map(|(_, d)| d).collect())
 }
 
 /// Downloads one file straight into `layout_dir`'s content-addressed
@@ -493,31 +523,38 @@ fn move_into_place(tmp_path: &Path, dest: &Path) -> Result<bool> {
 /// Unlike the Go version, a retry always restarts this file from byte
 /// zero rather than resuming a local `.part` file; see this migration's
 /// own PR description for why that trade-off was accepted.
-#[allow(clippy::too_many_arguments)]
-async fn download_layer(
-    client: &reqwest::Client,
-    head_client: &reqwest::Client,
-    endpoint: &str,
-    owner: &str,
-    repo: &str,
-    commit: &str,
-    file: &HfFile,
-    token: Option<&str>,
-    layout_dir: &Path,
-    progress_key: &str,
-) -> Result<Descriptor> {
+async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> Result<Descriptor> {
+    let Place {
+        endpoint,
+        owner,
+        repo,
+        commit,
+    } = at;
+    let Fetcher {
+        client,
+        token,
+        layout_dir,
+        progress_key,
+        ..
+    } = *fetcher;
     let url = format!("{endpoint}{owner}/{repo}/resolve/{commit}/{}", file.path);
     let label = format!("Pulling {}", basename(&file.path));
 
-    // Failure is tolerated (falls back to a plain, un-Xet'd GET
-    // self-hashed after download).
-    let meta = super::client::probe(&format!("HEAD {}", file.path), || {
-        download::head_metadata(head_client, url.clone(), token)
-    })
-    .await
-    .unwrap_or_default();
+    // A file the listing marks as Xet needs no HEAD. A failed HEAD is tolerated
+    // (plain GET, self-hashed while streaming).
+    let meta = match listed_xet_metadata(file) {
+        Some(meta) => meta,
+        None => {
+            let _slot = fetcher.heads.acquire().await;
+            super::client::probe(&format!("HEAD {}", file.path), || {
+                download::head_metadata(fetcher.head_client, url.clone(), token)
+            })
+            .await
+            .unwrap_or_default()
+        }
+    };
     // One size for both the progress total and the Xet download, so the
-    // bytes download_to_path credits can never exceed what was added.
+    // bytes credited can never exceed what was added.
     let size = if meta.size > 0 { meta.size } else { file.size };
     let xet = meta.xet_hash.map(|hash| XetFileRef {
         endpoint: endpoint.to_string(),
@@ -536,12 +573,7 @@ async fn download_layer(
     // shared by two diffusion models, a re-pull after a manifest change)
     // needs no download at all.
     if let Some(want) = &meta.digest {
-        let dest = layout_dir.join("blobs").join("sha256").join(want);
-        if std::fs::metadata(&dest)
-            .map(|m| m.is_file() && m.len() as i64 == size)
-            .unwrap_or(false)
-        {
-            crate::fsutil::touch(&dest);
+        if oci::touch_stored_blob(layout_dir, want, size) {
             progress::add_completed(progress_key, size);
             return Ok(Descriptor {
                 media_type: oci::MEDIA_TYPE_MODEL_WEIGHT_RAW.to_string(),
@@ -555,6 +587,7 @@ async fn download_layer(
             });
         }
     }
+    let _slot = fetcher.slots.acquire().await;
 
     let tmp_dir = layout_dir.join("blobs").join("tmp");
     std::fs::create_dir_all(&tmp_dir)?;
@@ -578,6 +611,7 @@ async fn download_layer(
     };
     let mut last_err: Option<anyhow::Error> = None;
     let mut next_delay = None;
+    let mut ranged_failed = false;
     let digest = 'attempts: {
         for attempt in 0..super::client::MAX_ATTEMPTS {
             if let Some(delay) = next_delay.take() {
@@ -595,30 +629,55 @@ async fn download_layer(
             // file's bar may briefly look ahead of itself; a cosmetic
             // wrinkle only, not worth this migration's added complexity.)
             let got = match &req.xet {
-                // Xet: hf-xet owns the file so progress tracks the wire
-                // (see xet_fetch::download_to_path); hash it afterwards.
-                Some(xet) => {
-                    match xet_fetch::download_to_path(xet, &tmp_path, |n| {
-                        progress::add_completed(progress_key, n as i64)
-                    })
+                // Xet: written and hashed as it arrives (see XetPull::download).
+                Some(xet) => fetcher
+                    .xet
+                    .download(xet, &tmp_path)
                     .await
-                    .with_context(|| label.clone())
-                    {
-                        Ok(()) => sha256_of_file(&tmp_path).await,
-                        Err(e) => Err(e),
-                    }
-                }
+                    .map(|hex| format!("sha256:{hex}"))
+                    .with_context(|| label.clone()),
                 None => {
-                    let f = std::fs::File::create(&tmp_path)?;
-                    let mut writer = HashingWriter::with_progress(f, |n| {
-                        progress::add_completed(progress_key, n as i64)
-                    });
-                    download::fetch_once(client, &req, &mut writer)
+                    // Large files with a known digest use ranged parallel reads;
+                    // hosts without range support fall back to the single stream.
+                    let segments = ranged::segments_for(size as u64, ranged::range_streams());
+                    let outcome = if segments > 1 && meta.digest.is_some() && !ranged_failed {
+                        ranged::download(
+                            || {
+                                let get = client.get(&req.url);
+                                match token {
+                                    Some(t) => get.bearer_auth(t),
+                                    None => get,
+                                }
+                            },
+                            &tmp_path,
+                            size as u64,
+                            segments,
+                            &label,
+                            |n| progress::add_completed(progress_key, n),
+                        )
                         .await
-                        .and_then(|_| {
-                            writer.flush()?;
-                            Ok(format!("sha256:{}", writer.finish().1))
-                        })
+                    } else {
+                        Ok(ranged::Outcome::Unsupported)
+                    };
+                    match outcome {
+                        Ok(ranged::Outcome::Done(hex)) => Ok(format!("sha256:{hex}")),
+                        Ok(ranged::Outcome::Unsupported) => {
+                            let f = std::fs::File::create(&tmp_path)?;
+                            let mut writer = HashingWriter::with_progress(f, |n| {
+                                progress::add_completed(progress_key, n as i64)
+                            });
+                            download::fetch_once(client, &req, &mut writer)
+                                .await
+                                .and_then(|_| {
+                                    writer.flush()?;
+                                    Ok(format!("sha256:{}", writer.finish().1))
+                                })
+                        }
+                        Err(e) => {
+                            ranged_failed = true;
+                            Err(e)
+                        }
+                    }
                 }
             };
             // meta.digest (from X-Linked-Etag) is a trusted claim about
@@ -659,17 +718,17 @@ async fn download_layer(
     let dest_dir = layout_dir.join("blobs").join("sha256");
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(digest.trim_start_matches("sha256:"));
-    let total = std::fs::metadata(&tmp_path)?.len() as i64;
-    if move_into_place(&tmp_path, &dest)? {
-        tmp_guard.disarm(); // already moved away; nothing left to clean up
+    let total = std::fs::metadata(&tmp_path)?.len();
+    if oci::publish_staged_blob(&tmp_path, &dest, total)
+        .with_context(|| format!("move downloaded blob to {}", dest.display()))?
+    {
+        tmp_guard.disarm();
     }
-    // else: same content already at `dest` — tmp_guard's drop removes
-    // this now-redundant copy.
-
+    // else: same content already at `dest`; tmp_guard's drop removes the copy.
     Ok(Descriptor {
         media_type: oci::MEDIA_TYPE_MODEL_WEIGHT_RAW.to_string(),
         digest,
-        size: total,
+        size: total as i64,
         annotations: Some(BTreeMap::from([(
             oci::ANNOTATION_FILEPATH.to_string(),
             basename(&file.path),
@@ -678,21 +737,25 @@ async fn download_layer(
     })
 }
 
+/// Metadata (Xet hash, size, LFS sha256) taken from the listing for a Xet file.
+/// `None` when the listing is not enough, so the caller sends a `HEAD`.
+fn listed_xet_metadata(file: &HfFile) -> Option<download::FileMetadata> {
+    let hash = |h: &str| Some(h.to_ascii_lowercase()).filter(|h| oci::is_sha256_hex(h));
+    let xet_hash = file.xet_hash.as_deref().and_then(hash)?;
+    if file.size <= 0 {
+        return None;
+    }
+    Some(download::FileMetadata {
+        digest: file.lfs.as_ref().and_then(|lfs| hash(&lfs.oid)),
+        size: file.size,
+        xet_hash: Some(xet_hash),
+    })
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
-}
-
-/// `sha256:<hex>` of `path`'s content, for the one download path
-/// (`xet_fetch::download_to_path`) that bypasses [`HashingWriter`].
-/// Off the async runtime: a full read of a possibly hundreds-of-GB file.
-async fn sha256_of_file(path: &Path) -> Result<String> {
-    let path = path.to_path_buf();
-    let hex = tokio::task::spawn_blocking(move || crate::fsutil::sha256_of_file(&path))
-        .await
-        .context("sha256 hashing task panicked")??;
-    Ok(format!("sha256:{hex}"))
 }
 
 #[cfg(test)]
@@ -707,6 +770,7 @@ mod tests {
             lfs: oid.map(|oid| api::HfLfs {
                 oid: oid.to_string(),
             }),
+            xet_hash: None,
         }
     }
 
@@ -776,46 +840,6 @@ mod tests {
             guard.disarm();
         }
         assert!(path.exists(), "a disarmed guard must not remove its file");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn move_into_place_moves_the_file_when_dest_is_absent() {
-        let dir = std::env::temp_dir().join(format!("llmman-move-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tmp = dir.join("a.part");
-        let dest = dir.join("dest");
-        std::fs::write(&tmp, b"content").unwrap();
-
-        assert!(move_into_place(&tmp, &dest).unwrap());
-        assert!(!tmp.exists());
-        assert!(dest.exists());
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Regression test: a concurrent sibling download of identical
-    /// content winning the rename first (`dest` already exists) must
-    /// not be treated as an error — the caller's own `.part` file is
-    /// just redundant, not a failure.
-    #[test]
-    fn move_into_place_tolerates_a_destination_that_already_exists() {
-        let dir =
-            std::env::temp_dir().join(format!("llmman-move-test-existing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tmp = dir.join("a.part");
-        let dest = dir.join("dest");
-        std::fs::write(&tmp, b"content").unwrap();
-        std::fs::write(&dest, b"content").unwrap(); // a sibling already won
-        crate::fsutil::backdate_mtime(&dest);
-
-        assert!(!move_into_place(&tmp, &dest).unwrap());
-        assert_fresh(&dest);
-        assert!(
-            tmp.exists(),
-            "move_into_place itself must leave the redundant tmp file for the caller's guard to clean up"
-        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1070,6 +1094,196 @@ mod tests {
         assert_eq!(manifest.layers.len(), 3);
     }
 
+    /// A Hub with one non-Xet LFS GGUF; `ranges` toggles `Range` support.
+    /// Returns the endpoint and the file route's requests as `(method, range)`.
+    async fn mock_lfs_hub(
+        body: Vec<u8>,
+        listed_sha: String,
+        ranges: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tree = serde_json::json!([{
+            "type": "file", "path": "m-Q4_K_M.gguf", "size": body.len(),
+            "lfs": {"oid": listed_sha, "size": body.len()},
+        }])
+        .to_string();
+        let body = std::sync::Arc::new(body);
+        let log = seen.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/r",
+                axum::routing::get(|| async { format!("{{\"sha\":\"{SHA}\"}}") }),
+            )
+            .route(
+                &format!("/api/models/o/r/tree/{SHA}"),
+                axum::routing::get(move || {
+                    let tree = tree.clone();
+                    async move { tree }
+                }),
+            )
+            .fallback(
+                move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                    let (body, log, sha) = (body.clone(), log.clone(), listed_sha.clone());
+                    async move {
+                        let range = headers
+                            .get(axum::http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        log.lock()
+                            .unwrap()
+                            .push((method.to_string(), range.clone()));
+                        let parsed = range
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.split_once('-'))
+                            .and_then(|(a, b)| {
+                                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                            })
+                            .filter(|_| ranges);
+                        let mut served = axum::http::HeaderMap::new();
+                        served.insert("x-linked-etag", format!("\"{sha}\"").parse().unwrap());
+                        served.insert("x-linked-size", body.len().to_string().parse().unwrap());
+                        match parsed {
+                            Some((a, b)) => {
+                                let mut h = served;
+                                h.insert(
+                                    axum::http::header::CONTENT_RANGE,
+                                    format!("bytes {a}-{b}/{}", body.len()).parse().unwrap(),
+                                );
+                                (
+                                    axum::http::StatusCode::PARTIAL_CONTENT,
+                                    h,
+                                    body[a..=b].to_vec(),
+                                )
+                            }
+                            None => (axum::http::StatusCode::OK, served, body.to_vec()),
+                        }
+                    }
+                },
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, seen)
+    }
+
+    async fn layer_of(
+        endpoint: &str,
+        file: &HfFile,
+        layout_dir: &Path,
+        progress_key: &str,
+    ) -> Result<Descriptor> {
+        let (client, head_client) = (
+            crate::hf::download_client().unwrap(),
+            crate::hf::head_client().unwrap(),
+        );
+        let fetcher = Fetcher::new(&client, &head_client, None, layout_dir, progress_key);
+        let at = Place {
+            endpoint,
+            owner: "o",
+            repo: "r",
+            commit: "c",
+        };
+        download_layer(&fetcher, at, file).await
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(data))
+    }
+
+    fn big_gguf(len: usize) -> Vec<u8> {
+        let mut data = crate::gguf::test_gguf_bytes_with(&[]);
+        data.resize(len, 0x5a);
+        data
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_file_not_on_xet_is_read_over_ranges_after_one_head_and_stored_by_its_hash() {
+        let data = big_gguf(66 << 20);
+        let sha = sha256_hex(&data);
+        let (endpoint, seen) = mock_lfs_hub(data.clone(), sha.clone(), true).await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-ranged", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap();
+
+        let (manifest, _) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        assert_eq!(manifest.layers[0].digest, format!("sha256:{sha}"));
+        assert_eq!(
+            std::fs::metadata(dir.path().join("blobs/sha256").join(&sha))
+                .unwrap()
+                .len(),
+            data.len() as u64
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|(m, _)| m == "HEAD").count(),
+            1,
+            "one HEAD, which is where a file learns it is not on Xet: {seen:?}"
+        );
+        assert!(
+            seen.iter().filter(|(_, r)| r.is_some()).count() >= 2,
+            "one request per range: {seen:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hub_that_ignores_range_is_read_in_one_piece() {
+        let data = big_gguf(66 << 20);
+        let sha = sha256_hex(&data);
+        let (endpoint, _) = mock_lfs_hub(data.clone(), sha.clone(), false).await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-no-ranges", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap();
+        let (manifest, _) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        assert_eq!(manifest.layers[0].digest, format!("sha256:{sha}"));
+        assert_eq!(
+            std::fs::read(dir.path().join("blobs/sha256").join(&sha)).unwrap(),
+            data
+        );
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_gguf_pull_come_together_but_keep_their_order() {
+        let shard = crate::gguf::test_split_gguf_bytes;
+        let endpoint = mock_repo_owned(vec![
+            ("LICENSE".to_string(), b"license text".to_vec()),
+            ("m-Q4_K_M-00002-of-00002.gguf".to_string(), shard(1, 2)),
+            ("m-Q4_K_M-00001-of-00002.gguf".to_string(), shard(0, 2)),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-order", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap();
+        let (manifest, _) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        let names: Vec<_> = manifest
+            .layers
+            .iter()
+            .map(|l| l.annotation(oci::ANNOTATION_FILEPATH).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "m-Q4_K_M-00001-of-00002.gguf",
+                "m-Q4_K_M-00002-of-00002.gguf",
+                "LICENSE"
+            ]
+        );
+        assert_eq!(manifest.layers[2].media_type, oci::MEDIA_TYPE_MODEL_DOC_RAW);
+    }
+
     /// Stores `primary` as the one GGUF layer of `hf.co/o/r:latest`.
     fn cache_primary(dir: &Path, primary: &str) {
         oci::ensure_layout(dir).unwrap();
@@ -1237,15 +1451,9 @@ mod tests {
         oci::ensure_layout(dir.path()).unwrap();
         let progress_key = "hf-pull-plain-http-download";
         progress::reset(progress_key, "pulling");
-        let descriptor = download_layer(
-            &crate::hf::download_client().unwrap(),
-            &crate::hf::head_client().unwrap(),
+        let descriptor = layer_of(
             &endpoint,
-            "o",
-            "r",
-            "c",
             &lfs_file("model.gguf", body.len() as i64, None),
-            None,
             dir.path(),
             progress_key,
         )
@@ -1258,6 +1466,352 @@ mod tests {
         let progress = progress::poll(progress_key);
         let size = body.len() as i64;
         assert_eq!((progress.completed, progress.total), (size, size));
+    }
+
+    const XET_HASH: &str = "d684593ed0cf033c7deef1eb122c2ba4302bf77551d8f8481e5ab5174444a642";
+    const FILE_SHA: &str = "8111d5afb0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e500";
+
+    /// A Hub answering HEAD for `o/r`'s `model.gguf` (`size` bytes, sha256
+    /// `FILE_SHA`, Xet when `head_xet`) with no body; logs requests as `METHOD path`.
+    /// The Xet read token is a 404, so Xet files stop at asking for it.
+    async fn routing_hub(
+        size: i64,
+        head_xet: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(format!("{method} {}", uri.path()));
+                    let mut h = axum::http::HeaderMap::new();
+                    if method == axum::http::Method::HEAD {
+                        h.insert("x-linked-etag", format!("\"{FILE_SHA}\"").parse().unwrap());
+                        h.insert("x-linked-size", size.to_string().parse().unwrap());
+                        if head_xet {
+                            h.insert("x-xet-hash", XET_HASH.parse().unwrap());
+                        }
+                        return (axum::http::StatusCode::OK, h);
+                    }
+                    (axum::http::StatusCode::NOT_FOUND, h)
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, seen)
+    }
+
+    /// Runs `work` until the hub sees a request `wanted` accepts, then drops it
+    /// (a fixed time limit would race on a busy host).
+    async fn until_seen<T>(
+        seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        work: impl std::future::Future<Output = T>,
+        wanted: impl Fn(&[String]) -> bool,
+    ) {
+        let arrived = async {
+            while !wanted(&seen.lock().unwrap()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = work => {}
+            _ = arrived => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                panic!("the hub never saw the request: {:?}", seen.lock().unwrap());
+            }
+        }
+    }
+
+    /// The path a file takes depends only on whether it is on Xet, not its size;
+    /// a listed Xet hash needs no HEAD.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_on_xet_goes_the_xet_way_at_every_size_and_any_other_does_not() {
+        const SIZES: [i64; 3] = [1 << 10, 1 << 30, 100 << 30];
+        // (hash in the listing, X-Xet-Hash of the HEAD, goes through Xet)
+        const CASES: [(bool, bool, bool); 3] = [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ];
+        for size in SIZES {
+            for (listed, headed, xet) in CASES {
+                let (endpoint, seen) = routing_hub(size, headed).await;
+                let dir = tempfile::tempdir().unwrap();
+                oci::ensure_layout(dir.path()).unwrap();
+                let mut file = lfs_file("model.gguf", size, Some(FILE_SHA));
+                file.xet_hash = listed.then(|| XET_HASH.to_string());
+                // A refused Xet read is retried; the first request shows the route.
+                let first = if xet {
+                    "xet-read-token"
+                } else {
+                    "GET /o/r/resolve/c/model.gguf"
+                };
+                until_seen(
+                    &seen,
+                    layer_of(&endpoint, &file, dir.path(), "hf-pull-routing"),
+                    |seen| seen.iter().any(|r| r.contains(first)),
+                )
+                .await;
+                let seen = seen.lock().unwrap().clone();
+                let count = |what: &str| seen.iter().filter(|r| r.contains(what)).count();
+                let case = format!("{size} bytes, listed {listed}, headed {headed}: {seen:?}");
+                assert_eq!(count("xet-read-token") > 0, xet, "{case}");
+                assert_eq!(count("GET /o/r/resolve/c/model.gguf") > 0, !xet, "{case}");
+                assert_eq!(
+                    count("HEAD /o/r/resolve/c/model.gguf"),
+                    usize::from(!listed),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A Hub for `o/r` holding `files`: those in `plain` are served over
+    /// `resolve`, the rest from a local Xet CAS server. Requests are logged as `METHOD path`.
+    async fn xet_hub(
+        files: Vec<(&'static str, Vec<u8>)>,
+        plain: &[&str],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        xet_client::cas_client::LocalTestServer,
+    ) {
+        use xet::xet_session::{Sha256Policy, XetSessionBuilder};
+        let cas = xet_client::cas_client::LocalTestServerBuilder::new()
+            .start()
+            .await;
+        let session = XetSessionBuilder::new().build().unwrap();
+        let commit = session
+            .new_upload_commit()
+            .unwrap()
+            .with_endpoint(cas.http_endpoint())
+            .build()
+            .await
+            .unwrap();
+        let mut uploads = Vec::new();
+        for (name, data) in files.iter().filter(|(n, _)| !plain.contains(n)) {
+            let up = commit
+                .upload_bytes(data.clone(), Sha256Policy::Compute, Some((*name).into()))
+                .await
+                .unwrap();
+            uploads.push((*name, up));
+        }
+        let mut infos = std::collections::HashMap::new();
+        for (name, up) in uploads {
+            infos.insert(name, up.finalize_ingestion().await.unwrap().xet_info);
+        }
+        commit.commit().await.unwrap();
+
+        let tree: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(name, data)| match infos.get(name) {
+                Some(info) => serde_json::json!({
+                    "type": "file", "path": name, "size": data.len(),
+                    "lfs": {"oid": info.sha256.clone().unwrap()}, "xetHash": info.hash,
+                }),
+                None => serde_json::json!({"type": "file", "path": name, "size": data.len()}),
+            })
+            .collect();
+        let token = serde_json::json!({
+            "casUrl": cas.http_endpoint(), "accessToken": "t", "exp": 4_000_000_000u64,
+        })
+        .to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, served) = (seen.clone(), std::sync::Arc::new(files));
+        let app = axum::Router::new()
+            .route(
+                "/api/models/o/r",
+                axum::routing::get(|| async { format!("{{\"sha\":\"{SHA}\"}}") }),
+            )
+            .route(
+                &format!("/api/models/o/r/tree/{SHA}"),
+                axum::routing::get(move || {
+                    let tree = serde_json::Value::Array(tree.clone()).to_string();
+                    async move { tree }
+                }),
+            )
+            .route(
+                "/api/models/o/r/xet-read-token/:revision",
+                axum::routing::get({
+                    let log = log.clone();
+                    move || {
+                        log.lock().unwrap().push("GET xet-read-token".to_string());
+                        let token = token.clone();
+                        async move { token }
+                    }
+                }),
+            )
+            .fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+                let (log, served) = (log.clone(), served.clone());
+                async move {
+                    log.lock().unwrap().push(format!("{method} {}", uri.path()));
+                    let found = uri
+                        .path()
+                        .strip_prefix(&format!("/o/r/resolve/{SHA}/"))
+                        .and_then(|path| served.iter().find(|(f, _)| *f == path));
+                    match found {
+                        Some((_, body)) => (axum::http::StatusCode::OK, body.clone()),
+                        None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, seen, cas)
+    }
+
+    /// Xet files are read through hf-xet whatever their size, with one read
+    /// token; only the non-Xet file goes over `resolve`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_reads_every_file_on_xet_through_xet_and_the_others_over_resolve() {
+        let weights = big_gguf(66 << 20);
+        let projector = crate::gguf::test_gguf_bytes_with(&[]);
+        let licence = b"licence text".to_vec();
+        let (endpoint, seen, _cas) = xet_hub(
+            vec![
+                ("m-Q4_K_M.gguf", weights.clone()),
+                ("mmproj-F16.gguf", projector.clone()),
+                ("LICENSE", licence.clone()),
+            ],
+            &["LICENSE"],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let key = "hf-pull-xet-files";
+        let peak = std::sync::Arc::new(std::sync::Mutex::new((0, 0)));
+        let watcher = {
+            let peak = peak.clone();
+            tokio::spawn(async move {
+                loop {
+                    let p = progress::poll(key);
+                    {
+                        let mut peak = peak.lock().unwrap();
+                        if p.completed >= peak.0 {
+                            *peak = (p.completed, p.total);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+        };
+        pull_from("hf.co/o/r:latest", dir.path(), key, |_| endpoint.clone())
+            .await
+            .unwrap();
+        watcher.abort();
+
+        let (manifest, _) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+        let names: Vec<_> = manifest
+            .layers
+            .iter()
+            .map(|l| l.annotation(oci::ANNOTATION_FILEPATH).unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["m-Q4_K_M.gguf", "mmproj-F16.gguf", "LICENSE"]);
+        for (layer, data) in manifest.layers.iter().zip([&weights, &projector, &licence]) {
+            assert_eq!(layer.digest, format!("sha256:{}", sha256_hex(data)));
+            let stored = oci::read_blob(dir.path(), &layer.digest).unwrap();
+            assert!(stored == *data, "{} differs", layer.digest);
+        }
+        let seen = seen.lock().unwrap().clone();
+        let count = |what: &str| seen.iter().filter(|r| r.contains(what)).count();
+        assert_eq!(count("xet-read-token"), 1, "{seen:?}");
+        assert_eq!(count("/m-Q4_K_M.gguf"), 0, "{seen:?}");
+        assert_eq!(count("/mmproj-F16.gguf"), 0, "{seen:?}");
+        assert_eq!(count("GET /o/r/resolve/"), 1, "{seen:?}");
+        let (completed, total) = *peak.lock().unwrap();
+        let all = (weights.len() + projector.len() + licence.len()) as i64;
+        assert_eq!((completed, total), (all, all), "progress reached");
+    }
+
+    /// A Xet file that does not hash to its listed sha256 is never stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_on_xet_that_does_not_match_its_listed_sha256_is_not_stored() {
+        let body = b"weights the listing mis-describes".to_vec();
+        let (endpoint, _seen, _cas) = xet_hub(vec![("m.gguf", body.clone())], &[]).await;
+        let dir = tempfile::tempdir().unwrap();
+        oci::ensure_layout(dir.path()).unwrap();
+        let mut file = lfs_file("m.gguf", body.len() as i64, Some(&"0".repeat(64)));
+        let listing: Vec<serde_json::Value> = serde_json::from_str(
+            &reqwest::get(format!("{endpoint}api/models/o/r/tree/{SHA}"))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        file.xet_hash = listing[0]["xetHash"].as_str().map(str::to_string);
+        // refused bytes are read again for a while; none is ever kept
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            layer_of(&endpoint, &file, dir.path(), "hf-pull-xet-mismatch"),
+        )
+        .await;
+        let kept: Vec<_> = std::fs::read_dir(dir.path().join("blobs/sha256"))
+            .map(|entries| entries.collect())
+            .unwrap_or_default();
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// A stored Xet file (regular, listed size) needs no request; a symlink or
+    /// wrong-sized file does not count.
+    #[tokio::test]
+    async fn a_stored_blob_is_reused_for_a_file_on_xet_without_a_request() {
+        let (endpoint, seen) = routing_hub(5, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        oci::ensure_layout(dir.path()).unwrap();
+        let blob = dir.path().join("blobs/sha256").join(FILE_SHA);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"12345").unwrap();
+        let mut file = lfs_file("model.gguf", 5, Some(FILE_SHA));
+        file.xet_hash = Some(XET_HASH.to_string());
+
+        let d = layer_of(&endpoint, &file, dir.path(), "hf-pull-xet-reuse")
+            .await
+            .unwrap();
+        assert_eq!(d.digest, format!("sha256:{FILE_SHA}"));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+
+        std::fs::write(&blob, b"123").unwrap();
+        until_seen(
+            &seen,
+            layer_of(&endpoint, &file, dir.path(), "hf-pull-xet-reuse-short"),
+            |seen| seen.iter().any(|r| r.contains("xet-read-token")),
+        )
+        .await;
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("xet-read-token")),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_listing_decides_xet_only_with_a_whole_hash_and_a_size() {
+        let mut file = lfs_file("m.gguf", 10, Some(FILE_SHA));
+        assert!(listed_xet_metadata(&file).is_none(), "no Xet hash listed");
+        file.xet_hash = Some(XET_HASH.to_ascii_uppercase());
+        let meta = listed_xet_metadata(&file).unwrap();
+        assert_eq!(meta.xet_hash.as_deref(), Some(XET_HASH));
+        assert_eq!(meta.digest.as_deref(), Some(FILE_SHA));
+        assert_eq!(meta.size, 10);
+        file.lfs = None;
+        assert_eq!(listed_xet_metadata(&file).unwrap().digest, None);
+        file.size = 0;
+        assert!(listed_xet_metadata(&file).is_none(), "no size");
+        file.size = 10;
+        file.xet_hash = Some("not a hash".to_string());
+        assert!(listed_xet_metadata(&file).is_none());
     }
 
     /// A blob already stored is reused without a download, and its age is
@@ -1292,15 +1846,9 @@ mod tests {
         // The mock serves no body, so this passes only by reusing the blob.
         let progress_key = "hf-pull-reused-blob";
         progress::reset(progress_key, "pulling");
-        let descriptor = download_layer(
-            &crate::hf::download_client().unwrap(),
-            &crate::hf::head_client().unwrap(),
+        let descriptor = layer_of(
             &endpoint,
-            "o",
-            "r",
-            "c",
             &lfs_file("model.gguf", body.len() as i64, None),
-            None,
             dir.path(),
             progress_key,
         )

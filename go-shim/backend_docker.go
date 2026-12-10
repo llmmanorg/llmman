@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -141,6 +142,7 @@ func (t *authorizedTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if err := t.auth.AddResponses(req.Context(), []*http.Response{first}); err != nil {
 		return first, nil // not a challenge this authorizer understands
 	}
+	challenges.remember(req.URL.Host, first.Header)
 	first.Body.Close()
 	return t.roundTripOnce(req)
 }
@@ -245,12 +247,85 @@ func isDockerOAuthSecret(store credentials.Store, secret string) bool {
 }
 
 func newResolver(ctx context.Context) remotes.Resolver {
-	hosts := dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{
+	return resolverOver(registryHosts(ctx))
+}
+
+// registryHosts is the host configuration one operation uses, mirrors included.
+// Lookups are memoized so the operation shares one connection pool and token.
+func registryHosts(ctx context.Context) docker.RegistryHosts {
+	hosts := withRedirectPolicy(dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{
 		Credentials: dockerCredentials,
-	})
+	}))
 	if !mirrorsDisabled(ctx) {
 		hosts = mirroredHosts(hosts)
 	}
+	return sharedHosts(hosts)
+}
+
+// withRedirectPolicy keeps a request's credentials on the host:port they were
+// made for: net/http compares host names only, and presigned storage URLs
+// reject a request carrying a second kind of credentials.
+func withRedirectPolicy(hosts docker.RegistryHosts) docker.RegistryHosts {
+	return func(host string) ([]docker.RegistryHost, error) {
+		list, err := hosts(host)
+		for i := range list {
+			if c := list[i].Client; c != nil && c.CheckRedirect == nil {
+				c.CheckRedirect = keepCredentialsToTheirHost(list[i].Authorizer)
+				if list[i].Authorizer != nil {
+					list[i].Authorizer = tokenFetchMarker{list[i].Authorizer}
+				}
+			}
+		}
+		return list, err
+	}
+}
+
+type tokenFetchKey struct{}
+
+// tokenFetchMarker tags the context of the authorizer's token requests. A
+// redirected token request must not be reauthorized: Authorize would wait on
+// the very fetch that is waiting on the redirect.
+type tokenFetchMarker struct{ docker.Authorizer }
+
+func (m tokenFetchMarker) Authorize(ctx context.Context, req *http.Request) error {
+	return m.Authorizer.Authorize(context.WithValue(ctx, tokenFetchKey{}, true), req)
+}
+
+func keepCredentialsToTheirHost(auth docker.Authorizer) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL.Host != via[0].URL.Host {
+			req.Header.Del("Authorization")
+		}
+		if inTokenFetch, _ := req.Context().Value(tokenFetchKey{}).(bool); auth != nil && !inTokenFetch {
+			if err := auth.Authorize(req.Context(), req); err != nil {
+				return fmt.Errorf("failed to authorize redirect: %w", err)
+			}
+		}
+		return nil
+	}
+}
+
+func sharedHosts(hosts docker.RegistryHosts) docker.RegistryHosts {
+	var mu sync.Mutex
+	known := map[string][]docker.RegistryHost{}
+	return func(host string) ([]docker.RegistryHost, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if h, ok := known[host]; ok {
+			return h, nil
+		}
+		h, err := hosts(host)
+		if err == nil {
+			known[host] = h
+		}
+		return h, err
+	}
+}
+
+func resolverOver(hosts docker.RegistryHosts) remotes.Resolver {
 	return docker.NewResolver(docker.ResolverOptions{
 		Hosts:  hosts,
 		Client: &http.Client{Timeout: 120 * time.Second},
@@ -362,16 +437,20 @@ func (a *pushAttempt) close() {
 // The attempt gets its own cancelable ctx (see stallWriter), so canceling
 // it affects only this push and never the caller's ctx.
 func beginPush(ctx context.Context, pusher remotes.Pusher, desc ocispec.Descriptor) (a *pushAttempt, alreadyExists bool, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	cw, err := pusher.Push(ctx, desc)
+	attemptCtx, cancel := context.WithCancel(ctx)
+	cw, err := pusher.Push(attemptCtx, desc)
 	if err != nil {
 		cancel()
 		if errdefs.IsAlreadyExists(err) {
 			return nil, true, nil
 		}
+		// A registry may refuse a mount hint with an error rather than 202.
+		if hasMountHint(desc) && ctx.Err() == nil {
+			return beginPush(ctx, pusher, withoutMountHint(desc))
+		}
 		return nil, false, describeErr(err)
 	}
-	return &pushAttempt{cancel: cancel, ctx: ctx, cw: cw}, false, nil
+	return &pushAttempt{cancel: cancel, ctx: attemptCtx, cw: cw}, false, nil
 }
 
 // copy uploads desc's content from the reader open returns, plus a
@@ -425,8 +504,9 @@ func (a *pushAttempt) copy(
 		// incremented some amount short of its total, and never will be
 		// any further — abort it explicitly so it doesn't likewise leave
 		// pool.Wait() hanging on a bar that's now never going anywhere.
+		// Dropped: the retry draws its own bar.
 		if bar != nil {
-			bar.Abort(false)
+			bar.Abort(true)
 		}
 		return copyErr
 	}
@@ -660,44 +740,55 @@ func pushDescriptorToRegistry(ctx context.Context, layoutDir, ref string, manife
 	if err != nil {
 		return false, fmt.Errorf("create pusher: %w", err)
 	}
+	if manifestAlreadyThere(ctx, pusher, manifestDesc) {
+		return false, nil
+	}
 	provider := &ociProvider{dir: layoutDir}
 
 	// "Copying blob/config <digest>" progress bars, matching the familiar
 	// registry-copy progress-bar wording (see copy/progress_bars.go
 	// upstream).
+	//
+	// Blobs move concurrently (up to LLMMAN_MAX_TRANSFER_STREAMS); the
+	// manifest goes last so the registry never holds one with missing blobs.
 	prog := newProgressPool(40)
-	changed = false
-	pushWithBar := func(desc ocispec.Descriptor, kind string) error {
-		short := shortDigest(desc.Digest)
-		newBar := func() *mpb.Bar {
-			return addLayerBar(prog, "Copying "+kind+" "+short, "Copied  "+kind+" "+short, desc.Size, ref)
-		}
-		alreadyExists, err := pushBlob(ctx, pusher, provider, desc, newBar, ref)
+	var (
+		anyChanged atomic.Bool
+		tally      blobTally
+	)
+	progressSetStatus(ref, "pushing")
+	blobs := imageBlobs(manifestShape{Config: manifest.Config, Layers: manifest.Layers})
+	err = forEachBounded(ctx, maxTransferStreams(), blobs, func(ctx context.Context, job planBlob) error {
+		short := shortDigest(job.desc.Digest)
+		alreadyExists, err := moveBlobWithRetry(ctx, job.kind+" "+short, ref, job.desc.Size,
+			func() *mpb.Bar {
+				return addLayerBar(prog, "Copying "+job.kind+" "+short, "Copied  "+job.kind+" "+short, job.desc.Size, ref)
+			},
+			func(newBar func() *mpb.Bar) (bool, error) {
+				return pushBlob(ctx, pusher, provider, job.desc, newBar, ref)
+			})
 		if err != nil {
-			return err
+			if job.kind == "config" {
+				return fmt.Errorf("push config: %w", err)
+			}
+			return fmt.Errorf("push layer %s: %w", job.desc.Digest, err)
 		}
+		tally.add(job.desc.Size, alreadyExists)
 		if alreadyExists {
-			fmt.Fprintf(os.Stderr, "Copied  %s %s (already present)\n", kind, short)
+			fmt.Fprintf(os.Stderr, "Copied  %s %s (already present)\n", job.kind, short)
 		} else {
-			changed = true
+			anyChanged.Store(true)
 		}
 		return nil
-	}
-
-	// Push layers
-	progressSetStatus(ref, "pushing")
-	for _, layer := range manifest.Layers {
-		if err := pushWithBar(layer, "blob"); err != nil {
-			prog.Wait()
-			return false, fmt.Errorf("push layer %s: %w", layer.Digest, err)
-		}
-	}
-	// Push config
-	if err := pushWithBar(manifest.Config, "config"); err != nil {
-		prog.Wait()
-		return false, fmt.Errorf("push config: %w", err)
-	}
+	})
 	prog.Wait()
+	if err != nil {
+		return false, err
+	}
+	changed = anyChanged.Load()
+	if s := tally.summary("Copied"); s != "" {
+		fmt.Fprintln(os.Stderr, s)
+	}
 
 	// Push manifest — no progress bar (a few hundred bytes of JSON) —
 	// just a plain "Writing manifest to image destination" message
@@ -751,30 +842,38 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		return fmt.Errorf("init OCI layout: %w", err)
 	}
 
-	resolver := newResolver(ctx)
-	// Deliberately not "resolve %s: %w" — containerd's own resolve errors
-	// (e.g. errdefs.ErrNotFound) already embed ref themselves, and every
-	// caller of llmman_pull (the Rust daemon's /api/pull handler) already
-	// prefixes whatever error comes back with the reference it asked for.
-	// Including ref here too just repeats it two or three times over.
-	name, manifestDesc, err := resolver.Resolve(ctx, ref)
-	if err != nil {
-		return markIfMissing(fmt.Errorf("resolve: %w", err), ref)
+	hosts := registryHosts(ctx)
+	// Warm the connections the blobs will use while the manifest is fetched.
+	stopWarm := warmRegistry(ctx, hosts, ref, 3)
+	defer func() { stopWarm() }()
+	manifestDesc, manifestData, directErr := fetchManifestDirect(ctx, hosts, ref)
+	if directErr != nil {
+		// Discard authorizer state (cached challenges) learned by the failed attempt.
+		stopWarm()
+		hosts = registryHosts(ctx)
+		// No ref in the message: containerd's errors and callers already include it.
+		_, desc, err := resolverOver(hosts).Resolve(ctx, ref)
+		if err != nil {
+			return markIfMissing(fmt.Errorf("resolve: %w", err), ref)
+		}
+		manifestDesc = desc
 	}
-	fetcher, err := resolver.Fetcher(ctx, name)
+	resolver := resolverOver(hosts)
+	fetcher, err := resolver.Fetcher(ctx, ref)
 	if err != nil {
 		return fmt.Errorf("create fetcher: %w", err)
 	}
 
-	// Fetch and store manifest
-	rc, err := fetcher.Fetch(ctx, manifestDesc)
-	if err != nil {
-		return fmt.Errorf("fetch manifest: %w", err)
-	}
-	manifestData, err := io.ReadAll(rc)
-	rc.Close()
-	if err != nil {
-		return fmt.Errorf("read manifest: %w", err)
+	if directErr != nil {
+		rc, err := fetcher.Fetch(ctx, manifestDesc)
+		if err != nil {
+			return fmt.Errorf("fetch manifest: %w", err)
+		}
+		manifestData, err = io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return fmt.Errorf("read manifest: %w", err)
+		}
 	}
 	if _, err := writeBlob(layoutDir, manifestDesc.MediaType, manifestData); err != nil {
 		return fmt.Errorf("write manifest blob: %w", err)
@@ -792,20 +891,31 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		return writeManifestRef(layoutDir, ref, manifestDesc)
 	}
 
-	// Fetch config
-	configRC, err := fetcher.Fetch(ctx, manifest.Config)
-	if err != nil {
-		return fmt.Errorf("fetch config: %w", err)
-	}
-	configData, readErr := io.ReadAll(configRC)
-	configRC.Close()
-	if readErr != nil {
-		return fmt.Errorf("read config: %w", readErr)
-	}
-	if _, err := writeBlob(layoutDir, manifest.Config.MediaType, configData); err != nil {
-		return fmt.Errorf("write config blob: %w", err)
-	}
+	// Config is fetched alongside the layers; a failure elsewhere cancels it
+	// so a stalled body cannot hold the return.
+	configCtx, cancelConfig := context.WithCancel(ctx)
+	defer cancelConfig()
+	configDone := make(chan error, 1)
+	go func() {
+		configDone <- func() error {
+			configRC, err := fetcher.Fetch(configCtx, manifest.Config)
+			if err != nil {
+				return fmt.Errorf("fetch config: %w", err)
+			}
+			configData, readErr := io.ReadAll(configRC)
+			configRC.Close()
+			if readErr != nil {
+				return fmt.Errorf("read config: %w", readErr)
+			}
+			if _, err := writeBlob(layoutDir, manifest.Config.MediaType, configData); err != nil {
+				return fmt.Errorf("write config blob: %w", err)
+			}
+			return nil
+		}()
+	}()
 	if err := ensureRoom(progressKey, layoutDir, layersMissing(layoutDir, manifest.Layers)); err != nil {
+		cancelConfig()
+		<-configDone
 		return err
 	}
 
@@ -840,19 +950,16 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 			continue
 		}
 		fetched[layer.Digest] = true
-		shortDigest := layer.Digest.Hex()
-		if len(shortDigest) > 12 {
-			shortDigest = shortDigest[:12]
-		}
+		short := shortDigest(layer.Digest)
 		if blobExists(layoutDir, layer) {
 			touchBlob(blobPath(layoutDir, layer.Digest))
-			fmt.Fprintf(prog, "Cached   %s\n", shortDigest)
+			fmt.Fprintf(prog, "Cached   %s\n", short)
 			continue
 		}
 		// Create the bar before launching the goroutine so bars appear in
 		// manifest order even when downloads finish out of order.
 		barMu.Lock()
-		bar := addLayerBar(prog, "Pulling  "+shortDigest, "Pulled   "+shortDigest, layer.Size, progressKey)
+		bar := addLayerBar(prog, "Pulling  "+short, "Pulled   "+short, layer.Size, progressKey)
 		barMu.Unlock()
 		sem <- struct{}{}
 		g.Go(func() error {
@@ -915,9 +1022,14 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 	}
 	if err := g.Wait(); err != nil {
 		prog.Wait()
+		cancelConfig()
+		<-configDone
 		return err
 	}
 	prog.Wait()
+	if err := <-configDone; err != nil {
+		return err
+	}
 
 	return writeManifestRef(layoutDir, ref, manifestDesc)
 }

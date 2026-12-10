@@ -317,6 +317,30 @@ pub(crate) fn is_reusable_blob(path: &Path, expected_size: u64) -> bool {
         .is_ok_and(|m| m.file_type().is_file() && m.len() == expected_size)
 }
 
+/// Whether `s` is 64 lowercase hex digits, safe to use as a file name.
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Renames `staged` to the blob `dest`, replacing a symlink or wrong-sized
+/// entry. Returns false (staged left for its owner) if `dest` is already a
+/// reusable blob; losing the race to an identical sibling is not an error
+/// (Windows fails the rename).
+pub(crate) fn publish_staged_blob(staged: &Path, dest: &Path, size: u64) -> std::io::Result<bool> {
+    if is_reusable_blob(dest, size) {
+        crate::fsutil::touch(dest);
+        return Ok(false);
+    }
+    match std::fs::rename(staged, dest) {
+        Ok(()) => Ok(true),
+        Err(_) if is_reusable_blob(dest, size) => {
+            crate::fsutil::touch(dest);
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn blob_exists(layout_dir: &Path, desc: &Descriptor) -> bool {
     let Ok(expected_size) = u64::try_from(desc.size) else {
         return false;
@@ -420,27 +444,12 @@ pub fn write_blob_from_file(
     let digest = format!("sha256:{hex}");
     let dest = dir.join(digest.trim_start_matches("sha256:"));
 
-    // Content-addressed, so an existing regular blob of this digest and
-    // size already holds these bytes. Checking `symlink_metadata` matches
-    // the read-side regular-file guard so a symlink at `dest` is replaced
-    // by the rename instead of reused. Renaming (never writing to `dest`
-    // directly) is what keeps a concurrent writer of the same digest
-    // from ever seeing a half-written blob at its final path.
-    if is_reusable_blob(&dest, size) {
-        crate::fsutil::touch(&dest);
-    } else {
-        match std::fs::rename(&staged, &dest) {
-            Ok(()) => {}
-            // A sibling won the race and published the identical regular
-            // blob first; POSIX overwrites silently, Windows errors.
-            Err(_) if is_reusable_blob(&dest, size) => {}
-            Err(e) => {
-                if !consume {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                return Err(e).with_context(|| format!("publish blob for {}", path.display()));
-            }
+    // Rename, never write `dest` directly, so readers never see a partial blob.
+    if let Err(e) = publish_staged_blob(&staged, &dest, size) {
+        if !consume {
+            let _ = std::fs::remove_file(&tmp);
         }
+        return Err(e).with_context(|| format!("publish blob for {}", path.display()));
     }
     if !consume {
         let _ = std::fs::remove_file(&tmp);
@@ -451,6 +460,44 @@ pub fn write_blob_from_file(
         size: size as i64,
         ..Default::default()
     })
+}
+
+/// Renames the already-hashed staged file `path` (`hex` is its sha256) into
+/// `layout_dir` as a blob. If the blob exists, `path` is left for its owner.
+pub fn adopt_hashed_file(
+    layout_dir: &Path,
+    media_type: &str,
+    path: &Path,
+    hex: &str,
+) -> Result<Descriptor> {
+    anyhow::ensure!(is_sha256_hex(hex), "{hex:?} is not a sha256");
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    let dir = layout_dir.join("blobs").join("sha256");
+    std::fs::create_dir_all(&dir)?;
+    publish_staged_blob(path, &dir.join(hex), size)
+        .with_context(|| format!("publish blob for {}", path.display()))?;
+    Ok(Descriptor {
+        media_type: media_type.to_string(),
+        digest: format!("sha256:{hex}"),
+        size: size as i64,
+        ..Default::default()
+    })
+}
+
+/// Whether `layout_dir` holds the full blob `hex` of `size` bytes (and marks it
+/// used). `hex` may come from a remote listing, so non-sha256 input is "no".
+pub fn touch_stored_blob(layout_dir: &Path, hex: &str, size: i64) -> bool {
+    if !is_sha256_hex(hex) {
+        return false;
+    }
+    let dest = layout_dir.join("blobs").join("sha256").join(hex);
+    let stored = u64::try_from(size).is_ok_and(|size| is_reusable_blob(&dest, size));
+    if stored {
+        crate::fsutil::touch(&dest);
+    }
+    stored
 }
 
 // ---------------------------------------------------------------------------
@@ -1281,6 +1328,96 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_hashed_file_is_renamed_into_place_under_its_hash() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+        let staged = dir.join("staged.bin");
+        std::fs::write(&staged, b"weights").unwrap();
+        let hex = hex::encode(Sha256::digest(b"weights"));
+
+        let desc = adopt_hashed_file(&dir, "application/octet-stream", &staged, &hex).unwrap();
+        assert_eq!(desc.digest, format!("sha256:{hex}"));
+        assert_eq!(desc.size, 7);
+        assert_eq!(
+            std::fs::read(dir.join("blobs/sha256").join(&hex)).unwrap(),
+            b"weights"
+        );
+        assert!(!staged.exists());
+
+        let again = dir.join("again.bin");
+        std::fs::write(&again, b"weights").unwrap();
+        let desc = adopt_hashed_file(&dir, "application/octet-stream", &again, &hex).unwrap();
+        assert_eq!(desc.digest, format!("sha256:{hex}"));
+        assert!(again.exists());
+
+        for bad in ["", "ABC", &"G".repeat(64), &hex.to_uppercase()] {
+            let f = dir.join("refused.bin");
+            std::fs::write(&f, b"x").unwrap();
+            assert!(
+                adopt_hashed_file(&dir, "application/octet-stream", &f, bad).is_err(),
+                "{bad:?}"
+            );
+            assert!(f.exists());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_staged_blob_is_moved_unless_the_destination_already_holds_it() {
+        let dir = tempfile();
+        let (staged, dest) = (dir.join("a.part"), dir.join("dest"));
+        std::fs::write(&staged, b"content").unwrap();
+        assert!(publish_staged_blob(&staged, &dest, 7).unwrap());
+        assert!(!staged.exists());
+
+        std::fs::write(&staged, b"content").unwrap();
+        crate::fsutil::backdate_mtime(&dest);
+        assert!(!publish_staged_blob(&staged, &dest, 7).unwrap());
+        let age = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        assert!(age.elapsed().unwrap() < std::time::Duration::from_secs(60));
+        assert!(staged.exists(), "the owner removes what was not moved");
+
+        std::fs::write(&dest, b"short").unwrap();
+        assert!(publish_staged_blob(&staged, &dest, 7).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"content");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hashed_file_replaces_a_symlink_or_wrong_sized_entry_at_the_destination() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+        let hex = hex::encode(Sha256::digest(b"weights"));
+        let dest = dir.join("blobs/sha256").join(&hex);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+        let elsewhere = dir.join("elsewhere.bin");
+        std::fs::write(&elsewhere, b"weights").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dest).unwrap();
+        assert!(!touch_stored_blob(&dir, &hex, 7));
+        let staged = dir.join("staged.bin");
+        std::fs::write(&staged, b"weights").unwrap();
+        adopt_hashed_file(&dir, "application/octet-stream", &staged, &hex).unwrap();
+        assert!(std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"weights");
+        assert!(touch_stored_blob(&dir, &hex, 7));
+
+        std::fs::write(&dest, b"short").unwrap();
+        assert!(!touch_stored_blob(&dir, &hex, 7));
+        let staged = dir.join("staged2.bin");
+        std::fs::write(&staged, b"weights").unwrap();
+        adopt_hashed_file(&dir, "application/octet-stream", &staged, &hex).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"weights");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn tempfile() -> PathBuf {

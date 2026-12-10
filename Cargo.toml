@@ -264,6 +264,8 @@ aws-smithy-types = "1"
 # Shared-listener and pinned-upstream TLS tests generate short-lived identities
 # instead of storing a private key in the repository.
 rcgen = "0.14"
+# A local Xet CAS server for the Hugging Face pull tests (src/hf/pull.rs).
+xet-client = { version = "=1.8.1", default-features = false, features = ["rustls-tls", "simulation"] }
 # `oneshot` drives the router in memory (serve tests that must not cross a socket).
 tower = { version = "0.5", features = ["util"] }
 

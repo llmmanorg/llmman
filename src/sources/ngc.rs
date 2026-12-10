@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::Target;
+use super::{HttpDownload, Target};
 
 const API_BASE: &str = "https://api.ngc.nvidia.com/v2";
 
@@ -73,32 +73,25 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
             .map(|f| f.size),
     )?;
 
-    let dl = crate::hf::download_client()?;
-    let mut packed = Vec::new();
-    for f in &listing.model_files {
-        if !packable.contains(f.name.as_str()) {
-            continue;
-        }
-        let resp = dl
-            .get(format!("{model_base}/files/{}", f.name))
-            .bearer_auth(&api_key)
-            .send()
-            .await
-            .with_context(|| format!("NGC download {}", f.name))?
-            .error_for_status()
-            .with_context(|| format!("NGC download {}", f.name))?;
-        packed.push(
-            super::download_to_pack_file(
-                target,
-                "ngc",
-                "NGC",
-                &f.name,
-                f.size,
-                resp.bytes_stream(),
-            )
-            .await?,
-        );
-    }
+    let dl = &crate::hf::download_client()?;
+    let (model_base, api_key) = (&model_base, &api_key);
+    let files: Vec<&NgcFile> = listing
+        .model_files
+        .iter()
+        .filter(|f| packable.contains(f.name.as_str()))
+        .collect();
+    // Bounded by LLMMAN_MAX_TRANSFER_STREAMS; the manifest keeps the listing's order.
+    let packed = super::download_all(files, |f| async move {
+        let url = format!("{model_base}/files/{}", f.name);
+        let download = HttpDownload::new(format!("NGC download {}", f.name), || {
+            dl.get(&url).bearer_auth(api_key)
+        });
+        super::download_to_pack_file(target, "ngc", "NGC", &f.name, f.size, |offset| {
+            download.open(offset)
+        })
+        .await
+    })
+    .await?;
 
     super::pack_as_model_pack(
         target,

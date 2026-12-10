@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::Target;
+use super::{HttpDownload, Target};
 use crate::authscheme::url_encode;
 
 const API_BASE: &str = "https://storage.googleapis.com/storage/v1";
@@ -24,6 +24,26 @@ struct GcsObject {
     /// GCS reports object sizes as decimal *strings*, not numbers.
     #[serde(default)]
     size: Option<String>,
+    #[serde(default, rename = "contentEncoding")]
+    content_encoding: Option<String>,
+}
+
+impl GcsObject {
+    fn size(&self) -> i64 {
+        self.size
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The length of the bytes a download serves, 0 if unknown. A gzip object is
+    /// decompressed in transit, so its stored size does not describe them.
+    fn served_size(&self) -> i64 {
+        match self.content_encoding.as_deref() {
+            Some("gzip") => 0,
+            _ => self.size(),
+        }
+    }
 }
 
 /// `reference` is the full `gs://…` reference (kept verbatim as the
@@ -79,49 +99,39 @@ pub(crate) async fn pull(reference: &str, rest: &str, target: &Target<'_>) -> Re
             .filter(|obj| {
                 super::relative_to_prefix(&obj.name, prefix).is_some_and(|p| packable.contains(p))
             })
-            .map(|obj| {
-                obj.size
-                    .as_deref()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0)
-            }),
+            .map(GcsObject::size),
     )?;
 
-    let dl = crate::hf::download_client()?;
-    let mut packed = Vec::new();
-    for obj in &objects {
-        let Some(rel_path) = super::relative_to_prefix(&obj.name, prefix) else {
-            continue;
-        };
-        if !packable.contains(rel_path) {
-            continue;
-        }
+    let dl = &crate::hf::download_client()?;
+    let token = &token;
+    let wanted: Vec<(&GcsObject, &str)> = objects
+        .iter()
+        .filter_map(|obj| {
+            let rel_path = super::relative_to_prefix(&obj.name, prefix)?;
+            packable.contains(rel_path).then_some((obj, rel_path))
+        })
+        .collect();
+    // Bounded by LLMMAN_MAX_TRANSFER_STREAMS; the manifest keeps the listing's order.
+    let packed = super::download_all(wanted, |(obj, rel_path)| async move {
         // The object name is one path segment here, so every "/" in it
         // has to be escaped rather than left to split the path.
         let url = format!(
             "{API_BASE}/b/{bucket}/o/{}?alt=media",
             url_encode(&obj.name)
         );
-        let mut req = dl.get(url);
-        if let Some(t) = &token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("GCS download {}", obj.name))?
-            .error_for_status()
-            .with_context(|| format!("GCS download {}", obj.name))?;
-        let size = obj
-            .size
-            .as_deref()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        packed.push(
-            super::download_to_pack_file(target, "gs", "GCS", rel_path, size, resp.bytes_stream())
-                .await?,
-        );
-    }
+        let download = HttpDownload::new(format!("GCS download {}", obj.name), || {
+            let req = dl.get(&url);
+            match token {
+                Some(t) => req.bearer_auth(t),
+                None => req,
+            }
+        });
+        super::download_to_pack_file(target, "gs", "GCS", rel_path, obj.served_size(), |offset| {
+            download.open(offset)
+        })
+        .await
+    })
+    .await?;
 
     super::pack_as_model_pack(
         target,
@@ -213,5 +223,14 @@ mod tests {
     fn url_encode_escapes_spaces_and_non_ascii_bytes() {
         assert_eq!(url_encode("my model"), "my%20model");
         assert_eq!(url_encode("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn a_gzip_object_has_no_served_size() {
+        let object = |json| serde_json::from_str::<GcsObject>(json).unwrap();
+        let plain = object(r#"{"name":"a","size":"7"}"#);
+        let gzip = object(r#"{"name":"a","size":"7","contentEncoding":"gzip"}"#);
+        assert_eq!((plain.size(), plain.served_size()), (7, 7));
+        assert_eq!((gzip.size(), gzip.served_size()), (7, 0));
     }
 }

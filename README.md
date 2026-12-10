@@ -213,7 +213,19 @@ Any source `llmman pull` understands (an OCI registry, `hf://`, `ms://`, ...) ca
 On Docker-backed builds, transfers from `hf://` or an OCI registry skip
 blobs the destination already has, so re-running an unchanged transfer does
 not re-download its weights and prints `already up to date`. Other sources
-(`ms://`, ...) and the Podman fallback still stage a full download.
+(`ms://`, ...) and the Podman fallback still stage a full download, except
+that a ModelScope file whose sha256 is already in the store is not fetched
+again.
+
+A registry-to-registry transfer moves every platform of a multi-platform
+image, reads a shared layer once, and moves up to
+`LLMMAN_MAX_TRANSFER_STREAMS` blobs at a time. Within one registry, blobs are
+mounted into the destination repository where the registry allows it. A
+blob that breaks off is started again, and a file from `ms://`, `ngc://` or
+`gs://` resumes where it stopped. The Podman build does the same for
+registry pushes and transfers, except that it asks for a mount only for a
+blob its own cache has seen in the source repository, so a first transfer
+between two repositories of one registry copies.
 
 ### Sign a model, and verify what you pull
 
