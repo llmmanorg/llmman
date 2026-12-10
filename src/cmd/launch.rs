@@ -329,7 +329,7 @@ fn integration_key() -> String {
 /// Droid's `exec` argument builder does the same for its custom model id;
 /// interactive Droid reads the generated session default instead.
 /// claude: `claude::claude_args` likewise drops the generated `--model`.
-/// pool: `pool::pool_env` leaves out its model variable for a forwarded one.
+/// pool: `pool::pool_env` puts a forwarded one in its model variable too.
 /// Not docker-agent: its `--model` replaces the whole model entry
 /// `docker_agent::docker_agent_document` wrote, `base_url` included, so
 /// a forwarded one reaches api.openai.com.
