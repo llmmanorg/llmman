@@ -572,27 +572,29 @@ fn split_suffix(name: &std::ffi::OsStr) -> anyhow::Result<Option<(u64, u64)>> {
     Ok(Some((idx, total)))
 }
 
-/// Validates and orders pre-parsed GGUF shard headers. When any shard declares
-/// `split.count` in `2..=MAX_SPLIT_SHARDS`, every shard must parse cleanly,
-/// declare an integer `split.no`, agree on `split.count`, match any
-/// `-<index>-of-<count>` filename suffix against its header, cover every
-/// slot `0..split.count` without gaps or duplicates, agree on any declared
-/// `general.architecture`, `general.file_type`, and `split.tensors.count`
-/// (with total tensor count matching `split.tensors.count` when declared), and
-/// contain no duplicate tensor names. Confirmed non-split extras (such as
-/// `imatrix.gguf`) are dropped; unreadable, out-of-range, or mismatched shards
-/// fail naming the file.
+/// Validates and orders pre-parsed GGUF shard headers, returning each entry
+/// with its parsed header (`None` only for unreadable files when no shard
+/// declares `split.count > 1`). When any shard declares `split.count` in
+/// `2..=MAX_SPLIT_SHARDS`, every shard must parse cleanly, declare an integer
+/// `split.no`, agree on `split.count`, match any `-<index>-of-<count>`
+/// filename suffix against its header, cover every slot `0..split.count`
+/// without gaps or duplicates, agree on any declared `general.architecture`,
+/// `general.file_type`, and `split.tensors.count` (with total tensor count
+/// matching `split.tensors.count` when declared), and contain no duplicate
+/// tensor names. Confirmed non-split extras (such as `imatrix.gguf`) are
+/// dropped; unreadable, out-of-range, or mismatched shards fail naming the
+/// file.
 fn validate_and_order_gguf_shards<T: Ord>(
     shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, T)>,
-) -> anyhow::Result<Vec<(std::ffi::OsString, T)>> {
+) -> anyhow::Result<Vec<(std::ffi::OsString, Option<crate::gguf::Info>, T)>> {
     let mut split: Vec<(u64, u64, std::ffi::OsString, crate::gguf::Info, T)> = Vec::new();
-    let mut plain: Vec<(std::ffi::OsString, T)> = Vec::new();
+    let mut plain: Vec<(std::ffi::OsString, crate::gguf::Info, T)> = Vec::new();
     let mut unreadable: Vec<(std::ffi::OsString, T, anyhow::Error)> = Vec::new();
 
     for (name, info, item) in shards {
         match info {
             Ok(info) => match info.metadata.get("split.count") {
-                None => plain.push((name, item)),
+                None => plain.push((name, info, item)),
                 Some(val) => match val.as_u64() {
                     Some(count) if (2..=MAX_SPLIT_SHARDS).contains(&count) => {
                         let Some(no) = info.u64("split.no") else {
@@ -605,7 +607,7 @@ fn validate_and_order_gguf_shards<T: Ord>(
                         };
                         split.push((no, count, name, info, item));
                     }
-                    Some(1) => plain.push((name, item)),
+                    Some(1) => plain.push((name, info, item)),
                     Some(count) if count > MAX_SPLIT_SHARDS => {
                         return Err(shard_err(
                             &name,
@@ -632,7 +634,7 @@ fn validate_and_order_gguf_shards<T: Ord>(
         }
     }
 
-    for (name, _) in &plain {
+    for (name, _, _) in &plain {
         if let Some((idx, total)) = split_suffix(name)? {
             if total > 1 {
                 return Err(shard_err(
@@ -658,11 +660,12 @@ fn validate_and_order_gguf_shards<T: Ord>(
     }
 
     if split.is_empty() {
-        let mut all: Vec<(std::ffi::OsString, T)> = plain
+        let mut all: Vec<(std::ffi::OsString, Option<crate::gguf::Info>, T)> = plain
             .into_iter()
-            .chain(unreadable.into_iter().map(|(n, item, _)| (n, item)))
+            .map(|(n, info, item)| (n, Some(info), item))
+            .chain(unreadable.into_iter().map(|(n, item, _)| (n, None, item)))
             .collect();
-        all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        all.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
         return Ok(all);
     }
 
@@ -798,7 +801,7 @@ fn validate_and_order_gguf_shards<T: Ord>(
 
     Ok(slots
         .into_values()
-        .map(|(name, _, item)| (name, item))
+        .map(|(name, info, item)| (name, Some(info), item))
         .collect())
 }
 
@@ -813,7 +816,10 @@ fn order_gguf_shards(
             (name, info, src)
         })
         .collect();
-    validate_and_order_gguf_shards(parsed)
+    Ok(validate_and_order_gguf_shards(parsed)?
+        .into_iter()
+        .map(|(name, _, src)| (name, src))
+        .collect())
 }
 
 /// Validates candidate GGUF layers at import/pull/create/build time using the
@@ -971,16 +977,9 @@ pub(crate) fn validate_stored_gguf_splits(
     store_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> anyhow::Result<()> {
-    let Some((primary, _)) = gguf_layers(manifest) else {
-        return Ok(());
-    };
-    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .collect();
+    let weight_layers = gguf_weight_layers(manifest);
     if weight_layers.is_empty() {
-        weight_layers.push(primary);
+        return Ok(());
     }
 
     let mut shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, ())> = Vec::new();
@@ -1046,17 +1045,10 @@ fn resolve_gguf(
     manifest_digest: &str,
     manifest: &crate::storage::oci::Manifest,
 ) -> anyhow::Result<Option<(PathBuf, Option<PathBuf>)>> {
-    let Some((primary, mmproj)) = gguf_layers(manifest) else {
+    let Some((_, mmproj)) = gguf_layers(manifest) else {
         return Ok(None);
     };
-    let mut weight_layers: Vec<&crate::storage::oci::Descriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_gguf_layer(l) && layer_role(l).is_none() && !is_mmproj_layer(l))
-        .collect();
-    if weight_layers.is_empty() {
-        weight_layers.push(primary);
-    }
+    let weight_layers = gguf_weight_layers(manifest);
 
     let mut shards: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
     for layer in weight_layers {
@@ -1379,211 +1371,47 @@ pub fn resolve_speculative_draft(
     )
 }
 
-/// How many primary GGUF layers the manifest holds. More than one is a
-/// `gguf-split` set, whose tensors are spread across the shards, so no
-/// single header's tensor list describes the whole model.
-pub fn gguf_shard_count(manifest: &crate::storage::oci::Manifest) -> usize {
-    let layers: Vec<_> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_model_or_projector_gguf(l))
-        .collect();
-    let weights = layers.iter().filter(|l| !is_mmproj_layer(l)).count();
-    if weights > 0 {
-        return weights;
-    }
-    // [`gguf_layers`] falls back to the first layer when every one looks
-    // like mmproj, so a lone one is the model and its header describes
-    // it. Several, and which is the model is a guess — stay plural, so
-    // the caller reports nothing rather than one of them.
-    layers.len()
-}
-
-/// True when every shard in `shards` agrees on any declared
-/// `general.architecture`, `general.file_type`, and `split.tensors.count`
-/// without duplicate tensor names (and, when `check_tensor_total` is true,
-/// the summed `tensor_count` matches any declared `split.tensors.count`).
-fn headers_compatible(shards: &[&crate::gguf::Info], check_tensor_total: bool) -> bool {
-    let mut expected_arch: Option<&str> = None;
-    let mut expected_file_type: Option<u64> = None;
-    let mut expected_tensors: Option<u64> = None;
-    let mut total_tensors: u64 = 0;
-    let mut seen_tensors: std::collections::HashSet<&str> = std::collections::HashSet::new();
-
-    for info in shards {
-        if let Some(val) = info.metadata.get("general.architecture") {
-            let Some(arch) = val.as_str() else {
-                return false;
-            };
-            if let Some(prev) = expected_arch {
-                if prev != arch {
-                    return false;
-                }
-            } else {
-                expected_arch = Some(arch);
-            }
-        }
-        if let Some(val) = info.metadata.get("general.file_type") {
-            let Some(ft) = val.as_u64() else {
-                return false;
-            };
-            if let Some(prev) = expected_file_type {
-                if prev != ft {
-                    return false;
-                }
-            } else {
-                expected_file_type = Some(ft);
-            }
-        }
-        if let Some(val) = info.metadata.get("split.tensors.count") {
-            let Some(tc) = val.as_u64() else {
-                return false;
-            };
-            if let Some(prev) = expected_tensors {
-                if prev != tc {
-                    return false;
-                }
-            } else {
-                expected_tensors = Some(tc);
-            }
-        }
-        if check_tensor_total {
-            let Some(next_total) = total_tensors.checked_add(info.tensor_count) else {
-                return false;
-            };
-            total_tensors = next_total;
-            for tensor in &info.tensor_names {
-                if !seen_tensors.insert(tensor.as_str()) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    !check_tensor_total || expected_tensors.is_none_or(|expected| total_tensors == expected)
-}
-
-/// Combines parsed headers from a model's primary GGUF file(s) into one
-/// [`crate::gguf::Info`] anchored on shard 0 (preferring `split.no == 0`).
+/// Validates and summarizes candidate GGUF shards in one pass via
+/// [`validate_and_order_gguf_shards`].
 ///
-/// When `prefer_split_over_plain` is true (stored manifests, matching
-/// [`validate_and_order_gguf_shards`], which drops non-split extras whenever
-/// split shards exist), a leading non-split file (`split.count` absent or `1`)
-/// yields to a unique `split.no == 0` shard declaring `split.count > 1`. When
-/// false (mounted directories, matching [`resolve_model_dir`], which serves
-/// `files[0]` directly), metadata stays anchored on `parsed[0]` unless
-/// `parsed[0]` itself declares `split.count > 1` and a unique compatible shard
-/// 0 shares that `split.count`.
-///
-/// When a split set is complete, unambiguous, and metadata-compatible (every
-/// declared shard `0..split.count` was parsed once with matching `split.count`,
-/// agreeing `general.architecture` / `general.file_type` / `split.tensors.count`,
-/// no duplicate tensor names, and no unreadable selected source),
-/// `parameter_count` is the saturating sum across all shards (and
-/// `quantization` falls back to later shards if shard 0 carries no tensors,
-/// e.g. `--split-no-tensor-first`). When any selected source is
-/// missing/unreadable, conflicting or duplicate split indices/metadata appear,
-/// or multiple non-split GGUF files exist without `split.count`,
-/// `parameter_count` is cleared to `0` so callers never mistake one shard or a
-/// mixed/partial set for the whole model.
-fn combine_gguf_shards(
-    mut parsed: Vec<crate::gguf::Info>,
-    total_sources: usize,
-    has_unreadable: bool,
-    prefer_split_over_plain: bool,
+/// - On `Ok`: for a validated split set (`split.count > 1`), returns shard 0
+///   with `parameter_count` summed across every ordered shard (and
+///   `quantization` falling back to later shards for `--split-no-tensor-first`);
+///   for non-split files, returns the first ordered header (zeroing
+///   `parameter_count` when more than one file is present).
+/// - On `Err`: returns `fallback()` (if any) with `parameter_count = 0`.
+fn sum_gguf_shards<T: Ord>(
+    shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, T)>,
+    fallback: impl FnOnce() -> Option<crate::gguf::Info>,
 ) -> Option<crate::gguf::Info> {
-    if parsed.is_empty() {
-        return None;
-    }
-    let primary_idx = if parsed[0].u64("split.no") == Some(0)
-        && parsed[0].u64("split.count").is_some_and(|c| c > 1)
-    {
-        0
-    } else if let Some(expected) = parsed[0].u64("split.count").filter(|&c| c > 1) {
-        // Only promote a later `split.no == 0` shard over `parsed[0]` when it
-        // uniquely declares the same `split.count > 1` and its model identity
-        // does not conflict with `parsed[0]`.
-        let mut candidates = parsed.iter().enumerate().skip(1).filter(|(_, i)| {
-            i.u64("split.no") == Some(0) && i.u64("split.count") == Some(expected)
-        });
-        match (candidates.next(), candidates.next()) {
-            (Some((idx, cand)), None) if headers_compatible(&[&parsed[0], cand], false) => idx,
-            _ => 0,
-        }
-    } else if prefer_split_over_plain {
-        // Stored manifests drop non-split extras (`split.count` absent or `1`,
-        // such as `imatrix.gguf` or a standalone auxiliary GGUF) in favour of
-        // the split set (`validate_and_order_gguf_shards`), so promote a unique
-        // `split.no == 0` shard declaring `split.count > 1`.
-        let mut candidates = parsed.iter().enumerate().skip(1).filter(|(_, i)| {
-            i.u64("split.no") == Some(0) && i.u64("split.count").is_some_and(|c| c > 1)
-        });
-        match (candidates.next(), candidates.next()) {
-            (Some((idx, _)), None) => idx,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    let mut primary = parsed.remove(primary_idx);
-
-    if let Some(expected) = primary.u64("split.count").filter(|&c| c > 1) {
-        let aggregate = {
-            let mut shards: std::collections::BTreeMap<u64, &crate::gguf::Info> =
-                std::collections::BTreeMap::new();
-            let mut ambiguous = false;
-            for info in std::iter::once(&primary).chain(parsed.iter()) {
-                let Some(count_val) = info.metadata.get("split.count") else {
-                    continue;
-                };
-                match count_val.as_u64() {
-                    Some(1) => continue,
-                    Some(count) if count == expected => {}
-                    _ => {
-                        ambiguous = true;
-                        continue;
-                    }
-                }
-                match info.u64("split.no").filter(|&n| n < expected) {
-                    Some(no) => {
-                        if shards.insert(no, info).is_some() {
-                            ambiguous = true;
+    match validate_and_order_gguf_shards(shards) {
+        Ok(ordered) => {
+            let total = ordered.len();
+            let mut iter = ordered.into_iter();
+            let (_, Some(mut primary), _) = iter.next()? else {
+                return None;
+            };
+            if primary.u64("split.count").is_some_and(|c| c > 1) {
+                for (_, info, _) in iter {
+                    if let Some(info) = info {
+                        primary.parameter_count =
+                            primary.parameter_count.saturating_add(info.parameter_count);
+                        if primary.quantization.is_none() {
+                            primary.quantization = info.quantization;
                         }
                     }
-                    None => ambiguous = true,
                 }
+            } else if total > 1 {
+                primary.parameter_count = 0;
             }
-            let ordered: Vec<&crate::gguf::Info> = shards.values().copied().collect();
-            if !ambiguous
-                && !has_unreadable
-                && ordered.len() as u64 == expected
-                && headers_compatible(&ordered, true)
-            {
-                let total_params = ordered
-                    .iter()
-                    .fold(0u64, |acc, info| acc.saturating_add(info.parameter_count));
-                let fallback_quant = ordered.iter().find_map(|info| info.quantization.clone());
-                Some((total_params, fallback_quant))
-            } else {
-                None
-            }
-        };
-        if let Some((total_params, fallback_quant)) = aggregate {
-            primary.parameter_count = total_params;
-            if primary.quantization.is_none() {
-                primary.quantization = fallback_quant;
-            }
-        } else {
-            primary.parameter_count = 0;
+            Some(primary)
         }
-    } else if total_sources > 1 || has_unreadable {
-        // Multiple GGUF files without a `split.count` header (or an unreadable
-        // selected source): avoid reporting a single file's tensor count as
-        // the whole model.
-        primary.parameter_count = 0;
+        Err(_) => {
+            let mut info = fallback()?;
+            info.parameter_count = 0;
+            Some(info)
+        }
     }
-
-    Some(primary)
 }
 
 /// Like [`gguf_info`], also reporting whether any primary weight layer is not
@@ -1595,25 +1423,13 @@ pub fn gguf_info_checked(
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> (Option<crate::gguf::Info>, bool) {
-    let layers: Vec<&crate::storage::oci::Descriptor> = manifest
-        .layers
-        .iter()
-        .filter(|l| is_model_or_projector_gguf(l))
-        .collect();
-    if layers.is_empty() {
+    let weight_layers = gguf_weight_layers(manifest);
+    if weight_layers.is_empty() {
         return (None, false);
     }
-    let weights: Vec<&crate::storage::oci::Descriptor> = layers
-        .iter()
-        .copied()
-        .filter(|l| !is_mmproj_layer(l))
-        .collect();
-    let weight_layers = if weights.is_empty() { layers } else { weights };
 
-    let mut sources: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-    let mut total_sources = 0usize;
+    let mut sources: Vec<(std::ffi::OsString, Option<PathBuf>)> = Vec::new();
     let mut pending_extraction = false;
-    let mut has_unreadable = false;
     for layer in weight_layers {
         let hex = digest_hex(&layer.digest).ok();
         let default_name = || -> std::ffi::OsString {
@@ -1634,61 +1450,65 @@ pub fn gguf_info_checked(
             .ok()
             .filter(|p| blob_is_gguf(p))
         {
-            total_sources += 1;
-            sources.push((default_name(), path));
+            sources.push((default_name(), Some(path)));
             continue;
         }
         let cached = hex
             .map(|h| cached_weight_ggufs(cache_path, h))
             .unwrap_or_default();
         if cached.is_empty() {
-            total_sources += 1;
             pending_extraction = true;
-            has_unreadable = true;
+            sources.push((default_name(), None));
         } else {
-            total_sources += cached.len();
             for path in cached {
                 let name = path
                     .file_name()
                     .map(std::ffi::OsStr::to_owned)
                     .unwrap_or_else(default_name);
-                sources.push((name, path));
+                sources.push((name, Some(path)));
             }
         }
     }
 
     // Order candidate sources by `(filename, path)` to match `resolve_gguf`
-    // (`validate_and_order_gguf_shards`), so manifests with non-split layers
-    // listed out of filename order (e.g. `b.gguf` before `a.gguf`) return the
-    // same primary file's metadata that `resolve_gguf` serves.
+    // (`validate_and_order_gguf_shards`).
     sources.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
 
-    let mut parsed = Vec::with_capacity(sources.len());
-    let mut first_unreadable = false;
-    for (idx, (_, path)) in sources.into_iter().enumerate() {
-        match crate::gguf::read_info(&path) {
-            Ok(info) => parsed.push(info),
-            Err(_) => {
-                has_unreadable = true;
-                if idx == 0 {
-                    first_unreadable = true;
+    let fallback_sources: Vec<Option<PathBuf>> = sources.iter().map(|(_, p)| p.clone()).collect();
+    let shards = sources
+        .into_iter()
+        .map(|(name, path)| {
+            let info = match &path {
+                Some(p) => crate::gguf::read_info(p),
+                None => Err(anyhow!("GGUF layer not extracted")),
+            };
+            (name, info, path)
+        })
+        .collect();
+
+    let info = sum_gguf_shards(shards, || {
+        let mut first_split = None;
+        let mut first_source = None;
+        for (idx, path) in fallback_sources.iter().enumerate() {
+            let Some(path) = path else { continue };
+            let Ok(info) = crate::gguf::read_info(path) else {
+                continue;
+            };
+            if info.u64("split.count").is_some_and(|c| c > 1) {
+                if info.u64("split.no") == Some(0) {
+                    return Some(info);
                 }
+                if first_split.is_none() {
+                    first_split = Some(info);
+                }
+            } else if idx == 0 {
+                first_source = Some(info);
             }
         }
-    }
+        first_split.or(first_source)
+    });
 
-    if first_unreadable
-        && !parsed
-            .iter()
-            .any(|info| info.u64("split.count").is_some_and(|c| c > 1))
-    {
-        return (None, pending_extraction);
-    }
-
-    (
-        combine_gguf_shards(parsed, total_sources, has_unreadable, true),
-        pending_extraction,
-    )
+    (info, pending_extraction)
 }
 
 /// The model's parsed GGUF header: the blob as stored, or a tar layer
@@ -1883,6 +1703,27 @@ fn gguf_layers(
         .copied()
         .find(|l| is_mmproj_layer(l) && l.digest != primary.digest);
     Some((primary, mmproj))
+}
+
+/// Primary weight GGUF layers of `manifest` (excluding companion projectors
+/// and sidecars), falling back to [`gguf_layers`]'s primary layer when every
+/// GGUF layer looks like a projector.
+fn gguf_weight_layers(
+    manifest: &crate::storage::oci::Manifest,
+) -> Vec<&crate::storage::oci::Descriptor> {
+    let Some((primary, _)) = gguf_layers(manifest) else {
+        return Vec::new();
+    };
+    let weights: Vec<&crate::storage::oci::Descriptor> = manifest
+        .layers
+        .iter()
+        .filter(|l| is_model_or_projector_gguf(l) && !is_mmproj_layer(l))
+        .collect();
+    if weights.is_empty() {
+        vec![primary]
+    } else {
+        weights
+    }
 }
 
 /// Which [`ModelPath`] variant a manifest resolves to — see [`stored_format`].
@@ -2158,78 +1999,56 @@ fn is_mmproj_path(p: &Path) -> bool {
         .is_some_and(|n| is_mmproj_name(&n.to_string_lossy()))
 }
 
-/// [`gguf_shard_count`] of a model directory.
-pub fn dir_gguf_shard_count(dir: &Path) -> usize {
-    let ggufs = root_ggufs(dir).unwrap_or_default();
-    match ggufs.iter().filter(|p| !is_mmproj_path(p)).count() {
-        0 => ggufs.len(),
-        weights => weights,
-    }
-}
-
 fn split_gguf_prefix(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let (prefix, _, _) = strip_gguf_ext(name).and_then(split_gguf_stem)?;
     Some(prefix.to_string())
 }
 
-/// [`gguf_info`] of a mounted model directory on disk: anchors metadata on
-/// shard 0 and sums `parameter_count` across all primary shards when the split
-/// set is complete.
+/// [`gguf_info`] of a mounted model directory on disk: reuses the primary file
+/// [`resolve_model_dir`] picks and, when it belongs to a split set, validates
+/// and sums `parameter_count` across its sibling shards via
+/// [`validate_and_order_gguf_shards`].
 pub fn dir_gguf_info(dir: &Path) -> Option<crate::gguf::Info> {
-    let ggufs = root_ggufs(dir).ok()?;
-    if ggufs.is_empty() {
+    let ModelPath::Gguf(primary, mmproj) = resolve_model_dir(dir).ok()? else {
         return None;
-    }
-    let weights: Vec<PathBuf> = ggufs
-        .iter()
-        .filter(|p| !is_mmproj_path(p))
-        .cloned()
-        .collect();
-    let mut files = if weights.is_empty() { ggufs } else { weights };
-    // `resolve_model_dir` serves `files[0]`. Keep metadata anchored on that
-    // selected model: when it carries a `-<index>-of-<total>` suffix, scope
-    // aggregation to siblings with the same prefix; when it has no split
-    // suffix, read `files[0]` first and only aggregate siblings if its own
-    // header declares `split.count > 1`.
-    if let Some(prefix) = files.first().and_then(|p| split_gguf_prefix(p)) {
-        files.retain(|p| split_gguf_prefix(p).as_deref() == Some(prefix.as_str()));
-        let total_sources = files.len();
-        let mut parsed = Vec::with_capacity(total_sources);
-        let mut has_unreadable = false;
-        for p in &files {
-            match crate::gguf::read_info(p) {
-                Ok(info) => parsed.push(info),
-                Err(_) => has_unreadable = true,
-            }
+    };
+    let ggufs = root_ggufs(dir).ok()?;
+    let files: Vec<PathBuf> = if is_mmproj_path(&primary) {
+        ggufs
+            .into_iter()
+            .filter(|p| mmproj.as_ref() != Some(p))
+            .collect()
+    } else {
+        ggufs.into_iter().filter(|p| !is_mmproj_path(p)).collect()
+    };
+    let mut first = crate::gguf::read_info(&primary).ok()?;
+    if first.u64("split.count").is_none_or(|c| c <= 1) {
+        if files.len() > 1 {
+            first.parameter_count = 0;
         }
-        return combine_gguf_shards(parsed, total_sources, has_unreadable, false);
+        return Some(first);
     }
 
-    let first = crate::gguf::read_info(&files[0]).ok()?;
-    let total_sources = files.len();
-    if first.u64("split.count").is_some_and(|c| c > 1) {
-        // When the selected file has no `-<index>-of-<total>` suffix, only
-        // consider other suffixless siblings so a separate named split set
-        // (e.g. `beta-00002-of-00002.gguf`) cannot be paired with it.
-        let suffixless_siblings: Vec<&PathBuf> = files[1..]
-            .iter()
-            .filter(|p| split_gguf_prefix(p).is_none())
-            .collect();
-        let selected_sources = 1 + suffixless_siblings.len();
-        let mut parsed = Vec::with_capacity(selected_sources);
-        parsed.push(first);
-        let mut has_unreadable = false;
-        for p in suffixless_siblings {
-            match crate::gguf::read_info(p) {
-                Ok(info) => parsed.push(info),
-                Err(_) => has_unreadable = true,
-            }
-        }
-        combine_gguf_shards(parsed, selected_sources, has_unreadable, false)
-    } else {
-        combine_gguf_shards(vec![first], total_sources, false, false)
-    }
+    let prefix = split_gguf_prefix(&primary);
+    let mut first = Some(first);
+    let shards = files
+        .into_iter()
+        .filter(|p| split_gguf_prefix(p) == prefix)
+        .map(|p| {
+            let name = p.file_name().unwrap_or_default().to_os_string();
+            let info = if p == primary {
+                first
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| crate::gguf::read_info(&p))
+            } else {
+                crate::gguf::read_info(&p)
+            };
+            (name, info, p)
+        })
+        .collect();
+    sum_gguf_shards(shards, || crate::gguf::read_info(&primary).ok())
 }
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
@@ -2615,22 +2434,6 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_counts_its_gguf_shards_as_a_manifest_does() {
-        let count = |files: &[&str]| dir_gguf_shard_count(model_dir(files).path());
-        assert_eq!(
-            count(&[
-                "m-00001-of-00002.gguf",
-                "m-00002-of-00002.gguf",
-                "mmproj.gguf"
-            ]),
-            2
-        );
-        assert_eq!(count(&["m.gguf", "mmproj.gguf"]), 1);
-        assert_eq!(count(&["mmproj.gguf"]), 1);
-        assert_eq!(count(&["config.json"]), 0);
-    }
-
-    #[test]
     fn a_directory_chat_template_is_read_as_a_checkouts_is() {
         let dir = model_dir(&[]);
         assert_eq!(dir_chat_template(dir.path()), None);
@@ -2995,7 +2798,7 @@ mod tests {
         let (primary, mmproj) = gguf_layers(&m).unwrap();
         assert_eq!(primary.digest, "sha256:a");
         assert!(mmproj.is_none());
-        assert_eq!(gguf_shard_count(&m), 1);
+        assert_eq!(gguf_weight_layers(&m).len(), 1);
         assert_eq!(capabilities(&store, &m), vec!["audio"]);
         let (_, plain) = manifest_with(vec![descriptor("sha256:a", "model.gguf")]);
         assert!(!has_audio_encoder_layer(&plain));
@@ -3016,7 +2819,7 @@ mod tests {
         let (primary, mmproj) = gguf_layers(&m).unwrap();
         assert_eq!(primary.digest, "sha256:b");
         assert_eq!(mmproj.unwrap().digest, "sha256:a");
-        assert_eq!(gguf_shard_count(&m), 1);
+        assert_eq!(gguf_weight_layers(&m).len(), 1);
         assert_eq!(capabilities(&store, &m), vec!["completion", "vision"]);
 
         // A lone projector-role layer still falls back to primary with no companion.
@@ -3026,7 +2829,7 @@ mod tests {
         let (solo_primary, solo_mmproj) = gguf_layers(&solo).unwrap();
         assert_eq!(solo_primary.digest, "sha256:a");
         assert!(solo_mmproj.is_none());
-        assert_eq!(gguf_shard_count(&solo), 1);
+        assert_eq!(gguf_weight_layers(&solo).len(), 1);
         assert_eq!(capabilities(&solo_store, &solo), vec!["completion"]);
     }
 
@@ -3058,7 +2861,7 @@ mod tests {
                 .unwrap();
             let manifest = store.read_manifest(&desc.digest).unwrap();
             assert_eq!(manifest_format(&manifest), Some(ModelFormat::Gguf));
-            assert_eq!(gguf_shard_count(&manifest), 1);
+            assert_eq!(gguf_weight_layers(&manifest).len(), 1);
             assert!(has_projector_layer(&manifest));
             assert_eq!(
                 capabilities(&store, &manifest),
@@ -3204,28 +3007,35 @@ mod tests {
     }
 
     #[test]
-    fn gguf_shard_count_counts_only_the_primary_weights() {
+    fn gguf_weight_layers_selects_only_the_primary_weights() {
         let (_, m) = manifest_with(vec![
             descriptor("sha256:a", "model-00001-of-00003.gguf"),
             descriptor("sha256:b", "model-00002-of-00003.gguf"),
             descriptor("sha256:c", "model-00003-of-00003.gguf"),
             descriptor("sha256:d", "mmproj-F16.gguf"),
         ]);
-        assert_eq!(gguf_shard_count(&m), 3);
+        assert_eq!(gguf_weight_layers(&m).len(), 3);
         let (_, m) = manifest_with(vec![
             descriptor("sha256:a", "model.Q4_K_M.gguf"),
             descriptor("sha256:b", "mmproj-F16.gguf"),
         ]);
-        assert_eq!(gguf_shard_count(&m), 1);
+        assert_eq!(gguf_weight_layers(&m).len(), 1);
         // A lone mmproj-named GGUF is the model here (see gguf_layers).
         let (_, m) = manifest_with(vec![descriptor("sha256:a", "mmproj-F16.gguf")]);
-        assert_eq!(gguf_shard_count(&m), 1);
-        // Several, and which one is the model is a guess.
+        assert_eq!(gguf_weight_layers(&m).len(), 1);
+        // When every GGUF looks like mmproj, resolve_gguf treats the first as
+        // primary and the second as its companion projector.
         let (_, m) = manifest_with(vec![
             descriptor("sha256:a", "mmproj-F16.gguf"),
             descriptor("sha256:b", "mmproj-Q8.gguf"),
         ]);
-        assert_eq!(gguf_shard_count(&m), 2);
+        assert_eq!(
+            gguf_weight_layers(&m)
+                .iter()
+                .map(|l| l.digest.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sha256:a"]
+        );
     }
 
     /// `/api/show` reports these strings, so they are the wire contract.
@@ -5439,7 +5249,7 @@ mod tests {
         let whole_hex = digest_hex(&whole_layer.digest).unwrap();
         assert_eq!(cached_gguf(&cache, whole_hex), Some(whole_path));
 
-        // 4. Local model directory resolution (`resolve_model_dir` & `dir_gguf_shard_count`).
+        // 4. Local model directory resolution (`resolve_model_dir`).
         let solo_dir = dir.path().join("solo-dir");
         std::fs::create_dir_all(&solo_dir).unwrap();
         std::fs::write(solo_dir.join("model.gguf_v2"), &gguf).unwrap();
@@ -5450,7 +5260,6 @@ mod tests {
         };
         assert_eq!(dir_primary.file_name().unwrap(), "model.gguf_v2");
         assert_eq!(dir_mmproj.file_name().unwrap(), "mmproj-F16.gguf_v2");
-        assert_eq!(dir_gguf_shard_count(&solo_dir), 1);
 
         // Mixed directory (`config.json` + `.gguf_v2`) resolves as GGUF, while
         // an empty-stem `.gguf_v2` dotfile does not shadow `config.json`.
