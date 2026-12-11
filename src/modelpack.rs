@@ -473,6 +473,29 @@ pub(crate) fn is_mmproj_name(name: &str) -> bool {
 // regardless — see docker/sandboxes' own llmmanCtxSize doc comment for the
 // model-selection fix that replaced this instead.
 
+fn is_raw_gguf_media_type(media_type: &str) -> bool {
+    media_type == HF_GGUF_MEDIA_TYPE || media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
+}
+
+/// Default filename for a GGUF layer when no unpacked filename is on disk: the
+/// `org.cncf.model.filepath` / `org.opencontainers.image.title` basename, else
+/// the digest hex for raw GGUF blobs or `"model.gguf"` for tar-typed layers.
+fn layer_default_gguf_name(
+    layer: &crate::storage::oci::Descriptor,
+    layer_hex: Option<&str>,
+) -> std::ffi::OsString {
+    layer_filepath(layer)
+        .and_then(|p| Path::new(p).file_name())
+        .map(std::ffi::OsStr::to_owned)
+        .unwrap_or_else(|| {
+            if is_raw_gguf_media_type(&layer.media_type) {
+                std::ffi::OsString::from(layer_hex.unwrap_or(""))
+            } else {
+                std::ffi::OsString::from("model.gguf")
+            }
+        })
+}
+
 /// Extracts a single GGUF layer into its underlying local file(s). Raw blobs
 /// and whole-GGUF blobs return one `(fallback_name, path)` entry; extracted tar
 /// archives return every primary GGUF file unpacked from the archive (falling
@@ -482,22 +505,14 @@ fn extract_gguf_layer_files(
     cache_path: &Path,
     layer: &crate::storage::oci::Descriptor,
 ) -> anyhow::Result<Vec<(std::ffi::OsString, PathBuf)>> {
-    let title = layer_filepath(layer).unwrap_or("model.gguf");
     let layer_hex = digest_hex(&layer.digest)?;
-    let default_name = || -> std::ffi::OsString {
-        layer_filepath(layer)
-            .and_then(|p| Path::new(p).file_name())
-            .map(std::ffi::OsStr::to_owned)
-            .unwrap_or_else(|| std::ffi::OsString::from(layer_hex))
-    };
+    let default_name = || layer_default_gguf_name(layer, Some(layer_hex));
 
     // HF blobs are stored as raw GGUF — use directly. The same goes for
     // the CNCF raw-weight layers `crate::hf::pull` writes: copying a
     // multi-GiB GGUF into the cache would double its disk footprint for
     // nothing.
-    if layer.media_type == HF_GGUF_MEDIA_TYPE
-        || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-    {
+    if is_raw_gguf_media_type(&layer.media_type) {
         let blob_path = store_path.join("blobs").join("sha256").join(layer_hex);
         if blob_path.exists() && blob_is_gguf(&blob_path) {
             eprintln!("[llmman] using blob directly: {}", blob_path.display());
@@ -526,12 +541,10 @@ fn extract_gguf_layer_files(
         let blob_path = raw_blob_path(store_path, layer)?;
         // a GGUF stored whole under a tar media type
         if blob_is_gguf(&blob_path) {
-            let name = Path::new(title)
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("model.gguf"));
-            let dest = layer_dir.join(name);
+            let name = default_name();
+            let dest = layer_dir.join(&name);
             cache_layer_file(&blob_path, &dest, layer.size)?;
-            return Ok(vec![(name.to_owned(), dest)]);
+            return Ok(vec![(name, dest)]);
         }
         layers::extract_tar_layer(
             store_path,
@@ -1017,9 +1030,7 @@ pub(crate) fn validate_stored_gguf_splits(
             .metadata()
             .with_context(|| format!("stat {}", blob_path.display()))?
             .len();
-        let is_raw = layer.media_type == HF_GGUF_MEDIA_TYPE
-            || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-            || file_is_gguf(&mut file)?;
+        let is_raw = is_raw_gguf_media_type(&layer.media_type) || file_is_gguf(&mut file)?;
         let is_compressed = layers::tar_compression(layer) != Compression::None
             || layer.media_type.ends_with("+gzip")
             || layer.media_type.ends_with(".gzip")
@@ -1467,20 +1478,7 @@ fn gguf_weight_sources(
     let mut pending_extraction = false;
     for layer in weight_layers {
         let hex = digest_hex(&layer.digest).ok();
-        let default_name = || -> std::ffi::OsString {
-            layer_filepath(layer)
-                .and_then(|p| Path::new(p).file_name())
-                .map(std::ffi::OsStr::to_owned)
-                .unwrap_or_else(|| {
-                    if layer.media_type == HF_GGUF_MEDIA_TYPE
-                        || layer.media_type == crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW
-                    {
-                        std::ffi::OsString::from(hex.unwrap_or(""))
-                    } else {
-                        std::ffi::OsString::from("model.gguf")
-                    }
-                })
-        };
+        let default_name = || layer_default_gguf_name(layer, hex);
         if let Some(path) = raw_blob_path(store_path, layer)
             .ok()
             .filter(|p| blob_is_gguf(p))
@@ -1511,6 +1509,74 @@ fn gguf_weight_sources(
     (sources, pending_extraction)
 }
 
+type GgufShardEntry = (
+    std::ffi::OsString,
+    anyhow::Result<crate::gguf::Info>,
+    Option<PathBuf>,
+);
+
+fn read_gguf_source(
+    path: Option<&Path>,
+    read_info: &mut impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+) -> anyhow::Result<crate::gguf::Info> {
+    match path {
+        Some(p) => read_info(p),
+        None => Err(anyhow!("GGUF layer not extracted")),
+    }
+}
+
+/// Shared probe/sum tail for stored ([`read_gguf_info_from_sources`]) and
+/// mounted ([`dir_gguf_info_with_reader`]) GGUF readers.
+///
+/// When `probe_res` (already read from `sources[probe_idx]`) is shard 0 of a
+/// matching split set and either `sum_siblings` is `false` or shard 0 already
+/// carries a non-zero `general.parameter_count` and quantization metadata,
+/// returns shard 0 immediately without opening sibling shards. Otherwise reads
+/// each remaining source once, picks the fallback via `select_fallback`, and
+/// delegates validation/summing to [`sum_gguf_shards`].
+fn probe_and_sum_gguf_sources(
+    sources: Vec<(std::ffi::OsString, Option<PathBuf>)>,
+    probe_idx: usize,
+    probe_res: anyhow::Result<crate::gguf::Info>,
+    sum_siblings: bool,
+    mut read_info: impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+    select_fallback: impl FnOnce(&[GgufShardEntry]) -> Option<crate::gguf::Info>,
+) -> Option<crate::gguf::Info> {
+    if let Ok(ref info) = probe_res {
+        let is_split_zero = info.u64("split.no") == Some(0)
+            && info.u64("split.count").is_some_and(|count| {
+                count > 1
+                    && match split_suffix(&sources[probe_idx].0) {
+                        Ok(Some((idx, total))) if total > 1 => idx == 1 && total == count,
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
+            });
+        if is_split_zero && (!sum_siblings || !shard_zero_needs_siblings(info)) {
+            let mut info = probe_res.ok()?;
+            info.parameter_count = 0;
+            return Some(info);
+        }
+    }
+
+    let mut probe_res = Some(probe_res);
+    let shards: Vec<GgufShardEntry> = sources
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, path))| {
+            let info = if idx == probe_idx {
+                probe_res.take().unwrap()
+            } else {
+                read_gguf_source(path.as_deref(), &mut read_info)
+            };
+            (name, info, path)
+        })
+        .collect();
+
+    let fallback = select_fallback(&shards);
+    sum_gguf_shards(shards, fallback)
+}
+
 /// Reads the primary GGUF header from sorted candidate `sources`, opening
 /// sibling shards only when needed.
 ///
@@ -1531,13 +1597,8 @@ fn read_gguf_info_from_sources(
         return None;
     }
 
-    let mut read_source = |path: &Option<PathBuf>| match path {
-        Some(p) => read_info(p),
-        None => Err(anyhow!("GGUF layer not extracted")),
-    };
-
     if sources.len() == 1 {
-        let mut info = read_source(&sources[0].1).ok()?;
+        let mut info = read_gguf_source(sources[0].1.as_deref(), &mut read_info).ok()?;
         if info.u64("split.count").is_some_and(|c| c > 1) {
             if info.u64("split.no") != Some(0) {
                 return None;
@@ -1574,67 +1635,39 @@ fn read_gguf_info_from_sources(
         0
     };
 
-    let probe_res = read_source(&sources[probe_idx].1);
-    if let Ok(ref info) = probe_res {
-        let is_split_zero = info.u64("split.no") == Some(0)
-            && info.u64("split.count").is_some_and(|count| {
-                count > 1
-                    && match split_suffix(&sources[probe_idx].0) {
-                        Ok(Some((idx, total))) if total > 1 => idx == 1 && total == count,
-                        Ok(_) => true,
-                        Err(_) => false,
+    let probe_res = read_gguf_source(sources[probe_idx].1.as_deref(), &mut read_info);
+    probe_and_sum_gguf_sources(
+        sources,
+        probe_idx,
+        probe_res,
+        sum_siblings,
+        read_info,
+        |shards| {
+            // Fallback when shard validation fails: keep shard 0 if any split shard is
+            // present (returning `None` if shard 0 itself is unavailable rather than
+            // exposing a later shard's keys as model_info), or keep `sources[0]` when
+            // no split shard was found.
+            let mut saw_split = false;
+            let mut shard0_fallback = None;
+            let mut plain0_fallback = None;
+            for (idx, (_, res, _)) in shards.iter().enumerate() {
+                let Ok(info) = res else { continue };
+                if info.u64("split.count").is_some_and(|c| c > 1) {
+                    saw_split = true;
+                    if info.u64("split.no") == Some(0) && shard0_fallback.is_none() {
+                        shard0_fallback = Some(info.clone());
                     }
-            });
-        if is_split_zero && (!sum_siblings || !shard_zero_needs_siblings(info)) {
-            let mut info = probe_res.ok()?;
-            info.parameter_count = 0;
-            return Some(info);
-        }
-    }
-
-    let mut probe_res = Some(probe_res);
-    let shards: Vec<(
-        std::ffi::OsString,
-        anyhow::Result<crate::gguf::Info>,
-        Option<PathBuf>,
-    )> = sources
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (name, path))| {
-            let info = if idx == probe_idx {
-                probe_res.take().unwrap()
-            } else {
-                read_source(&path)
-            };
-            (name, info, path)
-        })
-        .collect();
-
-    // Fallback when shard validation fails: keep shard 0 if any split shard is
-    // present (returning `None` if shard 0 itself is unavailable rather than
-    // exposing a later shard's keys as model_info), or keep `sources[0]` when
-    // no split shard was found.
-    let mut saw_split = false;
-    let mut shard0_fallback = None;
-    let mut plain0_fallback = None;
-    for (idx, (_, res, _)) in shards.iter().enumerate() {
-        let Ok(info) = res else { continue };
-        if info.u64("split.count").is_some_and(|c| c > 1) {
-            saw_split = true;
-            if info.u64("split.no") == Some(0) && shard0_fallback.is_none() {
-                shard0_fallback = Some(info.clone());
+                } else if idx == 0 {
+                    plain0_fallback = Some(info.clone());
+                }
             }
-        } else if idx == 0 {
-            plain0_fallback = Some(info.clone());
-        }
-    }
-    let fallback = if saw_split {
-        shard0_fallback
-    } else {
-        plain0_fallback
-    };
-
-    sum_gguf_shards(shards, fallback)
+            if saw_split {
+                shard0_fallback
+            } else {
+                plain0_fallback
+            }
+        },
+    )
 }
 
 /// Like [`gguf_info`], also reporting whether any primary weight layer is not
@@ -2178,28 +2211,24 @@ fn dir_gguf_info_with_reader(
         }
         return Some(first);
     }
-    if first.u64("split.no") == Some(0) && !shard_zero_needs_siblings(&first) {
-        first.parameter_count = 0;
-        return Some(first);
-    }
-
     let prefix = split_gguf_prefix(&primary);
-    let fallback = (first.u64("split.no") == Some(0)).then(|| first.clone());
-    let mut first = Some(first);
-    let shards = files
+    let sources: Vec<(std::ffi::OsString, Option<PathBuf>)> = files
         .into_iter()
         .filter(|p| split_gguf_prefix(p) == prefix)
-        .map(|p| {
-            let name = p.file_name().unwrap_or_default().to_os_string();
-            let info = if p == primary {
-                first.take().map(Ok).unwrap_or_else(|| read_info(&p))
-            } else {
-                read_info(&p)
-            };
-            (name, info, p)
-        })
+        .map(|p| (p.file_name().unwrap_or_default().to_os_string(), Some(p)))
         .collect();
-    sum_gguf_shards(shards, fallback)
+    let probe_idx = sources
+        .iter()
+        .position(|(_, p)| p.as_ref() == Some(&primary))?;
+
+    probe_and_sum_gguf_sources(sources, probe_idx, Ok(first), true, read_info, |shards| {
+        shards[probe_idx]
+            .1
+            .as_ref()
+            .ok()
+            .filter(|info| info.u64("split.no") == Some(0))
+            .cloned()
+    })
 }
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
@@ -6740,5 +6769,159 @@ mod tests {
             gguf_info(store.root(), unsorted_cache.path(), &corrupt_first_manifest).is_none(),
             "corrupt resolved a.gguf must not display b.gguf metadata"
         );
+    }
+
+    #[test]
+    fn layer_default_gguf_name_matches_extract_and_weight_sources() {
+        let gguf = crate::gguf::test_gguf_bytes_raw(
+            &[("llama.context_length", 4096)],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let (store, mut manifest) = manifest_with(vec![]);
+
+        // 1. Raw GGUF layer without filepath annotation falls back to digest hex in both helpers.
+        let raw_unnamed = store.write_blob(HF_GGUF_MEDIA_TYPE, &gguf).unwrap();
+        let raw_hex = digest_hex(&raw_unnamed.digest).unwrap();
+        assert_eq!(
+            layer_default_gguf_name(&raw_unnamed, Some(raw_hex)),
+            std::ffi::OsString::from(raw_hex)
+        );
+        assert_eq!(
+            layer_default_gguf_name(&raw_unnamed, None),
+            std::ffi::OsString::from("")
+        );
+
+        let cache = tempfile::tempdir().unwrap();
+        manifest.layers = vec![raw_unnamed.clone()];
+        let (sources, pending) = gguf_weight_sources(store.root(), cache.path(), &manifest);
+        assert!(!pending);
+        let extracted = extract_gguf_layer_files(store.root(), cache.path(), &raw_unnamed).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(sources[0].0, extracted[0].0);
+        assert_eq!(sources[0].0, std::ffi::OsString::from(raw_hex));
+
+        // 2. Whole GGUF stored under a tar media type without filepath falls back to "model.gguf".
+        let tar_unnamed = store
+            .write_blob("application/vnd.oci.image.layer.v1.tar", &gguf)
+            .unwrap();
+        let tar_hex = digest_hex(&tar_unnamed.digest).unwrap().to_string();
+        assert_eq!(
+            layer_default_gguf_name(&tar_unnamed, Some(&tar_hex)),
+            std::ffi::OsString::from("model.gguf")
+        );
+        let tar_cache = tempfile::tempdir().unwrap();
+        let tar_extracted =
+            extract_gguf_layer_files(store.root(), tar_cache.path(), &tar_unnamed).unwrap();
+        assert_eq!(tar_extracted.len(), 1);
+        assert_eq!(tar_extracted[0].0, std::ffi::OsString::from("model.gguf"));
+
+        // 3. Explicit nested filepath annotation resolves to its basename in both helpers.
+        let mut nested = tar_unnamed;
+        nested
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                "org.cncf.model.filepath".to_string(),
+                "weights/nested-model.gguf".to_string(),
+            );
+        assert_eq!(
+            layer_default_gguf_name(&nested, Some(&tar_hex)),
+            std::ffi::OsString::from("nested-model.gguf")
+        );
+        let nested_cache = tempfile::tempdir().unwrap();
+        manifest.layers = vec![nested.clone()];
+        let (nested_sources, nested_pending) =
+            gguf_weight_sources(store.root(), nested_cache.path(), &manifest);
+        assert!(!nested_pending);
+        let nested_extracted =
+            extract_gguf_layer_files(store.root(), nested_cache.path(), &nested).unwrap();
+        assert_eq!(nested_sources.len(), 1);
+        assert_eq!(nested_extracted.len(), 1);
+        assert_eq!(nested_sources[0].0, nested_extracted[0].0);
+        assert_eq!(
+            nested_sources[0].0,
+            std::ffi::OsString::from("nested-model.gguf")
+        );
+    }
+
+    #[test]
+    fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
+        let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 3),
+            ],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let shard1 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 3)],
+            &[],
+            &[],
+            &["blk.1.weight"],
+        );
+        let shard2 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 2), ("split.count", 3)],
+            &[],
+            &[],
+            &["blk.2.weight"],
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("m-00001-of-00003.gguf"),
+            &shard0_no_explicit,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00003.gguf"), &shard1).unwrap();
+        std::fs::write(dir.path().join("m-00003-of-00003.gguf"), &shard2).unwrap();
+
+        // Summing path reuses the probed primary and reads each shard exactly once (3 reads total).
+        let mut sum_reads = 0usize;
+        let summed = dir_gguf_info_with_reader(dir.path(), |p| {
+            sum_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("mounted summed split info");
+        assert_eq!(sum_reads, 3, "mounted reader must read each shard once");
+        assert_eq!(summed.parameter_count, 96);
+
+        // Filename total (3) disagrees with header split.count (2): does not skip validation
+        // via the fast path, validates against siblings, and falls back to shard 0 with count 0.
+        let shard0_mismatch = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("general.parameter_count", 700_000_000),
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 2),
+            ],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let mismatch_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mismatch_dir.path().join("m-00001-of-00003.gguf"),
+            &shard0_mismatch,
+        )
+        .unwrap();
+        std::fs::write(mismatch_dir.path().join("m-00002-of-00003.gguf"), &shard1).unwrap();
+        let mut mismatch_reads = 0usize;
+        let mismatch_info = dir_gguf_info_with_reader(mismatch_dir.path(), |p| {
+            mismatch_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("mismatched suffix falls back to shard 0");
+        assert_eq!(
+            mismatch_reads, 2,
+            "suffix/header mismatch must not bypass sibling validation"
+        );
+        assert_eq!(mismatch_info.architecture(), Some("llama"));
+        assert_eq!(mismatch_info.parameter_count, 0);
     }
 }
