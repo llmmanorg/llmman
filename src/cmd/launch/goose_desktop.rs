@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(windows, test))]
 use std::process::Command;
 
-use super::goose::{goose_env, goose_session_env};
+use super::goose::{goose_env, goose_session_env, GooseLimits};
 use super::sandbox;
 use super::{accepts_prompt, env_dir, exec_with_env, find_on_path, find_on_path_unless, server};
 
@@ -26,9 +26,10 @@ pub(super) fn goose_desktop_env<'a>(
     api_key: &'a str,
     host: &'a str,
     speech_model: Option<&'a str>,
+    limits: &'a GooseLimits,
 ) -> Vec<(&'a str, &'a str)> {
     if !model.is_empty() {
-        return goose_env(model, api_key, host);
+        return goose_env(model, api_key, host, limits);
     }
     let mut env = vec![("OPENAI_API_KEY", api_key), ("OPENAI_HOST", host)];
     env.extend(speech_model.map(|m| (TRANSCRIPTION_MODEL_ENV, m)));
@@ -57,6 +58,8 @@ pub(super) fn goose_desktop_env<'a>(
 pub(super) fn launch_goose_desktop(
     model: &str,
     api_key: &str,
+    context_window: Option<u64>,
+    max_output: Option<u32>,
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
@@ -88,14 +91,22 @@ pub(super) fn launch_goose_desktop(
         }
     }
     let host = server();
+    let limits = GooseLimits::new(
+        "goose-desktop",
+        model,
+        extra_args,
+        context_window,
+        max_output,
+    )
+    .yielding_to(|name| std::env::var(name));
     let speech = std::env::var(TRANSCRIPTION_MODEL_ENV).ok();
     let speech = speech.as_deref().filter(|_| sandbox::active());
     // The desktop app drives the same goose, so it reads the same provider
     // file; dictation alone, or one model, has none.
     let env = if !models.offers_choice() {
-        goose_desktop_env(model, api_key, &host, speech)
+        goose_desktop_env(model, api_key, &host, speech, &limits)
     } else {
-        let mut env = goose_session_env(model, api_key, models, &host);
+        let mut env = goose_session_env(model, api_key, models, &host, &limits);
         // Dictation reads these whatever the chat provider is.
         env.extend([("OPENAI_API_KEY", api_key), ("OPENAI_HOST", host.as_str())]);
         env.extend(speech.map(|m| (TRANSCRIPTION_MODEL_ENV, m)));
@@ -660,7 +671,8 @@ mod tests {
     #[test]
     fn goose_desktop_shares_the_cli_environment() {
         let host = "http://127.0.0.1:17434";
-        let env = goose_env("m", "k", host);
+        let limits = GooseLimits::default();
+        let env = goose_env("m", "k", host, &limits);
         let get = |k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
         assert_eq!(get("GOOSE_PROVIDER"), Some("openai"));
         assert_eq!(get("GOOSE_MODEL"), Some("m"));
@@ -674,18 +686,20 @@ mod tests {
     #[test]
     fn goose_desktop_env_with_and_without_a_model() {
         let host = "http://127.0.0.1:17434";
+        let limits = GooseLimits::new("goose-desktop", "m", &[], Some(32_768), Some(4096));
         for speech in [None, Some("speech")] {
             assert_eq!(
-                goose_desktop_env("m", "k", host, speech),
-                goose_env("m", "k", host)
+                goose_desktop_env("m", "k", host, speech, &limits),
+                goose_env("m", "k", host, &limits)
             );
         }
+        // Dictation alone has no model to size.
         assert_eq!(
-            goose_desktop_env("", "k", host, None),
+            goose_desktop_env("", "k", host, None, &limits),
             [("OPENAI_API_KEY", "k"), ("OPENAI_HOST", host)]
         );
         assert_eq!(
-            goose_desktop_env("", "k", host, Some("speech"))[2],
+            goose_desktop_env("", "k", host, Some("speech"), &limits)[2],
             ("OPENAI_TRANSCRIPTION_MODEL", "speech")
         );
     }

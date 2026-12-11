@@ -170,7 +170,12 @@ pub(super) async fn relay_anthropic_messages(
         .await
         .with_context(|| format!("proxy request to {}", target.describe()))?;
     if streaming {
-        return Ok(relay_stream_rewriting_model(resp, activity, client_model));
+        return Ok(relay_stream_rewriting_model(
+            resp,
+            activity,
+            client_model,
+            headers,
+        ));
     }
     relay_rewriting_model(resp, activity, &client_model).await
 }

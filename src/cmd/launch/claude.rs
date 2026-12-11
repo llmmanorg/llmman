@@ -8,7 +8,7 @@ use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::{Addition, Optimizer};
 use super::{
     before_terminator, exec_with_env_removing, find_on_path, has_flag, has_forwarded_model_flag,
-    server,
+    server, UNKNOWN_CONTEXT_WINDOW,
 };
 
 /// The model claude last ran, which `/model` saved to its user settings.
@@ -51,10 +51,10 @@ const CLAUDE_MODEL_ENV: &[&str] = &[
 /// it held that much.
 const CLAUDE_MAX_CONTEXT_ENV: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
 
-/// The window claude is told for a model nobody knows the window of, which
-/// keeps its "isn't recognized" notice away. Every current chat model holds at
-/// least this much, so claude compacts in time rather than assuming 1M.
-const CLAUDE_FALLBACK_CONTEXT_WINDOW: u64 = 128_000;
+/// The most one reply may be, in tokens: set from the catalog's ceiling for a
+/// hosted model, so claude does not ask for more than it will emit. Only for a
+/// launch with one model: it is one value for every model `/model` can pick.
+const CLAUDE_MAX_OUTPUT_ENV: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
 
 /// claude's model aliases, each with an optional `[1m]` suffix, and
 /// `default`. They resolve through [`CLAUDE_MODEL_ENV`].
@@ -68,6 +68,7 @@ pub(super) fn launch_claude(
     model: &str,
     api_key: &str,
     context_window: Option<u64>,
+    max_output: Option<u32>,
     models: &ModelList,
     extra_args: &[String],
     optimizer: Optimizer,
@@ -76,17 +77,30 @@ pub(super) fn launch_claude(
     let added = optimizer.addition("claude")?;
     let server = added.server.clone().unwrap_or_else(server);
     let session_model = session_model(model, extra_args);
+    let (session_window, session_output) =
+        session_limits(session_model, context_window, max_output, models);
     let window = claude_context_window(
-        session_window(session_model, context_window, models),
+        session_window,
         std::env::var_os(CLAUDE_MAX_CONTEXT_ENV).is_some(),
     )
     // an image sandbox does not inherit the caller's
     .or_else(|| std::env::var(CLAUDE_MAX_CONTEXT_ENV).ok());
-    let picker = models.entries().len() > 1;
+    let output = claude_max_output(
+        session_output,
+        std::env::var_os(CLAUDE_MAX_OUTPUT_ENV).is_some(),
+    )
+    .or_else(|| std::env::var(CLAUDE_MAX_OUTPUT_ENV).ok());
+    let picker = models.offers_choice();
     approve_own_key(api_key);
     let (args, mut env) = with_addition(
         claude_args(model, extra_args),
-        claude_env(session_model, api_key, &server, window.as_deref()),
+        claude_env(
+            session_model,
+            api_key,
+            &server,
+            window.as_deref(),
+            output.as_deref(),
+        ),
         &added,
     );
     let args = if picker {
@@ -216,17 +230,27 @@ fn read_settings(value: &str) -> anyhow::Result<serde_json::Value> {
     Ok(settings)
 }
 
-/// The window of the model the session runs: llmman's start, or a forwarded `--model` the list
-/// holds. Not the list's smallest, which an embedding or tiny model would drag down.
-fn session_window(session_model: &str, window: Option<u64>, models: &ModelList) -> Option<u64> {
-    match models.start() {
-        Some(start) if start.reference == session_model => window,
+/// The window and reply ceiling of the model the session runs: llmman's start, or a forwarded
+/// `--model` the list holds. Not the list's smallest, which an embedding or tiny model would drag
+/// down. The ceiling is one value for the process, so a picker, where `/model` can pick a model
+/// with a lower one, gets none.
+fn session_limits(
+    session_model: &str,
+    window: Option<u64>,
+    max_output: Option<u32>,
+    models: &ModelList,
+) -> (Option<u64>, Option<u32>) {
+    // claude strips a trailing [1m] before it sends the id
+    let bare = session_model.strip_suffix("[1m]").unwrap_or(session_model);
+    let (window, max_output) = match models.start() {
+        Some(start) if start.reference == bare => (window, max_output),
         _ => models
             .entries()
             .iter()
-            .find(|e| e.reference == session_model || e.id == session_model)
-            .and_then(|e| e.context_window),
-    }
+            .find(|e| e.reference == bare || e.id == bare)
+            .map_or((None, None), |e| (e.context_window, e.max_output)),
+    };
+    (window, max_output.filter(|_| !models.offers_choice()))
 }
 
 /// `args` and `env` with what an optimizer adds: its arguments first, its
@@ -275,14 +299,23 @@ pub(super) fn cvmn_conflict(extra_args: &[String]) -> Option<&'static str> {
 }
 
 /// The value for [`CLAUDE_MAX_CONTEXT_ENV`]: the session model's window, else
-/// [`CLAUDE_FALLBACK_CONTEXT_WINDOW`]; none when the caller set the variable.
+/// [`UNKNOWN_CONTEXT_WINDOW`]; none when the caller set the variable.
 fn claude_context_window(window: Option<u64>, already_set: bool) -> Option<String> {
     (!already_set).then(|| {
         window
             .filter(|&w| w > 0)
-            .unwrap_or(CLAUDE_FALLBACK_CONTEXT_WINDOW)
+            .unwrap_or(UNKNOWN_CONTEXT_WINDOW)
             .to_string()
     })
+}
+
+/// The value for [`CLAUDE_MAX_OUTPUT_ENV`]: the session model's ceiling when the catalog names
+/// one; none when the caller set the variable, or for a model with no ceiling (a local one), where
+/// claude keeps its own default.
+fn claude_max_output(max_output: Option<u32>, already_set: bool) -> Option<String> {
+    max_output
+        .filter(|&n| n > 0 && !already_set)
+        .map(|n| n.to_string())
 }
 
 /// Where claude keeps its global state, which holds the keys it was told it
@@ -468,8 +501,9 @@ fn is_claude_alias(name: &str) -> bool {
 
 /// What llmman sets for claude. `base_url` is the bare origin: claude
 /// appends `/v1/messages` itself. Every [`CLAUDE_MODEL_ENV`] is set to
-/// `model`, so background requests and subagents use it too, and
-/// `window`, when there is one, is the model's context window.
+/// `model`, so background requests and subagents use it too, `window`,
+/// when there is one, is the model's context window and `max_output` its
+/// reply ceiling.
 ///
 /// `claude -p` still prints `[claude-code:unrecognized_model]` for a model it
 /// does not know. The documented cure, a `modelOverrides` entry whose value is
@@ -481,6 +515,7 @@ fn claude_env<'a>(
     api_key: &'a str,
     base_url: &'a str,
     window: Option<&'a str>,
+    max_output: Option<&'a str>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut env = vec![
         ("ANTHROPIC_BASE_URL", base_url),
@@ -490,6 +525,9 @@ fn claude_env<'a>(
         env.extend(CLAUDE_MODEL_ENV.iter().map(|&name| (name, model)));
         if let Some(window) = window {
             env.push((CLAUDE_MAX_CONTEXT_ENV, window));
+        }
+        if let Some(max_output) = max_output {
+            env.push((CLAUDE_MAX_OUTPUT_ENV, max_output));
         }
     }
     env
@@ -584,7 +622,7 @@ mod tests {
     /// instead of the daemon.
     #[test]
     fn env_points_at_the_daemon_and_carries_its_key() {
-        let env = claude_env("", "secret", "http://127.0.0.1:17434", None);
+        let env = claude_env("", "secret", "http://127.0.0.1:17434", None, None);
         let get = |key| env.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
         assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:17434"));
         assert_eq!(get("ANTHROPIC_API_KEY"), Some("secret"));
@@ -593,7 +631,13 @@ mod tests {
 
     #[test]
     fn env_pins_every_alias_and_subagents_to_the_resolved_model() {
-        let env = claude_env("local/model", "secret", "http://127.0.0.1:17434", None);
+        let env = claude_env(
+            "local/model",
+            "secret",
+            "http://127.0.0.1:17434",
+            None,
+            None,
+        );
         for key in [
             "ANTHROPIC_DEFAULT_FABLE_MODEL",
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -612,16 +656,16 @@ mod tests {
     /// tokens, unless it is told the window.
     #[test]
     fn env_declares_the_models_context_window() {
-        let env = claude_env("local/model", "secret", "http://h", Some("262144"));
+        let env = claude_env("local/model", "secret", "http://h", Some("262144"), None);
         let get = |key| env.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
         assert_eq!(get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some("262144"));
         assert_eq!(env.len(), 3 + CLAUDE_MODEL_ENV.len());
         // Nothing is declared for a window nobody knows, or with no model.
-        let env = claude_env("local/model", "secret", "http://h", None);
+        let env = claude_env("local/model", "secret", "http://h", None, None);
         assert!(env
             .iter()
             .all(|(n, _)| *n != "CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
-        let env = claude_env("", "secret", "http://h", Some("262144"));
+        let env = claude_env("", "secret", "http://h", Some("262144"), None);
         assert!(env
             .iter()
             .all(|(n, _)| *n != "CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
@@ -669,6 +713,7 @@ mod tests {
                 "secret",
                 "http://h",
                 window.as_deref(),
+                None,
             );
             assert!(env
                 .iter()
@@ -799,6 +844,7 @@ mod tests {
     fn row(reference: &str, window: Option<u64>) -> ModelEntry {
         ModelEntry {
             context_window: window,
+            max_output: window.map(|w| (w / 10) as u32),
             tools: Some(true),
             ..ModelEntry::unlisted(reference)
         }
@@ -815,25 +861,56 @@ mod tests {
 
     /// The window is the model the session runs's, not the smallest of the
     /// list (which a tiny model would drag down) and not the start's when
-    /// another is forwarded.
+    /// another is forwarded. The reply ceiling follows it only for a list of
+    /// one: with a picker, `/model` can switch to a lower one.
     #[test]
-    fn the_window_is_the_session_models_own() {
+    fn the_limits_are_the_session_models_own() {
         let models = list();
+        let limits = |model| session_limits(model, Some(4096), Some(512), &models);
         // The start: what the daemon serves.
-        assert_eq!(
-            session_window("docker.io/ai/small", Some(4096), &models),
-            Some(4096)
-        );
+        assert_eq!(limits("docker.io/ai/small"), (Some(4096), None));
         // A forwarded one: the list's.
+        assert_eq!(limits("llmman.provider/a/mid"), (Some(200_000), None));
+        assert_eq!(limits("llmman.provider/b/unknown"), (None, None));
+        assert_eq!(limits("not-listed"), (None, None));
+        // One model, the only one the process can talk to.
+        let one = ModelList::of(vec![row("docker.io/ai/small", Some(8192))]);
         assert_eq!(
-            session_window("llmman.provider/a/mid", Some(4096), &models),
-            Some(200_000)
+            session_limits("docker.io/ai/small", Some(4096), Some(512), &one),
+            (Some(4096), Some(512))
         );
+        // Another forwarded: not this model's.
         assert_eq!(
-            session_window("llmman.provider/b/unknown", Some(4096), &models),
-            None
+            session_limits("other", Some(4096), Some(512), &one),
+            (None, None)
         );
-        assert_eq!(session_window("not-listed", Some(4096), &models), None);
+        // A [1m] suffix does not change the model.
+        assert_eq!(
+            session_limits("docker.io/ai/small[1m]", Some(4096), Some(512), &one),
+            (Some(4096), Some(512))
+        );
+        assert_eq!(limits("llmman.provider/a/mid[1m]"), (Some(200_000), None));
+    }
+
+    /// A hosted model's reply ceiling is declared, unless the caller set it
+    /// or nobody knows one.
+    #[test]
+    fn the_reply_ceiling_is_declared_for_the_session_model_and_only_if_unset() {
+        assert_eq!(
+            claude_max_output(Some(8192), false).as_deref(),
+            Some("8192")
+        );
+        assert_eq!(claude_max_output(Some(8192), true), None);
+        assert_eq!(claude_max_output(None, false), None);
+        assert_eq!(claude_max_output(Some(0), false), None);
+        let env = claude_env("m", "k", "http://h", None, Some("8192"));
+        assert!(env
+            .iter()
+            .any(|(n, v)| *n == "CLAUDE_CODE_MAX_OUTPUT_TOKENS" && *v == "8192"));
+        let env = claude_env("", "k", "http://h", None, Some("8192"));
+        assert!(env
+            .iter()
+            .all(|(n, _)| *n != "CLAUDE_CODE_MAX_OUTPUT_TOKENS"));
     }
 
     #[test]
@@ -937,6 +1014,7 @@ mod tests {
             "secret",
             "http://127.0.0.1:17434",
             Some("262144"),
+            Some("8192"),
         );
         for key in CLAUDE_ENV_TO_CLEAR {
             assert!(env.iter().all(|(name, _)| name != key), "{key}");
@@ -958,7 +1036,7 @@ mod tests {
             strings(&["--model", "o"]),
         ] {
             let args = claude_args("local/model", &extra);
-            let env = claude_env("local/model", "secret", "http://h", Some("1024"));
+            let env = claude_env("local/model", "secret", "http://h", Some("1024"), None);
             let (new_args, new_env) = with_addition(args.clone(), env.clone(), &added);
             assert_eq!(new_args, args);
             assert_eq!(new_env, env);
@@ -975,7 +1053,7 @@ mod tests {
             )
             .unwrap();
         let args = claude_args("local/model", &strings(&["-p", "hi"]));
-        let env = claude_env("local/model", "secret", "http://h", None);
+        let env = claude_env("local/model", "secret", "http://h", None, None);
         let (new_args, new_env) = with_addition(args.clone(), env.clone(), &added);
         assert_eq!(new_args[0], "--settings");
         let settings: serde_json::Value = serde_json::from_str(&new_args[1]).unwrap();
@@ -993,7 +1071,7 @@ mod tests {
     fn cvmn_appends_its_prompt_before_the_rest() {
         let added = Optimizer::Cvmn.addition("claude").unwrap();
         let args = claude_args("local/model", &strings(&["-p", "hi"]));
-        let env = claude_env("local/model", "secret", "http://h", None);
+        let env = claude_env("local/model", "secret", "http://h", None, None);
         let (new_args, new_env) = with_addition(args.clone(), env.clone(), &added);
         assert_eq!(new_args[0], "--append-system-prompt");
         assert_eq!(&new_args[2..], &args[..]);

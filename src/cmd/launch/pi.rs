@@ -25,7 +25,6 @@ pub(super) fn launch_pi(
     model: &str,
     _reasons: bool,
     _vision: bool,
-    _context_window: Option<u64>,
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {

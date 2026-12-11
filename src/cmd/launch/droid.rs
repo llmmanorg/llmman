@@ -31,7 +31,6 @@ pub(super) fn launch_droid(
     model: &str,
     api_key: &str,
     _vision: bool,
-    _max_output: Option<u32>,
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {

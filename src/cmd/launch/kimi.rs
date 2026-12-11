@@ -209,7 +209,7 @@ fn kimi_legacy_config(
     let smallest = models
         .entries()
         .iter()
-        .map(kimi_window)
+        .map(|entry| kimi_window(entry.context_window))
         .min()
         .unwrap_or(KIMI_FALLBACK_CONTEXT_WINDOW);
     let mut loop_control = toml_edit::Table::new();
@@ -280,8 +280,8 @@ fn child_table<'a>(
         .with_context(|| format!("`{key}` is not a table"))
 }
 
-fn kimi_window(entry: &ModelEntry) -> u64 {
-    entry.context_window.unwrap_or(KIMI_FALLBACK_CONTEXT_WINDOW)
+fn kimi_window(window: Option<u64>) -> u64 {
+    window.unwrap_or(KIMI_FALLBACK_CONTEXT_WINDOW)
 }
 
 /// The thinking levels Kimi Code is told of, and whether thinking can be turned off, from the row's
@@ -322,7 +322,7 @@ fn kimi_model(cli: KimiCli, entry: &ModelEntry, name: &str) -> toml_edit::Table 
     let mut model = toml_edit::Table::new();
     model["provider"] = toml_edit::value(KIMI_PROVIDER);
     model["model"] = toml_edit::value(entry.reference.as_str());
-    model["max_context_size"] = toml_edit::value(kimi_window(entry) as i64);
+    model["max_context_size"] = toml_edit::value(kimi_window(entry.context_window) as i64);
     model["display_name"] = toml_edit::value(name);
     model["capabilities"] =
         toml_edit::value(capabilities.into_iter().collect::<toml_edit::Array>());
@@ -401,7 +401,7 @@ fn kimi_code_single_env(
     api_key: &str,
     context_window: Option<u64>,
 ) -> Vec<(&'static str, String)> {
-    let window = context_window.unwrap_or(KIMI_FALLBACK_CONTEXT_WINDOW);
+    let window = kimi_window(context_window);
     vec![
         ("KIMI_MODEL_NAME", model.to_string()),
         ("KIMI_MODEL_PROVIDER_TYPE", "openai".to_string()),
@@ -430,7 +430,7 @@ fn kimi_inline_args(
 
 /// The provider's key is empty: `OPENAI_API_KEY` supplies it.
 fn kimi_inline_config(model: &str, base_url: &str, context_window: Option<u64>) -> String {
-    let window = context_window.unwrap_or(KIMI_FALLBACK_CONTEXT_WINDOW);
+    let window = kimi_window(context_window);
     serde_json::json!({
         "default_model": model,
         "models": {

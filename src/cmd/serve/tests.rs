@@ -7231,6 +7231,51 @@ async fn usage_peer() -> (String, Arc<tokio::sync::Mutex<Vec<serde_json::Value>>
     (origin, seen)
 }
 
+/// llama-server's keep-alive comments reach every client but the OpenAI Go
+/// SDK's, which reads one as an event with no data and fails.
+#[tokio::test]
+async fn a_keep_alive_comment_is_dropped_for_the_openai_go_sdk_only() {
+    const SSE: &str =
+        ":\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n:\n\ndata: [DONE]\n\n";
+    let node = node(8 << 30, &["docker.io/ai/m:latest"], &[]);
+    let app = Router::new()
+        .route("/llmman/node", get(move || async move { Json(node) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async { ([("content-type", "text/event-stream")], SSE) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = serve_router(AppState(Arc::new(inner_with_peers(vec![origin], 0)))).await;
+
+    let stream_as = |agent: &'static str| {
+        let url = format!("{base}/v1/chat/completions");
+        async move {
+            Client::new()
+                .post(url)
+                .header("user-agent", agent)
+                .json(&serde_json::json!({
+                    "model": "docker.io/ai/m",
+                    "stream": true,
+                    "messages": [{ "role": "user", "content": "hello" }],
+                }))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(stream_as("test-agent/1").await, SSE);
+    let go = stream_as("OpenAI/Go 1.3.0").await;
+    assert!(go.lines().all(|line| !line.starts_with(':')), "{go}");
+    assert_eq!(go.matches("data: ").count(), 2, "{go}");
+    assert!(go.ends_with("data: [DONE]\n\n"), "{go}");
+    assert!(!go.starts_with('\n'), "{go}");
+}
+
 /// A local stream is not asked for usage (its `timings` report it), so the
 /// client's stream is untouched; each request is one ledger line, joined
 /// to the prompt log.

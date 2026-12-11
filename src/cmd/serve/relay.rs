@@ -221,6 +221,58 @@ fn rewrite_sse_line_model(line: &str, canonical_model: &str) -> String {
     }
 }
 
+/// Drops the SSE comment events (llama-server's keep-alive while a long
+/// prompt is processed) for a client whose SSE reader cannot take them: the
+/// official OpenAI Go SDK reads one as an event with empty data and fails
+/// with "unexpected end of JSON input". Other clients get the stream as is.
+/// Pool 1.0.16 (the CI pin) ships `OpenAI/Go 1.3.0`, which fails; newer SDKs skip
+/// a data-less event, so this can go once Pool's pinned SDK does.
+struct CommentFilter {
+    active: bool,
+    event: EventSoFar,
+}
+
+#[derive(PartialEq)]
+enum EventSoFar {
+    Empty,
+    OnlyComments,
+    HasFields,
+}
+
+impl CommentFilter {
+    fn for_client(headers: &HeaderMap) -> Self {
+        let sdk = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|agent| agent.starts_with("OpenAI/Go"));
+        Self {
+            active: sdk,
+            event: EventSoFar::Empty,
+        }
+    }
+
+    /// Whether `line` is relayed: not a comment, nor the blank line that
+    /// ends an event made of nothing else.
+    fn keep(&mut self, line: &str) -> bool {
+        if !self.active {
+            return true;
+        }
+        if line.starts_with(':') {
+            if self.event == EventSoFar::Empty {
+                self.event = EventSoFar::OnlyComments;
+            }
+            return false;
+        }
+        if line.is_empty() {
+            let only_comments = self.event == EventSoFar::OnlyComments;
+            self.event = EventSoFar::Empty;
+            return !only_comments;
+        }
+        self.event = EventSoFar::HasFields;
+        true
+    }
+}
+
 /// The non-streaming (`stream: false`, or no `stream` concept at all —
 /// embeddings, the Responses API's token-counting endpoint) case:
 /// buffers the whole response body (unlike `proxy`, which never does)
@@ -331,6 +383,7 @@ pub(super) async fn stream_rewriting_model(
         resp,
         activity,
         canonical_model,
+        headers,
     ))
 }
 
@@ -339,6 +392,7 @@ pub(super) fn relay_stream_rewriting_model(
     resp: reqwest::Response,
     activity: ActivityGuard,
     canonical_model: String,
+    client_headers: &HeaderMap,
 ) -> Response {
     let status = resp.status();
     // Every header but the ones describing a body about to be rewritten
@@ -358,14 +412,19 @@ pub(super) fn relay_stream_rewriting_model(
             Ok(Bytes::new())
         })
     });
-    let lines = bytes_to_lines(upstream).map(move |line| {
+    let mut comments = CommentFilter::for_client(client_headers);
+    let lines = bytes_to_lines(upstream).filter_map(move |line| {
         // See `proxy`'s own comment on this same pattern.
         let _activity = &activity;
         // bytes_to_lines strips the original line ending; restored here,
         // uniformly, regardless of which of rewrite_sse_line_model's own
         // branches actually fired.
-        let out = rewrite_sse_line_model(&line, &canonical_model) + "\n";
-        Ok::<_, reqwest::Error>(Bytes::from(out))
+        let out = comments.keep(&line).then(|| {
+            Ok::<_, reqwest::Error>(Bytes::from(
+                rewrite_sse_line_model(&line, &canonical_model) + "\n",
+            ))
+        });
+        async move { out }
     });
     let error =
         futures::stream::once(
@@ -489,6 +548,42 @@ mod tests {
         // must never be mangled or dropped just because it isn't JSON.
         let raw = Bytes::from_static(b"not json at all");
         assert_eq!(rewrite_json_response_model(&raw, "gemma4:latest"), raw);
+    }
+
+    fn kept(agent: &str, stream: &str) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::USER_AGENT, agent.parse().unwrap());
+        let mut filter = CommentFilter::for_client(&headers);
+        stream
+            .lines()
+            .filter(|line| filter.keep(line))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn the_openai_go_sdk_gets_no_comment_only_event() {
+        let stream = ":\n\n: keep-alive\n\ndata: {\"a\":1}\n\n:\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            kept("OpenAI/Go 1.3.0", stream),
+            "data: {\"a\":1}\n\ndata: [DONE]\n\n"
+        );
+    }
+
+    #[test]
+    fn a_comment_inside_an_event_leaves_the_event_terminated() {
+        let stream = "data: 1\n: note\n\ndata: 2\n\n";
+        assert_eq!(kept("OpenAI/Go 1.3.0", stream), "data: 1\n\ndata: 2\n\n");
+    }
+
+    #[test]
+    fn other_clients_get_the_comments() {
+        let stream = ":\n\ndata: 1\n\n";
+        for agent in ["OpenAI/Python 1.0", "curl/8"] {
+            assert_eq!(kept(agent, stream), stream, "{agent}");
+        }
+        let mut none = CommentFilter::for_client(&HeaderMap::new());
+        assert!(none.keep(":"));
     }
 
     #[test]
