@@ -12,7 +12,7 @@ running on your own machine, or at any hosted provider, in one command.
 </p>
 
 ```
-llmman launch claude --model qwen3.8
+llmman launch opencode --model qwen4
 ```
 
 That starts a local inference server, fetches the tested `llama.cpp` release for
@@ -20,7 +20,7 @@ your GPU (as a container on Linux, otherwise a prebuilt binary), loads the
 model, and execs an agent against it.
 
 <p align="center">
-  <img src="https://github.com/llmmanorg/llmman/releases/download/docs-assets/launch.gif" alt="llmman launch claude --model qwen3.8, answering from a local model" width="900">
+  <img src="https://github.com/llmmanorg/llmman/releases/download/docs-assets/launch-opencode-qwen4-859b7248.gif" alt="llmman launch opencode --model qwen4, building a Tetris game with a local model" width="900">
 </p>
 
 Models are OCI images, so moving one takes no tooling you don't already have:
