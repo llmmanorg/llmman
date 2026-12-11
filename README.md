@@ -446,8 +446,10 @@ llmman launch claude --model qwen3.8 --optimizer tk
 Claude Code is told the model's context window in
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so it doesn't warn that it doesn't recognize
 the model: the model's window where llmman knows one, else 128000. llmman sets
-it when the session runs the launched model and you haven't set it yourself.
-llmman's own key (its placeholder, or a launch's session token) is recorded as
+it when the session runs the launched model and you haven't set it yourself;
+a hosted model's reply ceiling goes in `CLAUDE_CODE_MAX_OUTPUT_TOKENS` on the
+same terms, but only when `/model` has no other model to switch to. llmman's
+own key (its placeholder, or a launch's session token) is recorded as
 approved in `~/.claude.json` (in `CLAUDE_CONFIG_DIR` if set), so there is no
 "Detected a custom API key" question on a fresh home; a session token is taken
 out again when Claude Code exits. A key of your own (`LLMMAN_API_KEY`) is yours
@@ -499,7 +501,11 @@ and `globalState.json`, honouring `CLINE_DIR` like Cline does.
 with the same endpoint, model and key. Each is configured entirely through
 the environment goose reads in preference to its own config, so neither
 writes to `~/.config/goose` and your `goose configure` provider survives
-the launch. `goose-desktop` is found on `PATH` as `goose-desktop` or
+the launch. With one model to run, goose is told its window, where llmman
+knows one, in `GOOSE_CONTEXT_LIMIT` (and a hosted model's reply ceiling in
+`GOOSE_MAX_TOKENS`), unless you forward another `--model` after `--` or set
+the variable yourself; with a list, the provider file carries each model's
+window. `goose-desktop` is found on `PATH` as `goose-desktop` or
 `goose-gui`, otherwise in `/Applications` on macOS and, on Linux,
 `/usr/lib/goose` from the .deb or `/usr/lib/Goose` from the .rpm — the two
 packages differ in that capital alone. Windows ships as a zip with no

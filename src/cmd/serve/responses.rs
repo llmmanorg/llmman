@@ -106,6 +106,7 @@ pub(super) async fn remote_responses(
                     resp,
                     activity,
                     canonical_model,
+                    headers,
                 ))
             } else {
                 relay_rewriting_model(resp, activity, &canonical_model).await

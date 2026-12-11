@@ -7,7 +7,7 @@ use toml_edit::{DocumentMut, Item};
 
 use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::Optimizer;
-use super::{exec_with_env, find_on_path, server};
+use super::{exec_with_env, find_on_path, server, UNKNOWN_CONTEXT_WINDOW};
 
 /// codex: a provider named `llmman` at our /v1 endpoint, set by `-c`
 /// overrides, `api_key` as OPENAI_API_KEY and, for a launch with a model, a
@@ -290,11 +290,6 @@ fn codex_home_of(var: Option<std::ffi::OsString>) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// The catalog's `context_window` for a model whose window is unknown;
-/// ollama's fallback too. codex's catalog cannot omit the field, so it
-/// guesses where every other integration stays quiet.
-pub(super) const CODEX_FALLBACK_CONTEXT_WINDOW: u64 = 128_000;
-
 /// The `model_catalog_json` for the list, one entry per model. The other
 /// fields are ones codex requires, valued as ollama's `buildCodexModelEntry`
 /// does.
@@ -347,7 +342,9 @@ fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
     let mut model = serde_json::json!({
         "slug": entry.reference,
         "display_name": entry.id,
-        "context_window": entry.context_window.unwrap_or(CODEX_FALLBACK_CONTEXT_WINDOW),
+        // The catalog cannot omit the field, so codex guesses where every other
+        // integration stays quiet.
+        "context_window": entry.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
         "shell_type": "default",
         "visibility": "list",
         "supported_in_api": true,
@@ -743,7 +740,7 @@ model = \"gpt-5\"
         // `max` is not a codex level; no window is codex's fallback.
         assert_eq!(efforts(&rows[1]), ["low", "high"]);
         assert_eq!(rows[1]["display_name"], "gpt");
-        assert_eq!(rows[1]["context_window"], CODEX_FALLBACK_CONTEXT_WINDOW);
+        assert_eq!(rows[1]["context_window"], UNKNOWN_CONTEXT_WINDOW);
         assert_eq!(rows[1]["input_modalities"], serde_json::json!(["text"]));
         assert!(efforts(&rows[2]).is_empty());
         assert!(rows[2].get("default_reasoning_level").is_none());

@@ -440,8 +440,9 @@ fn stored_only_reason(integration: &str) -> Option<&'static str> {
 
 /// Integrations that declare a context window, and so are worth
 /// loading the model to read the real one back for. Keep in step with
-/// [`launch`]'s own dispatch: an integration missing here is simply
-/// told no window, not told a wrong one.
+/// [`launch`]'s own dispatch: an integration missing here is told the
+/// window the daemon predicts for a load (its row in the model list),
+/// which an OOM retry that halved the window makes too large.
 fn declares_context_window(integration: &str) -> bool {
     matches!(
         integration.to_lowercase().as_str(),
@@ -457,8 +458,15 @@ fn declares_context_window(integration: &str) -> bool {
             | "pool"
             | "copilot"
             | "copilot-cli"
+            | "goose"
+            | "goose-desktop"
     )
 }
+
+/// The window an integration that cannot go without one is told when the
+/// plan has none: claude, codex and copilot. An unknown model is far likelier
+/// to hold this much than the 1M claude would assume.
+const UNKNOWN_CONTEXT_WINDOW: u64 = 128_000;
 
 fn check_provider_supported(integration: &str) -> anyhow::Result<()> {
     let name = integration.to_lowercase();
@@ -963,7 +971,17 @@ fn effort_args(integration: &str, effort: &str) -> Vec<String> {
 /// context figure an integration is told: a local model's loaded one (see
 /// [`local_context_window`]), a provider model's catalog one, or a pair's
 /// larger half (see [`pair_context_window`]); `None` when none of them is
-/// known. claude, codex and kimi substitute a fallback for a `None`.
+/// known. `plan.max_output` is the catalog's reply ceiling, `None` for a
+/// local model. claude, codex, copilot and kimi substitute a fallback for a
+/// `None` window.
+///
+/// Adding an integration that has a window or reply-ceiling setting:
+/// take `plan.context_window` and `plan.max_output` (or read them from the
+/// rows of `plan.models`, whose first is the same model) in its launch fn,
+/// write them where the agent reads them, and leave the setting out for a
+/// `None` rather than guess. List the integration in
+/// [`declares_context_window`] when it takes the window, so the live one is
+/// read back.
 fn launch(
     name: &str,
     plan: &plan::Plan,
@@ -1011,6 +1029,7 @@ fn launch(
             model,
             api_key,
             context_window,
+            max_output,
             models,
             extra_args,
             optimizer,
@@ -1028,12 +1047,12 @@ fn launch(
             optimizer,
         ),
         "codex" => codex::launch_codex(model, api_key, models, extra_args, optimizer),
-        "pi" => pi::launch_pi(model, reasons, vision, context_window, models, extra_args),
-        "omp" => omp::launch_omp(model, reasons, vision, context_window, models, extra_args),
+        "pi" => pi::launch_pi(model, reasons, vision, models, extra_args),
+        "omp" => omp::launch_omp(model, reasons, vision, models, extra_args),
         "cline" => cline::launch_cline(model, models, extra_args),
         "aider" => aider::launch_aider(model, api_key, models, extra_args),
         "copilot" | "copilot-cli" => copilot::launch_copilot(model, api_key, models, extra_args),
-        "droid" => droid::launch_droid(model, api_key, vision, max_output, models, extra_args),
+        "droid" => droid::launch_droid(model, api_key, vision, models, extra_args),
         "kimi" => kimi::launch_kimi(model, api_key, context_window, models, extra_args),
         "gemini" => gemini::launch_gemini(model, api_key, models, extra_args),
         "agy" => agy::launch_agy(model, api_key, models, extra_args),
@@ -1041,8 +1060,22 @@ fn launch(
         "openclaw" => openclaw::launch_openclaw(model, models, extra_args),
         "qwen" => qwen::launch_qwen(model, api_key, vision, listed.as_ref(), models, extra_args),
         "dsh" => dsh::launch_dsh(model, api_key, vision, listed.as_ref(), models, extra_args),
-        "goose" => goose::launch_goose(model, api_key, models, extra_args),
-        "goose-desktop" => goose_desktop::launch_goose_desktop(model, api_key, models, extra_args),
+        "goose" => goose::launch_goose(
+            model,
+            api_key,
+            context_window,
+            max_output,
+            models,
+            extra_args,
+        ),
+        "goose-desktop" => goose_desktop::launch_goose_desktop(
+            model,
+            api_key,
+            context_window,
+            max_output,
+            models,
+            extra_args,
+        ),
         "grok" => grok::launch_grok(model, api_key, listed.as_ref(), models, extra_args),
         "docker-agent" => docker_agent::launch_docker_agent(model, api_key, models, extra_args),
         "vibe" => vibe::launch_vibe(model, api_key, context_window, models, extra_args),
@@ -1829,6 +1862,9 @@ mod tests {
         assert!(declares_context_window("muse"));
         // pool is told it through POOLSIDE_STANDALONE_CONTEXT_LENGTH
         assert!(declares_context_window("pool"));
+        // goose is told it through GOOSE_CONTEXT_LIMIT
+        assert!(declares_context_window("goose"));
+        assert!(declares_context_window("goose-desktop"));
         assert!(declares_context_window("kimi"));
         assert!(declares_context_window("openclaw"));
         // claude is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS

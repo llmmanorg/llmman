@@ -2,7 +2,9 @@
 
 use super::common::{self, find_on_path_or_local_bin};
 use super::models::{write_in_private_dir, ModelEntry, ModelList};
-use super::{exec_with_env_removing, has_forwarded_model_flag, sandbox, server};
+use super::{
+    exec_with_env_removing, has_forwarded_model_flag, sandbox, server, UNKNOWN_CONTEXT_WINDOW,
+};
 use crate::chat_template::EFFORT_LEVELS;
 
 const COPILOT_ENV_TO_CLEAR: &[&str] = &[
@@ -14,9 +16,8 @@ const COPILOT_ENV_TO_CLEAR: &[&str] = &[
 /// model is under its own provider's id.
 const LOCAL_PROVIDER: &str = "llmman";
 
-/// The window of a model whose window is unknown, and the most a reply may
-/// be for one whose ceiling is: copilot needs both of a model it is given.
-const FALLBACK_CONTEXT_WINDOW: u64 = 128_000;
+/// The most a reply may be for a model whose ceiling is unknown: copilot needs
+/// both a window and this of a model it is given.
 const FALLBACK_MAX_OUTPUT: u64 = 16_384;
 
 /// GitHub Copilot CLI's OpenAI-compatible BYOK mode, pointed at llmman, with no
@@ -118,7 +119,7 @@ fn token_limits(entry: &ModelEntry) -> (u64, u64, u64) {
     let window = entry
         .context_window
         .filter(|w| *w > 0)
-        .unwrap_or(FALLBACK_CONTEXT_WINDOW);
+        .unwrap_or(UNKNOWN_CONTEXT_WINDOW);
     // The model's own ceiling, else the fallback: the most a reply may be.
     let ceiling = entry
         .max_output
