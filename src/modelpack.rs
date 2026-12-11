@@ -1037,10 +1037,7 @@ pub(crate) fn validate_stored_gguf_splits(
             || layer.media_type.ends_with("+zstd")
             || layer.media_type.ends_with(".zstd");
         if is_raw {
-            let name = layer_filepath(layer)
-                .and_then(|p| Path::new(p).file_name())
-                .map(std::ffi::OsStr::to_owned)
-                .unwrap_or_else(|| std::ffi::OsString::from(layer_hex));
+            let name = layer_default_gguf_name(layer, Some(layer_hex));
             let label = blob_path.display().to_string();
             shards.push((
                 name,
@@ -6923,5 +6920,141 @@ mod tests {
         );
         assert_eq!(mismatch_info.architecture(), Some("llama"));
         assert_eq!(mismatch_info.parameter_count, 0);
+    }
+
+    #[test]
+    fn validate_stored_gguf_splits_uses_layer_default_gguf_name() {
+        let bad_split = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 2), ("split.count", 2)],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let (store, mut manifest) = manifest_with(vec![]);
+
+        // 1. Unnamed raw HF_GGUF_MEDIA_TYPE blob falls back to digest hex via
+        // `layer_default_gguf_name`.
+        let raw_blob = store.write_blob(HF_GGUF_MEDIA_TYPE, &bad_split).unwrap();
+        let raw_hex = digest_hex(&raw_blob.digest).unwrap().to_string();
+        manifest.layers = vec![raw_blob];
+        let raw_err = validate_stored_gguf_splits(store.root(), &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            raw_err.contains(&raw_hex),
+            "expected unnamed raw GGUF error to name digest hex {raw_hex}, got: {raw_err}"
+        );
+
+        // 2. Sniffed whole GGUF stored under a tar media type resolves its
+        // basename via `layer_default_gguf_name` (and an unnamed tar-typed
+        // descriptor defaults to "model.gguf" rather than digest hex).
+        let mut tar_blob = store
+            .write_blob("application/vnd.oci.image.layer.v1.tar", &bad_split)
+            .unwrap();
+        let tar_hex = digest_hex(&tar_blob.digest).unwrap().to_string();
+        assert_eq!(
+            layer_default_gguf_name(&tar_blob, Some(&tar_hex)),
+            std::ffi::OsString::from("model.gguf")
+        );
+        tar_blob
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                "org.cncf.model.filepath".to_string(),
+                "weights/sniffed-split.gguf".to_string(),
+            );
+        manifest.layers = vec![tar_blob];
+        let tar_err = validate_stored_gguf_splits(store.root(), &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tar_err.contains("sniffed-split.gguf"),
+            "expected sniffed tar-typed GGUF error to name basename, got: {tar_err}"
+        );
+        assert!(
+            !tar_err.contains(&tar_hex),
+            "sniffed tar-typed GGUF error should not fall back to digest hex: {tar_err}"
+        );
+    }
+
+    #[test]
+    fn stored_gguf_info_checks_filename_vs_split_count_mismatch() {
+        let shard0_split2 = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("general.parameter_count", 700_000_000),
+                ("general.file_type", 15),
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 2),
+            ],
+            &[("general.architecture", "llama")],
+            &[],
+            &["blk.0.weight"],
+        );
+        let shard1_split2 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 2)],
+            &[],
+            &[],
+            &["blk.1.weight"],
+        );
+        let shard1_split3 = crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", 1), ("split.count", 3)],
+            &[],
+            &[],
+            &["blk.1.weight"],
+        );
+
+        let (store, base_manifest) = manifest_with(vec![]);
+        let cache = tempfile::tempdir().unwrap();
+
+        // Matching filename total (2) and header split.count (2) with explicit
+        // parameter_count + file_type takes the 1-read fast path.
+        let mut valid_manifest = base_manifest.clone();
+        valid_manifest.layers = vec![
+            split_fixture_layer(&store, &shard0_split2, "m-00001-of-00002.gguf"),
+            split_fixture_layer(&store, &shard1_split2, "m-00002-of-00002.gguf"),
+        ];
+        let (valid_sources, pending) =
+            gguf_weight_sources(store.root(), cache.path(), &valid_manifest);
+        assert!(!pending);
+        let mut valid_reads = 0usize;
+        let valid_info = read_gguf_info_from_sources(valid_sources, true, |p| {
+            valid_reads += 1;
+            crate::gguf::read_info(p)
+        })
+        .expect("matching split.count fast-path info");
+        assert_eq!(valid_reads, 1, "matching split.count should use fast path");
+        assert!(!shard_zero_needs_siblings(&valid_info));
+
+        // Filename total (3) disagrees with header split.count (2): stored reader
+        // must not skip sibling validation via the fast path (with either
+        // `sum_siblings = true` or `false`), and falls back to shard 0 with count 0.
+        let mut mismatch_manifest = base_manifest;
+        mismatch_manifest.layers = vec![
+            split_fixture_layer(&store, &shard0_split2, "m-00001-of-00003.gguf"),
+            split_fixture_layer(&store, &shard1_split3, "m-00002-of-00003.gguf"),
+        ];
+        for sum_siblings in [true, false] {
+            let (sources, pending) =
+                gguf_weight_sources(store.root(), cache.path(), &mismatch_manifest);
+            assert!(!pending);
+            let mut reads = 0usize;
+            let info = read_gguf_info_from_sources(sources, sum_siblings, |p| {
+                reads += 1;
+                crate::gguf::read_info(p)
+            })
+            .expect("mismatched suffix falls back to shard 0");
+            assert_eq!(
+                reads, 2,
+                "stored reader (sum_siblings={sum_siblings}) must not bypass sibling validation on filename/split.count mismatch"
+            );
+            assert_eq!(info.architecture(), Some("llama"));
+            assert_eq!(info.parameter_count, 0);
+        }
+
+        let end_to_end = gguf_info(store.root(), cache.path(), &mismatch_manifest)
+            .expect("gguf_info falls back to shard 0 on filename/split.count mismatch");
+        assert_eq!(end_to_end.architecture(), Some("llama"));
+        assert_eq!(end_to_end.parameter_count, 0);
     }
 }
