@@ -6079,7 +6079,23 @@ mod tests {
 
     #[test]
     fn gguf_info_and_chat_template_read_only_shard_zero_when_siblings_unneeded() {
-        let shard0_explicit = split_primary_shard_fixture(3, true);
+        // Explicit general.parameter_count with tensor-derived quantization and
+        // no general.file_type so the one-read fast path exercises
+        // `info.quantization.is_some()`.
+        let shard0_explicit = crate::gguf::test_gguf_bytes_raw(
+            &[
+                ("general.parameter_count", 700_000_000),
+                ("llama.context_length", 4096),
+                ("split.no", 0),
+                ("split.count", 3),
+            ],
+            &[
+                ("general.architecture", "llama"),
+                ("tokenizer.chat_template", "{{ explicit_tmpl }}"),
+            ],
+            &[],
+            &["blk.0.weight"],
+        );
         let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("llama.context_length", 4096),
@@ -6131,6 +6147,11 @@ mod tests {
         );
         assert_eq!(info.reported_parameter_count(), Some(700_000_000));
         assert_eq!(info.parameter_count, 0);
+        assert!(
+            info.u64("general.file_type").is_none(),
+            "fixture must omit general.file_type to cover tensor-derived quantization"
+        );
+        assert!(info.quantization.is_some());
 
         // 2. Mounted dir with non-zero general.parameter_count: reads only shard 0 (1 read).
         let mut dir_reads = 0usize;
@@ -6144,6 +6165,8 @@ mod tests {
             "mounted dir must not read sibling shards when general.parameter_count > 0"
         );
         assert_eq!(dir_info.reported_parameter_count(), Some(700_000_000));
+        assert!(dir_info.u64("general.file_type").is_none());
+        assert!(dir_info.quantization.is_some());
 
         // 3. `chat_template` path (`sum_siblings = false`) WITHOUT general.parameter_count:
         // reads only shard 0 (1 read).
