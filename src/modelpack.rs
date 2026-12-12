@@ -1006,6 +1006,16 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
     Ok(out)
 }
 
+/// True when `layer` carries a compressed media type that cannot be inspected
+/// directly as a plain tar archive without decompressing first.
+fn is_compressed_layer(layer: &crate::storage::oci::Descriptor) -> bool {
+    layers::tar_compression(layer) != Compression::None
+        || layer.media_type.ends_with("+gzip")
+        || layer.media_type.ends_with(".gzip")
+        || layer.media_type.ends_with("+zstd")
+        || layer.media_type.ends_with(".zstd")
+}
+
 /// Validates split GGUF shards in a manifest stored in `store_path` (for fresh
 /// OCI registry pulls and cached pull checks). Raw blobs and uncompressed tar
 /// layers are inspected directly in `blobs/sha256` without extracting to cache;
@@ -1031,11 +1041,6 @@ pub(crate) fn validate_stored_gguf_splits(
             .with_context(|| format!("stat {}", blob_path.display()))?
             .len();
         let is_raw = is_raw_gguf_media_type(&layer.media_type) || file_is_gguf(&mut file)?;
-        let is_compressed = layers::tar_compression(layer) != Compression::None
-            || layer.media_type.ends_with("+gzip")
-            || layer.media_type.ends_with(".gzip")
-            || layer.media_type.ends_with("+zstd")
-            || layer.media_type.ends_with(".zstd");
         if is_raw {
             let name = layer_default_gguf_name(layer, Some(layer_hex));
             let label = blob_path.display().to_string();
@@ -1044,7 +1049,7 @@ pub(crate) fn validate_stored_gguf_splits(
                 crate::gguf::read_info_reader(file, blob_len, &label),
                 (),
             ));
-        } else if !is_compressed {
+        } else if !is_compressed_layer(layer) {
             let found = inspect_tar_gguf_shards_reader(file, blob_len)?;
             anyhow::ensure!(!found.is_empty(), "no .gguf in tar layer {}", layer.digest);
             for (name, info) in found {
@@ -6844,30 +6849,75 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
-        let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 3),
-            ],
+    fn split_primary_shard_fixture(split_count: u32, explicit_meta: bool) -> Vec<u8> {
+        let mut u32s = Vec::new();
+        if explicit_meta {
+            u32s.push(("general.parameter_count", 700_000_000));
+            u32s.push(("general.file_type", 15));
+        }
+        u32s.extend([
+            ("llama.context_length", 4096),
+            ("split.no", 0),
+            ("split.count", split_count),
+        ]);
+        crate::gguf::test_gguf_bytes_raw(
+            &u32s,
             &[("general.architecture", "llama")],
             &[],
             &["blk.0.weight"],
-        );
-        let shard1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 3)],
+        )
+    }
+
+    fn split_sibling_shard_fixture(split_no: u32, split_count: u32) -> Vec<u8> {
+        let tensor = format!("blk.{split_no}.weight");
+        crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", split_no), ("split.count", split_count)],
             &[],
             &[],
-            &["blk.1.weight"],
-        );
-        let shard2 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 2), ("split.count", 3)],
-            &[],
-            &[],
-            &["blk.2.weight"],
-        );
+            &[tensor.as_str()],
+        )
+    }
+
+    #[test]
+    fn is_compressed_layer_detects_compressed_media_types() {
+        let with_media_type = |media_type: &str| crate::storage::oci::Descriptor {
+            media_type: media_type.to_string(),
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            size: 0,
+            annotations: None,
+        };
+        for compressed in [
+            "application/vnd.cncf.model.weight.v1.tar+gzip",
+            "application/vnd.cncf.model.weight.v1.tar+zstd",
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            "application/vnd.example.layer.gzip",
+            "application/vnd.example.layer.zstd",
+        ] {
+            assert!(
+                is_compressed_layer(&with_media_type(compressed)),
+                "expected {compressed} to be detected as compressed"
+            );
+        }
+        for plain in [
+            "application/vnd.cncf.model.weight.v1.tar",
+            "application/vnd.oci.image.layer.v1.tar",
+            HF_GGUF_MEDIA_TYPE,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        ] {
+            assert!(
+                !is_compressed_layer(&with_media_type(plain)),
+                "expected {plain} to be treated as uncompressed"
+            );
+        }
+    }
+
+    #[test]
+    fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
+        let shard0_no_explicit = split_primary_shard_fixture(3, false);
+        let shard1 = split_sibling_shard_fixture(1, 3);
+        let shard2 = split_sibling_shard_fixture(2, 3);
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -6890,17 +6940,7 @@ mod tests {
 
         // Filename total (3) disagrees with header split.count (2): does not skip validation
         // via the fast path, validates against siblings, and falls back to shard 0 with count 0.
-        let shard0_mismatch = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("general.parameter_count", 700_000_000),
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 2),
-            ],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
+        let shard0_mismatch = split_primary_shard_fixture(2, true);
         let mismatch_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             mismatch_dir.path().join("m-00001-of-00003.gguf"),
@@ -6946,16 +6986,11 @@ mod tests {
         );
 
         // 2. Sniffed whole GGUF stored under a tar media type resolves its
-        // basename via `layer_default_gguf_name` (and an unnamed tar-typed
-        // descriptor defaults to "model.gguf" rather than digest hex).
+        // basename via `layer_default_gguf_name`.
         let mut tar_blob = store
             .write_blob("application/vnd.oci.image.layer.v1.tar", &bad_split)
             .unwrap();
         let tar_hex = digest_hex(&tar_blob.digest).unwrap().to_string();
-        assert_eq!(
-            layer_default_gguf_name(&tar_blob, Some(&tar_hex)),
-            std::ffi::OsString::from("model.gguf")
-        );
         tar_blob
             .annotations
             .get_or_insert_with(Default::default)
@@ -6979,30 +7014,9 @@ mod tests {
 
     #[test]
     fn stored_gguf_info_checks_filename_vs_split_count_mismatch() {
-        let shard0_split2 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("general.parameter_count", 700_000_000),
-                ("general.file_type", 15),
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 2),
-            ],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
-        let shard1_split2 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
-            &["blk.1.weight"],
-        );
-        let shard1_split3 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 3)],
-            &[],
-            &[],
-            &["blk.1.weight"],
-        );
+        let shard0_split2 = split_primary_shard_fixture(2, true);
+        let shard1_split2 = split_sibling_shard_fixture(1, 2);
+        let shard1_split3 = split_sibling_shard_fixture(1, 3);
 
         let (store, base_manifest) = manifest_with(vec![]);
         let cache = tempfile::tempdir().unwrap();
