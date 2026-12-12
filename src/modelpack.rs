@@ -1006,16 +1006,6 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
     Ok(out)
 }
 
-/// True when `layer` carries a compressed media type that cannot be inspected
-/// directly as a plain tar archive without decompressing first.
-fn is_compressed_layer(layer: &crate::storage::oci::Descriptor) -> bool {
-    layers::tar_compression(layer) != Compression::None
-        || layer.media_type.ends_with("+gzip")
-        || layer.media_type.ends_with(".gzip")
-        || layer.media_type.ends_with("+zstd")
-        || layer.media_type.ends_with(".zstd")
-}
-
 /// Validates split GGUF shards in a manifest stored in `store_path` (for fresh
 /// OCI registry pulls and cached pull checks). Raw blobs and uncompressed tar
 /// layers are inspected directly in `blobs/sha256` without extracting to cache;
@@ -1049,7 +1039,7 @@ pub(crate) fn validate_stored_gguf_splits(
                 crate::gguf::read_info_reader(file, blob_len, &label),
                 (),
             ));
-        } else if !is_compressed_layer(layer) {
+        } else if !layers::is_compressed_layer(layer) {
             let found = inspect_tar_gguf_shards_reader(file, blob_len)?;
             anyhow::ensure!(!found.is_empty(), "no .gguf in tar layer {}", layer.digest);
             for (name, info) in found {
@@ -5906,19 +5896,39 @@ mod tests {
         d
     }
 
-    fn split_fixture_shards() -> (Vec<u8>, Vec<u8>) {
-        // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
-        // architecture and carries 2 tensors (64 params).
-        let shard0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 2),
-            ],
+    fn split_primary_shard_fixture(split_count: u32, explicit_meta: bool) -> Vec<u8> {
+        let mut u32s = Vec::new();
+        if explicit_meta {
+            u32s.push(("general.parameter_count", 700_000_000));
+            u32s.push(("general.file_type", 15));
+        }
+        u32s.extend([
+            ("llama.context_length", 4096),
+            ("split.no", 0),
+            ("split.count", split_count),
+        ]);
+        crate::gguf::test_gguf_bytes_raw(
+            &u32s,
             &[("general.architecture", "llama")],
             &[],
             &["blk.0.weight"],
-        );
+        )
+    }
+
+    fn split_sibling_shard_fixture(split_no: u32, split_count: u32) -> Vec<u8> {
+        let tensor = format!("blk.{split_no}.weight");
+        crate::gguf::test_gguf_bytes_raw(
+            &[("split.no", split_no), ("split.count", split_count)],
+            &[],
+            &[],
+            &[tensor.as_str()],
+        )
+    }
+
+    fn split_fixture_shards() -> (Vec<u8>, Vec<u8>) {
+        // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
+        // architecture and carries 2 tensors (64 params).
+        let shard0 = split_primary_shard_fixture(2, false);
         let shard1 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 1), ("split.count", 2)],
             &[],
@@ -6069,20 +6079,7 @@ mod tests {
 
     #[test]
     fn gguf_info_and_chat_template_read_only_shard_zero_when_siblings_unneeded() {
-        let shard0_explicit = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("general.parameter_count", 700_000_000),
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 3),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "{{ explicit_tmpl }}"),
-            ],
-            &[],
-            &["blk.0.weight"],
-        );
+        let shard0_explicit = split_primary_shard_fixture(3, true);
         let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
             &[
                 ("llama.context_length", 4096),
@@ -6096,18 +6093,8 @@ mod tests {
             &[],
             &["blk.0.weight"],
         );
-        let shard1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 3)],
-            &[],
-            &[],
-            &["blk.1.weight"],
-        );
-        let shard2 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 2), ("split.count", 3)],
-            &[],
-            &[],
-            &["blk.2.weight"],
-        );
+        let shard1 = split_sibling_shard_fixture(1, 3);
+        let shard2 = split_sibling_shard_fixture(2, 3);
 
         let dir = tempfile::tempdir().unwrap();
         let p0_exp = dir.path().join("m-00001-of-00003.gguf");
@@ -6231,18 +6218,8 @@ mod tests {
 
         // Mounted directory containing two distinct split sets: selects the
         // first set (`alpha`, 32 + 32 = 64) rather than mixing `alpha0` with `beta1`.
-        let alpha0 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 0), ("split.count", 2)],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
-        let alpha1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
-            &["blk.1.weight"],
-        );
+        let alpha0 = split_primary_shard_fixture(2, false);
+        let alpha1 = split_sibling_shard_fixture(1, 2);
         let beta0 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 0), ("split.count", 2)],
             &[("general.architecture", "qwen2")],
@@ -6277,18 +6254,8 @@ mod tests {
     #[test]
     fn dir_gguf_info_suppresses_sum_for_incomplete_ambiguous_or_corrupt_mounted_splits() {
         let (shard0, shard1) = split_fixture_shards();
-        let alpha0 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 0), ("split.count", 2)],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
-        let alpha1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
-            &["blk.1.weight"],
-        );
+        let alpha0 = split_primary_shard_fixture(2, false);
+        let alpha1 = split_sibling_shard_fixture(1, 2);
         let beta0 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 0), ("split.count", 2)],
             &[("general.architecture", "qwen2")],
@@ -6451,12 +6418,7 @@ mod tests {
 
     #[test]
     fn dir_gguf_info_requires_compatible_shard_zero_when_later_shard_sorts_first() {
-        let alpha0 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 0), ("split.count", 2)],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
+        let alpha0 = split_primary_shard_fixture(2, false);
         let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 1), ("split.count", 2)],
             &[("general.architecture", "qwen2")],
@@ -6849,70 +6811,6 @@ mod tests {
         );
     }
 
-    fn split_primary_shard_fixture(split_count: u32, explicit_meta: bool) -> Vec<u8> {
-        let mut u32s = Vec::new();
-        if explicit_meta {
-            u32s.push(("general.parameter_count", 700_000_000));
-            u32s.push(("general.file_type", 15));
-        }
-        u32s.extend([
-            ("llama.context_length", 4096),
-            ("split.no", 0),
-            ("split.count", split_count),
-        ]);
-        crate::gguf::test_gguf_bytes_raw(
-            &u32s,
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        )
-    }
-
-    fn split_sibling_shard_fixture(split_no: u32, split_count: u32) -> Vec<u8> {
-        let tensor = format!("blk.{split_no}.weight");
-        crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", split_no), ("split.count", split_count)],
-            &[],
-            &[],
-            &[tensor.as_str()],
-        )
-    }
-
-    #[test]
-    fn is_compressed_layer_detects_compressed_media_types() {
-        let with_media_type = |media_type: &str| crate::storage::oci::Descriptor {
-            media_type: media_type.to_string(),
-            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                .to_string(),
-            size: 0,
-            annotations: None,
-        };
-        for compressed in [
-            "application/vnd.cncf.model.weight.v1.tar+gzip",
-            "application/vnd.cncf.model.weight.v1.tar+zstd",
-            "application/vnd.oci.image.layer.v1.tar+gzip",
-            "application/vnd.oci.image.layer.v1.tar+zstd",
-            "application/vnd.example.layer.gzip",
-            "application/vnd.example.layer.zstd",
-        ] {
-            assert!(
-                is_compressed_layer(&with_media_type(compressed)),
-                "expected {compressed} to be detected as compressed"
-            );
-        }
-        for plain in [
-            "application/vnd.cncf.model.weight.v1.tar",
-            "application/vnd.oci.image.layer.v1.tar",
-            HF_GGUF_MEDIA_TYPE,
-            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
-        ] {
-            assert!(
-                !is_compressed_layer(&with_media_type(plain)),
-                "expected {plain} to be treated as uncompressed"
-            );
-        }
-    }
-
     #[test]
     fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
         let shard0_no_explicit = split_primary_shard_fixture(3, false);
@@ -6964,12 +6862,7 @@ mod tests {
 
     #[test]
     fn validate_stored_gguf_splits_uses_layer_default_gguf_name() {
-        let bad_split = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 2), ("split.count", 2)],
-            &[("general.architecture", "llama")],
-            &[],
-            &["blk.0.weight"],
-        );
+        let bad_split = split_sibling_shard_fixture(2, 2);
         let (store, mut manifest) = manifest_with(vec![]);
 
         // 1. Unnamed raw HF_GGUF_MEDIA_TYPE blob falls back to digest hex via
