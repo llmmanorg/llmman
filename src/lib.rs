@@ -133,6 +133,8 @@ pub mod harmony;
 pub mod hf;
 #[cfg(feature = "daemon")]
 pub mod hostgpu;
+#[cfg(all(feature = "daemon", feature = "hub"))]
+pub mod hub;
 #[cfg(feature = "daemon")]
 pub mod hybrid;
 #[cfg(feature = "daemon")]

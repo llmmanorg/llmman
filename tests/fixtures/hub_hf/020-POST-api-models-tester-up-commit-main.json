@@ -1,0 +1,34 @@
+{
+  "seq": 20,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/commit/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "content-type": "application/x-ndjson",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "148",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 148,
+    "text_prefix": "{\"key\": \"header\", \"value\": {\"summary\": \"Delete folder a with huggingface_hub\", \"description\": \"\"}}\n{\"key\": \"deletedFolder\", \"value\": {\"path\": \"a\"}}\n",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "189"
+    },
+    "body": {
+      "length": 189,
+      "text_prefix": "{\"success\": true, \"commitOid\": \"9d94aea5b6fc5acccabc81ff9d4c6d1550d2301f\", \"commitUrl\": \"http://127.0.0.1:20159/tester/up/commit/9d94aea5b6fc5acccabc81ff9d4c6d1550d2301f\", \"hookOutput\": \"\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

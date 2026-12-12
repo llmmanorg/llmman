@@ -1,0 +1,39 @@
+{
+  "seq": 21,
+  "scenario": "s02_upload_small",
+  "method": "GET",
+  "path": "/api/models/tester/up/tree/main",
+  "query": {
+    "recursive": [
+      "true"
+    ],
+    "expand": [
+      "false"
+    ]
+  },
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 0,
+    "text_prefix": "",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "311"
+    },
+    "body": {
+      "length": 311,
+      "text_prefix": "[{\"type\": \"file\", \"oid\": \"35418936772ef667fc67a4f08d876440bf1a5594\", \"size\": 133, \"path\": \".gitattributes\"}, {\"type\": \"file\", \"oid\": \"38793dc3cdbde7a124deeb4e055f59b8b10281d7\", \"size\": 24, \"path\": \"README.md\"}, {\"type\": \"file\", \"oid\": \"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\", \"size\": 0, \"path\": \"empty.txt\"}]",
+      "truncated": false
+    }
+  },
+  "note": null
+}

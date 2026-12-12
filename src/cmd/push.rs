@@ -3,9 +3,25 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct PushArgs {
-    /// Registry reference (e.g. registry.example.com/mymodel:latest)
+    /// Registry reference (e.g. registry.example.com/mymodel:latest), or a
+    /// model on another machine that runs llmman, over ssh
+    /// (user@host:gemma4 or ssh://user@host:2222/gemma4)
     #[arg(value_name = "REFERENCE")]
     pub reference: String,
+
+    /// To an ssh remote: store the model under this name there
+    #[arg(long = "as", value_name = "NAME", help_heading = "SSH remotes")]
+    pub as_name: Option<String>,
+
+    /// To an ssh remote: replace a tag that already holds a different model
+    #[arg(long, help_heading = "SSH remotes")]
+    pub force: bool,
+
+    #[command(flatten)]
+    pub ssh: super::sshxfer::SshArgs,
+
+    #[command(flatten)]
+    pub xfer: super::sshxfer::XferArgs,
 
     /// Sign the pushed manifest with this PEM private key, publishing a
     /// cosign-format signature beside it in the same repository.
@@ -24,6 +40,21 @@ pub struct PushArgs {
 /// its own registry credentials. See `cmd::serve::ollama`'s `push_impl` for why
 /// an unauthenticated loopback endpoint must not take a key path.
 pub fn run(args: &PushArgs) -> anyhow::Result<()> {
+    if let Some(remote) = super::sshxfer::remote_of(&args.reference)? {
+        anyhow::ensure!(
+            args.sign_key.is_none(),
+            "--sign-key signs in a registry; a model sent over ssh carries the signatures the store already holds"
+        );
+        return super::sshxfer::push(
+            &remote,
+            args.as_name.as_deref(),
+            args.force,
+            &args.ssh,
+            &args.xfer,
+        );
+    }
+    args.ssh
+        .refuse_for_registry(&args.xfer, args.as_name.as_ref(), args.force)?;
     // Fast-fail before starting the daemon (which would create the store
     // tree), mirroring pull.rs: push sends the raw ref to the daemon
     // without resolving it locally, so this is its client-side gate.

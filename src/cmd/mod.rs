@@ -3,6 +3,8 @@ pub mod config;
 pub mod cp;
 pub mod gpu_discover;
 pub mod hf_token;
+#[cfg(feature = "hub")]
+pub mod hub;
 pub mod launch;
 pub mod list;
 pub mod llama_cpp_assets;
@@ -21,6 +23,7 @@ pub mod scan;
 pub mod search;
 pub mod serve;
 pub mod show;
+pub mod sshxfer;
 pub mod stop;
 pub mod tk;
 pub mod transfer;
@@ -31,11 +34,20 @@ pub mod verify;
 /// the one stored tag an ID names (see [`crate::storage::OciStore::find_by_id`]),
 /// else `raw` resolved as a name. Looking never creates the store.
 pub fn local_model(raw: &str) -> anyhow::Result<String> {
+    local_model_with(raw, &crate::default_store)
+}
+
+/// [`local_model`] against the store `store_path` names, which is only asked
+/// for when `raw` could be an ID (so a plain name never creates a store).
+pub fn local_model_with(
+    raw: &str,
+    store_path: &dyn Fn() -> anyhow::Result<std::path::PathBuf>,
+) -> anyhow::Result<String> {
     let resolved = crate::shortnames::resolve(raw);
     let Some(id) = crate::storage::oci::parse_id(raw) else {
         return Ok(resolved?);
     };
-    let store_path = crate::default_store()?;
+    let store_path = store_path()?;
     if !store_path.join("oci-layout").exists() {
         return Ok(resolved?);
     }

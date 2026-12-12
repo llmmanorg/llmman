@@ -301,6 +301,11 @@ impl OciStore {
 
     fn write_ref(&self, reference: &str, desc: &Descriptor) -> anyhow::Result<()> {
         let _lock = lock_refs(&self.root)?;
+        self.write_ref_locked(reference, desc)
+    }
+
+    /// [`OciStore::write_ref`] for a caller that already holds the ref lock.
+    fn write_ref_locked(&self, reference: &str, desc: &Descriptor) -> anyhow::Result<()> {
         let path = self.ref_path(reference);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -515,6 +520,72 @@ impl OciStore {
         );
         desc.annotations = Some(ann);
         self.write_ref(reference, &desc)
+    }
+
+    /// Like [`OciStore::tag`], then flushes the pointer file and its directory
+    /// so the new tag survives a crash. For writers (the hub) that publish
+    /// tags to remote clients.
+    pub fn tag_durable(&self, desc: Descriptor, reference: &str) -> anyhow::Result<()> {
+        self.tag(desc, reference)?;
+        self.sync_ref(reference)
+    }
+
+    /// Like [`OciStore::tag_durable`], but `check` first sees, under the ref
+    /// lock, what is stored under exactly `reference` and can refuse the
+    /// write. For writers that must not replace a tag they did not see (the
+    /// ssh push), where a check followed by a separate write could race.
+    pub fn tag_checked(
+        &self,
+        mut desc: Descriptor,
+        reference: &str,
+        check: impl FnOnce(Option<&Descriptor>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _lock = lock_refs(&self.root)?;
+        let current = self.find_exact(reference)?;
+        check(current.as_ref())?;
+        let mut ann = desc.annotations.take().unwrap_or_default();
+        ann.insert(
+            "org.opencontainers.image.ref.name".into(),
+            reference.to_string(),
+        );
+        desc.annotations = Some(ann);
+        self.write_ref_locked(reference, &desc)?;
+        self.sync_ref(reference)
+    }
+
+    /// Flushes the pointer file of `reference` and, on Unix, its directory.
+    fn sync_ref(&self, reference: &str) -> anyhow::Result<()> {
+        let path = self.ref_path(reference);
+        // Windows refuses to flush a handle opened read-only.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("sync {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            fs::File::open(dir)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("sync {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The descriptor stored under exactly `reference`, with none of
+    /// [`OciStore::find`]'s fallback scan of every reference.
+    pub fn find_exact(&self, reference: &str) -> anyhow::Result<Option<Descriptor>> {
+        let found = self.read_ref_if_present(&self.ref_path(reference), reference)?;
+        Ok(found.filter(|d| stored_ref_name(d).is_some_and(|s| same_ref_name(s, reference))))
+    }
+
+    /// Removes exactly `reference`'s pointer; false if there was none.
+    pub fn remove_exact(&self, reference: &str) -> anyhow::Result<bool> {
+        self.remove_ref(reference)
+    }
+
+    /// The directory holding the pointers of `reference`'s repository.
+    pub fn repo_ref_dir(&self, reference: &str) -> Option<PathBuf> {
+        self.ref_path(reference).parent().map(Path::to_path_buf)
     }
 
     /// Find the descriptor stored for `reference` — see this type's own

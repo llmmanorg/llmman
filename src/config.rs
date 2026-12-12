@@ -91,6 +91,9 @@ pub struct Conf {
     /// See [`pull_pickle`].
     #[serde(default)]
     pub pull: PullConf,
+    /// How `llmman push|pull|list user@host:` runs ssh, see [`ssh`].
+    #[serde(default)]
+    pub ssh: SshConf,
     /// Peer daemons — see `cmd::serve::aggregation`.
     #[serde(default)]
     pub aggregation: AggregationConf,
@@ -559,6 +562,61 @@ pub struct PullConf {
     /// pull. A string so `llmman config set` can write it.
     #[serde(default)]
     pub pickle: Option<String>,
+}
+
+/// The `[ssh]` section: how `llmman push|pull|list user@host:` runs ssh.
+/// Every value is a string so `llmman config set ssh.command "..."` can
+/// write it; the environment variable of the same meaning and the command
+/// line flag win over it (docs/ssh.md has the table).
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshConf {
+    /// A command line run through the shell with the destination and
+    /// remote command appended, like `core.sshCommand`. Beats
+    /// `LLMMAN_SSH`.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// `auto`, `ssh`, `plink`, `putty`, `tortoiseplink` or `simple`.
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// Extra ssh arguments, split on whitespace.
+    #[serde(default)]
+    pub args: Option<String>,
+    /// `true` lets ssh compress the link (default off).
+    #[serde(default)]
+    pub compression: Option<String>,
+    /// Where llmman is on the remote machine.
+    #[serde(default)]
+    pub remote_llmman: Option<String>,
+    /// `always` (default) or `never`: whether ssh transfers may run.
+    #[serde(default)]
+    pub allow: Option<String>,
+}
+
+/// The merged `[ssh]` section: per key, the last file that sets it wins.
+/// An unreadable configuration is an error rather than "unset".
+pub fn ssh() -> Result<SshConf, String> {
+    Ok(ssh_from(files()?))
+}
+
+fn ssh_from(files: &[File]) -> SshConf {
+    let mut out = SshConf::default();
+    for f in files {
+        let c = &f.conf.ssh;
+        for (to, from) in [
+            (&mut out.command, &c.command),
+            (&mut out.variant, &c.variant),
+            (&mut out.args, &c.args),
+            (&mut out.compression, &c.compression),
+            (&mut out.remote_llmman, &c.remote_llmman),
+            (&mut out.allow, &c.allow),
+        ] {
+            if from.is_some() {
+                to.clone_from(from);
+            }
+        }
+    }
+    out
 }
 
 /// What a Hugging Face pull does with pickle weights.
@@ -1799,6 +1857,24 @@ ps = "off""#,
         let rendered = format!("{c:?}");
         assert!(!rendered.contains("sk-secret-value"), "{rendered}");
         assert!(rendered.contains("redacted"), "{rendered}");
+    }
+
+    #[test]
+    fn the_ssh_section_parses_merges_per_key_and_refuses_unknown_keys() {
+        let a = conf("[ssh]\ncommand = \"ssh -F /a\"\nvariant = \"ssh\"\nallow = \"always\"\n");
+        let b = conf("[ssh]\ncommand = \"plink -batch\"\nremote_llmman = \"/opt/llmman\"\n");
+        let file = |c: Conf, n: &str| File {
+            path: n.into(),
+            dir: PathBuf::new(),
+            conf: c,
+        };
+        let merged = ssh_from(&[file(a, "a"), file(b, "b")]);
+        assert_eq!(merged.command.as_deref(), Some("plink -batch"));
+        assert_eq!(merged.variant.as_deref(), Some("ssh"));
+        assert_eq!(merged.remote_llmman.as_deref(), Some("/opt/llmman"));
+        assert_eq!(merged.allow.as_deref(), Some("always"));
+        assert_eq!(merged.args, None);
+        assert!(parse("[ssh]\ncomand = \"x\"\n").is_err());
     }
 
     /// The documented shape, all three sections in one file.

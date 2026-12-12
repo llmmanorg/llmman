@@ -19,9 +19,14 @@ pub struct ListArgs {
     /// Do not pipe output into a pager
     #[arg(long)]
     pub no_pager: bool,
-    /// Only show images whose repository (ignoring tag) matches this reference
+    /// Only show images whose repository (ignoring tag) matches this reference;
+    /// `user@host:` (or `ssh://host/`) lists the store of another machine
+    /// over ssh, and `user@host:gemma4` only the models matching gemma4 there
     #[arg(value_name = "REFERENCE")]
     pub reference: Option<String>,
+
+    #[command(flatten)]
+    pub ssh: super::sshxfer::SshArgs,
     /// Format output using a Go-template-style expression, e.g. --format="{{.ID}}".
     /// Available fields: .ID, .Digest, .Name, .Repository, .Tag, .Size, .Modified
     #[arg(long, value_name = "TEMPLATE")]
@@ -42,6 +47,18 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         return list_provider_models(provider, !args.no_pager);
     }
 
+    if let Some(remote) = args
+        .reference
+        .as_deref()
+        .map(super::sshxfer::remote_of)
+        .transpose()?
+        .flatten()
+    {
+        return super::sshxfer::list(&remote, &args.ssh, args.format.as_deref());
+    }
+    args.ssh
+        .refuse_for_registry(&super::sshxfer::XferArgs::default(), None, false)?;
+
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;
     let mut images = store.list()?;
@@ -58,14 +75,29 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut out = String::new();
-    if let Some(template) = &args.format {
-        for img in &images {
-            writeln!(&mut out, "{}", render_format(template, img)?)?;
-        }
-        return crate::pager::emit("list", &out, !args.no_pager);
-    }
+    let out = render_images(&images, args.format.as_deref())?;
+    crate::pager::emit("list", &out, !args.no_pager)
+}
 
+/// `images` as one `--format` line each, or as the table.
+pub(crate) fn render_images(
+    images: &[ImageSummary],
+    format: Option<&str>,
+) -> anyhow::Result<String> {
+    let Some(template) = format else {
+        return render_table(images);
+    };
+    let mut out = String::new();
+    for img in images {
+        writeln!(&mut out, "{}", render_format(template, img)?)?;
+    }
+    Ok(out)
+}
+
+/// The NAME / ID / SIZE / MODIFIED table `llmman list` prints, also used for
+/// the listing of a remote store.
+pub(crate) fn render_table(images: &[ImageSummary]) -> anyhow::Result<String> {
+    let mut out = String::new();
     let name_w = images
         .iter()
         .map(|i| i.reference.len())
@@ -82,7 +114,7 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         name_w = name_w,
     )?;
 
-    for img in &images {
+    for img in images {
         writeln!(
             &mut out,
             "{:<name_w$}    {:<16}    {:<10}    {}",
@@ -93,7 +125,7 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
             name_w = name_w,
         )?;
     }
-    crate::pager::emit("list", &out, !args.no_pager)
+    Ok(out)
 }
 
 /// Prints the models a provider serves and what it charges, from the
@@ -195,7 +227,7 @@ fn split_repo_tag(reference: &str) -> (&str, Option<&str>) {
 /// invalid filter is a reported error rather than a silently empty table.
 /// The resolved filter matches either the full stored reference verbatim,
 /// or (when the filter carried no explicit tag) just its repository part.
-fn matches_filter(reference: &str, resolved_filter: &str) -> bool {
+pub(crate) fn matches_filter(reference: &str, resolved_filter: &str) -> bool {
     if reference == resolved_filter || reference == crate::storage::default_tag(resolved_filter) {
         return true;
     }
