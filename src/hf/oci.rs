@@ -241,6 +241,32 @@ pub fn build_cncf_manifest(
         }
     }
     crate::modelpack::validate_gguf_shards(gguf_shards)?;
+    let (cfg_data, mut manifest) = cncf_manifest_parts(
+        meta,
+        model_repo,
+        filepath_annotation,
+        commit,
+        layers,
+        BTreeMap::new(),
+    )?;
+    manifest.config = write_blob(layout_dir, MEDIA_TYPE_MODEL_CONFIG, &cfg_data)
+        .context("store CNCF model config")?;
+    let manifest_data = serde_json::to_vec(&manifest).context("marshal CNCF manifest")?;
+    write_blob(layout_dir, MEDIA_TYPE_IMAGE_MANIFEST, &manifest_data).context("store CNCF manifest")
+}
+
+/// The config blob bytes and the manifest (its `config` still unset: store
+/// the bytes and fill it) of a CNCF ModelPack over `layers`: what
+/// [`build_cncf_manifest`] writes, for a caller that stores them itself (the
+/// hub). `extra_annotations` are added to the manifest's own.
+pub fn cncf_manifest_parts(
+    meta: &ModelMeta,
+    model_repo: &str,
+    filepath_annotation: &str,
+    commit: &str,
+    layers: Vec<Descriptor>,
+    extra_annotations: BTreeMap<String, String>,
+) -> Result<(Vec<u8>, Manifest)> {
     let model = Model {
         descriptor: ModelDescriptor {
             licenses: meta.licenses.clone(),
@@ -266,8 +292,6 @@ pub fn build_cncf_manifest(
         },
     };
     let cfg_data = serde_json::to_vec(&model).context("marshal CNCF model config")?;
-    let config_desc = write_blob(layout_dir, MEDIA_TYPE_MODEL_CONFIG, &cfg_data)
-        .context("store CNCF model config")?;
 
     let mut annotations = BTreeMap::new();
     annotations.insert("ai.model.repo".to_string(), model_repo.to_string());
@@ -280,16 +304,16 @@ pub fn build_cncf_manifest(
     if !commit.is_empty() {
         annotations.insert(ANNOTATION_REVISION.to_string(), commit.to_string());
     }
+    annotations.extend(extra_annotations);
     let manifest = Manifest {
         schema_version: 2,
         media_type: MEDIA_TYPE_IMAGE_MANIFEST.to_string(),
         artifact_type: Some(ARTIFACT_TYPE_MODEL_MANIFEST.to_string()),
-        config: config_desc,
+        config: Descriptor::default(),
         layers,
         annotations: Some(annotations),
     };
-    let manifest_data = serde_json::to_vec(&manifest).context("marshal CNCF manifest")?;
-    write_blob(layout_dir, MEDIA_TYPE_IMAGE_MANIFEST, &manifest_data).context("store CNCF manifest")
+    Ok((cfg_data, manifest))
 }
 
 // ---------------------------------------------------------------------------

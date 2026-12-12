@@ -90,6 +90,21 @@ enum Commands {
     Show(cmd::show::ShowArgs),
     /// Start an inference server (Ollama, OpenAI, Anthropic compatible APIs)
     Serve(cmd::serve::ServeArgs),
+    /// Run and operate llmman-hub, a deduplicating OCI and Hugging Face
+    /// compatible model registry over an llmman store
+    ///
+    /// `hub serve` answers both the OCI Distribution API and the Hugging Face
+    /// Hub API from one store, scans and signs every model, and speaks a chunk
+    /// protocol `hub push` and `hub pull` use to move only what the other side
+    /// lacks. `hub gc`, `fsck`, `reindex`, `stats` and `rescan` maintain it.
+    ///
+    /// Example: llmman hub serve --data-dir /srv/hub --sign-auto
+    #[cfg(feature = "hub")]
+    Hub(cmd::hub::HubArgs),
+    /// The remote end of `llmman push|pull user@host:model` (internal: run
+    /// through ssh, speaks a binary protocol on stdin and stdout)
+    #[command(hide = true)]
+    StoreServe(cmd::sshxfer::StoreServeArgs),
     /// Run a command and print its output compacted (internal, used by
     /// `launch --optimizer tk`)
     ///
@@ -204,12 +219,15 @@ fn main() {
         Commands::Pair(a) => cmd::pair::run(a),
         Commands::Show(a) => cmd::show::run(a),
         Commands::Serve(a) => cmd::serve::run(a),
+        #[cfg(feature = "hub")]
+        Commands::Hub(a) => cmd::hub::run(a),
+        Commands::StoreServe(a) => cmd::sshxfer::store_serve(a),
         Commands::Tk(a) => cmd::tk::run(a),
         Commands::GpuDiscover(a) => cmd::gpu_discover::run(a),
     };
     if let Err(e) = result {
         eprintln!("Error: {:#}", e);
-        std::process::exit(1);
+        std::process::exit(cmd::sshxfer::exit_code(&e));
     }
 }
 

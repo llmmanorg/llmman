@@ -1,0 +1,32 @@
+{
+  "seq": 5,
+  "scenario": "s02_upload_small",
+  "method": "GET",
+  "path": "/api/models/tester/up/revision/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 0,
+    "text_prefix": "",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "482"
+    },
+    "body": {
+      "length": 482,
+      "text_prefix": "{\"_id\": \"65bebf169872f221cfbfa347\", \"id\": \"tester/up\", \"modelId\": \"tester/up\", \"author\": \"tester\", \"sha\": \"007d4647de959ce9314e75b7b64693cd53594233\", \"lastModified\": \"2026-12-11T16:46:43.000Z\", \"createdAt\": \"2026-12-11T16:46:43.000Z\", \"private\": false, \"disabled\": false, \"gated\": false, \"downloads\": 0, \"likes\": 0, \"tags\": [], \"library_name\": null, \"pipeline_tag\": null, \"spaces\": [], \"usedStorage\": 233, \"siblings\": [{\"rfilename\": \".gitattributes\"}, {\"rfilename\": \"a/small.txt\"}]}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

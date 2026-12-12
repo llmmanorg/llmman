@@ -1,0 +1,34 @@
+{
+  "seq": 19,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/commit/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "content-type": "application/x-ndjson",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "147",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 147,
+    "text_prefix": "{\"key\": \"header\", \"value\": {\"summary\": \"Delete x.txt with huggingface_hub\", \"description\": \"\"}}\n{\"key\": \"deletedFile\", \"value\": {\"path\": \"x.txt\"}}\n",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "189"
+    },
+    "body": {
+      "length": 189,
+      "text_prefix": "{\"success\": true, \"commitOid\": \"83b92b77f15a84e59ce32dbf8708f0db6f52a6fa\", \"commitUrl\": \"http://127.0.0.1:20159/tester/up/commit/83b92b77f15a84e59ce32dbf8708f0db6f52a6fa\", \"hookOutput\": \"\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

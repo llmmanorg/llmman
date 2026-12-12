@@ -1,0 +1,38 @@
+{
+  "seq": 13,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/preupload/main",
+  "query": {
+    "create_pr": [
+      "1"
+    ]
+  },
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "54",
+    "content-type": "application/json",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 54,
+    "text_prefix": "{\"files\":[{\"path\":\"pr.txt\",\"sample\":\"cHI=\",\"size\":2}]}",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "136"
+    },
+    "body": {
+      "length": 136,
+      "text_prefix": "{\"files\": [{\"path\": \"pr.txt\", \"uploadMode\": \"regular\", \"shouldIgnore\": false}], \"commitOid\": \"eb427ca56d194163f61fdf27c1e04a050eff9533\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

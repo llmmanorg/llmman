@@ -1,0 +1,93 @@
+# llmman-hub (docs/hub.md): a model registry that speaks the OCI Distribution
+# and Hugging Face Hub APIs from one store. Clients: HF_ENDPOINT=http://llmman-hub:5000
+# (set HF_HUB_DISABLE_XET=1 for uploads), `llmman pull llmman-hub:5000/team/model`,
+# docker, skopeo, oras. Put the volume on a reflink filesystem (btrfs, XFS
+# with reflink) to share sub-file ranges between models.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llmman-hub-tokens
+stringData:
+  tokens.toml: |
+    anonymous_pull = false
+    [[tokens]]
+    name  = "ci"
+    token = "change-me"
+    grants = [ { repo = "**", access = "write" } ]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llmman-hub-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 500Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llmman-hub
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llmman-hub
+  template:
+    metadata:
+      labels:
+        app: llmman-hub
+    spec:
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: hub
+          image: docker.io/ai/llmman-hub:latest
+          args:
+            - --listen=0.0.0.0:5000
+            - --auth-file=/etc/llmman-hub/tokens.toml
+            - --sign-auto
+          ports:
+            - containerPort: 5000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 5000
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 5000
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              memory: 4Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tokens
+              mountPath: /etc/llmman-hub
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: llmman-hub-data
+        - name: tokens
+          secret:
+            secretName: llmman-hub-tokens
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llmman-hub
+spec:
+  selector:
+    app: llmman-hub
+  ports:
+    - port: 5000
+      targetPort: 5000

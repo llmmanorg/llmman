@@ -1,0 +1,34 @@
+{
+  "seq": 10,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/commit/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "content-type": "application/x-ndjson",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "217",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 217,
+    "text_prefix": "{\"key\": \"header\", \"value\": {\"summary\": \"Upload README.md with huggingface_hub\", \"description\": \"\"}}\n{\"key\": \"file\", \"value\": {\"content\": \"LS0tCmxpY2Vuc2U6IG1pdAotLS0KaGkK\", \"path\": \"README.md\", \"encoding\": \"base64\"}}\n",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "189"
+    },
+    "body": {
+      "length": 189,
+      "text_prefix": "{\"success\": true, \"commitOid\": \"931b83559208cb2dce6ca13df6bfa3fed7ce6aa3\", \"commitUrl\": \"http://127.0.0.1:20159/tester/up/commit/931b83559208cb2dce6ca13df6bfa3fed7ce6aa3\", \"hookOutput\": \"\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

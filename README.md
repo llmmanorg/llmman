@@ -309,6 +309,51 @@ supply chain looks like the container supply chain:
 | Hosted models | Any provider via `--provider` | Ollama Cloud |
 | Multiple machines | Aggregation: daemons pool hardware, any node answers for all | One host per endpoint |
 
+## Host your own registry: llmman-hub
+
+`llmman hub serve` is a self-hosted model registry that speaks the OCI
+Distribution API and the Hugging Face Hub API over one llmman store, so
+`docker`, `skopeo`, `oras`, `llmman pull`, `huggingface_hub`, the `hf` CLI and
+`llama.cpp -hf` all see the same bytes. A file pushed through either protocol is
+stored once, as an ordinary file in the same OCI Image Layout `llmman list` reads;
+sub-file sharing uses block cloning where the filesystem has it; every manifest
+and commit is scanned (`llmman scan`) and signed (cosign layout) before it is
+visible; and `llmman hub push` and `hub pull` move only the chunks the other side
+lacks.
+
+```console
+$ llmman hub serve                                   # serves your llmman store, read-only, on 127.0.0.1:5000
+$ llmman hub serve --data-dir /srv/hub --listen 0.0.0.0:5000 --sign-auto --auth-file tokens.toml
+$ llmman hub push hub.example:5000/team/model:v1
+$ HF_ENDPOINT=http://hub.example:5000 HF_HUB_DISABLE_XET=1 hf upload team/model ./model
+```
+
+[docs/hub.md](docs/hub.md) has the architecture, the endpoint coverage matrix,
+the de-duplication design with the measured results (including where the hub
+does not beat the alternatives), operations and the security model.
+
+## Move models between machines over ssh
+
+Any machine you can ssh to that has llmman is a remote: no daemon, registry or
+open port on either side.
+
+```console
+$ llmman push alice@gpubox:gemma4          # send the local gemma4 to alice's store
+$ llmman pull alice@gpubox:gemma4          # fetch it from there
+$ llmman push ssh://alice@gpubox:2222/gemma4:q4 --as team/gemma4:q4
+$ llmman list alice@gpubox:                # what the remote store holds
+$ llmman push alice@gpubox:gemma4 --dry-run  # what would be sent, nothing moves
+```
+
+The system `ssh` runs, started and quoted the way git starts it for a push over
+ssh (your `~/.ssh/config`, agent, `ProxyJump` and prompts all apply;
+`LLMMAN_SSH`, `LLMMAN_SSH_COMMAND` and `ssh.command` choose another program,
+`--remote-llmman` names llmman on the remote), and only the blobs and chunks the other side lacks cross the link, with
+an interrupted run resuming where it stopped. Signatures travel with the model
+and the receiving side applies its own `[verify]` policy. A bare `host:name` is
+never an ssh remote, so registry references and `name:tag` keep their meaning.
+The wire protocol is llmman's own, not git's. See [docs/ssh.md](docs/ssh.md).
+
 ## Serve
 
 ```
@@ -645,6 +690,8 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
 | [docs/optimizers.md](docs/optimizers.md) | `launch --optimizer`: what `none`, `tk`, `cvmn` and `hdrm` do, what `tk` filters, and their limits |
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
+| [docs/ssh.md](docs/ssh.md) | `push`, `pull` and `list` over ssh: the command shape, the protocol, trust, resume and troubleshooting |
+| [docs/hub.md](docs/hub.md) | llmman-hub: the OCI and Hugging Face compatible registry, its on-disk format, protocol coverage, de-duplication, scanning, signing, operations and benchmarks |
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
 | [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |

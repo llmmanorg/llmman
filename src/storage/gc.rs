@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context;
 
 use super::OciStore;
+use crate::fsutil::is_older_than;
 
 /// Grace window for the startup catch-all sweep — matches
 /// [`crate::storage::repair::STALE_TMP_FILE_AGE`], so there's one duration
@@ -114,7 +115,7 @@ impl GcFileAccount {
 
 /// Treats a path removed by a concurrent sweep as absent; other I/O errors
 /// still abort retained-file accounting.
-fn ignore_not_found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+pub(crate) fn ignore_not_found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -179,12 +180,8 @@ fn blob_mtime(store: &OciStore, digest: &str) -> Option<SystemTime> {
 pub fn held_by_manifests(store: &OciStore) -> anyhow::Result<HashMap<String, Held>> {
     let mut held = HashMap::new();
     for desc in store.list_refs_strict()? {
-        let manifest = store
-            .read_manifest(&desc.digest)
+        let digests = manifest_references(store, &desc.digest)
             .with_context(|| format!("read manifest {} for GC reference scan", desc.digest))?;
-        let digests = std::iter::once(manifest.config.digest)
-            .chain(manifest.layers.into_iter().map(|l| l.digest))
-            .collect();
         let tagged_at = store.ref_mtime(&desc);
         let modified = blob_mtime(store, &desc.digest);
         held.entry(desc.digest)
@@ -197,7 +194,112 @@ pub fn held_by_manifests(store: &OciStore) -> anyhow::Result<HashMap<String, Hel
                 digests,
             });
     }
+    for digest in sidecar_manifests(store.root())? {
+        if held.contains_key(&digest) || !store.blob_path(&digest)?.is_file() {
+            continue;
+        }
+        let digests = manifest_references(store, &digest)
+            .with_context(|| format!("read manifest {digest} for GC reference scan"))?;
+        let modified = blob_mtime(store, &digest);
+        held.insert(
+            digest,
+            Held {
+                modified,
+                tagged_at: None,
+                digests,
+            },
+        );
+    }
     Ok(held)
+}
+
+/// Manifests `llmman hub` keeps without a tag (`hub/repos/<repo>/manifests/<hex>`):
+/// pushed by digest, they hold their blobs alive although no tag names them.
+fn sidecar_manifests(store_root: &Path) -> anyhow::Result<Vec<String>> {
+    let repos = store_root.join("hub").join("repos");
+    let Some(entries) = ignore_not_found(std::fs::read_dir(&repos))
+        .with_context(|| format!("read {}", repos.display()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = std::collections::BTreeSet::new();
+    for repo in entries {
+        let dir = repo
+            .with_context(|| format!("read entry in {}", repos.display()))?
+            .path()
+            .join("manifests");
+        let Some(markers) = ignore_not_found(std::fs::read_dir(&dir))
+            .with_context(|| format!("read {}", dir.display()))?
+        else {
+            continue;
+        };
+        for marker in markers {
+            let name = marker
+                .with_context(|| format!("read entry in {}", dir.display()))?
+                .file_name();
+            if let Some(hex) = name.to_str().filter(|n| crate::hf::oci::is_sha256_hex(n)) {
+                out.insert(format!("sha256:{hex}"));
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The digests a manifest blob holds alive: its config and layers, or, for an
+/// image index, each child manifest and what that holds in turn. A child an
+/// index lists but the store does not hold is not an error (an index may name
+/// platforms nobody pulled); a manifest that cannot be parsed still is.
+pub fn manifest_references(store: &OciStore, digest: &str) -> anyhow::Result<Vec<String>> {
+    fn walk(
+        store: &OciStore,
+        digest: &str,
+        depth: u32,
+        out: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
+        let raw = store.read_blob(digest)?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).context("parse manifest")?;
+        if let Some(children) = value.get("manifests").and_then(|m| m.as_array()) {
+            anyhow::ensure!(depth < 8, "image index nested too deeply");
+            for child in children {
+                let Some(d) = child.get("digest").and_then(|d| d.as_str()) else {
+                    continue;
+                };
+                out.push(d.to_string());
+                if store.blob_path(d).is_ok_and(|p| p.is_file()) {
+                    walk(store, d, depth + 1, out)?;
+                }
+            }
+            // An image manifest may carry an empty `manifests` list: keep its blobs too.
+            if value.get("config").is_none() {
+                return Ok(());
+            }
+        }
+        let manifest: crate::storage::oci::Manifest =
+            serde_json::from_value(value).context("parse manifest")?;
+        out.push(manifest.config.digest);
+        out.extend(manifest.layers.into_iter().map(|l| l.digest));
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(store, digest, 0, &mut out)?;
+    Ok(out)
+}
+
+/// [`referenced_digests`] plus the manifests in `extra_roots` (and what they
+/// hold), for a registry that keeps manifests no tag names.
+pub fn referenced_digests_with(
+    store: &OciStore,
+    extra_roots: &[String],
+) -> anyhow::Result<HashSet<String>> {
+    let mut live = referenced_digests(store)?;
+    for root in extra_roots {
+        live.insert(root.clone());
+        live.extend(
+            manifest_references(store, root)
+                .with_context(|| format!("read manifest {root} for GC reference scan"))?,
+        );
+    }
+    Ok(live)
 }
 
 fn all_digests(held: &HashMap<String, Held>) -> HashSet<String> {
@@ -221,6 +323,24 @@ fn prune_blobs(
     let mut account = GcFileAccount::default();
     remember_retained_blobs(store_root, &doomed, &mut account)?;
     prune_blobs_with_account(store_root, &doomed, &mut account)
+}
+
+/// [`prune_blobs_and_cache`] for a caller that owns only the blob files
+/// `named` accepts: any other entry of `blobs/sha256/` is left alone.
+pub fn prune_blobs_and_cache_named(
+    store_root: &Path,
+    cache_path: &Path,
+    live: &HashSet<String>,
+    grace: Duration,
+    named: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<(GcStats, GcStats)> {
+    let doomed = unreferenced(live, grace);
+    prune_doomed(
+        store_root,
+        cache_path,
+        &|hex, path| named(hex) && doomed(hex, path),
+        grace,
+    )
 }
 
 /// Prunes blobs and cache with one file-identity account, so hardlinked
@@ -447,22 +567,6 @@ fn prune_cache_with_account(
         stats.bytes += size;
     }
     Ok(stats)
-}
-
-/// True if `path`'s mtime is at least `grace` old. A zero `grace` makes
-/// this always true (used only by tests that want to sweep regardless of
-/// age). A file whose mtime can't be read is treated as not-yet-old, so
-/// it's left alone rather than deleted on a metadata hiccup.
-fn is_older_than(path: &Path, grace: Duration) -> bool {
-    if grace.is_zero() {
-        return true;
-    }
-    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-        return false;
-    };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age >= grace)
 }
 
 /// Total size of files under `dir`. Best-effort: unreadable entries

@@ -1,0 +1,34 @@
+{
+  "seq": 16,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/preupload/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "53",
+    "content-type": "application/json",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 53,
+    "text_prefix": "{\"files\":[{\"path\":\"x.txt\",\"sample\":\"eA==\",\"size\":1}]}",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "135"
+    },
+    "body": {
+      "length": 135,
+      "text_prefix": "{\"files\": [{\"path\": \"x.txt\", \"uploadMode\": \"regular\", \"shouldIgnore\": false}], \"commitOid\": \"eb427ca56d194163f61fdf27c1e04a050eff9533\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

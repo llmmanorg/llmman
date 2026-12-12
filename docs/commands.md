@@ -8,9 +8,9 @@ reference; this is the one-line summary of each subcommand.
 | `serve`   | Start an inference server (Ollama / OpenAI / Anthropic APIs) |
 | `launch`  | Launch an integration (Claude Code, OpenCode, …) with every model and variant available inside it (Gemini CLI takes one model; only claude, codex, opencode, hermes and openclaw read their own last model for a launch with neither flag); `--model`/`--provider` choose the one it starts on (see [providers.md](providers.md#every-model-inside-the-agent)); `--optimizer tk` compacts the output of the agent's shell commands `--optimizer cvmn` asks for terse replies and `--optimizer hdrm` compresses what the agent sends the model (see [optimizers.md](optimizers.md)) |
 | `run`     | Run a model interactively or with a one-shot prompt |
-| `pull`    | Pull a model from a registry or HuggingFace; `--hf-token`/`--hf-token-file` give this pull a token for a gated or private repository ([configuration.md](configuration.md#hugging-face-token)); `run`, `launch` and `transfer` take them too |
+| `pull`    | Pull a model from a registry or HuggingFace, or from another machine that runs llmman over ssh (`llmman pull user@host:gemma4`; `--as NAME`, `--dry-run`, see [ssh.md](ssh.md)); `--hf-token`/`--hf-token-file` give this pull a token for a gated or private repository ([configuration.md](configuration.md#hugging-face-token)); `run`, `launch` and `transfer` take them too |
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
-| `list` (`ls`) | List locally stored models, or a hosted provider's (`--provider`) models |
+| `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
 | `ps`      | List models currently loaded |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route |
@@ -18,13 +18,14 @@ reference; this is the one-line summary of each subcommand.
 | `stop`    | Stop (unload) a running model |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
-| `push`    | Push a local image to a registry |
+| `push`    | Push a local image to a registry, or to another machine that runs llmman over ssh (`llmman push user@host:gemma4`; `--as NAME`, `--force`, `--dry-run`, `--quiet`, `--ssh-command`, `--remote-llmman`, see [ssh.md](ssh.md)) |
 | `transfer` | Transfer an image directly from one location to another (e.g. HuggingFace to an OCI registry) |
 | `cp`      | Copy a local image to a new reference |
 | `rm`      | Remove a local image |
 | `show`    | Show a local model's architecture, parameters, license, and template |
 | `verify`  | Check a registry model's signatures against trusted public keys |
 | `scan`    | Statically scan a model (GGUF, safetensors, pickle, sidecar files) for hidden malware and payloads, without running anything; pulls a model not in the store unless `--no-pull`; `--json`, `--fail-on` (see [scan.md](scan.md)) |
+| `hub`     | `hub serve` runs llmman-hub, a registry that speaks the OCI Distribution and Hugging Face Hub APIs over one deduplicating store, scans and signs every model; `hub push` and `hub pull` move only the chunks the other side lacks; `hub gc`, `fsck`, `reindex`, `stats` and `rescan` operate it (see [hub.md](hub.md)) |
 | `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in); `--param KEY=VALUE` passes a method its settings |
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`) a hosted provider |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
