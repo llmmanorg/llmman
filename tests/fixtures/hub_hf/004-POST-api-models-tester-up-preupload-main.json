@@ -1,0 +1,34 @@
+{
+  "seq": 4,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/preupload/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "193",
+    "content-type": "application/json",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 193,
+    "text_prefix": "{\"files\":[{\"path\":\"a/small.txt\",\"sample\":\"aGVsbG8gaHViCmhlbGxvIGh1YgpoZWxsbyBodWIKaGVsbG8gaHViCmhlbGxvIGh1YgpoZWxsbyBodWIKaGVsbG8gaHViCmhlbGxvIGh1YgpoZWxsbyBodWIKaGVsbG8gaHViCg==\",\"size\":100}]}",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "192"
+    },
+    "body": {
+      "length": 192,
+      "text_prefix": "{\"files\": [{\"path\": \"a/small.txt\", \"uploadMode\": \"regular\", \"shouldIgnore\": false, \"oid\": \"46f8dedda600c38b0e0126e6a7bc2dae1825697e\"}], \"commitOid\": \"007d4647de959ce9314e75b7b64693cd53594233\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

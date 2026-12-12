@@ -23,6 +23,11 @@ pub(crate) mod testutil;
 use report::Tally;
 pub use report::{Finding, Report, ScannedFile, Severity, Summary};
 
+/// Version of the scanner's rules. Raise it whenever a rule, a limit or a
+/// format reader changes what a file reports: `llmman hub rescan` re-scans
+/// every stored object whose result carries an older one.
+pub const RULES_VERSION: u32 = 1;
+
 /// Deepest directory level and most entries a directory scan visits.
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_ENTRIES: usize = 20_000;

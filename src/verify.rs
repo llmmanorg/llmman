@@ -541,7 +541,7 @@ fn resolve_key_path(raw: &str, dir: &Path) -> PathBuf {
 ///
 /// Mirrors `repositoryOf` in go-shim/sigstore.go, including the rule that
 /// a ":" only starts a tag if it comes after the last "/".
-fn repository_of(reference: &str) -> &str {
+pub(crate) fn repository_of(reference: &str) -> &str {
     let mut r = reference;
     if let Some(i) = r.rfind('@') {
         r = &r[..i];
@@ -637,7 +637,7 @@ fn source_kind(source: &str) -> &'static str {
 /// they must agree on is which spellings are the same repository, and
 /// `canonical_repository_agrees_with_the_go_side_on_what_is_equal` pins
 /// that.
-fn canonical_repository(repo: &str) -> String {
+pub(crate) fn canonical_repository(repo: &str) -> String {
     for alias in ["index.docker.io", "registry-1.docker.io"] {
         if repo == alias {
             return "docker.io".to_string();
@@ -672,7 +672,7 @@ fn canonical_repository(repo: &str) -> String {
 ///
 /// Byte-wise and case-sensitive; registry references are lowercase by
 /// grammar (`shortnames::parse_registry_ref` enforces it).
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     // Memoized on (pattern index, text index). Without it, a pattern of
     // repeated `*a` branches is exponential in its length, so a valid
     // config file could stall every policy decision.
@@ -836,6 +836,41 @@ fn check_with(
     digest: Option<&str>,
     decision: &Decision,
 ) -> anyhow::Result<Verdict> {
+    check_with_verifier(reference, decision, |keys, claims, identity| {
+        crate::ffi::verify(reference, digest.unwrap_or(""), keys, claims, identity)
+    })
+}
+
+/// The `[verify]` policy for a model offered with its own copy of the signature
+/// artifacts (over ssh), where there is no registry to ask. `verify` answers
+/// from those artifacts; everything the policy then decides is as for a pull.
+pub(crate) fn check_offered(
+    reference: &str,
+    verify: impl FnOnce(
+        &[String],
+        &str,
+        Option<&crate::ffi::Identity>,
+    ) -> anyhow::Result<crate::ffi::VerifyReport>,
+) -> anyhow::Result<Verdict> {
+    let policy = Policy::load().map_err(|e| anyhow!(Indeterminate(e)))?;
+    check_with_verifier(reference, &policy.decide(reference), verify)
+}
+
+/// [`check_with`] with the signature check supplied by the caller: `verify`
+/// gets the trusted key files, the `claims` glob (empty to require the pulled
+/// repository) and the keyless identity of the winning rule, and answers as
+/// the shim does. The policy decisions, messages and errors are the same
+/// whoever verifies, which is how a model that arrives over ssh is held to the
+/// rules a registry pull is.
+pub(crate) fn check_with_verifier(
+    reference: &str,
+    decision: &Decision,
+    verify: impl FnOnce(
+        &[String],
+        &str,
+        Option<&crate::ffi::Identity>,
+    ) -> anyhow::Result<crate::ffi::VerifyReport>,
+) -> anyhow::Result<Verdict> {
     if decision.mode == Mode::Off {
         return Ok(Verdict::new(Outcome::Skipped, decision.mode));
     }
@@ -882,9 +917,7 @@ fn check_with(
 
     // An unset `claims` crosses the FFI as the empty string, the same
     // convention `digest` uses; the shim then requires identity equality.
-    let report = match crate::ffi::verify(
-        reference,
-        digest.unwrap_or(""),
+    let report = match verify(
         &keys,
         decision.claims.as_deref().unwrap_or(""),
         decision.identity().as_ref(),

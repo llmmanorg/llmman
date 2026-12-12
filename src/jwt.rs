@@ -53,7 +53,7 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 /// The DER inside one PEM block, and its label.
-fn pem_block(pem: &str) -> anyhow::Result<(String, Vec<u8>)> {
+pub(crate) fn pem_block(pem: &str) -> anyhow::Result<(String, Vec<u8>)> {
     let begin = pem
         .find("-----BEGIN ")
         .ok_or_else(|| anyhow!("not a PEM private key"))?;
