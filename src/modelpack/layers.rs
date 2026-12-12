@@ -75,6 +75,16 @@ pub(super) fn tar_compression(layer: &Descriptor) -> Compression {
     }
 }
 
+/// True when `layer` carries a compressed media type that cannot be inspected
+/// directly as a plain tar archive without decompressing first.
+pub(super) fn is_compressed_layer(layer: &Descriptor) -> bool {
+    tar_compression(layer) != Compression::None
+        || layer.media_type.ends_with("+gzip")
+        || layer.media_type.ends_with(".gzip")
+        || layer.media_type.ends_with("+zstd")
+        || layer.media_type.ends_with(".zstd")
+}
+
 /// The decompressed bytes of `layer`'s blob. Gzip is read as a multi-member
 /// stream and zstd frame by frame, as Go's readers do.
 pub(super) fn open_layer(
@@ -647,5 +657,40 @@ mod tests {
             place_tar_layer(&store, &cache, &layer, &root).unwrap(),
             placed
         );
+    }
+
+    #[test]
+    fn is_compressed_layer_detects_compressed_media_types() {
+        let with_media_type = |media_type: &str| Descriptor {
+            media_type: media_type.to_string(),
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            size: 0,
+            annotations: None,
+        };
+        for compressed in [
+            "application/vnd.cncf.model.weight.v1.tar+gzip",
+            "application/vnd.cncf.model.weight.v1.tar+zstd",
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+            "application/vnd.example.layer.gzip",
+            "application/vnd.example.layer.zstd",
+        ] {
+            assert!(
+                is_compressed_layer(&with_media_type(compressed)),
+                "expected {compressed} to be detected as compressed"
+            );
+        }
+        for plain in [
+            "application/vnd.cncf.model.weight.v1.tar",
+            "application/vnd.oci.image.layer.v1.tar",
+            super::super::HF_GGUF_MEDIA_TYPE,
+            crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        ] {
+            assert!(
+                !is_compressed_layer(&with_media_type(plain)),
+                "expected {plain} to be treated as uncompressed"
+            );
+        }
     }
 }
