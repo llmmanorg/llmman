@@ -382,6 +382,14 @@ jobs:
           docker run --rm llmman-csi-check --version
           rm csi/llmman-amd64
 
+          # llmman-hub's image (deploy/hub/Dockerfile): the same binary
+          # again, run as `llmman hub serve`; --help proves the entrypoint.
+          cp dist-docker/llmman deploy/hub/llmman-amd64
+          docker build deploy/hub -t llmman-hub-check --build-arg "VERSION=$(packaging/version.sh)"
+          docker run --rm --entrypoint llmman llmman-hub-check --version
+          docker run --rm llmman-hub-check --help | grep -q -- '--sign-auto'
+          rm deploy/hub/llmman-amd64
+
       # ── Diagnostics: inspect the Go shim library on Windows ARM64 ───────────
       - name: Inspect shim library (Windows aarch64)
         if: always() && matrix.target == 'aarch64-pc-windows-msvc'

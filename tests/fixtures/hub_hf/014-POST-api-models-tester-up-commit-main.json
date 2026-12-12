@@ -1,0 +1,38 @@
+{
+  "seq": 14,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/commit/main",
+  "query": {
+    "create_pr": [
+      "1"
+    ]
+  },
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "content-type": "application/x-ndjson",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "183",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 183,
+    "text_prefix": "{\"key\": \"header\", \"value\": {\"summary\": \"Upload pr.txt with huggingface_hub\", \"description\": \"\"}}\n{\"key\": \"file\", \"value\": {\"content\": \"cHI=\", \"path\": \"pr.txt\", \"encoding\": \"base64\"}}\n",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "257"
+    },
+    "body": {
+      "length": 257,
+      "text_prefix": "{\"success\": true, \"commitOid\": \"28a4f0bb105d6cdfd62bd6d36018a60d500e52a9\", \"commitUrl\": \"http://127.0.0.1:20159/tester/up/commit/28a4f0bb105d6cdfd62bd6d36018a60d500e52a9\", \"hookOutput\": \"\", \"pullRequestUrl\": \"http://127.0.0.1:20159/tester/up/discussions/1\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

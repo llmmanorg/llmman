@@ -39,6 +39,20 @@ pub fn touch(path: &Path) {
     let _ = set_mtime(path, std::time::SystemTime::now());
 }
 
+/// True if `path`'s mtime is at least `age` old. A zero `age` is always true; a file whose
+/// mtime cannot be read is not old, so a sweep leaves it alone.
+pub fn is_older_than(path: &Path, age: std::time::Duration) -> bool {
+    if age.is_zero() {
+        return true;
+    }
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|elapsed| elapsed >= age)
+}
+
 /// Writes `bytes` to `path` through a temp file beside it and a rename,
 /// so a reader sees the old file or the new one and not a partial one;
 /// the temp name carries the pid and a counter, so no two writers share

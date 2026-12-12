@@ -45,6 +45,20 @@ pub fn repair_store(store_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a `.llmman-pull-*` or `.llmman-push-*` scratch directory was touched
+/// within the grace period: a pull or push is probably running on `store_root`
+/// and may have written blobs its tag does not name yet.
+pub fn transfer_in_flight(store_root: &Path) -> bool {
+    std::fs::read_dir(store_root).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".llmman-pull-") || n.starts_with(".llmman-push-"))
+                && !is_stale(&e.path())
+        })
+    })
+}
+
 /// Removes leftover `.llmman-pull-*`/`.llmman-push-*` scratch directories
 /// (go-shim/backend_podman.go's pushToRegistry/pullToLayout) from a
 /// killed daemon or crashed pull/push — normally removed by their own

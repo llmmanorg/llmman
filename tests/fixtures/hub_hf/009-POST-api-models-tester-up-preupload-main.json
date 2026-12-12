@@ -1,0 +1,34 @@
+{
+  "seq": 9,
+  "scenario": "s02_upload_small",
+  "method": "POST",
+  "path": "/api/models/tester/up/preupload/main",
+  "query": {},
+  "headers": {
+    "accept": "*/*",
+    "accept-encoding": "gzip, deflate, zstd",
+    "user-agent": "unknown/None; hf_hub/2.7.0; python/3.15.2",
+    "authorization": "Bearer hf_testtoken",
+    "content-length": "86",
+    "content-type": "application/json",
+    "x-amzn-trace-id": "<uuid>"
+  },
+  "body": {
+    "length": 86,
+    "text_prefix": "{\"files\":[{\"path\":\"README.md\",\"sample\":\"LS0tCmxpY2Vuc2U6IG1pdAotLS0KaGkK\",\"size\":24}]}",
+    "truncated": false
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": "139"
+    },
+    "body": {
+      "length": 139,
+      "text_prefix": "{\"files\": [{\"path\": \"README.md\", \"uploadMode\": \"regular\", \"shouldIgnore\": false}], \"commitOid\": \"8ca094ba37d58d78314cc6a777f91ac5c5d09d99\"}",
+      "truncated": false
+    }
+  },
+  "note": null
+}

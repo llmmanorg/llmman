@@ -44,6 +44,11 @@ name = "llmman-bench"
 path = "src/bin/llmman-bench.rs"
 required-features = ["daemon"]
 
+[[bin]]
+name = "llmman-hub-bench"
+path = "src/bin/llmman-hub-bench.rs"
+required-features = ["daemon"]
+
 [[example]]
 name = "provider_gateway"
 path = "examples/provider_gateway.rs"
@@ -62,6 +67,31 @@ required-features = ["gateway", "client"]
 [[test]]
 name = "cli"
 path = "tests/cli.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "hub"
+path = "tests/hub.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "hub_store"
+path = "tests/hub_store.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "hub_e2e"
+path = "tests/hub_e2e.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "ssh"
+path = "tests/ssh.rs"
+required-features = ["daemon"]
+
+[[test]]
+name = "ssh_e2e"
+path = "tests/ssh_e2e.rs"
 required-features = ["daemon"]
 
 [[test]]
@@ -176,6 +206,12 @@ aws-types  = { version = "1", optional = true }
 # RS256/ES256 signing of the JWTs that service-account and jwt-bearer logins
 # send (src/jwt.rs); rustls's own provider, so no new crypto stack.
 ring       = { version = "0.17", optional = true }
+# Chunk ids for the hub's content-defined chunking (src/hub/chunker.rs):
+# already in the tree through hf-xet, several times faster than SHA-256.
+blake3     = { version = "1", optional = true }
+# Git blob ids for the Hugging Face view's tree listings (src/hub/hf_store.rs);
+# already in the tree.
+sha1       = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 same-file = { version = "1", optional = true }
@@ -229,11 +265,15 @@ daemon = [
 	"dep:aws-types",
 	"dep:ring",
 	"dep:same-file",
+	"hub",
 	"reqwest/blocking",
 	"reqwest/rustls-tls-native-roots",
 	"reqwest/http2",
 	"reqwest/charset",
 ]
+# `llmman hub`: the deduplicating OCI and Hugging Face compatible registry
+# (src/hub, docs/hub.md). Part of `daemon`, whose modules it is built on.
+hub = ["dep:blake3", "dep:sha1"]
 # The library layer alone (docs/library.md): no Go toolchain, web UI, HTTP
 # client or AWS SDK.
 gateway = []
