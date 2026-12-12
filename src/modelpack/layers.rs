@@ -684,7 +684,7 @@ mod tests {
         for plain in [
             "application/vnd.cncf.model.weight.v1.tar",
             "application/vnd.oci.image.layer.v1.tar",
-            super::super::HF_GGUF_MEDIA_TYPE,
+            crate::modelpack::HF_GGUF_MEDIA_TYPE,
             crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
         ] {
             assert!(

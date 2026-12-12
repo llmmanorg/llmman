@@ -5896,22 +5896,16 @@ mod tests {
         d
     }
 
-    fn split_primary_shard_fixture(split_count: u32, explicit_meta: bool) -> Vec<u8> {
-        let mut u32s = Vec::new();
-        if explicit_meta {
-            u32s.push(("general.parameter_count", 700_000_000));
-            u32s.push(("general.file_type", 15));
-        }
-        u32s.extend([
-            ("llama.context_length", 4096),
-            ("split.no", 0),
-            ("split.count", split_count),
-        ]);
-        crate::gguf::test_gguf_bytes_raw(
-            &u32s,
-            &[("general.architecture", "llama")],
+    fn split_primary_explicit_meta_fixture(split_count: u32) -> Vec<u8> {
+        crate::gguf::test_gguf_bytes_with_bools(
+            &[
+                ("general.parameter_count", 700_000_000),
+                ("general.file_type", 15),
+                ("split.no", 0),
+                ("split.count", split_count),
+            ],
             &[],
-            &["blk.0.weight"],
+            &[],
         )
     }
 
@@ -5928,7 +5922,7 @@ mod tests {
     fn split_fixture_shards() -> (Vec<u8>, Vec<u8>) {
         // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
         // architecture and carries 2 tensors (64 params).
-        let shard0 = split_primary_shard_fixture(2, false);
+        let shard0 = crate::gguf::test_split_gguf_bytes(0, 2);
         let shard1 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 1), ("split.count", 2)],
             &[],
@@ -6241,7 +6235,7 @@ mod tests {
 
         // Mounted directory containing two distinct split sets: selects the
         // first set (`alpha`, 32 + 32 = 64) rather than mixing `alpha0` with `beta1`.
-        let alpha0 = split_primary_shard_fixture(2, false);
+        let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
         let alpha1 = split_sibling_shard_fixture(1, 2);
         let beta0 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 0), ("split.count", 2)],
@@ -6277,7 +6271,7 @@ mod tests {
     #[test]
     fn dir_gguf_info_suppresses_sum_for_incomplete_ambiguous_or_corrupt_mounted_splits() {
         let (shard0, shard1) = split_fixture_shards();
-        let alpha0 = split_primary_shard_fixture(2, false);
+        let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
         let alpha1 = split_sibling_shard_fixture(1, 2);
         let beta0 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 0), ("split.count", 2)],
@@ -6441,7 +6435,7 @@ mod tests {
 
     #[test]
     fn dir_gguf_info_requires_compatible_shard_zero_when_later_shard_sorts_first() {
-        let alpha0 = split_primary_shard_fixture(2, false);
+        let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
         let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
             &[("split.no", 1), ("split.count", 2)],
             &[("general.architecture", "qwen2")],
@@ -6836,7 +6830,7 @@ mod tests {
 
     #[test]
     fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
-        let shard0_no_explicit = split_primary_shard_fixture(3, false);
+        let shard0_no_explicit = crate::gguf::test_split_gguf_bytes(0, 3);
         let shard1 = split_sibling_shard_fixture(1, 3);
         let shard2 = split_sibling_shard_fixture(2, 3);
 
@@ -6861,7 +6855,7 @@ mod tests {
 
         // Filename total (3) disagrees with header split.count (2): does not skip validation
         // via the fast path, validates against siblings, and falls back to shard 0 with count 0.
-        let shard0_mismatch = split_primary_shard_fixture(2, true);
+        let shard0_mismatch = split_primary_explicit_meta_fixture(2);
         let mismatch_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             mismatch_dir.path().join("m-00001-of-00003.gguf"),
@@ -6930,7 +6924,7 @@ mod tests {
 
     #[test]
     fn stored_gguf_info_checks_filename_vs_split_count_mismatch() {
-        let shard0_split2 = split_primary_shard_fixture(2, true);
+        let shard0_split2 = split_primary_explicit_meta_fixture(2);
         let shard1_split2 = split_sibling_shard_fixture(1, 2);
         let shard1_split3 = split_sibling_shard_fixture(1, 3);
 
