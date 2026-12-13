@@ -745,9 +745,7 @@ impl Hub {
         if super::image::classify(info) == super::image::Kind::Image {
             for l in &info.layers {
                 let name = info.layer_name(l).or_else(|| {
-                    self.scanner
-                        .policy
-                        .image_layers
+                    (self.scanner.policy.image_layers && !super::image::is_attestation_layer(l))
                         .then(|| super::scan::IMAGE_LAYER_NAME.to_string())
                 });
                 if let (Some(name), Some(hex)) = (name, digest_hex(&l.digest)) {

@@ -456,13 +456,14 @@ docker 29.10.1 and buildx 0.39.0 (push, pull, tag, rm, `imagetools create`, `bui
 `--all`, `oci:` and `docker-daemon:`), crane 0.22.1, oras 1.4.0 (`attach`, `discover`, `cp`),
 cosign 3.1.6 (sign, verify, `attest`, `verify-attestation` of an image, and verification of
 the hub's own signature), `huggingface_hub` 2.7.0 and 0.36.2 with `hf_xet` 1.8.2, llama.cpp b12977 and ollama 0.40.22.
-Not run: containerd (`ctr` and `nerdctl` need a root-owned socket on this host),
-notation (installed, not exercised), podman (never used).
+Also run against the hub, in a Fedora 44 guest: containerd (`ctr images pull --plain-http`, `ctr run`) pulled and ran
+its images, and notation 1.3.2 (`sign --insecure-registry`, `ls`, `verify` with a trust policy over a test CA) signed and
+verified an image by digest, the signature showing in the hub's referrers. Not run: podman (never used).
 
 | | |
 |---|---|
 | Repositories | created by the first push (an OCI push to a missing repository creates it), like registry:3. Over the Hugging Face API a repository is created with `create_repo` |
-| Scanning | an ordinary image (an image config and filesystem layers) is **not applicable**: its layers are never read, `x-llmman-hub-scan: not-applicable` is returned on the manifest `PUT`, `llmman_hub_scans_not_applicable_total` counts it, `--scan-mode async` never holds it back, and it takes no scan slot. A layer that carries an `org.cncf.model.filepath` or `title` annotation is a named model file and is scanned like one. `--scan-image-layers` scans the model-like files (`.gguf`, `.safetensors`, `.pt`, `.pth`, `.bin`, `.pkl`, `.pickle`, `.ggml`, `.ckpt`, `.jinja`) inside gzip, zstd and plain tar layers, up to 64 files and 64 GiB a layer |
+| Scanning | an ordinary image (an image config and filesystem layers) is **not applicable**: its layers are never read, `x-llmman-hub-scan: not-applicable` is returned on the manifest `PUT`, `llmman_hub_scans_not_applicable_total` counts it, `--scan-mode async` never holds it back, and it takes no scan slot. A BuildKit attestation (an image config and `application/vnd.in-toto+json` layers with an `in-toto.io/predicate-type` annotation) is part of an image and not applicable either. A layer that carries an `org.cncf.model.filepath` or `title` annotation is a named model file and is scanned like one. `--scan-image-layers` scans the model-like files (`.gguf`, `.safetensors`, `.pt`, `.pth`, `.bin`, `.pkl`, `.pickle`, `.ggml`, `.ckpt`, `.jinja`) inside gzip, zstd and plain tar layers, up to 64 files and 64 GiB a layer |
 | Signing | the hub signs an image manifest like a model (`--sign-auto`); `cosign verify --key hub.pub --new-bundle-format=false` verifies it (cosign 3 reads a client's bundle first when one exists) |
 | Hugging Face view | images are not models: a repository whose tags are all images, indexes or artifacts is left out of `GET /api/models` and answers `404 RepoNotFound` ("this repository holds container images") on `/api/models/{repo}`; in a repository that holds both, an image tag is not a revision or a branch |
 | Statistics | `hub stats` reports image bytes, repositories, tags and manifests apart from model bytes (`images`, `models`, per-repository `kind`) |
@@ -1411,6 +1412,27 @@ design: it counts the referrers of a manifest, and the hub adds a scan result an
 signature to every manifest (74 of 75 pass; 75 of 75 with them off, with the automatic
 cross-mount and tag-name settings the script passes).
 
+### Verified on other platforms and stores
+
+* Linux x86_64: the release build.
+* Windows (rustc 1.95, go 1.27.3): `cargo test --lib hub::` 126 passed; `tests/hub` 53 passed and
+  1 failed once (`limits_metrics_and_tls`: the next request on a connection whose oversized upload was
+  refused got `IncompleteMessage`; the server now drains a bounded amount of a refused body or answers
+  `Connection: close`), and passed on two reruns; `tests/ssh.rs` has no tests on Windows.
+* macOS 26.5.1 arm64 (rustc 1.100.1, go 1.27.3): `hub::` 128, `tests/hub` 54 and `tests/ssh` 18 passed.
+* The default store: `hub serve` with no arguments on a copy of the llmman store (`LLMMAN_MODELS`) starts
+  read-only for anonymous writes (an upload `POST` is 401); `hub copy --open` stored `hello-world`,
+  `llmman list` showed it and `hub fsck` was clean. The store used was empty.
+* btrfs (Fedora 44 guest, `compress=zstd`): `hub copy` of `python:3.12-alpine` and `3.13-alpine`, all
+  platforms, layers uncompressed: 727.8 MB logical, 7.5 MB in shared extents (`btrfs filesystem du`: 7.16 MiB
+  shared). `FICLONERANGE` works and the hub reports reflink as supported. The saving for these two images
+  is small. XFS was not tested with images.
+* ollama 0.40.22 pulled `hf.co/acme/tiny:Q4_K_M` from the hub over TLS, with a guest-only CA and `hf.co`
+  mapped to a public-range address on the guest's loopback (ollama refuses redirects to loopback addresses).
+  `ollama run` was not attempted: the test GGUF has no tensors.
+* Open: the first `hub copy` of `docker.io/library/hello-world` hung for over 150 s with no progress output
+  and did not happen again (the next run took 8 s). The cause is unknown.
+
 ## Dependencies
 
 * `blake3` (chunk ids): Apache-2.0 OR CC0-1.0 (and Apache-2.0 with the LLVM exception),
@@ -1422,8 +1444,8 @@ cross-mount and tag-name settings the script passes).
 Both are optional dependencies of the `hub` feature, which the `daemon` feature enables;
 the library layer (`gateway`, `client`) does not build them, and its dependency list
 is unchanged. `cargo deny check licenses` and `bans sources` pass with a permissive
-allow-list (the repository has no `deny.toml`); `cargo deny check advisories` could not
-fetch the advisory database from this host.
+allow-list (the repository has no `deny.toml`); `cargo deny check advisories` reports only
+`chrono` 0.4.44 (RUSTSEC-2026-0543, unmaintained, no fixed version).
 
 ## Not supported
 

@@ -6,13 +6,82 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::Response;
 use axum::routing::{any, get};
 use axum::Router;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 
 use super::registry::Hub;
+
+/// How much of a refused request's body is read and thrown away so the
+/// connection can be reused; past it the connection is closed instead.
+const DRAIN_MAX: u64 = 16 << 20;
+const DRAIN_TIME: Duration = Duration::from_secs(10);
+
+/// The request body as the handler sees it. If the handler drops it unread,
+/// the rest is parked in `shared` for [`timeout_wrap`] to drain.
+struct Tracked {
+    inner: Option<axum::body::BodyDataStream>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    ended: std::sync::atomic::AtomicBool,
+    rest: std::sync::Mutex<Option<axum::body::BodyDataStream>>,
+}
+
+impl Stream for Tracked {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let r = inner.poll_next_unpin(cx);
+        if let std::task::Poll::Ready(None) = r {
+            self.shared
+                .ended
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        r
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if !self.shared.ended.load(std::sync::atomic::Ordering::Acquire) {
+            *self.shared.rest.lock().unwrap() = self.inner.take();
+        }
+    }
+}
+
+/// Reads and discards what is left of a refused request's body; false when
+/// it is too long, too slow or broken, so the connection cannot be kept.
+async fn drain(mut rest: axum::body::BodyDataStream) -> bool {
+    let read = async {
+        let mut n = 0u64;
+        while let Some(chunk) = rest.next().await {
+            match chunk {
+                Ok(b) => n += b.len() as u64,
+                Err(_) => return false,
+            }
+            if n > DRAIN_MAX {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(DRAIN_TIME, read)
+        .await
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -87,6 +156,21 @@ async fn timeout_wrap(
             req.headers_mut().insert(axum::http::header::HOST, h);
         }
     }
+    // A refused request whose body was not read would leave unread bytes on
+    // the connection, which a client then resets or reuses and fails on.
+    let tracked = if req.body().is_end_stream() {
+        None
+    } else {
+        let shared = Arc::new(Shared::default());
+        let (parts, body) = req.into_parts();
+        let body = Body::from_stream(Tracked {
+            inner: Some(body.into_data_stream()),
+            shared: shared.clone(),
+        });
+        req = Request::from_parts(parts, body);
+        Some(shared)
+    };
+    let http1 = req.version() < axum::http::Version::HTTP_2;
     // Bulk transfers stream for as long as they make progress (the body
     // idle timeout covers them); every other request has a time budget.
     let bulk = matches!(
@@ -95,13 +179,33 @@ async fn timeout_wrap(
     ) || (req.uri().path().contains("/blobs/")
         && !req.uri().path().contains("/blobs/uploads/"))
         || req.uri().path().contains("/resolve/");
-    if bulk {
-        return next.run(req).await;
+    let mut resp = if bulk {
+        next.run(req).await
+    } else {
+        match tokio::time::timeout(state.limits.request_timeout, next.run(req)).await {
+            Ok(r) => r,
+            Err(_) => super::http::empty(504),
+        }
+    };
+    if let Some(shared) = tracked {
+        if resp.status().as_u16() >= 400
+            && http1
+            && !shared.ended.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let rest = shared.rest.lock().unwrap().take();
+            let kept = match rest {
+                Some(rest) => drain(rest).await,
+                None => false,
+            };
+            if !kept {
+                resp.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+            }
+        }
     }
-    match tokio::time::timeout(state.limits.request_timeout, next.run(req)).await {
-        Ok(r) => r,
-        Err(_) => super::http::empty(504),
-    }
+    resp
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

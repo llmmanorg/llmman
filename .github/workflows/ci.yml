@@ -3411,6 +3411,64 @@ jobs:
           fi
           docker buildx imagetools create -t "$image:latest" "$image:$VERSION"
 
+  # The hub's image (deploy/hub/Dockerfile): the same llmman binaries, run as
+  # `llmman hub serve`, docker.io/ai/llmman-hub, tagged like the others.
+  publish-hub-image:
+    name: Publish llmman-hub image
+    needs: [release]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # a group per version, as GitHub keeps one pending run per group and a shared one would drop versioned tags
+    concurrency:
+      group: publish-hub-image-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: llmman-docker-*-unknown-linux-gnu*
+
+      - name: Lay out the build context
+        run: |
+          set -euo pipefail
+          for pair in x86_64:amd64 aarch64:arm64; do
+            src=(dist/llmman-docker-"${pair%%:*}"-unknown-linux-gnu*/llmman)
+            install -m 755 "${src[0]}" "deploy/hub/llmman-${pair##*:}"
+          done
+
+      - name: Log in to Docker Hub
+        env:
+          DOCKER_HUB_USER: ${{ vars.DOCKER_HUB_USER }}
+          DOCKER_HUB_PAT: ${{ secrets.DOCKER_HUB_PAT }}
+        run: printf '%s' "$DOCKER_HUB_PAT" | docker login docker.io --username "$DOCKER_HUB_USER" --password-stdin
+
+      # The versioned tag first, then the floating one unless a newer release
+      # exists, as publish-images does.
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          image=docker.io/ai/llmman-hub
+          docker buildx create --use
+          docker buildx build deploy/hub --push --provenance=false --sbom=false \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            -t "$image:$VERSION"
+          newest="$(gh release list --limit 10 --json tagName -q '.[].tagName' | grep '^v' | sort -V | tail -1)"
+          if [ "$newest" != "v$VERSION" ]; then
+            echo "::notice::$newest is newer; leaving the floating tag to it"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$image:latest" "$image:$VERSION"
+
   # --------------------------------------------------------------------------
   # crates.io: the `llmman` crate at the same version, on every commit to
   # main. Versions are immutable there, which is fine: the commit count
