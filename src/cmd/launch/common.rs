@@ -47,6 +47,25 @@ fn check_daemon_key_transport_to(
     Ok(())
 }
 
+/// Refuses a first argument that is one of `known`'s subcommands of `binary`
+/// but not one of `launched`, which `runs` names, before the daemon starts.
+/// Any other first argument is a flag or a prompt.
+pub(super) fn check_subcommand(
+    binary: &str,
+    runs: &str,
+    known: &[&str],
+    launched: &[&str],
+    extra_args: &[String],
+) -> anyhow::Result<()> {
+    match extra_args.first().map(String::as_str) {
+        Some(sub) if known.contains(&sub) && !launched.contains(&sub) => anyhow::bail!(
+            "llmman launch {binary} runs {runs}, not `{binary} {sub}`; \
+             run `{binary} {sub}` itself"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// `NO_PROXY`/`no_proxy` for a child handed the daemon's key over loopback,
 /// so an inherited proxy never sees it. Inherited entries are kept.
 pub(super) fn daemon_no_proxy_env(server: &str) -> Vec<(&'static str, String)> {

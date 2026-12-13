@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::common::{daemon_no_proxy_env, find_on_path_or_local_bin};
+use super::common::{check_subcommand, daemon_no_proxy_env, find_on_path_or_local_bin};
 use super::models::{ModelList, MODEL_LIST_LIMIT};
 use super::{exec_with_owned_env, has_forwarded_model_flag, server};
 
@@ -64,13 +64,13 @@ const LAUNCHED_SUBCOMMANDS: &[&str] = &["resume", "exec"];
 /// Refuses a subcommand outside [`LAUNCHED_SUBCOMMANDS`], before the daemon
 /// starts.
 pub(super) fn check_muse_args(extra_args: &[String]) -> anyhow::Result<()> {
-    match subcommand(extra_args) {
-        Some(sub) if !LAUNCHED_SUBCOMMANDS.contains(&sub) => anyhow::bail!(
-            "llmman launch muse runs Muse Code's interactive session, `resume` and `exec`, \
-             not `muse {sub}`; run `muse {sub}` itself"
-        ),
-        _ => Ok(()),
-    }
+    check_subcommand(
+        "muse",
+        "Muse Code's interactive session, `resume` and `exec`",
+        MUSE_SUBCOMMANDS,
+        LAUNCHED_SUBCOMMANDS,
+        extra_args,
+    )
 }
 
 /// Starts Muse Code on `model` at the daemon, offering `models`. `effort` is
@@ -223,12 +223,6 @@ fn muse_args(
         }
         _ => [ours, extra_args.to_vec()].concat(),
     }
-}
-
-/// The subcommand `extra_args` runs, if its first argument names one.
-fn subcommand(extra_args: &[String]) -> Option<&str> {
-    let first = extra_args.first()?.as_str();
-    MUSE_SUBCOMMANDS.contains(&first).then_some(first)
 }
 
 #[cfg(test)]

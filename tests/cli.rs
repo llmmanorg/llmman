@@ -214,6 +214,18 @@ fn launch_claude_refuses_a_variant_with_a_forwarded_model() {
     );
 }
 
+/// Pool is not installed here, so the refusal must come before the install
+/// check, which comes before the daemon starts.
+#[test]
+fn launch_pool_refuses_a_subcommand_before_starting_anything() {
+    let (ok, stderr) = launch_with_empty_path("pool-update", &["pool", "--", "update"]);
+    assert!(!ok, "stderr: {stderr}");
+    assert!(
+        stderr.contains("run `pool update` itself"),
+        "stderr: {stderr}"
+    );
+}
+
 #[cfg(unix)]
 struct Daemon(std::process::Child);
 

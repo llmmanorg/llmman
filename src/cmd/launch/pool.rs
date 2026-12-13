@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::common::{daemon_no_proxy_env, forwarded_model};
+use super::common::{check_subcommand, daemon_no_proxy_env, forwarded_model};
 use super::models::ModelList;
 use super::sandbox::State;
 use super::{env_dir, exec_with_env_removing, find_on_path, server};
@@ -15,6 +15,36 @@ const CONTEXT_LENGTH_ENV: &str = "POOLSIDE_STANDALONE_CONTEXT_LENGTH";
 
 /// Pool's tenant-mode URL and token, which point at a Poolside deployment.
 const POOL_ENV_TO_CLEAR: &[&str] = &["POOLSIDE_API_URL", "POOLSIDE_TOKEN"];
+
+/// Pool's subcommands. A first argument that is none of these is a flag.
+const POOL_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "completion",
+    "config",
+    "exec",
+    "login",
+    "logout",
+    "mcp",
+    "secrets",
+    "update",
+    "help",
+];
+
+/// The subcommands a launch runs besides the interactive session. Any other
+/// is refused: it has no use for the standalone variables.
+const LAUNCHED_SUBCOMMANDS: &[&str] = &["exec"];
+
+/// Refuses a subcommand outside [`LAUNCHED_SUBCOMMANDS`], before the daemon
+/// starts. Pool takes a subcommand only as its first argument.
+pub(super) fn check_pool_args(extra_args: &[String]) -> anyhow::Result<()> {
+    check_subcommand(
+        "pool",
+        "Pool's interactive session and `exec`",
+        POOL_SUBCOMMANDS,
+        LAUNCHED_SUBCOMMANDS,
+        extra_args,
+    )
+}
 
 /// The model goes in the environment because `pool exec` has no `-m`. The
 /// window does too: Pool reads it from `/v1/models` only as `context_length`
@@ -235,6 +265,36 @@ mod tests {
             "pool",
             &args(&["exec", "-p", "hi"])
         ));
+    }
+
+    #[test]
+    fn subcommands_other_than_exec_are_refused() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for ok in [
+            &[][..],
+            &["exec", "-p", "hi"],
+            &["-m", "qwen3:0.6b"],
+            &["--resume", "id"],
+        ] {
+            check_pool_args(&args(ok)).unwrap();
+        }
+        for sub in [
+            "acp",
+            "completion",
+            "config",
+            "login",
+            "logout",
+            "mcp",
+            "secrets",
+            "update",
+            "help",
+        ] {
+            let error = check_pool_args(&args(&[sub])).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("run `pool {sub}` itself")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
