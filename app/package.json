@@ -72,7 +72,8 @@
     "test-exclude@^7.0.1": {
       "minimatch": "^11.0.1"
     },
-    "glob@>=9.0.0 <14.0.2": "^14.0.2"
+    "test-exclude@^6.0.0": "^7.0.2",
+    "glob@<14.0.6": "^14.0.6"
   },
   "scripts": {
     "start": "expo start",

@@ -3,6 +3,7 @@
 //! how the model features treat it (scanning, the Hugging Face view, statistics).
 
 use super::registry::ManifestInfo;
+use crate::storage::oci::Descriptor;
 
 pub const MT_DOCKER_CONFIG: &str = "application/vnd.docker.container.image.v1+json";
 pub const MT_OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
@@ -24,7 +25,7 @@ const FILESYSTEM_LAYERS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// An image config and filesystem layers.
+    /// An image config and filesystem layers (or attestation statements).
     Image,
     /// An OCI index or a Docker manifest list.
     Index,
@@ -40,6 +41,17 @@ pub fn is_image_layer(media_type: &str) -> bool {
     FILESYSTEM_LAYERS.contains(&media_type)
 }
 
+const MT_IN_TOTO: &str = "application/vnd.in-toto+json";
+const ANNOTATION_IN_TOTO_PREDICATE: &str = "in-toto.io/predicate-type";
+
+/// A BuildKit attestation (provenance, SBOM) that an image's index carries: an in-toto statement.
+pub fn is_attestation_layer(d: &Descriptor) -> bool {
+    d.media_type == MT_IN_TOTO
+        && d.annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(ANNOTATION_IN_TOTO_PREDICATE))
+}
+
 /// Layers a registry names but need not hold: the client fetches them from their own `urls`.
 pub fn is_foreign_layer(media_type: &str) -> bool {
     media_type.contains(".foreign.") || media_type.contains(".nondistributable.")
@@ -53,7 +65,10 @@ pub fn classify(info: &ManifestInfo) -> Kind {
         .config
         .as_ref()
         .is_some_and(|c| is_image_config(&c.media_type));
-    let only_filesystems = info.layers.iter().all(|l| is_image_layer(&l.media_type));
+    let only_filesystems = info
+        .layers
+        .iter()
+        .all(|l| is_image_layer(&l.media_type) || is_attestation_layer(l));
     if config_is_image && only_filesystems && info.subject.is_none() && info.artifact_type.is_none()
     {
         Kind::Image
@@ -114,6 +129,20 @@ mod tests {
             &format!(r#","subject":{{"mediaType":"x","digest":"{D}","size":2}}"#),
         );
         assert_eq!(classify(&info(&referrer)), Kind::Other);
+    }
+
+    #[test]
+    fn a_buildkit_attestation_is_part_of_an_image_but_a_bare_in_toto_layer_is_not() {
+        let attestation = |extra: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"config":{{"mediaType":"{MT_OCI_CONFIG}","digest":"{D}","size":2}},"layers":[{{"mediaType":"application/vnd.in-toto+json","digest":"{D}","size":2{extra}}}]}}"#
+            )
+        };
+        let with = attestation(
+            r#","annotations":{"in-toto.io/predicate-type":"https://slsa.dev/provenance/v0.2"}"#,
+        );
+        assert_eq!(classify(&info(&with)), Kind::Image);
+        assert_eq!(classify(&info(&attestation(""))), Kind::Other);
     }
 
     #[test]
