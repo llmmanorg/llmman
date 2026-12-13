@@ -801,12 +801,35 @@ pub(crate) fn test_split_gguf_bytes(split_no: u32, split_count: u32) -> Vec<u8> 
 #[cfg(test)]
 pub(crate) fn test_split_sibling_gguf_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
     let tensor_name = format!("blk.{split_no}.weight");
-    test_gguf_bytes_raw(
-        &[("split.no", split_no), ("split.count", split_count)],
-        &[],
-        &[],
-        &[tensor_name.as_str()],
-    )
+    test_split_sibling_with_tensors(split_no, split_count, &[tensor_name.as_str()])
+}
+
+/// Secondary shard `split_no` of a `split_count`-way split GGUF header:
+/// omits model-level metadata and carries the given `tensor_names`.
+#[cfg(test)]
+pub(crate) fn test_split_sibling_with_tensors(
+    split_no: u32,
+    split_count: u32,
+    tensor_names: &[&str],
+) -> Vec<u8> {
+    test_split_shard_gguf_bytes(split_no, split_count, &[], &[], tensor_names)
+}
+
+/// Split GGUF shard `split_no` of `split_count` with explicit extra `u32` and
+/// `str` metadata and tensor names (omitting implicit model-level defaults).
+#[cfg(test)]
+pub(crate) fn test_split_shard_gguf_bytes(
+    split_no: u32,
+    split_count: u32,
+    extra_u32: &[(&str, u32)],
+    extra_str: &[(&str, &str)],
+    tensor_names: &[&str],
+) -> Vec<u8> {
+    let mut u32s = Vec::with_capacity(2 + extra_u32.len());
+    u32s.push(("split.no", split_no));
+    u32s.push(("split.count", split_count));
+    u32s.extend_from_slice(extra_u32);
+    test_gguf_bytes_raw(&u32s, extra_str, &[], tensor_names)
 }
 
 /// Primary shard (`split.no = 0`) of a `split_count`-way split GGUF header
@@ -820,14 +843,10 @@ pub(crate) fn test_split_primary_gguf_bytes(
     extra_str: &[(&str, &str)],
     tensor_names: &[&str],
 ) -> Vec<u8> {
-    let mut u32s = Vec::with_capacity(2 + extra_u32.len());
-    u32s.push(("split.no", 0));
-    u32s.push(("split.count", split_count));
-    u32s.extend_from_slice(extra_u32);
     let mut strs = Vec::with_capacity(1 + extra_str.len());
     strs.push(("general.architecture", arch));
     strs.extend_from_slice(extra_str);
-    test_gguf_bytes_raw(&u32s, &strs, &[], tensor_names)
+    test_split_shard_gguf_bytes(0, split_count, extra_u32, &strs, tensor_names)
 }
 
 /// A multimodal projector's GGUF header.
