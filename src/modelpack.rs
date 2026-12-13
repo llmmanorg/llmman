@@ -4701,14 +4701,10 @@ mod tests {
         // 1. Standard `llama-gguf-split` output: shard 0 carries model metadata,
         // secondary shards omit `general.architecture` / `general.file_type`, and
         // `split.tensors.count` equals the sum of tensors across shards.
-        let std_s0 = raw(
-            &[
-                ("general.file_type", 15),
-                ("split.no", 0),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[("general.architecture", "llama")],
+        let std_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "llama",
+            &[("general.file_type", 15), ("split.tensors.count", 3)],
             &[],
             &["token_embd.weight"],
         );
@@ -4729,14 +4725,10 @@ mod tests {
         .expect("standard llama-gguf-split layout should pass");
 
         // 2. `--split-no-tensor-first`: metadata-only shard 0 with zero tensors.
-        let meta_only_s0 = raw(
-            &[
-                ("general.file_type", 15),
-                ("split.no", 0),
-                ("split.count", 2),
-                ("split.tensors.count", 2),
-            ],
-            &[("general.architecture", "llama")],
+        let meta_only_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "llama",
+            &[("general.file_type", 15), ("split.tensors.count", 2)],
             &[],
             &[],
         );
@@ -5909,16 +5901,6 @@ mod tests {
         )
     }
 
-    fn split_sibling_shard_fixture(split_no: u32, split_count: u32) -> Vec<u8> {
-        let tensor = format!("blk.{split_no}.weight");
-        crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", split_no), ("split.count", split_count)],
-            &[],
-            &[],
-            &[tensor.as_str()],
-        )
-    }
-
     fn split_fixture_shards() -> (Vec<u8>, Vec<u8>) {
         // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
         // architecture and carries 2 tensors (64 params).
@@ -5952,13 +5934,10 @@ mod tests {
         assert_eq!(info.reported_parameter_count(), Some(96));
 
         // `--split-no-tensor-first`: shard 0 has 0 tensors; sum and quantization come from shard 1.
-        let meta_only_shard0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 2),
-            ],
-            &[("general.architecture", "llama")],
+        let meta_only_shard0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "llama",
+            &[("llama.context_length", 4096)],
             &[],
             &[],
         );
@@ -6076,35 +6055,25 @@ mod tests {
         // Explicit general.parameter_count with tensor-derived quantization and
         // no general.file_type so the one-read fast path exercises
         // `info.quantization.is_some()`.
-        let shard0_explicit = crate::gguf::test_gguf_bytes_raw(
+        let shard0_explicit = crate::gguf::test_split_primary_gguf_bytes(
+            3,
+            "llama",
             &[
                 ("general.parameter_count", 700_000_000),
                 ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 3),
             ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "{{ explicit_tmpl }}"),
-            ],
-            &[],
+            &[("tokenizer.chat_template", "{{ explicit_tmpl }}")],
             &["blk.0.weight"],
         );
-        let shard0_no_explicit = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("llama.context_length", 4096),
-                ("split.no", 0),
-                ("split.count", 3),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "{{ no_explicit_tmpl }}"),
-            ],
-            &[],
+        let shard0_no_explicit = crate::gguf::test_split_primary_gguf_bytes(
+            3,
+            "llama",
+            &[("llama.context_length", 4096)],
+            &[("tokenizer.chat_template", "{{ no_explicit_tmpl }}")],
             &["blk.0.weight"],
         );
-        let shard1 = split_sibling_shard_fixture(1, 3);
-        let shard2 = split_sibling_shard_fixture(2, 3);
+        let shard1 = crate::gguf::test_split_sibling_gguf_bytes(1, 3);
+        let shard2 = crate::gguf::test_split_sibling_gguf_bytes(2, 3);
 
         let dir = tempfile::tempdir().unwrap();
         let p0_exp = dir.path().join("m-00001-of-00003.gguf");
@@ -6236,10 +6205,11 @@ mod tests {
         // Mounted directory containing two distinct split sets: selects the
         // first set (`alpha`, 32 + 32 = 64) rather than mixing `alpha0` with `beta1`.
         let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
-        let alpha1 = split_sibling_shard_fixture(1, 2);
-        let beta0 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 0), ("split.count", 2)],
-            &[("general.architecture", "qwen2")],
+        let alpha1 = crate::gguf::test_split_sibling_gguf_bytes(1, 2);
+        let beta0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "qwen2",
+            &[],
             &[],
             &["blk.0.weight", "blk.1.weight"],
         );
@@ -6272,10 +6242,11 @@ mod tests {
     fn dir_gguf_info_suppresses_sum_for_incomplete_ambiguous_or_corrupt_mounted_splits() {
         let (shard0, shard1) = split_fixture_shards();
         let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
-        let alpha1 = split_sibling_shard_fixture(1, 2);
-        let beta0 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 0), ("split.count", 2)],
-            &[("general.architecture", "qwen2")],
+        let alpha1 = crate::gguf::test_split_sibling_gguf_bytes(1, 2);
+        let beta0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "qwen2",
+            &[],
             &[],
             &["blk.0.weight", "blk.1.weight"],
         );
@@ -6398,17 +6369,11 @@ mod tests {
         // Malformed named `alpha-00001-of-00002.gguf` declaring `split.no=0, split.count=1`
         // next to `alpha-00002-of-00002.gguf` declaring `split.no=0, split.count=2`:
         // `resolve_model_dir` serves `alpha-00001`, so `dir_gguf_info` preserves it with count 0.
-        let other_arch_extra = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 1),
-                ("other.context_length", 2048),
-            ],
-            &[
-                ("general.architecture", "other"),
-                ("tokenizer.chat_template", "extra-tmpl"),
-            ],
-            &[],
+        let other_arch_extra = crate::gguf::test_split_primary_gguf_bytes(
+            1,
+            "other",
+            &[("other.context_length", 2048)],
+            &[("tokenizer.chat_template", "extra-tmpl")],
             &["blk.extra.weight"],
         );
         let named_malformed = tempfile::tempdir().unwrap();
@@ -6455,43 +6420,25 @@ mod tests {
             &[],
             &["blk.1.weight"],
         );
-        let single_s0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 1),
-                ("llama.context_length", 8192),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "b-tmpl"),
-            ],
-            &[],
+        let single_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            1,
+            "llama",
+            &[("llama.context_length", 8192)],
+            &[("tokenizer.chat_template", "b-tmpl")],
             &["blk.extra.weight"],
         );
-        let count3_s0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 3),
-                ("llama.context_length", 16384),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "c3-tmpl"),
-            ],
-            &[],
+        let count3_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            3,
+            "llama",
+            &[("llama.context_length", 16384)],
+            &[("tokenizer.chat_template", "c3-tmpl")],
             &["blk.0.weight"],
         );
-        let matching_s0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 2),
-                ("llama.context_length", 8192),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "s0-tmpl"),
-            ],
-            &[],
+        let matching_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "llama",
+            &[("llama.context_length", 8192)],
+            &[("tokenizer.chat_template", "s0-tmpl")],
             &["blk.0.weight"],
         );
 
@@ -6561,43 +6508,25 @@ mod tests {
             &[],
             &["blk.1.weight"],
         );
-        let matching_s0 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 2),
-                ("llama.context_length", 8192),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "s0-tmpl"),
-            ],
-            &[],
+        let matching_s0 = crate::gguf::test_split_primary_gguf_bytes(
+            2,
+            "llama",
+            &[("llama.context_length", 8192)],
+            &[("tokenizer.chat_template", "s0-tmpl")],
             &["blk.0.weight"],
         );
-        let same_arch_extra = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 1),
-                ("llama.context_length", 1024),
-            ],
-            &[
-                ("general.architecture", "llama"),
-                ("tokenizer.chat_template", "same-extra-tmpl"),
-            ],
-            &[],
+        let same_arch_extra = crate::gguf::test_split_primary_gguf_bytes(
+            1,
+            "llama",
+            &[("llama.context_length", 1024)],
+            &[("tokenizer.chat_template", "same-extra-tmpl")],
             &["blk.extra.weight"],
         );
-        let other_arch_extra = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 0),
-                ("split.count", 1),
-                ("other.context_length", 2048),
-            ],
-            &[
-                ("general.architecture", "other"),
-                ("tokenizer.chat_template", "extra-tmpl"),
-            ],
-            &[],
+        let other_arch_extra = crate::gguf::test_split_primary_gguf_bytes(
+            1,
+            "other",
+            &[("other.context_length", 2048)],
+            &[("tokenizer.chat_template", "extra-tmpl")],
             &["blk.extra.weight"],
         );
 
@@ -6831,8 +6760,8 @@ mod tests {
     #[test]
     fn dir_gguf_info_shared_probe_tail_reads_each_shard_once_and_checks_suffix_mismatch() {
         let shard0_no_explicit = crate::gguf::test_split_gguf_bytes(0, 3);
-        let shard1 = split_sibling_shard_fixture(1, 3);
-        let shard2 = split_sibling_shard_fixture(2, 3);
+        let shard1 = crate::gguf::test_split_sibling_gguf_bytes(1, 3);
+        let shard2 = crate::gguf::test_split_sibling_gguf_bytes(2, 3);
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -6879,7 +6808,7 @@ mod tests {
 
     #[test]
     fn validate_stored_gguf_splits_uses_layer_default_gguf_name() {
-        let bad_split = split_sibling_shard_fixture(2, 2);
+        let bad_split = crate::gguf::test_split_sibling_gguf_bytes(2, 2);
         let (store, mut manifest) = manifest_with(vec![]);
 
         // 1. Unnamed raw HF_GGUF_MEDIA_TYPE blob falls back to digest hex via
@@ -6925,8 +6854,8 @@ mod tests {
     #[test]
     fn stored_gguf_info_checks_filename_vs_split_count_mismatch() {
         let shard0_split2 = split_primary_explicit_meta_fixture(2);
-        let shard1_split2 = split_sibling_shard_fixture(1, 2);
-        let shard1_split3 = split_sibling_shard_fixture(1, 3);
+        let shard1_split2 = crate::gguf::test_split_sibling_gguf_bytes(1, 2);
+        let shard1_split3 = crate::gguf::test_split_sibling_gguf_bytes(1, 3);
 
         let (store, base_manifest) = manifest_with(vec![]);
         let cache = tempfile::tempdir().unwrap();
