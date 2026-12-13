@@ -251,6 +251,9 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     if name.eq_ignore_ascii_case("muse") {
         muse::check_muse_args(&args.extra_args)?;
     }
+    if name.eq_ignore_ascii_case("pool") {
+        pool::check_pool_args(&args.extra_args)?;
+    }
     if name.eq_ignore_ascii_case("kimi") && overflow.is_none() {
         kimi::check_kimi_args(args.model.as_deref(), &args.extra_args)?;
     }
