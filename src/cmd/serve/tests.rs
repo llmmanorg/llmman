@@ -10773,14 +10773,10 @@ async fn a_mounted_model_is_never_routed_to_a_peer() {
 
 #[tokio::test]
 async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_and_mounted() {
-    let shard0 = crate::gguf::test_gguf_bytes_raw(
-        &[
-            ("llama.context_length", 4096),
-            ("general.file_type", 15),
-            ("split.no", 0),
-            ("split.count", 2),
-        ],
-        &[("general.architecture", "llama")],
+    let shard0 = crate::gguf::test_split_primary_gguf_bytes(
+        2,
+        "llama",
+        &[("llama.context_length", 4096), ("general.file_type", 15)],
         &[],
         &["blk.0.weight"],
     );
@@ -10860,18 +10856,11 @@ async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_an
 #[tokio::test]
 async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keeps_mounted_sets_apart(
 ) {
-    let shard0 = crate::gguf::test_gguf_bytes_raw(
-        &[
-            ("llama.context_length", 4096),
-            ("general.file_type", 15),
-            ("split.no", 0),
-            ("split.count", 2),
-        ],
-        &[
-            ("general.architecture", "llama"),
-            ("tokenizer.chat_template", "{{ prompt }}"),
-        ],
-        &[],
+    let shard0 = crate::gguf::test_split_primary_gguf_bytes(
+        2,
+        "llama",
+        &[("llama.context_length", 4096), ("general.file_type", 15)],
+        &[("tokenizer.chat_template", "{{ prompt }}")],
         &["blk.0.weight"],
     );
     let shard1 = crate::gguf::test_gguf_bytes_raw(
@@ -10930,15 +10919,11 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
 
     // Mounted directory holding two complete split sets (`alpha`: 32+32=64,
     // `beta`: 64+96=160): must report `alpha`'s 64 rather than mixing sets.
-    let alpha1 = crate::gguf::test_gguf_bytes_raw(
-        &[("split.no", 1), ("split.count", 2)],
+    let alpha1 = crate::gguf::test_split_sibling_gguf_bytes(1, 2);
+    let beta0 = crate::gguf::test_split_primary_gguf_bytes(
+        2,
+        "qwen2",
         &[],
-        &[],
-        &["blk.1.weight"],
-    );
-    let beta0 = crate::gguf::test_gguf_bytes_raw(
-        &[("split.no", 0), ("split.count", 2)],
-        &[("general.architecture", "qwen2")],
         &[],
         &["blk.0.weight", "blk.1.weight"],
     );
