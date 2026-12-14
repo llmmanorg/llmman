@@ -260,10 +260,8 @@ fn spawn_probe_subprocess() -> Option<HostGpu> {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn spawn_probe_subprocess_with_vram() -> Option<(HostGpu, u64)> {
     let exe = std::env::current_exe().ok()?;
-    let output = std::process::Command::new(exe)
-        .arg(PROBE_SUBPROCESS_ARG)
-        .output()
-        .ok()?;
+    let output =
+        crate::childproc::output(std::process::Command::new(exe).arg(PROBE_SUBPROCESS_ARG)).ok()?;
     if !output.status.success() {
         return None;
     }

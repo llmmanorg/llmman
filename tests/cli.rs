@@ -279,6 +279,107 @@ fn serve_until_shell_line(
     (daemon, log.join("\n"), rx)
 }
 
+/// A stand-in `docker` whose `pull` sleeps in a child of its own, as a real
+/// pull does for minutes. Returns the file that gets the sleep's pid.
+#[cfg(target_os = "linux")]
+fn write_sleeping_docker(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let pid_file = dir.join("sleep.pid");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  pull) sleep 600 & echo $! > '{}'; wait ;;\nesac\nexit 0\n",
+        pid_file.display()
+    );
+    let path = dir.join("docker");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pid_file
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_pid(pid_file: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+}
+
+/// Whether the process is gone, or only a zombie waiting to be reaped.
+#[cfg(target_os = "linux")]
+fn process_ended(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit(')')
+            .next()
+            .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// Ends the stand-in pull's sleep however the test ends.
+#[cfg(target_os = "linux")]
+struct KillSleeper(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillSleeper {
+    fn drop(&mut self) {
+        if let Some(pid) = recorded_pid(&self.0).filter(|pid| !process_ended(*pid)) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(answer) = check() {
+            return answer;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `llmman serve` stopped during its first image pull leaves nothing of the
+/// pull running: neither the engine's command nor what that started.
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_serve_during_the_image_pull_stops_the_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engine");
+    std::fs::create_dir(&engine).unwrap();
+    let pid_file = write_sleeping_docker(&engine);
+    let _cleanup = KillSleeper(pid_file.clone());
+    let home = dir.path().join("home");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Daemon(
+        llmman()
+            .args(["serve", "--runtime", "docker"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", engine.display()))
+            .env("LLMMAN_HOST", format!("127.0.0.1:{port}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let sleeper = wait_for("the stand-in docker to pull", || recorded_pid(&pid_file));
+    assert!(!process_ended(sleeper));
+    let stopped = Command::new("kill")
+        .args(["-TERM", &daemon.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    let status = wait_for("serve to stop", || daemon.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    wait_for("the pull's child to end", || {
+        process_ended(sleeper).then_some(())
+    });
+}
+
 #[cfg(unix)]
 fn shell_upgrade(shell_url: &str, protocol: Option<&str>) -> u16 {
     let mut req = reqwest::blocking::Client::new()

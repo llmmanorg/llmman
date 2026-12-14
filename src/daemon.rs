@@ -921,7 +921,11 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     // start failed, then wait so no zombie outlives this call. The
     // message must say the daemon was stopped, or the failure would read
     // as retryable against a daemon that is no longer there.
-    stop_group(child.id());
+    // The daemon ends its own startup children first, so give it time.
+    let pid = child.id();
+    stop_group(pid, crate::childproc::STOP_BUDGET, || {
+        child.try_wait().ok().flatten().is_some()
+    });
     let _ = child.wait();
     anyhow::bail!(
         "llmman serve did not start within {}s and was stopped; run 'llmman serve' in the \
@@ -1153,7 +1157,7 @@ fn fetch_message(status: &str) -> String {
 /// for a group that doesn't exist, defeating stop_group's escalation
 /// check.
 #[cfg(unix)]
-fn kill_group(pid: u32, signal: libc::c_int) -> bool {
+pub(crate) fn kill_group(pid: u32, signal: libc::c_int) -> bool {
     let Some(pid) = signalable_pid(pid) else {
         return false;
     };
@@ -1165,14 +1169,14 @@ fn kill_group(pid: u32, signal: libc::c_int) -> bool {
 /// group leader, see detach), with no bare-pid fallback: callers here may
 /// hold a reaped pid, and signalling that could hit a reused process.
 #[cfg(unix)]
-fn signal_group(pid: u32, force: bool) -> bool {
+pub(crate) fn signal_group(pid: u32, force: bool) -> bool {
     kill_group(pid, if force { libc::SIGKILL } else { libc::SIGTERM })
 }
 
 /// Windows equivalent: taskkill's /T already targets the whole process
 /// tree, and fails harmlessly on an already-dead pid.
 #[cfg(windows)]
-fn signal_group(pid: u32, force: bool) -> bool {
+pub(crate) fn signal_group(pid: u32, force: bool) -> bool {
     taskkill(pid, force);
     // taskkill's exit codes don't reliably separate "no such pid" from
     // "needs /F" (a windowless process rejects the graceful form), so
@@ -1185,9 +1189,14 @@ fn signal_group(pid: u32, force: bool) -> bool {
 /// is actually stopped too. The escalation is skipped when the TERM found
 /// nothing to signal (an already-empty group), which keeps bail_if_exited's
 /// fast-fail path free of the grace sleep.
-fn stop_group(pid: u32) {
+///
+/// `grace` bounds the wait, which ends early once `exited` returns true.
+fn stop_group(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
     if signal_group(pid, false) {
-        std::thread::sleep(Duration::from_millis(500));
+        let deadline = std::time::Instant::now() + grace;
+        while !exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         signal_group(pid, true);
     }
 }
@@ -1243,7 +1252,7 @@ fn check_child_startup(
     // fallback here). stop_group only pays its grace sleep when the TERM
     // actually found a survivor, so the common childless fast-fail stays
     // fast.
-    stop_group(pid);
+    stop_group(pid, Duration::from_millis(500), || false);
     // Reading the log now needs no explicit sync: a daemon that fails via
     // its error-exit path reports on stderr, which Rust never buffers,
     // and that fd is redirected straight to the log file, so the reason

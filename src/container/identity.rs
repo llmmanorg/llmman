@@ -145,7 +145,7 @@ fn run_docker_info() -> Result<Option<bool>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = crate::childproc::spawn(&mut cmd).map_err(|e| e.to_string())?;
     match super::wait_with_timeout(&mut child, super::PROBE_TIMEOUT) {
         Ok(Some(status)) if status.success() => {}
         Ok(Some(status)) => return Err(format!("exited with {status}")),

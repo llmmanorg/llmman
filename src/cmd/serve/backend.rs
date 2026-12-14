@@ -242,7 +242,25 @@ fn claim_port(recent: &mut VecDeque<u16>, port: u16) -> bool {
 /// Shared handle onto the last few lines a spawned inference backend wrote
 /// to stdout/stderr — see `spawn_tail_relay`'s own doc comment for why
 /// this exists and `wait_for_ready`'s use of it.
-pub(super) type OutputTail = Arc<StdMutex<VecDeque<String>>>;
+pub(super) type OutputTail = Arc<Tail>;
+
+#[derive(Default)]
+pub(super) struct Tail {
+    lines: StdMutex<VecDeque<String>>,
+    relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Tail {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, VecDeque<String>>> {
+        self.lines.lock()
+    }
+
+    /// Waits up to [`TAIL_DRAIN`] for the relays to reach the end of their pipes.
+    async fn drained(&self) {
+        let relays = std::mem::take(&mut *self.relays.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = tokio::time::timeout(TAIL_DRAIN, futures::future::join_all(relays)).await;
+    }
+}
 
 /// How many trailing output lines `OutputTail` keeps — enough to catch a
 /// one-or-two-line startup failure (a dynamic-linker error, "no such
@@ -264,7 +282,8 @@ fn spawn_tail_relay(
     tail: OutputTail,
     to_stderr: bool,
 ) {
-    tokio::spawn(async move {
+    let owner = tail.clone();
+    let relay = tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if to_stderr {
@@ -280,6 +299,11 @@ fn spawn_tail_relay(
             }
         }
     });
+    owner
+        .relays
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(relay);
 }
 
 pub(super) async fn spawn_llama_server(
@@ -425,7 +449,7 @@ pub(super) async fn spawn_llama_server(
 /// Takes `child`'s piped stdout/stderr and relays both through
 /// [`spawn_tail_relay`], returning the shared tail.
 pub(super) fn tail_child_output(child: &mut tokio::process::Child) -> OutputTail {
-    let tail: OutputTail = Arc::new(StdMutex::new(VecDeque::with_capacity(TAIL_LINES)));
+    let tail = OutputTail::default();
     if let Some(stdout) = child.stdout.take() {
         spawn_tail_relay(stdout, tail.clone(), false);
     }
@@ -1129,6 +1153,18 @@ pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// poll timed out and the load never became ready (seen in CI).
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a dead child's output gets to reach its tail; a descendant that
+/// holds the pipe open would keep the relay waiting.
+const TAIL_DRAIN: Duration = Duration::from_secs(1);
+
+/// The architecture named by llama.cpp's `unknown model architecture: 'asr'`
+/// in a failed load's output.
+fn unknown_architecture(detail: &str) -> Option<&str> {
+    let (_, rest) = detail.split_once("unknown model architecture: '")?;
+    let (arch, _) = rest.split_once('\'')?;
+    Some(arch)
+}
+
 /// Polls `process`'s readiness endpoint ([`Engine::ready_path`]) until
 /// ready, bailing out early if `process` itself exits first (so a
 /// crash-on-startup doesn't hang the caller for the whole deadline).
@@ -1156,6 +1192,9 @@ pub(super) async fn wait_for_ready(
             ));
         }
         if !process.is_alive() {
+            if let Some(tail) = stderr_tail {
+                tail.drained().await;
+            }
             let detail = stderr_tail.and_then(|t| {
                 let lines = t.lock().ok()?;
                 (!lines.is_empty()).then(|| lines.iter().cloned().collect::<Vec<_>>().join(" | "))
@@ -1166,6 +1205,12 @@ pub(super) async fn wait_for_ready(
             // Logged too: a client of the daemon only sees the error.
             if let Some(status) = &status {
                 eprintln!("[llmman] inference server on port {port} exited: {status}");
+            }
+            if let Some(arch) = detail.as_deref().and_then(unknown_architecture) {
+                return Err(anyhow!(
+                    "the inference server did not recognise the model architecture '{arch}' \
+                     and exited while loading"
+                ));
             }
             let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
             return Err(match detail {
@@ -1357,6 +1402,89 @@ mod tests {
             err,
             "inference server on port 1 exited before becoming ready (exit code 3)"
         );
+    }
+
+    #[test]
+    fn an_architecture_llama_cpp_does_not_know_is_named() {
+        let log = "0.00.522.126 E llama_model_load: error loading model: unknown model \
+                   architecture: 'asr' | 0.00.522.140 E llama_model_load_from_file_impl: failed";
+        assert_eq!(unknown_architecture(log), Some("asr"));
+        assert_eq!(
+            unknown_architecture("error loading model: missing tensor"),
+            None
+        );
+        assert_eq!(
+            unknown_architecture("unknown model architecture: 'unterminated"),
+            None
+        );
+    }
+
+    async fn exited_process() -> ModelProcess {
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let mut child = tokio::process::Command::new(shell)
+            .args([flag, "exit 1"])
+            .spawn()
+            .unwrap();
+        child.wait().await.unwrap();
+        ModelProcess::Local(Engine::LlamaServer, child, None)
+    }
+
+    #[tokio::test]
+    async fn a_load_that_dies_on_an_unknown_architecture_names_it_and_claims_no_cause() {
+        let tail = OutputTail::default();
+        tail.lock().unwrap().push_back(
+            "llama_model_load: error loading model: unknown model architecture: 'asr'".into(),
+        );
+        let mut process = exited_process().await;
+        let err = wait_for_ready(&Client::new(), 1, &mut process, Some(&tail))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("architecture 'asr'"), "{err}");
+        assert!(!err.contains("newer"), "a cause was claimed: {err}");
+        assert!(!err.contains("update"), "update advice was given: {err}");
+        assert!(
+            !err.contains("llama_model_load"),
+            "raw log text leaked: {err}"
+        );
+        // not mistaken for a memory failure, which is retried
+        assert!(!super::super::config::looks_like_oom(&err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_that_lands_just_after_the_exit_is_still_reported() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut process = exited_process().await;
+        let tail = OutputTail::default();
+        let (mut pipe, output) = tokio::io::duplex(256);
+        spawn_tail_relay(output, tail.clone(), true);
+        tokio::spawn(async move {
+            sleep(TAIL_DRAIN / 2).await;
+            pipe.write_all(
+                b"llama_model_load: error loading model: unknown model architecture: 'asr'\n",
+            )
+            .await
+            .unwrap();
+        });
+        let err = wait_for_ready(&Client::new(), 1, &mut process, Some(&tail))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("architecture 'asr'"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_whose_pipe_stays_open_is_waited_for_only_so_long() {
+        let tail = OutputTail::default();
+        let (_pipe, output) = tokio::io::duplex(256);
+        spawn_tail_relay(output, tail.clone(), true);
+        let start = Instant::now();
+        tail.drained().await;
+        assert_eq!(start.elapsed(), TAIL_DRAIN);
     }
 
     #[test]

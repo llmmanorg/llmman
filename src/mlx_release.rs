@@ -195,9 +195,8 @@ fn run_uv(uv: &Path, python_dir: &Path, args: &[&OsStr]) -> Result<()> {
     if !std::io::stderr().is_terminal() {
         cmd.env("UV_NO_PROGRESS", "1");
     }
-    let status = cmd
-        .status()
-        .with_context(|| format!("spawn {}", uv.display()))?;
+    let status =
+        crate::childproc::status(&mut cmd).with_context(|| format!("spawn {}", uv.display()))?;
     if !status.success() {
         anyhow::bail!("{} {:?} exited with {status}", uv.display(), args);
     }

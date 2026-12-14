@@ -5582,7 +5582,50 @@ fn reject_stored_openvino_for_pull_only(
     Ok(())
 }
 
+/// The stop signal, subscribed once at startup. Until [`graceful`](StopWatch::graceful)
+/// a stop ends the setup's children and the daemon; after, it is handed to the
+/// graceful shutdown.
+struct StopWatch {
+    stopped: tokio::sync::watch::Receiver<bool>,
+    serving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StopWatch {
+    fn start(pull_only: bool) -> Self {
+        crate::childproc::isolate_children();
+        // Registered here, not when the task first runs: setup children start next.
+        let signal = shutdown_signal();
+        let (tx, stopped) = tokio::sync::watch::channel(false);
+        let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn({
+            let serving = serving.clone();
+            async move {
+                signal.await;
+                let _ = tx.send(true);
+                if !serving.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = tokio::task::spawn_blocking(crate::childproc::terminate_all).await;
+                    // An interrupted --pull-only did not finish its pull.
+                    std::process::exit(i32::from(pull_only));
+                }
+            }
+        });
+        StopWatch { stopped, serving }
+    }
+
+    /// From here shutdown is graceful: resolves when a stop is signalled.
+    fn graceful(mut self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.serving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if self.stopped.wait_for(|stopped| *stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
+    let startup = StopWatch::start(_args.pull_only);
     let requested = _args.runtime;
     // On macOS, mlx_lm.server is sourced the way llama-server is: own
     // install under `bin`/`auto` (the latter with a PATH fallback), PATH
@@ -5668,6 +5711,11 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
                  the first safetensors model load will retry it"
             ),
         }
+    }
+
+    // The watcher exits once the children are gone; returning would not wait.
+    if crate::childproc::stopping() {
+        std::future::pending::<()>().await;
     }
 
     if _args.pull_only {
@@ -6010,11 +6058,14 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         }
     }
 
+    let stop = startup.graceful();
     // Owns the port record, so clients stop using the port as soon as
     // shutdown begins, before the listener closes.
     let shutdown = async move {
-        shutdown_signal().await;
+        stop.await;
         drop(port_record);
+        // Before the drain: a request waiting on a pull would hold it.
+        let _ = tokio::task::spawn_blocking(crate::childproc::terminate_all).await;
     };
     match tls {
         None => {
@@ -6069,29 +6120,49 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
 /// first (Ollama's app on darwin, sbx). Trapping it means an in-flight
 /// request gets a chance to finish (axum stops accepting and drains) and
 /// loaded models are unloaded deliberately, instead of the whole process
-/// group being torn down mid-write.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+/// group being torn down mid-write. The handlers are installed on the call,
+/// not when the future is first polled.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Installing a handler can fail: that arm then never resolves, rather
+    // than shutting down immediately for no reason.
+    #[cfg(unix)]
+    let (mut ctrl_c, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt()).ok(),
+            signal(SignalKind::terminate()).ok(),
+        )
     };
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
+    async fn recv(sig: &mut Option<tokio::signal::unix::Signal>) {
+        match sig {
+            Some(sig) => {
                 sig.recv().await;
             }
-            // Installing the handler failed: never resolve on this arm
-            // rather than shutting down immediately for no reason.
-            Err(_) => std::future::pending().await,
+            None => std::future::pending().await,
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
     }
-    eprintln!("llmman serve shutting down");
+    #[cfg(not(unix))]
+    let mut ctrl_c = tokio::signal::windows::ctrl_c().ok();
+    #[cfg(not(unix))]
+    async fn recv(sig: &mut Option<tokio::signal::windows::CtrlC>) {
+        match sig {
+            Some(sig) => {
+                sig.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+    async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = recv(&mut ctrl_c) => {}
+            _ = recv(&mut terminate) => {}
+        }
+        #[cfg(not(unix))]
+        recv(&mut ctrl_c).await;
+        eprintln!("llmman serve shutting down");
+    }
 }
 
 #[cfg(test)]
