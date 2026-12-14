@@ -146,6 +146,11 @@ serve (media, or a GGUF that goes to ds4-server), and when `LLMMAN_LLAMA_ARGS`
 or a `LLAMA_ARG_*` variable sets llama-server's context size, slots or KV
 unification itself.
 
+Each row also carries `context_length`, the window one request may fill, for
+clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded model
+without one (vLLM, SGLang) the window it was loaded with. A row with neither
+has no `context_length`.
+
 `/props` is llama-server's router-mode endpoint: the router's own, or with
 `?model=` that model's llama-server's (context window, slots, modalities,
 chat template). A model that is not a loaded llama-server is a `404`. Unlike

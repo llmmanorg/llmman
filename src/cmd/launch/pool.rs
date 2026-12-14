@@ -7,6 +7,7 @@ use super::common::{check_subcommand, daemon_no_proxy_env, forwarded_model};
 use super::models::ModelList;
 use super::sandbox::State;
 use super::{env_dir, exec_with_env_removing, find_on_path, server};
+use crate::{hybrid, providers};
 
 const BASE_URL_ENV: &str = "POOLSIDE_STANDALONE_BASE_URL";
 const API_KEY_ENV: &str = "POOLSIDE_API_KEY";
@@ -46,9 +47,7 @@ pub(super) fn check_pool_args(extra_args: &[String]) -> anyhow::Result<()> {
     )
 }
 
-/// The model goes in the environment because `pool exec` has no `-m`. The
-/// window does too: Pool reads it from `/v1/models` only as `context_length`
-/// or `max_model_len`, which llmman does not report.
+/// The model goes in the environment because `pool exec` has no `-m`.
 pub(super) fn launch_pool(
     model: &str,
     api_key: &str,
@@ -101,9 +100,7 @@ fn pool_install_dirs(
 
 /// A forwarded `-m`/`--model` goes in the model variable too, so Pool runs it
 /// whether it reads the flag or the variable; with neither, Pool asks llmman
-/// for a Poolside model. When the window is unknown, as a forwarded model's
-/// is, the window variable is removed rather than set, so Pool cannot inherit
-/// a limit meant for another model.
+/// for a Poolside model.
 fn pool_env(
     model: &str,
     api_key: &str,
@@ -123,7 +120,9 @@ fn pool_env(
         if !model.is_empty() {
             env.push((MODEL_ENV, model.to_string()));
         }
-        match context_window.filter(|w| *w > 0) {
+        // The variable would override the window `/v1/models` gives a listed model.
+        let unlisted = providers::is_remote_ref(model) || hybrid::is_hybrid_ref(model);
+        match context_window.filter(|w| *w > 0 && unlisted) {
             Some(window) => env.push((CONTEXT_LENGTH_ENV, window.to_string())),
             None => remove.push(CONTEXT_LENGTH_ENV),
         }
@@ -176,22 +175,31 @@ mod tests {
     }
 
     #[test]
-    fn env_points_pool_at_llmman_with_the_model_and_its_window() {
+    fn env_points_pool_at_llmman_with_the_model() {
         let (env, remove) = pool_env("qwen3.5:0.8b", "secret", Some(40_960), SERVER, None);
         assert_eq!(get(&env, BASE_URL_ENV), Some("http://127.0.0.1:17434/v1"));
         assert_eq!(get(&env, API_KEY_ENV), Some("secret"));
         assert_eq!(get(&env, MODEL_ENV), Some("qwen3.5:0.8b"));
-        assert_eq!(get(&env, CONTEXT_LENGTH_ENV), Some("40960"));
-        assert_eq!(env.len(), 4);
-        assert_eq!(remove, ["POOLSIDE_API_URL", "POOLSIDE_TOKEN"]);
+        assert_eq!(env.len(), 3);
+        assert_eq!(
+            remove,
+            ["POOLSIDE_API_URL", "POOLSIDE_TOKEN", CONTEXT_LENGTH_ENV]
+        );
     }
 
     #[test]
-    fn an_unknown_window_is_neither_set_nor_inherited() {
-        for window in [None, Some(0)] {
-            let (env, remove) = pool_env("m", "k", window, SERVER, None);
-            assert_eq!(get(&env, CONTEXT_LENGTH_ENV), None, "{window:?}");
-            assert!(remove.contains(&CONTEXT_LENGTH_ENV), "{window:?}");
+    fn a_provider_model_or_a_pair_carries_its_window() {
+        let hosted = "llmman.provider/openai/gpt-5";
+        let pair = hybrid::pair_with_local("qwen3.5:0.8b", hosted).unwrap();
+        for model in [hosted, pair.as_str()] {
+            let (env, remove) = pool_env(model, "k", Some(400_000), SERVER, None);
+            assert_eq!(get(&env, CONTEXT_LENGTH_ENV), Some("400000"), "{model}");
+            assert!(!remove.contains(&CONTEXT_LENGTH_ENV), "{model}");
+            for window in [None, Some(0)] {
+                let (env, remove) = pool_env(model, "k", window, SERVER, None);
+                assert_eq!(get(&env, CONTEXT_LENGTH_ENV), None, "{model} {window:?}");
+                assert!(remove.contains(&CONTEXT_LENGTH_ENV), "{model} {window:?}");
+            }
         }
     }
 

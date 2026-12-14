@@ -53,23 +53,24 @@ pub(super) async fn handle_openai_models(
     .await
     .context("list models task panicked")??;
     // What serves each row, under its own name or, for a model loaded by
-    // digest, its digest: `Some(port)` for a llama-server (the one backend
-    // whose own `/v1/models` is read below).
-    let serving: Vec<Option<Option<u16>>> = {
+    // digest, its digest: the port of a llama-server (the one backend whose
+    // own `/v1/models` is read below), and the window the load recorded.
+    let serving: Vec<Option<(Option<u16>, Option<u32>)>> = {
         let mgr = state.0.manager.lock().await;
         rows.iter()
             .map(|(img, _)| {
                 let m = mgr.running.get(&img.reference).or_else(|| {
                     running_by_digest(&mgr.running, &img.reference, &img.digest).map(|(_, m)| m)
                 })?;
-                Some((m.process.engine() == Engine::LlamaServer).then_some(m.port))
+                let llama_port = (m.process.engine() == Engine::LlamaServer).then_some(m.port);
+                Some((llama_port, m.context_window))
             })
             .collect()
     };
     // Concurrently, each bounded, so a stuck backend cannot hold up the list.
-    let live = futures::future::join_all(serving.iter().map(|port| async {
-        match port {
-            Some(Some(port)) => backend_model_facts(&state.0.client, *port).await,
+    let live = futures::future::join_all(serving.iter().map(|serving| async {
+        match serving {
+            Some((Some(port), _)) => backend_model_facts(&state.0.client, *port).await,
             _ => None,
         }
     }))
@@ -111,6 +112,11 @@ pub(super) async fn handle_openai_models(
             if let Some(live) = live {
                 entry.as_object_mut().unwrap().extend(live);
             }
+            if entry["meta"]["n_ctx"].is_null() {
+                if let Some((_, Some(window))) = serving {
+                    entry["context_length"] = (*window).into();
+                }
+            }
             entry
         })
         .collect();
@@ -128,7 +134,7 @@ pub(super) async fn handle_openai_models(
                         if let Some(meta) = have["meta"].as_object_mut() {
                             meta.remove("n_ctx");
                         }
-                        for key in ["status", "meta", "architecture"] {
+                        for key in ["status", "meta", "architecture", "context_length"] {
                             if let Some(value) = m.get(key) {
                                 have[key] = value.clone();
                             }
@@ -137,6 +143,14 @@ pub(super) async fn handle_openai_models(
                     Some(_) => {}
                     None => data.push(m.clone()),
                 }
+            }
+        }
+    }
+    // After the peer merge, so a row that took a peer's `meta` uses its `n_ctx`.
+    for entry in &mut data {
+        if entry.get("context_length").is_none() {
+            if let Some(n_ctx) = entry["meta"]["n_ctx"].as_u64() {
+                entry["context_length"] = n_ctx.into();
             }
         }
     }

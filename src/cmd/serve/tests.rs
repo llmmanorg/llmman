@@ -10008,6 +10008,7 @@ async fn v1_models_carries_the_trained_context_of_models_that_are_not_loaded() {
         serde_json::json!({ "input_modalities": ["text"], "output_modalities": ["text"] })
     );
     assert_eq!(text["status"]["value"], "unloaded");
+    assert_eq!(text["context_length"], 4096);
 
     let embed = listed(&v, "modelsembed");
     assert_eq!(
@@ -10015,9 +10016,11 @@ async fn v1_models_carries_the_trained_context_of_models_that_are_not_loaded() {
         serde_json::json!({ "n_ctx": 4096, "n_ctx_train": 4096 })
     );
     assert_eq!(embed.get("architecture"), None);
+    assert_eq!(embed["context_length"], 4096);
 
     let st = listed(&v, "modelsst");
     assert_eq!(st.get("meta"), None);
+    assert_eq!(st.get("context_length"), None);
     assert_eq!(
         st["architecture"]["input_modalities"],
         serde_json::json!(["text"])
@@ -10078,8 +10081,11 @@ async fn v1_models_reports_the_context_an_unloaded_model_would_start_with() {
              embedding {embedding_ctx:?}"
         );
         assert_eq!(listed(&v, "text")["meta"]["n_ctx"], text, "{case}");
+        assert_eq!(listed(&v, "text")["context_length"], text, "{case}");
         assert_eq!(listed(&v, "embed")["meta"]["n_ctx"], embedding, "{case}");
+        assert_eq!(listed(&v, "embed")["context_length"], embedding, "{case}");
         assert_eq!(listed(&v, "image")["meta"].get("n_ctx"), None, "{case}");
+        assert_eq!(listed(&v, "image").get("context_length"), None, "{case}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -10127,6 +10133,13 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
     ] {
         mark_loaded(&state, &format!("docker.io/ai/{name}:latest"), engine, port).await;
     }
+    {
+        let mut manager = state.0.manager.lock().await;
+        for (name, window) in [("vllm", 16_384), ("dead", 2_048)] {
+            let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
+            manager.running.get_mut(&key).unwrap().context_window = Some(window);
+        }
+    }
     let (_, v) = get_json(&base, "/v1/models").await;
     drop(silent);
     let _ = std::fs::remove_dir_all(&dir);
@@ -10136,15 +10149,17 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
     assert_eq!(full["meta"], live["data"][0]["meta"]);
     assert_eq!(full["architecture"], live["data"][0]["architecture"]);
     assert_eq!(full["id"], "docker.io/ai/full:latest");
+    assert_eq!(full["context_length"], 32768);
 
     let older = listed(&v, "older");
     assert_eq!(older["meta"], serde_json::json!({ "n_ctx": 8192 }));
+    assert_eq!(older["context_length"], 8192);
     assert_eq!(
         older["architecture"]["input_modalities"],
         serde_json::json!(["text"])
     );
 
-    for name in ["vllm", "dead"] {
+    for (name, window) in [("vllm", 16_384), ("dead", 2_048)] {
         let entry = listed(&v, name);
         assert_eq!(entry["status"]["value"], "loaded", "{name}");
         assert_eq!(
@@ -10152,6 +10167,7 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
             serde_json::json!({ "n_ctx_train": 4096 }),
             "{name}"
         );
+        assert_eq!(entry["context_length"], window, "{name}");
     }
 }
 
@@ -10183,6 +10199,7 @@ async fn a_model_loaded_by_digest_is_found_through_its_tag() {
     let entry = listed(&v, "bydigest");
     assert_eq!(entry["status"]["value"], "loaded");
     assert_eq!(entry["meta"], serde_json::json!({ "n_ctx": 65536 }));
+    assert_eq!(entry["context_length"], 65536);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10203,10 +10220,15 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
         "id": "docker.io/ai/metaless:latest", "object": "model",
         "status": { "value": "loaded" },
     });
+    let windowed = serde_json::json!({
+        "id": "docker.io/ai/windowed:latest", "object": "model",
+        "status": { "value": "loaded" },
+        "context_length": 444,
+    });
     let peer = mock_llama_server(&[(
         "/v1/models",
         serde_json::json!({
-            "data": [peer_row("remote", 111), peer_row("local", 222), metaless],
+            "data": [peer_row("remote", 111), peer_row("local", 222), metaless, windowed],
         }),
     )])
     .await;
@@ -10217,7 +10239,7 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     .await;
     let dir = fresh_store_dir("peerfacts");
     let store = OciStore::open(&dir).unwrap();
-    for name in ["remote", "local", "metaless"] {
+    for name in ["remote", "local", "metaless", "windowed"] {
         store_one_model(&store, name, GGUF_V3, "model.gguf", &gguf_bytes(&[]));
     }
     let mut inner = test_inner(dir.clone());
@@ -10237,6 +10259,7 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     let remote = listed(&v, "remote");
     assert_eq!(remote["status"]["value"], "loaded");
     assert_eq!(remote["meta"], serde_json::json!({ "n_ctx": 111 }));
+    assert_eq!(remote["context_length"], 111);
     assert_eq!(
         remote["architecture"]["input_modalities"],
         serde_json::json!(["text", "image"])
@@ -10245,9 +10268,14 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
         listed(&v, "local")["meta"],
         serde_json::json!({ "n_ctx": 333 })
     );
+    assert_eq!(listed(&v, "local")["context_length"], 333);
     let metaless = listed(&v, "metaless");
     assert_eq!(metaless["status"]["value"], "loaded");
     assert_eq!(metaless["meta"], serde_json::json!({ "n_ctx_train": 4096 }));
+    assert_eq!(metaless.get("context_length"), None);
+    let windowed = listed(&v, "windowed");
+    assert_eq!(windowed["meta"], serde_json::json!({ "n_ctx_train": 4096 }));
+    assert_eq!(windowed["context_length"], 444);
 }
 
 /// `/api/tags` reports what `/api/show` does for the same model. The GGUF is
