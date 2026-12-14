@@ -71,7 +71,7 @@ struct SourceRef {
 impl SourceRef {
     fn parse(r: &str) -> anyhow::Result<SourceRef> {
         let (name, reference) = match r.split_once('@') {
-            Some((n, d)) => (n, d.to_string()),
+            Some((n, d)) => (crate::storage::oci::repo_name(n), d.to_string()),
             None => {
                 let slash = r.rfind('/').map_or(0, |i| i + 1);
                 match r[slash..].find(':') {
@@ -84,13 +84,18 @@ impl SourceRef {
             bail!("{r} is not an image reference");
         }
         let (host, repo) = match name.split_once('/') {
-            Some((h, rest)) if h.contains('.') || h.contains(':') || h == "localhost" => {
+            Some((h, rest))
+                if h.contains('.') || h.contains(':') || h.eq_ignore_ascii_case("localhost") =>
+            {
                 (h.to_string(), rest.to_string())
             }
             _ => ("docker.io".to_string(), name.to_string()),
         };
+        if repo.is_empty() {
+            bail!("{r} is not an image reference");
+        }
         let docker_hub = matches!(
-            host.as_str(),
+            host.to_ascii_lowercase().as_str(),
             "docker.io" | "index.docker.io" | "registry-1.docker.io"
         );
         let repo = if docker_hub && !repo.contains('/') {
@@ -116,10 +121,12 @@ impl SourceRef {
     }
 
     fn base(&self) -> String {
-        let name = self.host.split(':').next().unwrap_or("");
-        let local =
-            matches!(name, "localhost" | "127.0.0.1" | "[::1]") || name.ends_with(".localhost");
-        format!("{}://{}", if local { "http" } else { "https" }, self.host)
+        let scheme = if client::is_loopback_authority(&self.host) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{}", self.host)
     }
 }
 
@@ -246,7 +253,7 @@ impl Source {
         })
     }
 
-    fn request(
+    fn request_without_auth(
         &self,
         path: &str,
         accept: Option<&str>,
@@ -260,6 +267,16 @@ impl Source {
             let to = to.map_or(String::new(), |t| t.to_string());
             rq = rq.header("range", format!("bytes={from}-{to}"));
         }
+        rq
+    }
+
+    fn request(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        range: Option<(u64, Option<u64>)>,
+    ) -> reqwest::RequestBuilder {
+        let mut rq = self.request_without_auth(path, accept, range);
         if let Some(t) = self.token.lock().unwrap().clone() {
             rq = rq.bearer_auth(t);
         }
@@ -281,7 +298,11 @@ impl Source {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            if challenge.to_ascii_lowercase().starts_with("bearer") {
+            if challenge
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("bearer")
+            {
                 let p = challenge_params(&challenge);
                 let realm = p
                     .get("realm")
@@ -315,18 +336,15 @@ impl Source {
                     .ok_or_else(|| anyhow!("the token service sent no token"))?
                     .to_string();
                 *self.token.lock().unwrap() = Some(tok);
-            } else if let Some((u, pw)) = &self.creds {
-                let mut rq = self
-                    .http
-                    .get(format!("{}{path}", self.base))
-                    .basic_auth(u, Some(pw));
-                if let Some(a) = accept {
-                    rq = rq.header("accept", a);
-                }
-                res = rq.send().await?;
-            }
-            if self.token.lock().unwrap().is_some() {
                 res = self.request(path, accept, range).send().await?;
+            } else if let Some((u, pw)) = &self.creds {
+                let rq = self.request_without_auth(path, accept, range);
+                let rq = if u == "<token>" {
+                    rq.bearer_auth(pw)
+                } else {
+                    rq.basic_auth(u, Some(pw))
+                };
+                res = rq.send().await?;
             }
         }
         if !res.status().is_success() {
@@ -373,46 +391,53 @@ impl Source {
     /// arrives. `Ok(false)` when the registry does not answer a range with `206`.
     async fn blob_ranged(&self, digest: &str, size: u64, part: &Path) -> anyhow::Result<bool> {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(part)?;
-        f.set_len(size)?;
-        drop(f);
-        let step = size.div_ceil(self.parallel as u64).max(8 << 20);
-        let starts: Vec<u64> = (0..size).step_by(step as usize).collect();
-        let results: Vec<anyhow::Result<bool>> = futures::stream::iter(starts)
-            .map(|from| async move {
-                let to = (from + step).min(size) - 1;
-                let res = self
-                    .send(
-                        &format!("/v2/{}/blobs/{digest}", self.repo),
-                        None,
-                        Some((from, Some(to))),
-                    )
-                    .await?;
-                if res.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                    return Ok(false);
-                }
-                let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
-                f.seek(std::io::SeekFrom::Start(from)).await?;
-                let mut stream = res.bytes_stream();
-                while let Some(b) = stream.try_next().await? {
-                    self.downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
-                    f.write_all(&b).await?;
-                }
-                f.flush().await?;
-                Ok(true)
-            })
-            .buffer_unordered(self.parallel)
-            .collect()
-            .await;
-        let mut all = true;
-        for r in results {
-            all &= r?;
+        let res: anyhow::Result<bool> = async {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(part)?;
+            f.set_len(size)?;
+            drop(f);
+            let step = size.div_ceil(self.parallel as u64).max(8 << 20);
+            let starts: Vec<u64> = (0..size).step_by(step as usize).collect();
+            let results: Vec<anyhow::Result<bool>> = futures::stream::iter(starts)
+                .map(|from| async move {
+                    let to = (from + step).min(size) - 1;
+                    let res = self
+                        .send(
+                            &format!("/v2/{}/blobs/{digest}", self.repo),
+                            None,
+                            Some((from, Some(to))),
+                        )
+                        .await?;
+                    if res.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Ok(false);
+                    }
+                    let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+                    f.seek(std::io::SeekFrom::Start(from)).await?;
+                    let mut stream = res.bytes_stream();
+                    while let Some(b) = stream.try_next().await? {
+                        self.downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        f.write_all(&b).await?;
+                    }
+                    f.flush().await?;
+                    Ok(true)
+                })
+                .buffer_unordered(self.parallel)
+                .collect()
+                .await;
+            let mut all = true;
+            for r in results {
+                all &= r?;
+            }
+            Ok(all)
         }
-        Ok(all)
+        .await;
+        if !matches!(res, Ok(true)) {
+            let _ = std::fs::remove_file(part);
+        }
+        res
     }
 
     /// Downloads blob `digest` (of `size` bytes) to `dest`, continuing a partial file, and checks its digest.
@@ -433,6 +458,10 @@ impl Source {
         }
         for _ in 0..2 {
             let mut have = std::fs::metadata(&part).map_or(0, |m| m.len());
+            if have > size {
+                let _ = std::fs::remove_file(&part);
+                have = 0;
+            }
             if have < size || size == 0 {
                 let res = self
                     .send(
@@ -1001,5 +1030,261 @@ mod tests {
             layer_annotations(&json!({ "annotations": { "io.containers.estargz.x": "1" } }))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn source_ref_handles_tag_with_digest_ipv6_loopback_and_empty_repo() {
+        for (input, host, repo, reference, base) in [
+            (
+                "alpine:3.21@sha256:abc",
+                "registry-1.docker.io",
+                "library/alpine",
+                "sha256:abc",
+                "https://registry-1.docker.io",
+            ),
+            (
+                "ghcr.io/org/app:v1@sha256:abc",
+                "ghcr.io",
+                "org/app",
+                "sha256:abc",
+                "https://ghcr.io",
+            ),
+            (
+                "[::1]:5000/lib/app:v1@sha256:abc",
+                "[::1]:5000",
+                "lib/app",
+                "sha256:abc",
+                "http://[::1]:5000",
+            ),
+            (
+                "[::1]/lib/app",
+                "[::1]",
+                "lib/app",
+                "latest",
+                "http://[::1]",
+            ),
+            (
+                "LOCALHOST:5000/lib/app:v1",
+                "LOCALHOST:5000",
+                "lib/app",
+                "v1",
+                "http://LOCALHOST:5000",
+            ),
+        ] {
+            let r = SourceRef::parse(input).unwrap();
+            assert_eq!(
+                (
+                    r.host.as_str(),
+                    r.repo.as_str(),
+                    r.reference.as_str(),
+                    r.base().as_str()
+                ),
+                (host, repo, reference, base),
+                "{input}"
+            );
+        }
+        for bad in ["ghcr.io/", "ghcr.io/:v1", ":v1@sha256:abc", "alpine@"] {
+            assert!(SourceRef::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn test_source(base: String, creds: Option<(String, String)>, parallel: usize) -> Source {
+        Source {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            repo: "lib/app".into(),
+            creds,
+            token: Mutex::new(None),
+            downloaded: AtomicU64::new(0),
+            parallel,
+        }
+    }
+
+    async fn spawn_mock(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn basic_auth_retry_preserves_range_header_and_token_credentials() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use base64::Engine as _;
+
+        let payload = b"0123456789abcdef".to_vec();
+        let digest = sha256_of(&payload);
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:secret")
+        );
+
+        let seen_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let app = {
+            let payload = payload.clone();
+            let expected_basic = expected_basic.clone();
+            let seen_ranges = seen_ranges.clone();
+            let seen_auths = seen_auths.clone();
+            axum::Router::new().route(
+                "/v2/lib/app/blobs/:digest",
+                get(move |headers: HeaderMap| {
+                    let payload = payload.clone();
+                    let expected_basic = expected_basic.clone();
+                    let seen_ranges = seen_ranges.clone();
+                    let seen_auths = seen_auths.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let Some(auth) = auth else {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [("www-authenticate", r#"Basic realm="test""#)],
+                                Vec::<u8>::new(),
+                            )
+                                .into_response();
+                        };
+                        seen_auths.lock().unwrap().push(auth.clone());
+                        if auth != expected_basic && auth != "Bearer tok123" {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let range = headers
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        seen_ranges.lock().unwrap().push(range.clone());
+                        if let Some(r) =
+                            range.and_then(|v| v.strip_prefix("bytes=").map(str::to_string))
+                        {
+                            let start: usize = r.split('-').next().unwrap().parse().unwrap();
+                            return (StatusCode::PARTIAL_CONTENT, payload[start..].to_vec())
+                                .into_response();
+                        }
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            )
+        };
+        let (base, handle) = spawn_mock(app).await;
+
+        // 1. Basic auth resume preserves Range: bytes=4- and downloads only the remaining 12 bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("basic.blob");
+        std::fs::write(dest.with_extension("part"), &payload[..4]).unwrap();
+        let src = test_source(base.clone(), Some(("alice".into(), "secret".into())), 1);
+        src.blob_to(&digest, payload.len() as u64, &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert_eq!(src.downloaded.load(Ordering::Relaxed), 12);
+        assert_eq!(
+            seen_ranges.lock().unwrap().as_slice(),
+            &[Some("bytes=4-".to_string())]
+        );
+
+        // 2. Docker identitytoken ("<token>") sends Bearer auth and still preserves Range.
+        let dest2 = dir.path().join("token.blob");
+        std::fs::write(dest2.with_extension("part"), &payload[..6]).unwrap();
+        let src2 = test_source(base, Some(("<token>".into(), "tok123".into())), 1);
+        src2.blob_to(&digest, payload.len() as u64, &dest2)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest2).unwrap(), payload);
+        assert_eq!(src2.downloaded.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            seen_auths.lock().unwrap().as_slice(),
+            &[expected_basic, "Bearer tok123".to_string()]
+        );
+        assert_eq!(
+            seen_ranges.lock().unwrap().as_slice(),
+            &[Some("bytes=4-".to_string()), Some("bytes=6-".to_string())]
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn blob_ranged_removes_preallocated_part_on_non_partial_response_and_error() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let payload = vec![0x42u8; 4096];
+        let digest = sha256_of(&payload);
+
+        let app_200 = {
+            let payload = payload.clone();
+            axum::Router::new().route(
+                "/v2/lib/app/blobs/:digest",
+                get(move || {
+                    let payload = payload.clone();
+                    async move { (StatusCode::OK, payload) }
+                }),
+            )
+        };
+        let (base_200, h1) = spawn_mock(app_200).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("nonpartial.part");
+        let src = test_source(base_200, None, 2);
+        assert!(!src
+            .blob_ranged(&digest, payload.len() as u64, &part)
+            .await
+            .unwrap());
+        assert!(
+            !part.exists(),
+            "fallback to sequential download must not leave a full-size zero-filled .part file"
+        );
+        h1.abort();
+
+        let app_err = axum::Router::new().route(
+            "/v2/lib/app/blobs/:digest",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let (base_err, h2) = spawn_mock(app_err).await;
+        let part_err = dir.path().join("err.part");
+        let src_err = test_source(base_err, None, 2);
+        assert!(src_err
+            .blob_ranged(&digest, payload.len() as u64, &part_err)
+            .await
+            .is_err());
+        assert!(
+            !part_err.exists(),
+            "a failed ranged fetch must not leave a pre-allocated .part file behind"
+        );
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn blob_to_discards_oversized_part_file_including_zero_byte_blobs() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let digest = sha256_of(&[]);
+        let app = axum::Router::new().route(
+            "/v2/lib/app/blobs/:digest",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("range") {
+                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                }
+                (StatusCode::OK, Vec::<u8>::new()).into_response()
+            }),
+        );
+        let (base, handle) = spawn_mock(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("empty.blob");
+        std::fs::write(dest.with_extension("part"), b"stale bytes").unwrap();
+        let src = test_source(base, None, 1);
+        src.blob_to(&digest, 0, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
+        handle.abort();
     }
 }

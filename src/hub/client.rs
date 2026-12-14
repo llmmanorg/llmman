@@ -66,7 +66,11 @@ impl Remote {
         let name = crate::storage::oci::repo_name(name);
         let (authority, repo) = name
             .split_once('/')
+            .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
             .ok_or_else(|| anyhow!("{r} names no host: write HOST[:PORT]/OWNER/NAME[:TAG]"))?;
+        if reference.is_empty() {
+            bail!("{r} has an empty tag or digest");
+        }
         Ok(Remote {
             authority: authority.to_string(),
             repo: repo.to_string(),
@@ -85,19 +89,30 @@ impl Remote {
     }
 
     pub fn base(&self, opts: &ClientOpts) -> String {
-        let host = self.authority.split(':').next().unwrap_or("");
-        let local =
-            matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost");
-        format!(
-            "{}://{}",
-            if opts.plain_http || local {
-                "http"
-            } else {
-                "https"
-            },
-            self.authority
-        )
+        let scheme = if opts.plain_http || is_loopback_authority(&self.authority) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{}", self.authority)
     }
+}
+
+pub(super) fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((bracketed, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        return bracketed == "::1";
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1")
+        || (lower.ends_with(".localhost") && lower.len() > ".localhost".len())
 }
 
 pub(super) struct Api {
@@ -903,4 +918,94 @@ async fn assemble(
         bail!("the assembled blob hashes to {actual}, not {digest}");
     }
     Ok(fetched.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_parse_and_base_handle_ipv6_loopback_and_case() {
+        let opts = ClientOpts::default();
+        for (input, authority, repo, reference, base) in [
+            (
+                "[::1]:5000/owner/model:v1",
+                "[::1]:5000",
+                "owner/model",
+                "v1",
+                "http://[::1]:5000",
+            ),
+            (
+                "[::1]/owner/model",
+                "[::1]",
+                "owner/model",
+                "latest",
+                "http://[::1]",
+            ),
+            (
+                "LOCALHOST:5000/owner/model:v1",
+                "LOCALHOST:5000",
+                "owner/model",
+                "v1",
+                "http://LOCALHOST:5000",
+            ),
+            (
+                "hub.LOCALHOST:5000/owner/model:v1",
+                "hub.LOCALHOST:5000",
+                "owner/model",
+                "v1",
+                "http://hub.LOCALHOST:5000",
+            ),
+            (
+                "127.0.0.1:5000/owner/model:v1",
+                "127.0.0.1:5000",
+                "owner/model",
+                "v1",
+                "http://127.0.0.1:5000",
+            ),
+            (
+                "[2001:db8::1]:5000/owner/model:v1",
+                "[2001:db8::1]:5000",
+                "owner/model",
+                "v1",
+                "https://[2001:db8::1]:5000",
+            ),
+            (
+                "[::1]example.com/owner/model:v1",
+                "[::1]example.com",
+                "owner/model",
+                "v1",
+                "https://[::1]example.com",
+            ),
+            (
+                ".localhost:5000/owner/model:v1",
+                ".localhost:5000",
+                "owner/model",
+                "v1",
+                "https://.localhost:5000",
+            ),
+            (
+                "ghcr.io/owner/model:v1@sha256:abc",
+                "ghcr.io",
+                "owner/model",
+                "sha256:abc",
+                "https://ghcr.io",
+            ),
+        ] {
+            let r = Remote::parse(input).unwrap();
+            assert_eq!(
+                (
+                    r.authority.as_str(),
+                    r.repo.as_str(),
+                    r.reference.as_str(),
+                    r.base(&opts).as_str()
+                ),
+                (authority, repo, reference, base),
+                "{input}"
+            );
+        }
+        for bad in ["", "localhost:5000/", "localhost:5000/owner/model:"] {
+            assert!(Remote::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }
