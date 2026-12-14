@@ -783,14 +783,11 @@ pub(crate) fn test_gguf_bytes_with(extra_u32: &[(&str, u32)]) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn test_split_gguf_bytes(split_no: u32, split_count: u32) -> Vec<u8> {
     let tensor_name = format!("blk.{split_no}.weight");
-    test_gguf_bytes_raw(
-        &[
-            ("llama.context_length", 4096),
-            ("split.no", split_no),
-            ("split.count", split_count),
-        ],
+    test_split_shard_gguf_bytes(
+        split_no,
+        split_count,
+        &[("llama.context_length", 4096)],
         &[("general.architecture", "llama")],
-        &[],
         &[tensor_name.as_str()],
     )
 }

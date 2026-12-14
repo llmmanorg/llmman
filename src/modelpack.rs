@@ -4253,10 +4253,7 @@ mod tests {
         // non-integer split.no, corrupt shards, oversized split.count, and
         // incomplete split sets fail naming the offending file.
         let gguf_bytes = |u32s: &[(&str, u32)], strs: &[(&str, &str)]| -> Vec<u8> {
-            let p = crate::gguf::write_test_gguf_with_strings(u32s, strs);
-            let bytes = std::fs::read(&p).unwrap();
-            let _ = std::fs::remove_file(&p);
-            bytes
+            crate::gguf::test_gguf_bytes_with_bools(u32s, strs, &[])
         };
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
@@ -4266,7 +4263,7 @@ mod tests {
         let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
         let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
         let s_str_count = gguf_bytes(&[("split.no", 2)], &[("split.count", "3")]);
-        let s_zero_count = gguf_bytes(&[("split.no", 0), ("split.count", 0)], &[]);
+        let s_zero_count = crate::gguf::test_split_gguf_bytes(0, 0);
         let corrupt = b"GGUF    truncated".as_slice();
         for (tag, files, expected_sub) in [
             (
@@ -5829,15 +5826,16 @@ mod tests {
     }
 
     fn split_primary_explicit_meta_fixture(split_count: u32) -> Vec<u8> {
-        crate::gguf::test_gguf_bytes_with_bools(
+        crate::gguf::test_split_primary_gguf_bytes(
+            split_count,
+            "llama",
             &[
+                ("llama.context_length", 4096),
                 ("general.parameter_count", 700_000_000),
                 ("general.file_type", 15),
-                ("split.no", 0),
-                ("split.count", split_count),
             ],
             &[],
-            &[],
+            &["blk.0.weight"],
         )
     }
 
