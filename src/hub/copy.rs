@@ -70,17 +70,8 @@ struct SourceRef {
 
 impl SourceRef {
     fn parse(r: &str) -> anyhow::Result<SourceRef> {
-        let (name, reference) = match r.split_once('@') {
-            Some((n, d)) => (crate::storage::oci::repo_name(n), d.to_string()),
-            None => {
-                let slash = r.rfind('/').map_or(0, |i| i + 1);
-                match r[slash..].find(':') {
-                    Some(i) => (&r[..slash + i], r[slash + i + 1..].to_string()),
-                    None => (r, "latest".to_string()),
-                }
-            }
-        };
-        if name.is_empty() || reference.is_empty() {
+        let (name, reference) = client::split_name_and_reference(r)?;
+        if name.is_empty() {
             bail!("{r} is not an image reference");
         }
         let (host, repo) = match name.split_once('/') {
@@ -1064,6 +1055,13 @@ mod tests {
                 "http://[::1]",
             ),
             (
+                "alpine",
+                "registry-1.docker.io",
+                "library/alpine",
+                "latest",
+                "https://registry-1.docker.io",
+            ),
+            (
                 "LOCALHOST:5000/lib/app:v1",
                 "LOCALHOST:5000",
                 "lib/app",
@@ -1083,7 +1081,18 @@ mod tests {
                 "{input}"
             );
         }
-        for bad in ["ghcr.io/", "ghcr.io/:v1", ":v1@sha256:abc", "alpine@"] {
+        for bad in [
+            "ghcr.io/",
+            "ghcr.io/:v1",
+            "ghcr.io/org/app:",
+            ":v1@sha256:abc",
+            "alpine@",
+            "ghcr.io/org/app@",
+            "ghcr.io/org/app:v1@",
+            "app:@sha256:abc",
+            "ghcr.io/org/app:@sha256:abc",
+            "[::1]:5000/lib/app:@sha256:abc",
+        ] {
             assert!(SourceRef::parse(bad).is_err(), "{bad:?}");
         }
     }

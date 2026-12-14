@@ -53,24 +53,11 @@ pub struct Remote {
 
 impl Remote {
     pub fn parse(r: &str) -> anyhow::Result<Remote> {
-        let (name, reference) = match crate::storage::split_ref_digest(r) {
-            (base, Some(d)) => (base, d.to_string()),
-            _ => {
-                let slash = r.rfind('/').unwrap_or(0);
-                match r[slash..].find(':') {
-                    Some(i) => (&r[..slash + i], r[slash + i + 1..].to_string()),
-                    None => (r, "latest".to_string()),
-                }
-            }
-        };
-        let name = crate::storage::oci::repo_name(name);
+        let (name, reference) = split_name_and_reference(r)?;
         let (authority, repo) = name
             .split_once('/')
             .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
             .ok_or_else(|| anyhow!("{r} names no host: write HOST[:PORT]/OWNER/NAME[:TAG]"))?;
-        if reference.is_empty() {
-            bail!("{r} has an empty tag or digest");
-        }
         Ok(Remote {
             authority: authority.to_string(),
             repo: repo.to_string(),
@@ -95,6 +82,46 @@ impl Remote {
             "https"
         };
         format!("{scheme}://{}", self.authority)
+    }
+}
+
+/// Splits `NAME[:TAG][@DIGEST]` into `(name_without_tag_or_digest, tag_or_digest)`,
+/// defaulting to `"latest"` when neither `:` (after the last `/`) nor `@` is present.
+/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`) or empty digest (`app@`).
+pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
+    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
+    if let Some(at_off) = r[last_slash..].find('@') {
+        let at = last_slash + at_off;
+        let before_at = &r[..at];
+        let digest = &r[at + 1..];
+        if digest.is_empty() {
+            bail!("{r} has an empty digest");
+        }
+        let name = strip_explicit_tag(before_at, r)?;
+        return Ok((name, digest.to_string()));
+    }
+    match r[last_slash..].find(':') {
+        Some(colon_off) => {
+            let tag = &r[last_slash + colon_off + 1..];
+            if tag.is_empty() {
+                bail!("{r} has an empty tag");
+            }
+            Ok((&r[..last_slash + colon_off], tag.to_string()))
+        }
+        None => Ok((r, "latest".to_string())),
+    }
+}
+
+fn strip_explicit_tag<'a>(before_at: &'a str, full: &str) -> anyhow::Result<&'a str> {
+    let last_slash = before_at.rfind('/').map_or(0, |i| i + 1);
+    match before_at[last_slash..].find(':') {
+        Some(colon_off) => {
+            if before_at[last_slash + colon_off + 1..].is_empty() {
+                bail!("{full} has an empty tag");
+            }
+            Ok(&before_at[..last_slash + colon_off])
+        }
+        None => Ok(before_at),
     }
 }
 
@@ -985,11 +1012,25 @@ mod tests {
                 "https://.localhost:5000",
             ),
             (
+                "ghcr.io/owner/model",
+                "ghcr.io",
+                "owner/model",
+                "latest",
+                "https://ghcr.io",
+            ),
+            (
                 "ghcr.io/owner/model:v1@sha256:abc",
                 "ghcr.io",
                 "owner/model",
                 "sha256:abc",
                 "https://ghcr.io",
+            ),
+            (
+                "127.0.0.1:5000/owner/model@sha256:abc",
+                "127.0.0.1:5000",
+                "owner/model",
+                "sha256:abc",
+                "http://127.0.0.1:5000",
             ),
         ] {
             let r = Remote::parse(input).unwrap();
@@ -1004,7 +1045,16 @@ mod tests {
                 "{input}"
             );
         }
-        for bad in ["", "localhost:5000/", "localhost:5000/owner/model:"] {
+        for bad in [
+            "",
+            "localhost:5000/",
+            "localhost:5000/owner/model:",
+            "ghcr.io/org/app@",
+            "localhost:5000/owner/app@",
+            "ghcr.io/org/app:v1@",
+            "ghcr.io/org/app:@sha256:abc",
+            "localhost:5000/owner/app:@sha256:abc",
+        ] {
             assert!(Remote::parse(bad).is_err(), "{bad:?}");
         }
     }
