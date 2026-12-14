@@ -1099,12 +1099,14 @@ mod tests {
         let k3d = SourceRef::parse("k3d-reg.localhost:5000/lib/app:v1").unwrap();
         assert_eq!(k3d.base(false), "https://k3d-reg.localhost:5000");
         assert_eq!(k3d.base(true), "http://k3d-reg.localhost:5000");
+        let dummy_creds = Some(("test-user".to_string(), "test-pass".to_string()));
         let dst_only = CopyOpts {
             client: ClientOpts {
                 plain_http: true,
                 ..Default::default()
             },
             source_plain_http: false,
+            source_credentials: dummy_creds.clone(),
             ..Default::default()
         };
         assert_eq!(
@@ -1113,6 +1115,7 @@ mod tests {
         );
         let src_plain = CopyOpts {
             source_plain_http: true,
+            source_credentials: dummy_creds,
             ..Default::default()
         };
         assert_eq!(
