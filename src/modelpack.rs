@@ -4682,7 +4682,10 @@ mod tests {
 
     #[test]
     fn split_gguf_cross_checks_arch_file_type_tensor_count_and_duplicates() {
-        use crate::gguf::test_gguf_bytes_raw as raw;
+        let shard1 =
+            |extra_u32: &[(&str, u32)], extra_str: &[(&str, &str)], tensor_names: &[&str]| {
+                crate::gguf::test_split_shard_gguf_bytes(1, 2, extra_u32, extra_str, tensor_names)
+            };
 
         let check = |shards: &[(&str, Vec<u8>)]| -> anyhow::Result<()> {
             let candidates = shards
@@ -4708,13 +4711,8 @@ mod tests {
             &[],
             &["token_embd.weight"],
         );
-        let std_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
+        let std_s1 = shard1(
+            &[("split.tensors.count", 3)],
             &[],
             &["blk.0.weight", "output.weight"],
         );
@@ -4732,12 +4730,7 @@ mod tests {
             &[],
             &[],
         );
-        let all_tensors_s1 = raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
-            &["blk.0.weight", "blk.1.weight"],
-        );
+        let all_tensors_s1 = shard1(&[], &[], &["blk.0.weight", "blk.1.weight"]);
         check(&[
             ("m-00001-of-00002.gguf", meta_only_s0),
             ("m-00002-of-00002.gguf", all_tensors_s1),
@@ -4745,15 +4738,9 @@ mod tests {
         .expect("zero-tensor shard 0 layout should pass");
 
         // 3. Matching explicit metadata on both shards passes.
-        let full_s1 = raw(
-            &[
-                ("general.file_type", 15),
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
+        let full_s1 = shard1(
+            &[("general.file_type", 15), ("split.tensors.count", 3)],
             &[("general.architecture", "llama")],
-            &[],
             &["blk.0.weight", "output.weight"],
         );
         check(&[
@@ -4763,14 +4750,9 @@ mod tests {
         .expect("matching arch/file_type/split.tensors.count across shards should pass");
 
         // 4. Reject mismatched or non-string `general.architecture`.
-        let wrong_arch_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
+        let wrong_arch_s1 = shard1(
+            &[("split.tensors.count", 3)],
             &[("general.architecture", "qwen3")],
-            &[],
             &["blk.0.weight", "output.weight"],
         );
         let err = check(&[
@@ -4787,14 +4769,8 @@ mod tests {
             "{msg}"
         );
 
-        let bad_arch_type_s1 = raw(
-            &[
-                ("general.architecture", 42),
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
+        let bad_arch_type_s1 = shard1(
+            &[("general.architecture", 42), ("split.tensors.count", 3)],
             &[],
             &["blk.0.weight", "output.weight"],
         );
@@ -4809,14 +4785,8 @@ mod tests {
         );
 
         // 5. Reject mismatched or non-integer `general.file_type`.
-        let wrong_ftype_s1 = raw(
-            &[
-                ("general.file_type", 7),
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
+        let wrong_ftype_s1 = shard1(
+            &[("general.file_type", 7), ("split.tensors.count", 3)],
             &[],
             &["blk.0.weight", "output.weight"],
         );
@@ -4833,14 +4803,9 @@ mod tests {
             "{msg}"
         );
 
-        let bad_ftype_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
+        let bad_ftype_s1 = shard1(
+            &[("split.tensors.count", 3)],
             &[("general.file_type", "Q4_K_M")],
-            &[],
             &["blk.0.weight", "output.weight"],
         );
         let err = check(&[
@@ -4854,13 +4819,8 @@ mod tests {
         );
 
         // 6. Reject mismatched, non-integer, or wrong-total `split.tensors.count`.
-        let disagree_tcount_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 4),
-            ],
-            &[],
+        let disagree_tcount_s1 = shard1(
+            &[("split.tensors.count", 4)],
             &[],
             &["blk.0.weight", "output.weight"],
         );
@@ -4877,10 +4837,9 @@ mod tests {
             "{msg}"
         );
 
-        let bad_tcount_s1 = raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[("split.tensors.count", "3")],
+        let bad_tcount_s1 = shard1(
             &[],
+            &[("split.tensors.count", "3")],
             &["blk.0.weight", "output.weight"],
         );
         let err = check(&[
@@ -4893,16 +4852,7 @@ mod tests {
             "{err:#}"
         );
 
-        let short_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
-            &[],
-            &["blk.0.weight"],
-        );
+        let short_s1 = shard1(&[("split.tensors.count", 3)], &[], &["blk.0.weight"]);
         let err = check(&[
             ("m-00001-of-00002.gguf", std_s0.clone()),
             ("m-00002-of-00002.gguf", short_s1),
@@ -4915,13 +4865,8 @@ mod tests {
         );
 
         // 7. Reject duplicate tensor names across shards and within a single shard.
-        let dup_across_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
+        let dup_across_s1 = shard1(
+            &[("split.tensors.count", 3)],
             &[],
             &["token_embd.weight", "output.weight"],
         );
@@ -4938,13 +4883,8 @@ mod tests {
             "{msg}"
         );
 
-        let dup_within_s1 = raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("split.tensors.count", 3),
-            ],
-            &[],
+        let dup_within_s1 = shard1(
+            &[("split.tensors.count", 3)],
             &[],
             &["blk.0.weight", "blk.0.weight"],
         );
@@ -5905,12 +5845,8 @@ mod tests {
         // Shard 0 carries architecture + 1 tensor (32 params); shard 1 omits
         // architecture and carries 2 tensors (64 params).
         let shard0 = crate::gguf::test_split_gguf_bytes(0, 2);
-        let shard1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
-            &["blk.1.weight", "blk.2.weight"],
-        );
+        let shard1 =
+            crate::gguf::test_split_sibling_with_tensors(1, 2, &["blk.1.weight", "blk.2.weight"]);
         (shard0, shard1)
     }
 
@@ -6213,10 +6149,9 @@ mod tests {
             &[],
             &["blk.0.weight", "blk.1.weight"],
         );
-        let beta1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
+        let beta1 = crate::gguf::test_split_sibling_with_tensors(
+            1,
+            2,
             &["blk.2.weight", "blk.3.weight", "blk.4.weight"],
         );
         let two_sets = tempfile::tempdir().unwrap();
@@ -6250,16 +6185,16 @@ mod tests {
             &[],
             &["blk.0.weight", "blk.1.weight"],
         );
-        let beta1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[],
-            &[],
+        let beta1 = crate::gguf::test_split_sibling_with_tensors(
+            1,
+            2,
             &["blk.2.weight", "blk.3.weight", "blk.4.weight"],
         );
-        let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[("general.architecture", "qwen2")],
+        let qwen_s1 = crate::gguf::test_split_shard_gguf_bytes(
+            1,
+            2,
             &[],
+            &[("general.architecture", "qwen2")],
             &["blk.1.weight"],
         );
 
@@ -6401,23 +6336,21 @@ mod tests {
     #[test]
     fn dir_gguf_info_requires_compatible_shard_zero_when_later_shard_sorts_first() {
         let alpha0 = crate::gguf::test_split_gguf_bytes(0, 2);
-        let qwen_s1 = crate::gguf::test_gguf_bytes_raw(
-            &[("split.no", 1), ("split.count", 2)],
-            &[("general.architecture", "qwen2")],
+        let qwen_s1 = crate::gguf::test_split_shard_gguf_bytes(
+            1,
+            2,
             &[],
+            &[("general.architecture", "qwen2")],
             &["blk.1.weight"],
         );
-        let sel_s1 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("llama.context_length", 4096),
-            ],
+        let sel_s1 = crate::gguf::test_split_shard_gguf_bytes(
+            1,
+            2,
+            &[("llama.context_length", 4096)],
             &[
                 ("general.architecture", "llama"),
                 ("tokenizer.chat_template", "a-tmpl"),
             ],
-            &[],
             &["blk.1.weight"],
         );
         let single_s0 = crate::gguf::test_split_primary_gguf_bytes(
@@ -6495,17 +6428,14 @@ mod tests {
 
     #[test]
     fn stored_and_mounted_gguf_info_match_served_primary_with_split_count_one_extra() {
-        let sel_s1 = crate::gguf::test_gguf_bytes_raw(
-            &[
-                ("split.no", 1),
-                ("split.count", 2),
-                ("llama.context_length", 4096),
-            ],
+        let sel_s1 = crate::gguf::test_split_shard_gguf_bytes(
+            1,
+            2,
+            &[("llama.context_length", 4096)],
             &[
                 ("general.architecture", "llama"),
                 ("tokenizer.chat_template", "a-tmpl"),
             ],
-            &[],
             &["blk.1.weight"],
         );
         let matching_s0 = crate::gguf::test_split_primary_gguf_bytes(

@@ -10780,12 +10780,8 @@ async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_an
         &[],
         &["blk.0.weight"],
     );
-    let shard1 = crate::gguf::test_gguf_bytes_raw(
-        &[("split.no", 1), ("split.count", 2)],
-        &[],
-        &[],
-        &["blk.1.weight", "blk.2.weight"],
-    );
+    let shard1 =
+        crate::gguf::test_split_sibling_with_tensors(1, 2, &["blk.1.weight", "blk.2.weight"]);
 
     // 1. Stored 2-shard raw GGUF model.
     let store_dir = fresh_store_dir("split-param-size");
@@ -10863,12 +10859,8 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
         &[("tokenizer.chat_template", "{{ prompt }}")],
         &["blk.0.weight"],
     );
-    let shard1 = crate::gguf::test_gguf_bytes_raw(
-        &[("split.no", 1), ("split.count", 2)],
-        &[],
-        &[],
-        &["blk.1.weight", "blk.2.weight"],
-    );
+    let shard1 =
+        crate::gguf::test_split_sibling_with_tensors(1, 2, &["blk.1.weight", "blk.2.weight"]);
 
     // Stored 2-shard model with shard 0 in an unextracted tar layer and shard 1
     // as a raw GGUF blob: /api/tags must not cache partial facts from shard 1
@@ -10927,10 +10919,9 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
         &[],
         &["blk.0.weight", "blk.1.weight"],
     );
-    let beta1 = crate::gguf::test_gguf_bytes_raw(
-        &[("split.no", 1), ("split.count", 2)],
-        &[],
-        &[],
+    let beta1 = crate::gguf::test_split_sibling_with_tensors(
+        1,
+        2,
         &["blk.2.weight", "blk.3.weight", "blk.4.weight"],
     );
     let mount_dir = tempfile::tempdir().unwrap();
