@@ -419,6 +419,9 @@ fn resolve_from(
     let explicit = requested != Runtime::Auto;
     let mut failures = Vec::new();
     for &candidate in candidates {
+        if crate::childproc::stopping() {
+            anyhow::bail!("llmman is stopping");
+        }
         match step(candidate) {
             Ok(resolved) => {
                 eprintln!(
@@ -542,20 +545,21 @@ fn old_libc_hint(stderr: &str) -> &'static str {
 /// [`crate::container::verify_llama_server_runs`]: `auto` must not settle on
 /// a build this host cannot start. A failure carries the decoded exit status.
 fn verify_local_llama_server_runs(bin: &Path) -> Result<()> {
-    let mut child = std::process::Command::new(bin)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            let hint = if e.raw_os_error() == Some(crate::exit_status::ERROR_CODE_INTEGRITY) {
-                format!(": {}", crate::exit_status::CODE_INTEGRITY_HINT)
-            } else {
-                String::new()
-            };
-            anyhow::anyhow!("could not run {} --version: {e}{hint}", bin.display())
-        })?;
+    let mut child = crate::childproc::spawn(
+        std::process::Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|e| {
+        let hint = if e.raw_os_error() == Some(crate::exit_status::ERROR_CODE_INTEGRITY) {
+            format!(": {}", crate::exit_status::CODE_INTEGRITY_HINT)
+        } else {
+            String::new()
+        };
+        anyhow::anyhow!("could not run {} --version: {e}{hint}", bin.display())
+    })?;
     // Drained while waiting, so a chatty child cannot block on a full pipe.
     let mut pipe = child.stderr.take().expect("stderr is piped");
     let stderr = std::thread::spawn(move || {

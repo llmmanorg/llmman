@@ -75,6 +75,9 @@ regardless. `mlx-lm` is the same: a failed install is a warning, retried
 by the first safetensors load. Only `--pull-only` treats a failed fetch
 as an error.
 
+Stopping the daemon (SIGINT or SIGTERM) during this setup also ends the
+commands it started for it, such as an image pull.
+
 `llmman serve --pull-only` does exactly those fetches, in the foreground
 with their own progress, then exits — run it once before starting a
 detached daemon. With a container runtime and a safetensors `MODEL`
@@ -177,6 +180,10 @@ explicit `--llama-cpp-version` (the default's own tag included), pulls by
 tag alone, and `--llama-cpp-version latest` takes upstream's floating
 latest instead. The option applies only when `serve` starts a new
 daemon: one that is already running keeps its release.
+
+A model whose architecture the pinned llama-server does not recognise fails
+its load with a `500` that names that architecture, instead of the server's
+log.
 
 For `bin`, llmman probes for CUDA, ROCm, OpenCL (Windows ARM64 Adreno only),
 Vulkan or Metal (in that order) and downloads the matching prebuilt asset from

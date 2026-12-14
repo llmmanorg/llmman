@@ -124,7 +124,8 @@ fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<Option<std::process::ExitStatus>> {
-    wait_with_timeout(&mut cmd.spawn()?, timeout)
+    let mut child = crate::childproc::spawn(&mut cmd)?;
+    wait_with_timeout(&mut child, timeout)
 }
 
 /// [`run_with_timeout`] for an already spawned `child`, whose pipes the
@@ -168,17 +169,15 @@ fn nvidia_toolkit_present(ociman: ContainerManager) -> bool {
         return true;
     }
     if ociman == ContainerManager::Docker {
-        let runtimes = std::process::Command::new("docker")
-            .args([
-                "info",
-                "--format",
-                "{{range $k, $v := .Runtimes}}{{$k}} {{end}}",
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let runtimes = crate::childproc::output(std::process::Command::new("docker").args([
+            "info",
+            "--format",
+            "{{range $k, $v := .Runtimes}}{{$k}} {{end}}",
+        ]))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
         if runtimes.split_whitespace().any(|r| r == "nvidia") {
             return true;
         }
@@ -589,10 +588,9 @@ pub fn pull_image(
             (run.success, run.last_line)
         }
         None => {
-            let status = std::process::Command::new(cli)
-                .args(["pull", &image])
-                .status()
-                .with_context(|| format!("run {cli} pull {image}"))?;
+            let status =
+                crate::childproc::status(std::process::Command::new(cli).args(["pull", &image]))
+                    .with_context(|| format!("run {cli} pull {image}"))?;
             (status.success(), None)
         }
     };
@@ -664,10 +662,15 @@ fn run_on_pty(
         .context("open a pty")?;
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .with_context(|| format!("run {program}"))?;
+    // The pty makes the child a session leader: its group is its pid.
+    let (mut child, _tracked) = crate::childproc::launch(
+        || {
+            pair.slave
+                .spawn_command(cmd)
+                .with_context(|| format!("run {program}"))
+        },
+        |child| child.process_id(),
+    )?;
     // Held open, the slave would keep the reader from seeing EOF.
     drop(pair.slave);
     let mut reader = pair
@@ -770,24 +773,31 @@ pub(crate) fn verify_llama_server_runs(
     } else {
         String::new()
     };
-    match run_with_timeout(cmd, VERIFY_TIMEOUT).with_context(|| format!("run {cli} run"))? {
-        Some(status) if status.success() => Ok(()),
+    // Covers the run and its cleanup: a stop waits for it.
+    let _cleanup = crate::childproc::cleanup();
+    let outcome =
+        run_with_timeout(cmd, VERIFY_TIMEOUT).with_context(|| format!("run {cli} run"))?;
+    if outcome.is_some_and(|status| status.success()) {
+        return Ok(());
+    }
+    // A killed (timed out or stopped) CLI leaves its container running;
+    // --rm only acts once the container exits. Not registered: this has to
+    // run while the daemon is stopping too.
+    let mut rm = std::process::Command::new(cli);
+    rm.args(["rm", "-f", &name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = rm.spawn() {
+        let _ = wait_with_timeout(&mut child, PROBE_TIMEOUT);
+    }
+    match outcome {
         Some(status) => {
             anyhow::bail!("{cli} could not start a llama.cpp container ({status}){suffix}")
         }
-        None => {
-            // Killing the attached CLI leaves its container running; --rm
-            // only acts once the container exits.
-            let mut rm = std::process::Command::new(cli);
-            rm.args(["rm", "-f", &name])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let _ = run_with_timeout(rm, PROBE_TIMEOUT);
-            anyhow::bail!(
-                "{cli} did not start a llama.cpp container within {VERIFY_TIMEOUT:?}{suffix}"
-            )
-        }
+        None => anyhow::bail!(
+            "{cli} did not start a llama.cpp container within {VERIFY_TIMEOUT:?}{suffix}"
+        ),
     }
 }
 

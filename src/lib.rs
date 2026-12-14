@@ -107,6 +107,8 @@ pub mod azure;
 pub mod chains;
 pub mod chat_template;
 #[cfg(feature = "daemon")]
+pub(crate) mod childproc;
+#[cfg(feature = "daemon")]
 pub mod cmd;
 #[cfg(feature = "daemon")]
 pub mod config;
