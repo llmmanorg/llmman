@@ -486,13 +486,7 @@ fn image(integration: &str, configured: Option<&str>) -> anyhow::Result<String> 
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
+    url.host_str().is_some_and(crate::is_loopback_host)
 }
 
 /// `server` with a loopback host renamed `alias`; other hosts unchanged.

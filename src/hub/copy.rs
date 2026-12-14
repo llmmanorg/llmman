@@ -82,7 +82,7 @@ impl SourceRef {
             }
             _ => ("docker.io".to_string(), name.to_string()),
         };
-        if repo.is_empty() || client::split_authority(&host).is_none() {
+        if repo.is_empty() || client::parse_authority(&host).is_none() {
             bail!("{r} is not an image reference");
         }
         let docker_hub = matches!(
@@ -1068,6 +1068,13 @@ mod tests {
                 "v1",
                 "http://LOCALHOST:5000",
             ),
+            (
+                "hub.LOCALHOST:5000/lib/app:v1",
+                "hub.LOCALHOST:5000",
+                "lib/app",
+                "v1",
+                "https://hub.LOCALHOST:5000",
+            ),
         ] {
             let r = SourceRef::parse(input).unwrap();
             assert_eq!(
@@ -1092,10 +1099,16 @@ mod tests {
             "app:@sha256:abc",
             "ghcr.io/org/app:@sha256:abc",
             "[::1]:5000/lib/app:@sha256:abc",
+            r"registry.example\.LOCALHOST/org/app:v1",
+            r"registry.example\.LOCALHOST:5000/org/app:v1",
+            r"registry.example\/org/app:v1",
             "[::1]:80@registry.example/org/app:v1",
             "localhost:5000@registry.example/org/app:v1",
             "user@ghcr.io/org/app:v1",
             "user@localhost/org/app:v1",
+            "@localhost/org/app:v1",
+            "localhost:5000?x=1/org/app:v1",
+            "localhost:5000#frag/org/app:v1",
             "[::1]example.com/org/app:v1",
             "[::1]:/org/app:v1",
             "[::1]:abc/org/app:v1",

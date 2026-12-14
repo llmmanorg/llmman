@@ -568,16 +568,18 @@ fn container_uri_allowed(url: &str) -> bool {
     if parsed.scheme() != "http" {
         return false;
     }
-    let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
-            ip.is_loopback()
-                || ip == std::net::IpAddr::from([169, 254, 170, 2])
-                || ip == std::net::IpAddr::from([169, 254, 170, 23])
-                || ip == "fd00:ec2::23".parse::<std::net::IpAddr>().unwrap()
-        }
-        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    if crate::is_loopback_host(raw_host) {
+        return true;
     }
+    let host = raw_host.trim_matches(['[', ']']);
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        ip == std::net::IpAddr::from([169, 254, 170, 2])
+            || ip == std::net::IpAddr::from([169, 254, 170, 23])
+            || ip == "fd00:ec2::23".parse::<std::net::IpAddr>().unwrap()
+    })
 }
 
 impl Container {

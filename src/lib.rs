@@ -341,6 +341,22 @@ pub(crate) fn env_dir_from(
         .map(PathBuf::from)
 }
 
+/// Whether `host` is a loopback address: `localhost` (case-insensitive) or a
+/// loopback IP literal (`127.0.0.0/8`, `::1`), accepting either bare or
+/// bracketed IPv6 spellings (such as `url::Url::host_str` returns).
+#[cfg(feature = "daemon")]
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return v6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The first `name` (`name.exe` on Windows) that is a file in a `PATH`
 /// directory.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -493,6 +509,40 @@ mod tests {
     fn parse_env_flag_is_true_for_any_other_value() {
         for truthy in ["1", "true", "yes", "on", "anything"] {
             assert!(parse_env_flag(Some(truthy)), "{truthy:?} should be truthy");
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn is_loopback_host_accepts_only_localhost_and_loopback_ips() {
+        for local in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(is_loopback_host(local), "{local:?} should be loopback");
+        }
+        for remote in [
+            "",
+            "hub.localhost",
+            ".localhost",
+            "localhost.",
+            r"registry.example\.LOCALHOST",
+            "0.0.0.0",
+            "::",
+            "[127.0.0.1]",
+            "[localhost]",
+            "[::1",
+            "192.168.1.1",
+            "example.com",
+            "[2001:db8::1]",
+        ] {
+            assert!(!is_loopback_host(remote), "{remote:?} must not be loopback");
         }
     }
 }

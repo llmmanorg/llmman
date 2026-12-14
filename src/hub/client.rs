@@ -58,7 +58,7 @@ impl Remote {
             .split_once('/')
             .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
             .ok_or_else(|| anyhow!("{r} names no host: write HOST[:PORT]/OWNER/NAME[:TAG]"))?;
-        if split_authority(authority).is_none() {
+        if parse_authority(authority).is_none() {
             bail!("{r} has an invalid registry host {authority:?}");
         }
         Ok(Remote {
@@ -134,67 +134,36 @@ fn strip_explicit_tag<'a>(before_at: &'a str, full: &str) -> anyhow::Result<&'a 
     }
 }
 
-/// Parses `HOST[:PORT]` (including bracketed IPv6 literals `[addr]` / `[addr]:PORT`)
-/// into `(host_without_port, optional_numeric_port)`.
-/// Rejects userinfo (`@`), extra colons, malformed IPv6 brackets, empty/non-numeric/zero ports,
-/// and whitespace/control/URL-delimiter characters.
-pub(super) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+/// Validates `authority` (`HOST[:PORT]`) with `url::Url`, rejecting userinfo,
+/// path/query/fragment delimiters, whitespace/controls, empty or zero ports,
+/// and malformed hosts. Returns the parsed URL so callers can inspect `host_str()`.
+pub(super) fn parse_authority(authority: &str) -> Option<url::Url> {
     if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+        || authority.ends_with(':')
+        || authority.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+        })
     {
         return None;
     }
-    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
-        let (addr, after) = rest.split_once(']')?;
-        addr.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if after.is_empty() {
-            None
-        } else {
-            Some(after.strip_prefix(':')?)
-        };
-        (&authority[..addr.len() + 2], port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return None;
-        }
-        match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        }
-    };
-    if host.is_empty() {
+    let url = url::Url::parse(&format!("https://{authority}")).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+        || url.port() == Some(0)
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
-    let port = match port_str {
-        None => None,
-        Some(p) => {
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let n = p.parse::<u16>().ok()?;
-            if n == 0 {
-                return None;
-            }
-            Some(n)
-        }
-    };
-    Some((host, port))
+    Some(url)
 }
 
 pub(super) fn is_loopback_authority(authority: &str) -> bool {
-    let Some((host, _port)) = split_authority(authority) else {
-        return false;
-    };
-    if let Some(addr) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return addr
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    }
-    let lower = host.to_ascii_lowercase();
-    matches!(lower.as_str(), "localhost" | "127.0.0.1")
-        || (lower.ends_with(".localhost") && lower.len() > ".localhost".len())
+    parse_authority(authority)
+        .and_then(|url| url.host_str().map(crate::is_loopback_host))
+        .unwrap_or(false)
 }
 
 pub(super) struct Api {
@@ -1036,7 +1005,7 @@ mod tests {
                 "hub.LOCALHOST:5000",
                 "owner/model",
                 "v1",
-                "http://hub.LOCALHOST:5000",
+                "https://hub.LOCALHOST:5000",
             ),
             (
                 "127.0.0.1:5000/owner/model:v1",
@@ -1044,6 +1013,13 @@ mod tests {
                 "owner/model",
                 "v1",
                 "http://127.0.0.1:5000",
+            ),
+            (
+                "127.0.0.2:5000/owner/model:v1",
+                "127.0.0.2:5000",
+                "owner/model",
+                "v1",
+                "http://127.0.0.2:5000",
             ),
             (
                 "[2001:db8::1]:5000/owner/model:v1",
@@ -1100,10 +1076,40 @@ mod tests {
                 "{input}"
             );
         }
+        let plain_opts = ClientOpts {
+            plain_http: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Remote::parse("hub.LOCALHOST:5000/owner/model:v1")
+                .unwrap()
+                .base(&plain_opts),
+            "http://hub.LOCALHOST:5000"
+        );
+        assert_eq!(
+            Remote::parse("ghcr.io:443/owner/model:v1")
+                .unwrap()
+                .base(&opts),
+            "https://ghcr.io:443"
+        );
+        assert_eq!(
+            Remote {
+                authority: r"registry.example\.LOCALHOST".into(),
+                repo: "owner/model".into(),
+                reference: "v1".into(),
+            }
+            .base(&opts),
+            r"https://registry.example\.LOCALHOST"
+        );
         for bad_authority in [
+            r"registry.example\.LOCALHOST",
+            r"registry.example\.LOCALHOST:5000",
+            r"registry.example\",
             "[::1]:5000@registry.example",
             "localhost:5000@registry.example",
             "127.0.0.1:5000@registry.example",
+            "@localhost",
+            ":pass@localhost",
             "[::1]example.com",
             "[::1]:",
             "[::1]:abc",
@@ -1115,6 +1121,10 @@ mod tests {
             "localhost:0",
             "localhost:65536",
             "localhost:5000:6000",
+            "localhost?x=1",
+            "localhost#frag",
+            "local\thost",
+            "localhost%2fexample.com",
             "[::1",
             "[not-ipv6]:5000",
             "[]:5000",
