@@ -39,6 +39,8 @@ BuildRequires:  make
 BuildRequires:  cmake
 # Source1 is a zstd-compressed tarball.
 BuildRequires:  zstd
+# %%check: some library tests run git (worktrees).
+BuildRequires:  git-core
 
 # Bundled Rust crates (Cargo.lock) and Go modules (go-shim/vendor/modules.txt).
 Provides:       bundled(crate(adler2)) = 2.0.1
@@ -712,14 +714,19 @@ packaging/version.sh --apply --set %{version}
 %{cargo_license_summary}
 %{cargo_license} > LICENSE.dependencies
 %{cargo_vendor_manifest}
-# The Go modules' licenses, in one file (paths relative to go-shim/vendor/).
-find go-shim/vendor -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'UNLICENSE*' -o -iname 'NOTICE*' \) |
-    LC_ALL=C sort |
-    while read -r f; do
-        printf '==== %%s ====\n' "${f#go-shim/vendor/}"
-        cat "$f"
-        echo
-    done > LICENSE.golang
+# The license texts and notices of the vendored crates and Go modules, one
+# file each (paths relative to the vendor directory).
+collect_licenses() {
+    find "$1" -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'UNLICENSE*' -o -iname 'NOTICE*' \) |
+        LC_ALL=C sort |
+        while read -r f; do
+            printf '==== %%s ====\n' "${f#$1/}"
+            cat "$f"
+            echo
+        done
+}
+collect_licenses vendor > LICENSE.rust
+collect_licenses go-shim/vendor > LICENSE.golang
 
 %install
 # Not %%cargo_install: it would build a second time, and llmman-bench and
@@ -742,6 +749,7 @@ install -Dpm 0755 target/rpm/llmman %{buildroot}%{_bindir}/llmman
 %files
 %license LICENSE
 %license LICENSE.dependencies
+%license LICENSE.rust
 %license LICENSE.golang
 %license cargo-vendor.txt
 %license webui/THIRD-PARTY-NOTICES.txt

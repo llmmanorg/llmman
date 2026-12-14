@@ -55,7 +55,7 @@ done
 
 # Strictly MAJOR.MINOR.PATCH: it lands in file names and the spec.
 case "$VERSION" in
-*[!0-9.]* | . | *..* | .* | *.) die "version \"$VERSION\" is not MAJOR.MINOR.PATCH" ;;
+*[!0-9.]* | . | *..* | .* | *. | 0[0-9]* | *.0[0-9]*) die "version \"$VERSION\" is not MAJOR.MINOR.PATCH" ;;
 esac
 dots="${VERSION//[!.]/}"
 [ "${#dots}" -eq 2 ] || die "version \"$VERSION\" is not MAJOR.MINOR.PATCH"
@@ -137,7 +137,7 @@ mkdir -p "$STAGE/go-shim"
 
 # Same bytes for the same tree: normalised modes, sorted names, fixed mtime
 # and owner. Modes: files rw-r--r-- (rwxr-xr-x if executable), dirs rwxr-xr-x.
-chmod -R u+rw,go+r-w,a+X "$STAGE/vendor" "$STAGE/go-shim/vendor"
+chmod -R u+rw,go+r-w,a+X "$STAGE/vendor" "$STAGE/go-shim"
 tar --create --file - --directory "$STAGE" \
 	--format=gnu --sort=name --mtime='@0' \
 	--owner=0 --group=0 --numeric-owner \

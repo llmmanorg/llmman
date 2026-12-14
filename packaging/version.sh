@@ -40,9 +40,9 @@ case "${1:-}" in
 	if [ "${2:-}" = "--set" ]; then
 		[ $# -eq 3 ] || die "usage: $0 --apply --set <MAJOR.MINOR.PATCH>"
 		SET="$3"
-		# Strictly MAJOR.MINOR.PATCH, as render.sh checks it.
+		# Strictly MAJOR.MINOR.PATCH, without leading zeros (Cargo rejects them).
 		case "$SET" in
-		'' | *[!0-9.]* | . | *..* | .* | *.) die "version \"$SET\" is not MAJOR.MINOR.PATCH" ;;
+		'' | *[!0-9.]* | . | *..* | .* | *. | 0[0-9]* | *.0[0-9]*) die "version \"$SET\" is not MAJOR.MINOR.PATCH" ;;
 		esac
 		dots="${SET//[!.]/}"
 		[ "${#dots}" -eq 2 ] || die "version \"$SET\" is not MAJOR.MINOR.PATCH"

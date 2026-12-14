@@ -62,7 +62,7 @@ done
 # Strictly MAJOR.MINOR.PATCH: it lands in Ruby, JSON and a URL, and is
 # what Homebrew and scoop sort by.
 case "$VERSION" in
-*[!0-9.]* | . | *..* | .* | *.) die "version \"$VERSION\" is not MAJOR.MINOR.PATCH" ;;
+*[!0-9.]* | . | *..* | .* | *. | 0[0-9]* | *.0[0-9]*) die "version \"$VERSION\" is not MAJOR.MINOR.PATCH" ;;
 esac
 dots="${VERSION//[!.]/}"
 [ "${#dots}" -eq 2 ] || die "version \"$VERSION\" is not MAJOR.MINOR.PATCH"
