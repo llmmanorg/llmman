@@ -377,6 +377,22 @@ fn configure_go_for_android(cmd: &mut Command, out_dir: &Path) {
     cmd.arg("-ldflags=-extldflags=-Wl,-z,max-page-size=16384");
 }
 
+/// True when the Go modules are already local or the network is off, so
+/// the `go mod download` warm-up has nothing to do: `go-shim/vendor/` is
+/// present (Go uses it by itself, as go.mod says go >= 1.14), `GOFLAGS`
+/// asks for `-mod=vendor`, or `GOPROXY=off`. The warm-up is only a
+/// convenience; `go build` fetches whatever it needs on its own.
+fn go_deps_are_offline(shim_dir: &Path) -> bool {
+    println!("cargo:rerun-if-env-changed=GOFLAGS");
+    println!("cargo:rerun-if-env-changed=GOPROXY");
+    let vendor_mode = env::var("GOFLAGS").is_ok_and(|f| {
+        f.split_whitespace()
+            .any(|a| a == "-mod=vendor" || a == "--mod=vendor")
+    });
+    let proxy_off = env::var("GOPROXY").is_ok_and(|p| p.trim() == "off");
+    shim_dir.join("vendor").join("modules.txt").is_file() || vendor_mode || proxy_off
+}
+
 fn main() {
     emit_version();
     // The library layer (`--no-default-features --features gateway`) links
@@ -435,10 +451,12 @@ fn main() {
     let lib_path = out_dir.join(lib_name);
 
     // Ensure Go module dependencies are present
-    let _ = Command::new("go")
-        .current_dir(&shim_dir)
-        .args(["mod", "download"])
-        .status();
+    if !go_deps_are_offline(&shim_dir) {
+        let _ = Command::new("go")
+            .current_dir(&shim_dir)
+            .args(["mod", "download"])
+            .status();
+    }
 
     let mut cmd = Command::new("go");
     cmd.current_dir(&shim_dir)
@@ -651,12 +669,17 @@ fn gzip_webui(manifest_dir: &Path, out_dir: &Path) {
 struct FetchedAsset {
     /// Path under `webui/` it is served as.
     path: &'static str,
+    /// Environment variable naming a local copy to use instead of
+    /// downloading (for builds without network access). It is checked
+    /// against `sha256` like a download.
+    local_env: &'static str,
     url: &'static str,
     sha256: &'static str,
 }
 
 const FETCHED_ASSETS: &[FetchedAsset] = &[FetchedAsset {
     path: "manatee.png",
+    local_env: "LLMMAN_WEBUI_MARK",
     url: "https://github.com/llmmanorg/llmman/releases/download/docs-assets/llmman-mark.png",
     sha256: "c6036711a349dc8f8b2b4405be90b342b477dbcf4a7d95eb7d05b42702a241d5",
 }];
@@ -676,20 +699,45 @@ const BLANK_PNG: &[u8] = &[
 /// this builds on, and a build dependency would cost more compile time
 /// than the file is worth. A failed download warns and writes the blank
 /// PNG; a wrong hash is an error, since that is a changed upstream file.
+///
+/// If the variable named by `asset.local_env` is set, that file is used
+/// instead and `curl` never runs; it must match the pinned hash. With
+/// `CARGO_NET_OFFLINE=true` and no local copy, `curl` is skipped and the
+/// blank PNG is written.
 fn fetch_asset(asset: &FetchedAsset, dir: &Path) {
     fs::create_dir_all(dir).expect("create webui_fetched dir");
     let dst = dir.join(asset.path);
     let hash_ok = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == asset.sha256;
+    println!("cargo:rerun-if-env-changed={}", asset.local_env);
+    println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
+    if let Some(local) = env::var_os(asset.local_env).filter(|v| !v.is_empty()) {
+        let local = PathBuf::from(local);
+        println!("cargo:rerun-if-changed={}", local.display());
+        let bytes = fs::read(&local)
+            .unwrap_or_else(|e| panic!("{}={}: {e}", asset.local_env, local.display()));
+        if !hash_ok(&bytes) {
+            panic!(
+                "{} does not match the sha256 pinned in build.rs ({}); update the pin if it changed on purpose",
+                local.display(),
+                asset.sha256
+            );
+        }
+        fs::write(&dst, bytes).expect("write fetched asset");
+        return;
+    }
     if fs::read(&dst).is_ok_and(|b| hash_ok(&b)) {
         return;
     }
+    let offline =
+        env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
     let tmp = dst.with_extension("part");
-    let fetched = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--max-time", "60", "-o"])
-        .arg(&tmp)
-        .arg(asset.url)
-        .status()
-        .is_ok_and(|s| s.success());
+    let fetched = !offline
+        && Command::new("curl")
+            .args(["-fsSL", "--retry", "3", "--max-time", "60", "-o"])
+            .arg(&tmp)
+            .arg(asset.url)
+            .status()
+            .is_ok_and(|s| s.success());
     let bytes = fetched.then(|| fs::read(&tmp).ok()).flatten();
     let _ = fs::remove_file(&tmp);
     match bytes {

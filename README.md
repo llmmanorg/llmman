@@ -90,6 +90,9 @@ scoop install llmman
 To start `llmman serve` at every logon, see
 [Run in the background](packaging/scoop/README.md#run-in-the-background).
 
+**Fedora / RPM:** `packaging/rpm/llmman.spec` builds llmman from a release tag
+without network access; see [packaging/rpm/README.md](packaging/rpm/README.md).
+
 **Desktop app** (a tray icon that opens the web UI and keeps `llmman serve` running; see [desktop/README.md](desktop/README.md)):
 
 - Linux: `brew install llmmanorg/tap/llmman-desktop`, then launch llmman from the application menu.

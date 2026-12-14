@@ -1222,7 +1222,7 @@ jobs:
 
       # ── Packaging ────────────────────────────────────────────────────────
       - name: shellcheck
-        run: shellcheck packaging/version.sh packaging/render.sh packaging/release-tag.sh packaging/llama-build.sh packaging/desktop-dmg.sh
+        run: shellcheck packaging/version.sh packaging/render.sh packaging/release-tag.sh packaging/llama-build.sh packaging/desktop-dmg.sh packaging/rpm/vendor.sh
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -1248,6 +1248,14 @@ jobs:
             applied="$(cargo metadata --manifest-path "$manifest" --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
             [ "$applied" = "$want" ] || { echo "::error::--apply left $manifest at $applied, expected $want"; exit 1; }
             cargo metadata --manifest-path "$manifest" --locked --format-version 1 >/dev/null
+          done
+          # --set applies a given version with no git (source tarballs).
+          packaging/version.sh --apply --set "$want" >/dev/null
+          [ "$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')" = "$want" ] || { echo "::error::--apply --set left Cargo.toml at another version"; exit 1; }
+          for bad in "v$want" "0.1" "1.2.3.4" "1..3" ""; do
+            if packaging/version.sh --apply --set "$bad" 2>/dev/null; then
+              echo "::error::version.sh --set accepted \"$bad\""; exit 1
+            fi
           done
           echo "version=$want" >> "$GITHUB_OUTPUT"
           echo "OK: version $want applied to Cargo.toml and Cargo.lock, in desktop/ too"
