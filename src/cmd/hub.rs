@@ -59,6 +59,9 @@ pub struct CopyArgs {
     pub source_user: Option<String>,
     #[arg(long, env = "LLMMAN_COPY_SOURCE_PASSWORD", hide_env_values = true)]
     pub source_password: Option<String>,
+    /// Use http:// for the source even if it is not loopback
+    #[arg(long)]
+    pub source_plain_http: bool,
     /// Use http:// for the destination even if it is not loopback
     #[arg(long)]
     pub plain_http: bool,
@@ -533,19 +536,24 @@ fn transfer(a: &TransferArgs, push: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn copy(a: &CopyArgs) -> anyhow::Result<()> {
-    let opts = crate::hub::copy::CopyOpts {
+fn copy_opts(a: &CopyArgs) -> crate::hub::copy::CopyOpts {
+    crate::hub::copy::CopyOpts {
         client: crate::hub::client::ClientOpts {
             token: a.token.clone(),
             plain_http: a.plain_http,
             concurrency: a.concurrency,
             force_plain: a.no_hub_protocol,
         },
+        source_plain_http: a.source_plain_http,
         preserve_digests: a.preserve_digests,
         source_credentials: a.source_user.clone().zip(a.source_password.clone()),
         scratch: None,
         parallel_ranges: a.parallel_ranges,
-    };
+    }
+}
+
+fn copy(a: &CopyArgs) -> anyhow::Result<()> {
+    let opts = copy_opts(a);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -740,4 +748,71 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCopyCli {
+        #[command(flatten)]
+        args: CopyArgs,
+    }
+
+    #[test]
+    fn copy_plain_http_flags_control_source_and_destination_independently() {
+        let default = copy_opts(
+            &TestCopyCli::try_parse_from([
+                "copy",
+                "k3d-reg.localhost:5000/o/app:v1",
+                "hub.example:5000/o/app:v1",
+            ])
+            .unwrap()
+            .args,
+        );
+        assert!(!default.source_plain_http);
+        assert!(!default.client.plain_http);
+
+        let src_only = copy_opts(
+            &TestCopyCli::try_parse_from([
+                "copy",
+                "--source-plain-http",
+                "k3d-reg.localhost:5000/o/app:v1",
+                "hub.example:5000/o/app:v1",
+            ])
+            .unwrap()
+            .args,
+        );
+        assert!(src_only.source_plain_http);
+        assert!(!src_only.client.plain_http);
+
+        let dst_only = copy_opts(
+            &TestCopyCli::try_parse_from([
+                "copy",
+                "--plain-http",
+                "k3d-reg.localhost:5000/o/app:v1",
+                "hub.example:5000/o/app:v1",
+            ])
+            .unwrap()
+            .args,
+        );
+        assert!(!dst_only.source_plain_http);
+        assert!(dst_only.client.plain_http);
+
+        let both = copy_opts(
+            &TestCopyCli::try_parse_from([
+                "copy",
+                "--source-plain-http",
+                "--plain-http",
+                "k3d-reg.localhost:5000/o/app:v1",
+                "hub.example:5000/o/app:v1",
+            ])
+            .unwrap()
+            .args,
+        );
+        assert!(both.source_plain_http);
+        assert!(both.client.plain_http);
+    }
 }

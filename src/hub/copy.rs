@@ -33,6 +33,8 @@ const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 pub struct CopyOpts {
     /// The destination: token, scheme, concurrency, whether to use the hub protocol.
     pub client: ClientOpts,
+    /// Use http:// for the source even if it is not loopback.
+    pub source_plain_http: bool,
     /// Keep the source's digests: layers keep their compression and manifests their bytes.
     pub preserve_digests: bool,
     /// Credentials for the source; without them the Docker config file is read.
@@ -111,8 +113,8 @@ impl SourceRef {
         })
     }
 
-    fn base(&self) -> String {
-        let scheme = if client::is_loopback_authority(&self.host) {
+    fn base(&self, plain_http: bool) -> String {
+        let scheme = if plain_http || client::is_loopback_authority(&self.host) {
             "http"
         } else {
             "https"
@@ -235,7 +237,7 @@ impl Source {
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .build()?,
-            base: r.base(),
+            base: r.base(opts.source_plain_http),
             repo: r.repo.clone(),
             creds,
             token: Mutex::new(None),
@@ -259,6 +261,14 @@ impl Source {
             rq = rq.header("range", format!("bytes={from}-{to}"));
         }
         rq
+    }
+
+    fn apply_creds(&self, rq: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.creds {
+            Some((u, pw)) if u == "<token>" => rq.bearer_auth(pw),
+            Some((u, pw)) => rq.basic_auth(u, Some(pw)),
+            None => rq,
+        }
     }
 
     fn request(
@@ -307,13 +317,7 @@ impl Source {
                 if let Some(s) = p.get("service") {
                     rq = rq.query(&[("service", s)]);
                 }
-                if let Some((u, pw)) = &self.creds {
-                    rq = if u == "<token>" {
-                        rq.bearer_auth(pw)
-                    } else {
-                        rq.basic_auth(u, Some(pw))
-                    };
-                }
+                let rq = self.apply_creds(rq);
                 let v: Value = rq
                     .send()
                     .await?
@@ -328,13 +332,8 @@ impl Source {
                     .to_string();
                 *self.token.lock().unwrap() = Some(tok);
                 res = self.request(path, accept, range).send().await?;
-            } else if let Some((u, pw)) = &self.creds {
-                let rq = self.request_without_auth(path, accept, range);
-                let rq = if u == "<token>" {
-                    rq.bearer_auth(pw)
-                } else {
-                    rq.basic_auth(u, Some(pw))
-                };
+            } else if self.creds.is_some() {
+                let rq = self.apply_creds(self.request_without_auth(path, accept, range));
                 res = rq.send().await?;
             }
         }
@@ -957,13 +956,13 @@ mod tests {
             (r.host.as_str(), r.repo.as_str(), r.reference.as_str()),
             ("ghcr.io", "org/app", "v1")
         );
-        assert_eq!(r.base(), "https://ghcr.io");
+        assert_eq!(r.base(false), "https://ghcr.io");
         let r = SourceRef::parse("127.0.0.1:5000/lib/app@sha256:abc").unwrap();
         assert_eq!(
             (r.host.as_str(), r.repo.as_str(), r.reference.as_str()),
             ("127.0.0.1:5000", "lib/app", "sha256:abc")
         );
-        assert_eq!(r.base(), "http://127.0.0.1:5000");
+        assert_eq!(r.base(false), "http://127.0.0.1:5000");
         assert!(SourceRef::parse("").is_err());
     }
 
@@ -1075,6 +1074,13 @@ mod tests {
                 "v1",
                 "https://hub.LOCALHOST:5000",
             ),
+            (
+                "k3d-reg.localhost:5000/lib/app:v1",
+                "k3d-reg.localhost:5000",
+                "lib/app",
+                "v1",
+                "https://k3d-reg.localhost:5000",
+            ),
         ] {
             let r = SourceRef::parse(input).unwrap();
             assert_eq!(
@@ -1082,12 +1088,37 @@ mod tests {
                     r.host.as_str(),
                     r.repo.as_str(),
                     r.reference.as_str(),
-                    r.base().as_str()
+                    r.base(false).as_str()
                 ),
                 (host, repo, reference, base),
                 "{input}"
             );
         }
+        // Explicit source_plain_http opts a non-loopback source into http:// without widening
+        // default loopback detection or coupling it to destination client.plain_http.
+        let k3d = SourceRef::parse("k3d-reg.localhost:5000/lib/app:v1").unwrap();
+        assert_eq!(k3d.base(false), "https://k3d-reg.localhost:5000");
+        assert_eq!(k3d.base(true), "http://k3d-reg.localhost:5000");
+        let dst_only = CopyOpts {
+            client: ClientOpts {
+                plain_http: true,
+                ..Default::default()
+            },
+            source_plain_http: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            Source::new(&k3d, &dst_only).unwrap().base,
+            "https://k3d-reg.localhost:5000"
+        );
+        let src_plain = CopyOpts {
+            source_plain_http: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Source::new(&k3d, &src_plain).unwrap().base,
+            "http://k3d-reg.localhost:5000"
+        );
         for bad in [
             "ghcr.io/",
             "ghcr.io/:v1",
@@ -1241,6 +1272,95 @@ mod tests {
         assert_eq!(
             seen_ranges.lock().unwrap().as_slice(),
             &[Some("bytes=4-".to_string()), Some("bytes=6-".to_string())]
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bearer_token_exchange_uses_shared_creds_for_basic_and_token_identities() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use base64::Engine as _;
+
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:secret")
+        );
+        let seen_realm_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let realm = format!("{base}/token");
+
+        let app = {
+            let seen_realm_auths = seen_realm_auths.clone();
+            let realm = realm.clone();
+            axum::Router::new()
+                .route(
+                    "/token",
+                    get(move |headers: HeaderMap| {
+                        let seen_realm_auths = seen_realm_auths.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            seen_realm_auths.lock().unwrap().push(auth);
+                            (StatusCode::OK, axum::Json(json!({ "token": "issued-jwt" })))
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/lib/app/blobs/:digest",
+                    get(move |headers: HeaderMap| {
+                        let realm = realm.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if auth != "Bearer issued-jwt" {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    [(
+                                        "www-authenticate",
+                                        format!(
+                                            r#"Bearer realm="{realm}",service="reg",scope="repository:lib/app:pull""#
+                                        ),
+                                    )],
+                                    Vec::<u8>::new(),
+                                )
+                                    .into_response();
+                            }
+                            (StatusCode::OK, b"ok".to_vec()).into_response()
+                        }
+                    }),
+                )
+        };
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for creds in [
+            ("alice".to_string(), "secret".to_string()),
+            ("<token>".to_string(), "id-tok-42".to_string()),
+        ] {
+            let src = test_source(base.clone(), Some(creds), 1);
+            let res = src
+                .send("/v2/lib/app/blobs/sha256:deadbeef", None, None)
+                .await
+                .unwrap();
+            assert_eq!(res.bytes().await.unwrap().as_ref(), b"ok");
+        }
+        assert_eq!(
+            seen_realm_auths.lock().unwrap().as_slice(),
+            &[expected_basic, "Bearer id-tok-42".to_string()]
         );
 
         handle.abort();

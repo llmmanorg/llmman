@@ -94,44 +94,31 @@ impl Remote {
 /// or unexpected `@` before the last `/`.
 pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
     let last_slash = r.rfind('/').map_or(0, |i| i + 1);
-    let (name, reference) = if let Some(at_off) = r[last_slash..].find('@') {
-        let at = last_slash + at_off;
-        let before_at = &r[..at];
-        let digest = &r[at + 1..];
-        if digest.is_empty() {
-            bail!("{r} has an empty digest");
-        }
-        let name = strip_explicit_tag(before_at, r)?;
-        (name, digest.to_string())
-    } else {
-        match r[last_slash..].find(':') {
-            Some(colon_off) => {
-                let tag = &r[last_slash + colon_off + 1..];
-                if tag.is_empty() {
-                    bail!("{r} has an empty tag");
-                }
-                (&r[..last_slash + colon_off], tag.to_string())
+    let (before_at, digest) = match r[last_slash..].find('@') {
+        Some(at_off) => {
+            let at = last_slash + at_off;
+            let digest = &r[at + 1..];
+            if digest.is_empty() {
+                bail!("{r} has an empty digest");
             }
-            None => (r, "latest".to_string()),
+            (&r[..at], Some(digest))
         }
+        None => (r, None),
     };
+    let name = crate::storage::oci::repo_name(before_at);
     if name.contains('@') {
         bail!("{r} has an unexpected '@'");
     }
+    let tag = match before_at
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix(':'))
+    {
+        Some("") => bail!("{r} has an empty tag"),
+        Some(t) => Some(t),
+        None => None,
+    };
+    let reference = digest.or(tag).unwrap_or("latest").to_string();
     Ok((name, reference))
-}
-
-fn strip_explicit_tag<'a>(before_at: &'a str, full: &str) -> anyhow::Result<&'a str> {
-    let last_slash = before_at.rfind('/').map_or(0, |i| i + 1);
-    match before_at[last_slash..].find(':') {
-        Some(colon_off) => {
-            if before_at[last_slash + colon_off + 1..].is_empty() {
-                bail!("{full} has an empty tag");
-            }
-            Ok(&before_at[..last_slash + colon_off])
-        }
-        None => Ok(before_at),
-    }
 }
 
 /// Validates `authority` (`HOST[:PORT]`) with `url::Url`, rejecting userinfo,
