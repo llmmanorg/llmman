@@ -58,6 +58,9 @@ impl Remote {
             .split_once('/')
             .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
             .ok_or_else(|| anyhow!("{r} names no host: write HOST[:PORT]/OWNER/NAME[:TAG]"))?;
+        if split_authority(authority).is_none() {
+            bail!("{r} has an invalid registry host {authority:?}");
+        }
         Ok(Remote {
             authority: authority.to_string(),
             repo: repo.to_string(),
@@ -87,10 +90,11 @@ impl Remote {
 
 /// Splits `NAME[:TAG][@DIGEST]` into `(name_without_tag_or_digest, tag_or_digest)`,
 /// defaulting to `"latest"` when neither `:` (after the last `/`) nor `@` is present.
-/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`) or empty digest (`app@`).
+/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`), empty digest (`app@`),
+/// or unexpected `@` before the last `/`.
 pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
     let last_slash = r.rfind('/').map_or(0, |i| i + 1);
-    if let Some(at_off) = r[last_slash..].find('@') {
+    let (name, reference) = if let Some(at_off) = r[last_slash..].find('@') {
         let at = last_slash + at_off;
         let before_at = &r[..at];
         let digest = &r[at + 1..];
@@ -98,18 +102,23 @@ pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)
             bail!("{r} has an empty digest");
         }
         let name = strip_explicit_tag(before_at, r)?;
-        return Ok((name, digest.to_string()));
-    }
-    match r[last_slash..].find(':') {
-        Some(colon_off) => {
-            let tag = &r[last_slash + colon_off + 1..];
-            if tag.is_empty() {
-                bail!("{r} has an empty tag");
+        (name, digest.to_string())
+    } else {
+        match r[last_slash..].find(':') {
+            Some(colon_off) => {
+                let tag = &r[last_slash + colon_off + 1..];
+                if tag.is_empty() {
+                    bail!("{r} has an empty tag");
+                }
+                (&r[..last_slash + colon_off], tag.to_string())
             }
-            Ok((&r[..last_slash + colon_off], tag.to_string()))
+            None => (r, "latest".to_string()),
         }
-        None => Ok((r, "latest".to_string())),
+    };
+    if name.contains('@') {
+        bail!("{r} has an unexpected '@'");
     }
+    Ok((name, reference))
 }
 
 fn strip_explicit_tag<'a>(before_at: &'a str, full: &str) -> anyhow::Result<&'a str> {
@@ -125,18 +134,64 @@ fn strip_explicit_tag<'a>(before_at: &'a str, full: &str) -> anyhow::Result<&'a 
     }
 }
 
-pub(super) fn is_loopback_authority(authority: &str) -> bool {
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((bracketed, after)) = rest.split_once(']') else {
-            return false;
+/// Parses `HOST[:PORT]` (including bracketed IPv6 literals `[addr]` / `[addr]:PORT`)
+/// into `(host_without_port, optional_numeric_port)`.
+/// Rejects userinfo (`@`), extra colons, malformed IPv6 brackets, empty/non-numeric/zero ports,
+/// and whitespace/control/URL-delimiter characters.
+pub(super) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
         };
-        if !after.is_empty() && !after.starts_with(':') {
-            return false;
-        }
-        return bracketed == "::1";
+        (&authority[..addr.len() + 2], port)
     } else {
-        authority.split(':').next().unwrap_or("")
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port_str {
+        None => None,
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = p.parse::<u16>().ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some(n)
+        }
+    };
+    Some((host, port))
+}
+
+pub(super) fn is_loopback_authority(authority: &str) -> bool {
+    let Some((host, _port)) = split_authority(authority) else {
+        return false;
+    };
+    if let Some(addr) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return addr
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
     let lower = host.to_ascii_lowercase();
     matches!(lower.as_str(), "localhost" | "127.0.0.1")
         || (lower.ends_with(".localhost") && lower.len() > ".localhost".len())
@@ -998,11 +1053,11 @@ mod tests {
                 "https://[2001:db8::1]:5000",
             ),
             (
-                "[::1]example.com/owner/model:v1",
-                "[::1]example.com",
+                "[2001:db8::1]/owner/model",
+                "[2001:db8::1]",
                 "owner/model",
-                "v1",
-                "https://[::1]example.com",
+                "latest",
+                "https://[2001:db8::1]",
             ),
             (
                 ".localhost:5000/owner/model:v1",
@@ -1045,6 +1100,35 @@ mod tests {
                 "{input}"
             );
         }
+        for bad_authority in [
+            "[::1]:5000@registry.example",
+            "localhost:5000@registry.example",
+            "127.0.0.1:5000@registry.example",
+            "[::1]example.com",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:5000:6000",
+            "localhost:",
+            "localhost:abc",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:5000:6000",
+            "[::1",
+            "[not-ipv6]:5000",
+            "[]:5000",
+            ":5000",
+        ] {
+            assert!(
+                !is_loopback_authority(bad_authority),
+                "invalid authority {bad_authority:?} must not match loopback"
+            );
+            assert!(
+                Remote::parse(&format!("{bad_authority}/owner/model:v1")).is_err(),
+                "invalid authority {bad_authority:?} must be rejected by Remote::parse"
+            );
+        }
         for bad in [
             "",
             "localhost:5000/",
@@ -1054,6 +1138,7 @@ mod tests {
             "ghcr.io/org/app:v1@",
             "ghcr.io/org/app:@sha256:abc",
             "localhost:5000/owner/app:@sha256:abc",
+            "user@ghcr.io/owner/model:v1",
         ] {
             assert!(Remote::parse(bad).is_err(), "{bad:?}");
         }
