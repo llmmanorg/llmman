@@ -94,7 +94,10 @@ the agent, `docker.io/docker/sandbox-templates:<tag>`:
 Any other integration needs `LLMMAN_SANDBOX_IMAGE`, an image with it
 installed on `PATH`. The variable also overrides the default image for the
 integrations above. The integration's command runs as the image's command,
-after its entrypoint.
+after its entrypoint. Variables the launch clears, such as `pool`'s tenant
+URL and token, are unset with `env -u` even where the image sets them, so
+the image needs `env` on `PATH`, and an entrypoint that dispatches on the
+program's name receives `env` first.
 
 `sbx` ignores `LLMMAN_SANDBOX_IMAGE`. sbx picks its own image for each
 agent, which has to be an sbx template, so an image meant for the
