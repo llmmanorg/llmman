@@ -787,6 +787,14 @@ pub(crate) fn test_gguf_bytes_with_strings(
     test_gguf_bytes_with_bools(extra_u32, extra_str, &[])
 }
 
+/// Rewrites a synthetic GGUF header's version field from v3 to v2.
+#[cfg(test)]
+pub(crate) fn test_gguf_v2(mut bytes: Vec<u8>) -> Vec<u8> {
+    assert!(bytes.starts_with(b"GGUF") && bytes.len() >= 8);
+    bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+    bytes
+}
+
 /// Shard `split_no` of a `split_count`-way split GGUF header, with a
 /// shard-unique tensor name (`blk.{split_no}.weight`).
 #[cfg(test)]
