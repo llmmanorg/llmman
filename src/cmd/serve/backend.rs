@@ -557,6 +557,31 @@ pub(super) fn llama_sets_slot_context(extra: &[String], inherits_env: bool) -> b
         .any(|(flag, env)| llama_sets(extra, flag, inherits_env.then_some(*env)))
 }
 
+/// Whether the user's `LLMMAN_*_ARGS` sets `engine`'s context length.
+pub(super) fn user_sets_context_length(engine: Engine) -> bool {
+    let var = match engine {
+        Engine::LlamaServer => LLAMA_ARGS_VAR,
+        Engine::Vllm => VLLM_ARGS_VAR,
+        Engine::Sglang => SGLANG_ARGS_VAR,
+        // A ds4 load records the window ds4 reports.
+        Engine::Ds4 | Engine::VllmOmni | Engine::Mlx | Engine::Speech => return false,
+    };
+    sets_context_length(engine, &extra_args_from_env(var))
+}
+
+/// [`user_sets_context_length`] on `extra`, `engine`'s split `LLMMAN_*_ARGS`.
+fn sets_context_length(engine: Engine, extra: &[String]) -> bool {
+    match engine {
+        Engine::LlamaServer => llama_sets_slot_context(extra, true),
+        // vLLM's parser reads `_` in a flag as `-`.
+        Engine::Vllm => ["--max-model-len", "--max_model_len"]
+            .iter()
+            .any(|flag| llama_sets(extra, flag, None)),
+        Engine::Sglang => llama_sets(extra, "--context-length", None),
+        _ => false,
+    }
+}
+
 /// Fails on the first `LLMMAN_*_ARGS` that [`split_quoted_args`] rejects,
 /// naming the variable and the quote's position but not the value, or on
 /// `--port`/`--host` in `LLMMAN_LLAMA_ARGS`.
@@ -1692,6 +1717,21 @@ mod tests {
         // Unknown names are reported by the caller, not silently mapped.
         assert_eq!(parse_gguf_engine(Some("llama")), None);
         assert_eq!(parse_gguf_engine(Some("ds4-server")), None);
+    }
+
+    #[test]
+    fn an_engines_own_length_flag_sets_its_context_length() {
+        let sets = |engine, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            sets_context_length(engine, &args)
+        };
+        assert!(sets(Engine::Vllm, &["--max-model-len", "8192"]));
+        assert!(sets(Engine::Vllm, &["--max_model_len=8192"]));
+        assert!(sets(Engine::Sglang, &["--context-length", "8192"]));
+        assert!(sets(Engine::LlamaServer, &["--ctx-size", "8192"]));
+        assert!(!sets(Engine::Vllm, &["--context-length", "8192"]));
+        assert!(!sets(Engine::Sglang, &["--max-model-len", "8192"]));
+        assert!(!sets(Engine::Vllm, &["--tp", "2"]));
     }
 
     /// A flag counts `=`-joined or not; one that only starts like it does not.

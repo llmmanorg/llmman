@@ -485,6 +485,13 @@ struct RunningModel {
 /// equivalent of Ollama's "100% GPU"/"N%/N% CPU/GPU" figure to show here —
 /// only which engine, and (for containers) which engine manager, is running.
 impl RunningModel {
+    /// [`RunningModel::context_window`], unless it is not the window this load
+    /// serves: a diffusion worker's, or one the user's `LLMMAN_*_ARGS` replaced.
+    fn served_context_window(&self) -> Option<u32> {
+        self.context_window
+            .filter(|_| !self.media && !backend::user_sets_context_length(self.process.engine()))
+    }
+
     /// Whether a request's `num_ctx` (`want`) asks for a window other than
     /// the one this model is loaded with. Only a llama-server's window is
     /// ours to set; an unknown one counts as different, and the reload
