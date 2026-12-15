@@ -775,7 +775,16 @@ pub(crate) fn write_test_gguf_with_bools(
 /// The bytes [`write_test_gguf_with`] would write, without a file.
 #[cfg(test)]
 pub(crate) fn test_gguf_bytes_with(extra_u32: &[(&str, u32)]) -> Vec<u8> {
-    test_gguf_bytes_with_bools(extra_u32, &[], &[])
+    test_gguf_bytes_with_strings(extra_u32, &[])
+}
+
+/// The bytes [`write_test_gguf_with_strings`] would write, without a file.
+#[cfg(test)]
+pub(crate) fn test_gguf_bytes_with_strings(
+    extra_u32: &[(&str, u32)],
+    extra_str: &[(&str, &str)],
+) -> Vec<u8> {
+    test_gguf_bytes_with_bools(extra_u32, extra_str, &[])
 }
 
 /// Shard `split_no` of a `split_count`-way split GGUF header, with a
