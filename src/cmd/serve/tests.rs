@@ -10108,7 +10108,7 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = silent.local_addr().unwrap().port();
 
-    let models: Vec<_> = ["full", "older", "vllm", "dead"]
+    let models: Vec<_> = ["full", "older", "vllm", "dead", "media"]
         .into_iter()
         .map(|name| (name, GGUF_V3, "model.gguf", gguf_bytes(&[])))
         .collect();
@@ -10130,15 +10130,18 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
             mock_llama_server(&[("/v1/models", wrong_engine)]).await,
         ),
         ("dead", Engine::LlamaServer, dead_port),
+        ("media", Engine::LlamaServer, dead_port),
     ] {
         mark_loaded(&state, &format!("docker.io/ai/{name}:latest"), engine, port).await;
     }
     {
         let mut manager = state.0.manager.lock().await;
-        for (name, window) in [("vllm", 16_384), ("dead", 2_048)] {
+        for (name, window) in [("vllm", 16_384), ("dead", 2_048), ("media", 8_192)] {
             let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
             manager.running.get_mut(&key).unwrap().context_window = Some(window);
         }
+        let key = running_key(&state, "docker.io/ai/media:latest");
+        manager.running.get_mut(&key).unwrap().media = true;
     }
     let (_, v) = get_json(&base, "/v1/models").await;
     drop(silent);
@@ -10169,6 +10172,8 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         );
         assert_eq!(entry["context_length"], window, "{name}");
     }
+    // A diffusion worker records the text window it was given, not one it serves.
+    assert_eq!(listed(&v, "media").get("context_length"), None);
 }
 
 /// A model loaded by digest is registered under the digest-named reference;
@@ -10276,6 +10281,40 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     let windowed = listed(&v, "windowed");
     assert_eq!(windowed["meta"], serde_json::json!({ "n_ctx_train": 4096 }));
     assert_eq!(windowed["context_length"], 444);
+}
+
+/// One peer's predicted window gives way to another's load, which an older
+/// daemon sends without `context_length`.
+#[tokio::test]
+async fn v1_models_drops_a_peers_predicted_window_for_anothers_load() {
+    let id = "docker.io/ai/elsewhere:latest";
+    let predicting = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{
+            "id": id, "status": { "value": "unloaded" },
+            "meta": { "n_ctx": 999 }, "context_length": 999,
+        }] }),
+    )])
+    .await;
+    let loading = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{
+            "id": id, "status": { "value": "loaded" }, "meta": { "n_ctx": 555 },
+        }] }),
+    )])
+    .await;
+    let dir = fresh_store_dir("peerwindow");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = [predicting, loading]
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .to_vec();
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let (_, v) = get_json(&base, "/v1/models").await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let elsewhere = listed(&v, "elsewhere");
+    assert_eq!(elsewhere["status"]["value"], "loaded");
+    assert_eq!(elsewhere["context_length"], 555);
 }
 
 /// `/api/tags` reports what `/api/show` does for the same model. The GGUF is

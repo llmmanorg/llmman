@@ -54,7 +54,7 @@ pub(super) async fn handle_openai_models(
     .context("list models task panicked")??;
     // What serves each row, under its own name or, for a model loaded by
     // digest, its digest: the port of a llama-server (the one backend whose
-    // own `/v1/models` is read below), and the window the load recorded.
+    // own `/v1/models` is read below), and the window it serves.
     let serving: Vec<Option<(Option<u16>, Option<u32>)>> = {
         let mgr = state.0.manager.lock().await;
         rows.iter()
@@ -63,7 +63,7 @@ pub(super) async fn handle_openai_models(
                     running_by_digest(&mgr.running, &img.reference, &img.digest).map(|(_, m)| m)
                 })?;
                 let llama_port = (m.process.engine() == Engine::LlamaServer).then_some(m.port);
-                Some((llama_port, m.context_window))
+                Some((llama_port, m.served_context_window()))
             })
             .collect()
     };
@@ -130,9 +130,13 @@ pub(super) async fn handle_openai_models(
                         if m["status"]["value"] == "loaded"
                             && have["status"]["value"] != "loaded" =>
                     {
-                        // A local `n_ctx` is this daemon's prediction, not the peer's load.
+                        // A window already here, this daemon's or another peer's,
+                        // is a prediction, not this peer's load.
                         if let Some(meta) = have["meta"].as_object_mut() {
                             meta.remove("n_ctx");
+                        }
+                        if let Some(have) = have.as_object_mut() {
+                            have.remove("context_length");
                         }
                         for key in ["status", "meta", "architecture", "context_length"] {
                             if let Some(value) = m.get(key) {
