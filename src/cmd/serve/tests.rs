@@ -354,30 +354,30 @@ async fn a_providers_missing_responses_route_is_explained() {
 /// A fake provider for `remote_responses`: `/v1/responses` answers
 /// with `native`, `/v1/chat/completions` streams one "OK" reply.
 async fn fake_provider(native: StatusCode) -> String {
+    let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n\
+         data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n\
+         data: [DONE]\n\n";
+    fake_provider_with_chat(native, chat).await
+}
+
+async fn fake_provider_with_chat(native: StatusCode, chat: &'static str) -> String {
     use axum::routing::post;
     let app = Router::new()
-            .route(
-                "/v1/responses",
-                post(move || async move {
-                    (
-                        native,
-                        [("x-provider", "native")],
-                        r#"{"error":{"message":"native"}}"#,
-                    )
-                }),
-            )
-            .route(
-                "/v1/chat/completions",
-                post(|| async {
-                    (
-                        [("content-type", "text/event-stream")],
-                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n\
-                         data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n\
-                         data: [DONE]\n\n",
-                    )
-                }),
-            );
+        .route(
+            "/v1/responses",
+            post(move || async move {
+                (
+                    native,
+                    [("x-provider", "native")],
+                    r#"{"error":{"message":"native"}}"#,
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || async move { ([("content-type", "text/event-stream")], chat) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -410,6 +410,42 @@ async fn call_remote_responses_target(
 
 async fn call_remote_responses(base_url: &str, stream: bool) -> (StatusCode, HeaderMap, String) {
     call_remote_responses_target(remote_target(base_url), stream).await
+}
+
+/// Truncated text can still be displayed, but a tool call can end in
+/// the middle of a JSON string.
+#[tokio::test]
+async fn translated_responses_report_a_truncated_tool_call() {
+    let chat = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Pra"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+
+data: [DONE]
+
+"#;
+    let base = fake_provider_with_chat(StatusCode::NOT_FOUND, chat).await;
+    for stream in [false, true] {
+        let (status, _, body) = call_remote_responses(&base, stream).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = if stream {
+            let events = sse_payloads(&body);
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.incomplete");
+            last["response"].clone()
+        } else {
+            serde_json::from_str(&body).unwrap()
+        };
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(
+            response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(response["output"][0]["status"], "incomplete");
+        assert_eq!(response["output"][0]["arguments"], r#"{"city":"Pra"#);
+        assert_eq!(response["usage"]["total_tokens"], 4);
+    }
 }
 
 /// The provider's own answer on `/v1/responses` decides: a missing or
