@@ -4252,17 +4252,19 @@ mod tests {
         // 4. Strict split validation: filename/header mismatches, missing or
         // non-integer split.no, corrupt shards, oversized split.count, and
         // incomplete split sets fail naming the offending file.
-        let gguf_bytes = |u32s: &[(&str, u32)], strs: &[(&str, &str)]| -> Vec<u8> {
-            crate::gguf::test_gguf_bytes_with_bools(u32s, strs, &[])
+        let assert_split_fails = |tag: &str, files: &[(&str, &[u8])], expected_sub: &str| {
+            let (st, c, _) = raw_gguf_model(tag, files);
+            let err = resolve_model(st.root(), &c, &format!("example.invalid/{tag}:v1"))
+                .err()
+                .unwrap_or_else(|| panic!("expected {tag} to fail"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_sub), "{tag}: {msg}");
         };
         let s3_0 = gguf_shard(0, 3);
         let s3_2 = gguf_shard(2, 3);
         let s_max = gguf_shard(0, MAX_SPLIT_SHARDS as u32);
         let s_over_cap = gguf_shard(0, MAX_SPLIT_SHARDS as u32 + 1);
         let s_huge = gguf_shard(0, u32::MAX);
-        let s_no_index = gguf_bytes(&[("split.count", 2)], &[]);
-        let s_str_index = gguf_bytes(&[("split.count", 2)], &[("split.no", "0")]);
-        let s_str_count = gguf_bytes(&[("split.no", 2)], &[("split.count", "3")]);
         let s_zero_count = crate::gguf::test_split_gguf_bytes(0, 0);
         let corrupt = b"GGUF    truncated".as_slice();
         for (tag, files, expected_sub) in [
@@ -4324,22 +4326,6 @@ mod tests {
                 "huge-part.gguf",
             ),
             (
-                "split-missing-no",
-                vec![
-                    ("missing-no.gguf", s_no_index.as_slice()),
-                    ("part1.gguf", s1.as_slice()),
-                ],
-                "missing-no.gguf",
-            ),
-            (
-                "split-non-int-no",
-                vec![
-                    ("bad-no-type.gguf", s_str_index.as_slice()),
-                    ("part1.gguf", s1.as_slice()),
-                ],
-                "bad-no-type.gguf",
-            ),
-            (
                 "split-overflow-idx",
                 vec![
                     ("model-18446744073709551616-of-2.gguf", s0.as_slice()),
@@ -4364,15 +4350,6 @@ mod tests {
                 "model-18446744073709551616-of-2.gguf",
             ),
             (
-                "split-non-int-count",
-                vec![
-                    ("part0.gguf", s0.as_slice()),
-                    ("part1.gguf", s1.as_slice()),
-                    ("bad-count-type.gguf", s_str_count.as_slice()),
-                ],
-                "bad-count-type.gguf",
-            ),
-            (
                 "split-zero-count",
                 vec![
                     ("part0.gguf", s0.as_slice()),
@@ -4392,12 +4369,38 @@ mod tests {
                 "m-18446744073709551616-of-2.gguf",
             ),
         ] {
-            let (st, c, _) = raw_gguf_model(tag, &files);
-            let err = resolve_model(st.root(), &c, &format!("example.invalid/{tag}:v1"))
-                .err()
-                .unwrap_or_else(|| panic!("expected {tag} to fail"));
-            let msg = format!("{err:#}");
-            assert!(msg.contains(expected_sub), "{tag}: {msg}");
+            assert_split_fails(tag, &files, expected_sub);
+        }
+
+        // Malformed split metadata shards: missing split.no, non-integer split.no,
+        // and non-integer split.count.
+        for (tag, bad_name, extra_u32, extra_str, peers) in [
+            (
+                "split-missing-no",
+                "missing-no.gguf",
+                &[("split.count", 2)][..],
+                &[][..],
+                vec![("part1.gguf", s1.as_slice())],
+            ),
+            (
+                "split-non-int-no",
+                "bad-no-type.gguf",
+                &[("split.count", 2)][..],
+                &[("split.no", "0")][..],
+                vec![("part1.gguf", s1.as_slice())],
+            ),
+            (
+                "split-non-int-count",
+                "bad-count-type.gguf",
+                &[("split.no", 2)][..],
+                &[("split.count", "3")][..],
+                vec![("part0.gguf", s0.as_slice()), ("part1.gguf", s1.as_slice())],
+            ),
+        ] {
+            let bad = crate::gguf::test_gguf_bytes_with_strings(extra_u32, extra_str);
+            let mut files = peers;
+            files.push((bad_name, bad.as_slice()));
+            assert_split_fails(tag, &files, bad_name);
         }
     }
 
