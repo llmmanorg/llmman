@@ -1,0 +1,129 @@
+# Template: packaging/rpm/vendor.sh renders llmman.spec from it, filling in
+# the version and the bundled() Provides.
+#
+# Builds llmman from the release tag, offline: Source1 holds every crate
+# (vendor/) and Go module (go-shim/vendor/) the build needs.
+
+Name:           llmman
+Version:        @VERSION@
+Release:        %autorelease
+Summary:        Run any agent on any model, models stored as OCI images
+
+# llmman itself: Apache-2.0. The rest are the licenses of the bundled
+# crates and Go modules (a dual-licensed crate counts under the license the
+# build elects) and of the web UI's JavaScript (MIT, BSD-3-Clause; see
+# webui/THIRD-PARTY-NOTICES.txt). Crates: keep in step with the output of
+# %%{cargo_license_summary}, which %%build prints. Go modules: read from the
+# LICENSE files in go-shim/vendor/, which %%build collects in LICENSE.golang.
+License:        Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0 AND Unlicense AND Zlib
+URL:            https://github.com/llmmanorg/llmman
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
+# Made by packaging/rpm/vendor.sh from the tag; published as a release asset.
+Source1:        %{url}/releases/download/v%{version}/%{name}-%{version}-vendor.tar.zst
+# The web UI's mark. build.rs would download it (pinned by sha256) and
+# refuses any other file; LLMMAN_WEBUI_MARK hands it this copy.
+Source2:        %{url}/releases/download/docs-assets/llmman-mark.png
+
+# The platforms llmman publishes Linux builds for. build.rs knows more, but
+# upstream builds and tests no others.
+ExclusiveArch:  x86_64 aarch64
+
+BuildRequires:  cargo-rpm-macros >= 24
+BuildRequires:  cargo
+BuildRequires:  rust
+# go-shim/go.mod requires Go 1.27.3 or newer.
+BuildRequires:  golang >= 1.27.3
+# cgo (the Go shim) and the crates with C sources (ring, aws-lc-sys, zstd-sys).
+BuildRequires:  gcc
+BuildRequires:  gcc-c++
+BuildRequires:  make
+BuildRequires:  cmake
+# Source1 is a zstd-compressed tarball.
+BuildRequires:  zstd
+# %%check: some library tests run git (worktrees).
+BuildRequires:  git-core
+
+# Bundled Rust crates (Cargo.lock) and Go modules (go-shim/vendor/modules.txt).
+@PROVIDES@
+
+# What makes build.rs hermetic; set the same way in %%build and %%check,
+# since build.rs reruns when any of it changes.
+#   LLMMAN_GIT_DESCRIBE  the text after the version in `llmman --version`;
+#                        with it set, build.rs never calls git
+#   LLMMAN_WEBUI_MARK    the PNG (Source2), checked against its pinned sha256
+#   GOFLAGS, GOPROXY     Go reads go-shim/vendor/ and never the network
+#   GOTOOLCHAIN          never fetch another Go release
+%global llmman_env export CARGO_NET_OFFLINE=true GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local GOCACHE=%{_builddir}/go-build-cache LLMMAN_GIT_DESCRIBE=v%{version} LLMMAN_WEBUI_MARK=%{SOURCE2}
+
+%description
+llmman runs any agent on any model: it starts a local inference server for
+a model, and launches a coding agent against it, or against a hosted
+provider. Models are OCI images, so they move between registries, Hugging
+Face and the local store with one tool.
+
+# Features: the defaults, `daemon` (everything the llmman binary is) and
+# `docker`, the Go shim's registry backend, written against containerd's
+# resolver. That is the build upstream publishes for Linux. `docker` names
+# the code, not a dependency: it talks to registries directly and needs no
+# Docker daemon, neither to build nor to run. The `podman` feature selects
+# the other backend (go.podman.io/image); it is not what is released and it
+# has fewer registry features (docs/configuration.md), so it is not used here.
+
+%prep
+# -a1: unpack Source1 (vendor/ and go-shim/vendor/) into the source tree.
+%autosetup -n %{name}-%{version} -a1
+%cargo_prep -v vendor
+# The tag archive has Cargo.toml at 0.1.0 (CI sets the version) and no .git
+# to count commits in, so state the version.
+packaging/version.sh --apply --set %{version}
+
+%build
+%{llmman_env}
+%cargo_build -- --bin llmman
+%{cargo_license_summary}
+%{cargo_license} > LICENSE.dependencies
+%{cargo_vendor_manifest}
+# The license texts and notices of the vendored crates and Go modules, one
+# file each (paths relative to the vendor directory).
+collect_licenses() {
+    find "$1" -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'UNLICENSE*' -o -iname 'NOTICE*' \) |
+        LC_ALL=C sort |
+        while read -r f; do
+            printf '==== %%s ====\n' "${f#$1/}"
+            cat "$f"
+            echo
+        done
+}
+collect_licenses vendor > LICENSE.rust
+collect_licenses go-shim/vendor > LICENSE.golang
+
+%install
+# Not %%cargo_install: it would build a second time, and llmman-bench and
+# llmman-hub-bench (benchmarking tools) are not part of the package.
+install -Dpm 0755 target/rpm/llmman %{buildroot}%{_bindir}/llmman
+
+%check
+%{llmman_env}
+# Tests that need no network and no container runtime: the library's unit
+# tests, and tests/cli.rs, which runs the built binary against loopback
+# listeners and stand-in programs. The other test files start a daemon
+# against real registries or engines. Four unit tests fetch a real file from
+# huggingface.co and are skipped.
+%cargo_test -- --lib --test cli -- \
+    --skip hf::download::tests::head_metadata_reads_the_intermediate_hop \
+    --skip xet_fetch::tests::download_writes_and_hashes_a_real_small \
+    --skip xet_fetch::tests::stream_to_writer_downloads_a_real_small \
+    --skip xet_fetch::tests::stream_to_writer_rejects_an_invalid_hash
+
+%files
+%license LICENSE
+%license LICENSE.dependencies
+%license LICENSE.rust
+%license LICENSE.golang
+%license cargo-vendor.txt
+%license webui/THIRD-PARTY-NOTICES.txt
+%doc README.md
+%{_bindir}/llmman
+
+%changelog
+%autochangelog

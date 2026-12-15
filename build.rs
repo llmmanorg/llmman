@@ -748,8 +748,8 @@ fn fetch_asset(asset: &FetchedAsset, dir: &Path) {
         ),
         None => {
             println!(
-                "cargo:warning=could not download {} (offline?); the web UI will show no mark",
-                asset.url
+                "cargo:warning=could not download {} (offline?); the web UI will show no mark (set {} to a local copy)",
+                asset.url, asset.local_env
             );
             fs::write(&dst, BLANK_PNG).expect("write placeholder asset");
         }

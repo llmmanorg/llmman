@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the vendor tarball packaging/rpm/llmman.spec uses as Source1, so
-# the RPM builds without network access:
+# Builds the vendor tarball llmman.spec uses as Source1, so the RPM builds
+# without network access, and renders llmman.spec from llmman.spec.in:
 #
 #   packaging/rpm/vendor.sh --version 0.1.324 --out-dir /tmp/out
 #   packaging/rpm/vendor.sh --version 0.1.324 --out-dir /tmp/out --source-dir /path/to/llmman-0.1.324
@@ -9,14 +9,15 @@
 # go-shim/ for the Go modules of a checked-out release tag, and writes
 #
 #   <out-dir>/llmman-<version>-vendor.tar.zst     vendor/ and go-shim/vendor/
-#   <out-dir>/llmman-<version>-provides.txt       the spec's bundled() Provides lines
+#   <out-dir>/llmman.spec                         llmman.spec.in with the version and
+#                                                 the bundled() Provides lines filled in
 #
 # then prints the tarball's name and sha256. The tarball is reproducible
 # (sorted names, fixed mtime and owner, normalised modes) for one version of
 # cargo, go, tar and zstd; the source tree is not modified. Needs network
 # access, once, which is the point of doing it here and not in the build.
 #
-# Publish the tarball as a release asset next to the tag.
+# CI runs this for every release and uploads both files to the release.
 
 set -euo pipefail
 
@@ -78,7 +79,6 @@ done
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(CDPATH='' cd -- "$OUT_DIR" && pwd)"
 NAME="llmman-$VERSION-vendor.tar.zst"
-PROVIDES="llmman-$VERSION-provides.txt"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -133,7 +133,12 @@ mkdir -p "$STAGE/go-shim"
 		{ pkgs = 1 }
 		END { flush() }
 	' "$STAGE/go-shim/vendor/modules.txt"
-} | LC_ALL=C sort -u >"$OUT_DIR/$PROVIDES"
+} | LC_ALL=C sort -u >"$STAGE/provides.txt"
+
+awk -v version="$VERSION" -v provides="$STAGE/provides.txt" '
+	$0 == "@PROVIDES@" { while ((getline line < provides) > 0) print line; next }
+	{ gsub(/@VERSION@/, version); print }
+' "$(dirname -- "$0")/llmman.spec.in" >"$OUT_DIR/llmman.spec"
 
 # Same bytes for the same tree: normalised modes, sorted names, fixed mtime
 # and owner. Modes: files rw-r--r-- (rwxr-xr-x if executable), dirs rwxr-xr-x.
@@ -146,4 +151,4 @@ tar --create --file - --directory "$STAGE" \
 
 printf '%s\n' "$NAME"
 (cd "$OUT_DIR" && sha256sum -- "$NAME")
-printf '%s\n' "$PROVIDES"
+printf '%s\n' llmman.spec
