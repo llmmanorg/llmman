@@ -4060,7 +4060,10 @@ mod tests {
     #[test]
     fn split_gguf_stages_by_split_no_across_raw_and_tar_layouts() {
         let gguf_shard = |split_no: u32, split_count: u32| -> Vec<u8> {
-            crate::gguf::test_gguf_v2(crate::gguf::test_split_gguf_bytes(split_no, split_count))
+            crate::gguf::test_gguf_version(
+                crate::gguf::test_split_gguf_bytes(split_no, split_count),
+                2,
+            )
         };
 
         // 1. Raw layers with arbitrary prefixes/case/widths and alphabetical order
@@ -5231,7 +5234,7 @@ mod tests {
 
     #[test]
     fn gguf_v2_resolves_across_raw_tar_cache_dir_and_mixed_artifacts() {
-        let gguf = crate::gguf::test_gguf_v2(crate::gguf::test_gguf_bytes_with(&[]));
+        let gguf = crate::gguf::test_gguf_version(crate::gguf::test_gguf_bytes_with(&[]), 2);
 
         // 1. Solo `.gguf_v2` built in tar mode: format, tar extraction, and cache hit.
         let dir = tempfile::tempdir().unwrap();
