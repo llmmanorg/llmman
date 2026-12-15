@@ -1863,7 +1863,7 @@ mod tests {
         assert!(declares_context_window("pi"));
         assert!(declares_context_window("omp"));
         assert!(declares_context_window("muse"));
-        // pool reads the loaded model's window from /v1/models
+        // pool reads it from /v1/models, or POOLSIDE_STANDALONE_CONTEXT_LENGTH
         assert!(declares_context_window("pool"));
         // goose is told it through GOOSE_CONTEXT_LIMIT
         assert!(declares_context_window("goose"));

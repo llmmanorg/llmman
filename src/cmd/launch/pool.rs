@@ -7,7 +7,6 @@ use super::common::{check_subcommand, daemon_no_proxy_env, forwarded_model};
 use super::models::ModelList;
 use super::sandbox::State;
 use super::{env_dir, exec_with_env_removing, find_on_path, server};
-use crate::{hybrid, providers};
 
 const BASE_URL_ENV: &str = "POOLSIDE_STANDALONE_BASE_URL";
 const API_KEY_ENV: &str = "POOLSIDE_API_KEY";
@@ -47,7 +46,9 @@ pub(super) fn check_pool_args(extra_args: &[String]) -> anyhow::Result<()> {
     )
 }
 
-/// The model goes in the environment because `pool exec` has no `-m`.
+/// The model goes in the environment because `pool exec` has no `-m`. The
+/// window does too unless the model's `/v1/models` row has `context_length`,
+/// which Pool reads and the variable would override.
 pub(super) fn launch_pool(
     model: &str,
     api_key: &str,
@@ -58,6 +59,8 @@ pub(super) fn launch_pool(
     let bin = find_pool().ok_or_else(|| anyhow::anyhow!("pool is not installed"))?;
     let server = server();
     let forwarded = forwarded_model(extra_args);
+    let context_window =
+        context_window.filter(|_| crate::daemon::listed_context_length(model).is_none());
     let (mut env, remove) = pool_env(model, api_key, context_window, &server, forwarded);
     env.extend(daemon_no_proxy_env(&server));
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -100,7 +103,9 @@ fn pool_install_dirs(
 
 /// A forwarded `-m`/`--model` goes in the model variable too, so Pool runs it
 /// whether it reads the flag or the variable; with neither, Pool asks llmman
-/// for a Poolside model.
+/// for a Poolside model. With no window to send, as for a forwarded model,
+/// the window variable is removed rather than set, so Pool cannot inherit a
+/// limit meant for another model.
 fn pool_env(
     model: &str,
     api_key: &str,
@@ -120,9 +125,7 @@ fn pool_env(
         if !model.is_empty() {
             env.push((MODEL_ENV, model.to_string()));
         }
-        // The variable would override the window `/v1/models` gives a listed model.
-        let unlisted = providers::is_remote_ref(model) || hybrid::is_hybrid_ref(model);
-        match context_window.filter(|w| *w > 0 && unlisted) {
+        match context_window.filter(|w| *w > 0) {
             Some(window) => env.push((CONTEXT_LENGTH_ENV, window.to_string())),
             None => remove.push(CONTEXT_LENGTH_ENV),
         }
@@ -175,31 +178,22 @@ mod tests {
     }
 
     #[test]
-    fn env_points_pool_at_llmman_with_the_model() {
+    fn env_points_pool_at_llmman_with_the_model_and_its_window() {
         let (env, remove) = pool_env("qwen3.5:0.8b", "secret", Some(40_960), SERVER, None);
         assert_eq!(get(&env, BASE_URL_ENV), Some("http://127.0.0.1:17434/v1"));
         assert_eq!(get(&env, API_KEY_ENV), Some("secret"));
         assert_eq!(get(&env, MODEL_ENV), Some("qwen3.5:0.8b"));
-        assert_eq!(env.len(), 3);
-        assert_eq!(
-            remove,
-            ["POOLSIDE_API_URL", "POOLSIDE_TOKEN", CONTEXT_LENGTH_ENV]
-        );
+        assert_eq!(get(&env, CONTEXT_LENGTH_ENV), Some("40960"));
+        assert_eq!(env.len(), 4);
+        assert_eq!(remove, ["POOLSIDE_API_URL", "POOLSIDE_TOKEN"]);
     }
 
     #[test]
-    fn a_provider_model_or_a_pair_carries_its_window() {
-        let hosted = "llmman.provider/openai/gpt-5";
-        let pair = hybrid::pair_with_local("qwen3.5:0.8b", hosted).unwrap();
-        for model in [hosted, pair.as_str()] {
-            let (env, remove) = pool_env(model, "k", Some(400_000), SERVER, None);
-            assert_eq!(get(&env, CONTEXT_LENGTH_ENV), Some("400000"), "{model}");
-            assert!(!remove.contains(&CONTEXT_LENGTH_ENV), "{model}");
-            for window in [None, Some(0)] {
-                let (env, remove) = pool_env(model, "k", window, SERVER, None);
-                assert_eq!(get(&env, CONTEXT_LENGTH_ENV), None, "{model} {window:?}");
-                assert!(remove.contains(&CONTEXT_LENGTH_ENV), "{model} {window:?}");
-            }
+    fn an_unknown_window_is_neither_set_nor_inherited() {
+        for window in [None, Some(0)] {
+            let (env, remove) = pool_env("m", "k", window, SERVER, None);
+            assert_eq!(get(&env, CONTEXT_LENGTH_ENV), None, "{window:?}");
+            assert!(remove.contains(&CONTEXT_LENGTH_ENV), "{window:?}");
         }
     }
 
