@@ -72,7 +72,7 @@ struct SourceRef {
 
 impl SourceRef {
     fn parse(r: &str) -> anyhow::Result<SourceRef> {
-        let (name, reference) = client::split_name_and_reference(r)?;
+        let (name, reference) = crate::storage::oci::split_name_and_reference(r)?;
         if name.is_empty() {
             bail!("{r} is not an image reference");
         }

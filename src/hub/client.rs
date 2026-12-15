@@ -53,7 +53,7 @@ pub struct Remote {
 
 impl Remote {
     pub fn parse(r: &str) -> anyhow::Result<Remote> {
-        let (name, reference) = split_name_and_reference(r)?;
+        let (name, reference) = crate::storage::oci::split_name_and_reference(r)?;
         let (authority, repo) = name
             .split_once('/')
             .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
@@ -86,39 +86,6 @@ impl Remote {
         };
         format!("{scheme}://{}", self.authority)
     }
-}
-
-/// Splits `NAME[:TAG][@DIGEST]` into `(name_without_tag_or_digest, tag_or_digest)`,
-/// defaulting to `"latest"` when neither `:` (after the last `/`) nor `@` is present.
-/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`), empty digest (`app@`),
-/// or unexpected `@` before the last `/`.
-pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
-    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
-    let (before_at, digest) = match r[last_slash..].find('@') {
-        Some(at_off) => {
-            let at = last_slash + at_off;
-            let digest = &r[at + 1..];
-            if digest.is_empty() {
-                bail!("{r} has an empty digest");
-            }
-            (&r[..at], Some(digest))
-        }
-        None => (r, None),
-    };
-    let name = crate::storage::oci::repo_name(before_at);
-    if name.contains('@') {
-        bail!("{r} has an unexpected '@'");
-    }
-    let tag = match before_at
-        .strip_prefix(name)
-        .and_then(|s| s.strip_prefix(':'))
-    {
-        Some("") => bail!("{r} has an empty tag"),
-        Some(t) => Some(t),
-        None => None,
-    };
-    let reference = digest.or(tag).unwrap_or("latest").to_string();
-    Ok((name, reference))
 }
 
 /// Validates `authority` (`HOST[:PORT]`) with `url::Url`, rejecting userinfo,
