@@ -559,7 +559,7 @@ pub(super) async fn handle_ps(
                     .keep_alive
                     .and_then(|d| chrono::Duration::from_std(d).ok())
                     .map(|d| m.last_active_wall + d),
-                context_window: m.served_context_window(),
+                context_window: m.context_window,
             })
             .collect()
     };
@@ -2651,24 +2651,21 @@ mod tests {
 
     /// vLLM and MLX expose no `/props`, so there is no live `n_ctx` to
     /// report: `/api/ps` falls back to the window this daemon gave the
-    /// load, but not to a diffusion worker's, which it does not serve.
+    /// load.
     #[tokio::test]
     async fn ps_reports_the_configured_window_when_the_backend_exposes_none() {
         let state = test_state();
-        for (name, media) in [("m:latest", false), ("image:latest", true)] {
-            let mut loaded = running_model_fixture(None, Duration::ZERO, 0);
-            // Port 0 answers nothing, standing in for a backend with no /props.
-            loaded.port = 0;
-            loaded.context_window = Some(32_768);
-            loaded.media = media;
-            state
-                .0
-                .manager
-                .lock()
-                .await
-                .running
-                .insert(name.into(), loaded);
-        }
+        let mut loaded = running_model_fixture(None, Duration::ZERO, 0);
+        // Port 0 answers nothing, standing in for a backend with no /props.
+        loaded.port = 0;
+        loaded.context_window = Some(32_768);
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .insert("m:latest".into(), loaded);
 
         let resp = handle_ps(State(state.clone()), HeaderMap::new())
             .await
@@ -2677,17 +2674,7 @@ mod tests {
             .await
             .unwrap();
         let ps: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let window = |name: &str| {
-            ps["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["name"] == name)
-                .unwrap()["context_length"]
-                .clone()
-        };
-        assert_eq!(window("m:latest"), 32_768);
-        assert_eq!(window("image:latest"), serde_json::Value::Null);
+        assert_eq!(ps["models"][0]["context_length"], 32_768);
     }
 
     /// A loaded model whose tag now points at other content is dropped,

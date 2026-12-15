@@ -59,8 +59,12 @@ pub(super) fn launch_pool(
     let bin = find_pool().ok_or_else(|| anyhow::anyhow!("pool is not installed"))?;
     let server = server();
     let forwarded = forwarded_model(extra_args);
-    let context_window =
-        context_window.filter(|_| crate::daemon::listed_context_length(model).is_none());
+    // A forwarded model clears the variable whatever the list says: skip the fetch.
+    let context_window = if forwarded.is_some() {
+        context_window
+    } else {
+        context_window.filter(|_| crate::daemon::listed_context_length(model).is_none())
+    };
     let (mut env, remove) = pool_env(model, api_key, context_window, &server, forwarded);
     env.extend(daemon_no_proxy_env(&server));
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();

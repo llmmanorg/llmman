@@ -10090,10 +10090,10 @@ async fn v1_models_reports_the_context_an_unloaded_model_would_start_with() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A loaded llama-server's own `meta` and `architecture` win, key by key; a
-/// backend that is another engine, or does not answer, is left out.
+/// A loaded backend's own facts win. One that does not answer, or a diffusion
+/// worker, reports no window, whatever its load recorded.
 #[tokio::test]
-async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
+async fn v1_models_prefers_what_a_loaded_backend_reports() {
     let live = serde_json::json!({
         "data": [{
             "id": "/blobs/sha256/abc",
@@ -10102,13 +10102,17 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         }]
     });
     let older = serde_json::json!({ "data": [{ "meta": { "n_ctx": 8192 } }] });
-    let wrong_engine = serde_json::json!({ "data": [{ "meta": { "n_ctx": 1 } }] });
+    // Only llama-server's `meta` is read.
+    let vllm = serde_json::json!({ "data": [{ "max_model_len": 16384, "meta": { "n_ctx": 1 } }] });
+    let sglang = serde_json::json!({ "data": [{ "max_model_len": 12288 }] });
+    let ds4 = serde_json::json!({ "data": [{ "context_length": 6144 }] });
+    let media = serde_json::json!({ "data": [{ "id": "media", "object": "model" }] });
     // Bound but never served, so the port cannot be taken by another test:
     // the probe times out.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = silent.local_addr().unwrap().port();
 
-    let models: Vec<_> = ["full", "older", "vllm", "dead", "media"]
+    let models: Vec<_> = ["full", "older", "vllm", "sglang", "ds4", "dead", "media"]
         .into_iter()
         .map(|name| (name, GGUF_V3, "model.gguf", gguf_bytes(&[])))
         .collect();
@@ -10127,18 +10131,32 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         (
             "vllm",
             Engine::Vllm,
-            mock_llama_server(&[("/v1/models", wrong_engine)]).await,
+            mock_llama_server(&[("/v1/models", vllm)]).await,
         ),
-        ("dead", Engine::LlamaServer, dead_port),
-        ("media", Engine::LlamaServer, dead_port),
+        (
+            "sglang",
+            Engine::Sglang,
+            mock_llama_server(&[("/v1/models", sglang)]).await,
+        ),
+        (
+            "ds4",
+            Engine::Ds4,
+            mock_llama_server(&[("/v1/models", ds4)]).await,
+        ),
+        ("dead", Engine::Vllm, dead_port),
+        (
+            "media",
+            Engine::LlamaServer,
+            mock_llama_server(&[("/v1/models", media)]).await,
+        ),
     ] {
         mark_loaded(&state, &format!("docker.io/ai/{name}:latest"), engine, port).await;
     }
     {
         let mut manager = state.0.manager.lock().await;
-        for (name, window) in [("vllm", 16_384), ("dead", 2_048), ("media", 8_192)] {
+        for name in ["vllm", "dead", "media"] {
             let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
-            manager.running.get_mut(&key).unwrap().context_window = Some(window);
+            manager.running.get_mut(&key).unwrap().context_window = Some(2_048);
         }
         let key = running_key(&state, "docker.io/ai/media:latest");
         manager.running.get_mut(&key).unwrap().media = true;
@@ -10162,7 +10180,7 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         serde_json::json!(["text"])
     );
 
-    for (name, window) in [("vllm", 16_384), ("dead", 2_048)] {
+    for (name, window) in [("vllm", 16_384), ("sglang", 12_288), ("ds4", 6_144)] {
         let entry = listed(&v, name);
         assert_eq!(entry["status"]["value"], "loaded", "{name}");
         assert_eq!(
@@ -10172,8 +10190,9 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         );
         assert_eq!(entry["context_length"], window, "{name}");
     }
-    // A diffusion worker records the text window it was given, not one it serves.
-    assert_eq!(listed(&v, "media").get("context_length"), None);
+    for name in ["dead", "media"] {
+        assert_eq!(listed(&v, name).get("context_length"), None, "{name}");
+    }
 }
 
 /// A model loaded by digest is registered under the digest-named reference;

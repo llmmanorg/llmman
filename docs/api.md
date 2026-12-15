@@ -147,11 +147,9 @@ or a `LLAMA_ARG_*` variable sets llama-server's context size, slots or KV
 unification itself.
 
 Each row also carries `context_length`, the window one request may fill, for
-clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded model
-without one (vLLM, SGLang) the window it was loaded with, unless
-`LLMMAN_VLLM_ARGS` or `LLMMAN_SGLANG_ARGS` sets the length itself. A row with
-neither has no `context_length`. `/api/ps` falls back to the same window when
-a backend reports none of its own.
+clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded vLLM,
+SGLang or ds4-server the window it reports itself (`max_model_len`, or ds4's
+`context_length`). A row with neither has no `context_length`.
 
 `/props` is llama-server's router-mode endpoint: the router's own, or with
 `?model=` that model's llama-server's (context window, slots, modalities,
