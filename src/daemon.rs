@@ -602,11 +602,7 @@ pub fn reachable_only_locally() -> bool {
 /// [`reachable_only_locally`] for an explicit host, so it is testable
 /// without the process-wide `PARSED_HOST` already being fixed.
 pub(crate) fn host_reachable_only_locally(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    crate::is_loopback_host(host)
 }
 
 /// Whether this process reaches the daemon without leaving the machine.
@@ -629,11 +625,10 @@ fn host_connects_over_loopback(host: &str) -> bool {
 /// a loopback or unspecified IP (in any form) is local; a bare
 /// "localhost" is too, since it always resolves to one.
 fn is_local_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    crate::is_loopback_host(host)
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
 }
 
 /// Whether the server that answered /api/version is a llmman daemon: it sent

@@ -53,20 +53,14 @@ pub struct Remote {
 
 impl Remote {
     pub fn parse(r: &str) -> anyhow::Result<Remote> {
-        let (name, reference) = match crate::storage::split_ref_digest(r) {
-            (base, Some(d)) => (base, d.to_string()),
-            _ => {
-                let slash = r.rfind('/').unwrap_or(0);
-                match r[slash..].find(':') {
-                    Some(i) => (&r[..slash + i], r[slash + i + 1..].to_string()),
-                    None => (r, "latest".to_string()),
-                }
-            }
-        };
-        let name = crate::storage::oci::repo_name(name);
+        let (name, reference) = split_name_and_reference(r)?;
         let (authority, repo) = name
             .split_once('/')
+            .filter(|(a, rp)| !a.is_empty() && !rp.is_empty())
             .ok_or_else(|| anyhow!("{r} names no host: write HOST[:PORT]/OWNER/NAME[:TAG]"))?;
+        if parse_authority(authority).is_none() {
+            bail!("{r} has an invalid registry host {authority:?}");
+        }
         Ok(Remote {
             authority: authority.to_string(),
             repo: repo.to_string(),
@@ -85,19 +79,78 @@ impl Remote {
     }
 
     pub fn base(&self, opts: &ClientOpts) -> String {
-        let host = self.authority.split(':').next().unwrap_or("");
-        let local =
-            matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost");
-        format!(
-            "{}://{}",
-            if opts.plain_http || local {
-                "http"
-            } else {
-                "https"
-            },
-            self.authority
-        )
+        let scheme = if opts.plain_http || is_loopback_authority(&self.authority) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{}", self.authority)
     }
+}
+
+/// Splits `NAME[:TAG][@DIGEST]` into `(name_without_tag_or_digest, tag_or_digest)`,
+/// defaulting to `"latest"` when neither `:` (after the last `/`) nor `@` is present.
+/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`), empty digest (`app@`),
+/// or unexpected `@` before the last `/`.
+pub(super) fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
+    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
+    let (before_at, digest) = match r[last_slash..].find('@') {
+        Some(at_off) => {
+            let at = last_slash + at_off;
+            let digest = &r[at + 1..];
+            if digest.is_empty() {
+                bail!("{r} has an empty digest");
+            }
+            (&r[..at], Some(digest))
+        }
+        None => (r, None),
+    };
+    let name = crate::storage::oci::repo_name(before_at);
+    if name.contains('@') {
+        bail!("{r} has an unexpected '@'");
+    }
+    let tag = match before_at
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix(':'))
+    {
+        Some("") => bail!("{r} has an empty tag"),
+        Some(t) => Some(t),
+        None => None,
+    };
+    let reference = digest.or(tag).unwrap_or("latest").to_string();
+    Ok((name, reference))
+}
+
+/// Validates `authority` (`HOST[:PORT]`) with `url::Url`, rejecting userinfo,
+/// path/query/fragment delimiters, whitespace/controls, empty or zero ports,
+/// and malformed hosts. Returns the parsed URL so callers can inspect `host_str()`.
+pub(super) fn parse_authority(authority: &str) -> Option<url::Url> {
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    let url = url::Url::parse(&format!("https://{authority}")).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+        || url.port() == Some(0)
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+pub(super) fn is_loopback_authority(authority: &str) -> bool {
+    parse_authority(authority)
+        .and_then(|url| url.host_str().map(crate::is_loopback_host))
+        .unwrap_or(false)
 }
 
 pub(super) struct Api {
@@ -903,4 +956,188 @@ async fn assemble(
         bail!("the assembled blob hashes to {actual}, not {digest}");
     }
     Ok(fetched.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_parse_and_base_handle_ipv6_loopback_and_case() {
+        let opts = ClientOpts::default();
+        for (input, authority, repo, reference, base) in [
+            (
+                "[::1]:5000/owner/model:v1",
+                "[::1]:5000",
+                "owner/model",
+                "v1",
+                "http://[::1]:5000",
+            ),
+            (
+                "[::1]/owner/model",
+                "[::1]",
+                "owner/model",
+                "latest",
+                "http://[::1]",
+            ),
+            (
+                "LOCALHOST:5000/owner/model:v1",
+                "LOCALHOST:5000",
+                "owner/model",
+                "v1",
+                "http://LOCALHOST:5000",
+            ),
+            (
+                "hub.LOCALHOST:5000/owner/model:v1",
+                "hub.LOCALHOST:5000",
+                "owner/model",
+                "v1",
+                "https://hub.LOCALHOST:5000",
+            ),
+            (
+                "127.0.0.1:5000/owner/model:v1",
+                "127.0.0.1:5000",
+                "owner/model",
+                "v1",
+                "http://127.0.0.1:5000",
+            ),
+            (
+                "127.0.0.2:5000/owner/model:v1",
+                "127.0.0.2:5000",
+                "owner/model",
+                "v1",
+                "http://127.0.0.2:5000",
+            ),
+            (
+                "[2001:db8::1]:5000/owner/model:v1",
+                "[2001:db8::1]:5000",
+                "owner/model",
+                "v1",
+                "https://[2001:db8::1]:5000",
+            ),
+            (
+                "[2001:db8::1]/owner/model",
+                "[2001:db8::1]",
+                "owner/model",
+                "latest",
+                "https://[2001:db8::1]",
+            ),
+            (
+                ".localhost:5000/owner/model:v1",
+                ".localhost:5000",
+                "owner/model",
+                "v1",
+                "https://.localhost:5000",
+            ),
+            (
+                "ghcr.io/owner/model",
+                "ghcr.io",
+                "owner/model",
+                "latest",
+                "https://ghcr.io",
+            ),
+            (
+                "ghcr.io/owner/model:v1@sha256:abc",
+                "ghcr.io",
+                "owner/model",
+                "sha256:abc",
+                "https://ghcr.io",
+            ),
+            (
+                "127.0.0.1:5000/owner/model@sha256:abc",
+                "127.0.0.1:5000",
+                "owner/model",
+                "sha256:abc",
+                "http://127.0.0.1:5000",
+            ),
+        ] {
+            let r = Remote::parse(input).unwrap();
+            assert_eq!(
+                (
+                    r.authority.as_str(),
+                    r.repo.as_str(),
+                    r.reference.as_str(),
+                    r.base(&opts).as_str()
+                ),
+                (authority, repo, reference, base),
+                "{input}"
+            );
+        }
+        let plain_opts = ClientOpts {
+            plain_http: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Remote::parse("hub.LOCALHOST:5000/owner/model:v1")
+                .unwrap()
+                .base(&plain_opts),
+            "http://hub.LOCALHOST:5000"
+        );
+        assert_eq!(
+            Remote::parse("ghcr.io:443/owner/model:v1")
+                .unwrap()
+                .base(&opts),
+            "https://ghcr.io:443"
+        );
+        assert_eq!(
+            Remote {
+                authority: r"registry.example\.LOCALHOST".into(),
+                repo: "owner/model".into(),
+                reference: "v1".into(),
+            }
+            .base(&opts),
+            r"https://registry.example\.LOCALHOST"
+        );
+        for bad_authority in [
+            r"registry.example\.LOCALHOST",
+            r"registry.example\.LOCALHOST:5000",
+            r"registry.example\",
+            "[::1]:5000@registry.example",
+            "localhost:5000@registry.example",
+            "127.0.0.1:5000@registry.example",
+            "@localhost",
+            ":pass@localhost",
+            "[::1]example.com",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:5000:6000",
+            "localhost:",
+            "localhost:abc",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:5000:6000",
+            "localhost?x=1",
+            "localhost#frag",
+            "local\thost",
+            "localhost%2fexample.com",
+            "[::1",
+            "[not-ipv6]:5000",
+            "[]:5000",
+            ":5000",
+        ] {
+            assert!(
+                !is_loopback_authority(bad_authority),
+                "invalid authority {bad_authority:?} must not match loopback"
+            );
+            assert!(
+                Remote::parse(&format!("{bad_authority}/owner/model:v1")).is_err(),
+                "invalid authority {bad_authority:?} must be rejected by Remote::parse"
+            );
+        }
+        for bad in [
+            "",
+            "localhost:5000/",
+            "localhost:5000/owner/model:",
+            "ghcr.io/org/app@",
+            "localhost:5000/owner/app@",
+            "ghcr.io/org/app:v1@",
+            "ghcr.io/org/app:@sha256:abc",
+            "localhost:5000/owner/app:@sha256:abc",
+            "user@ghcr.io/owner/model:v1",
+        ] {
+            assert!(Remote::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }

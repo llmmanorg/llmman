@@ -777,20 +777,21 @@ pub fn plain_metadata_host(url: &str) -> bool {
     if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    if crate::is_loopback_host(raw_host) {
+        return true;
+    }
+    let host = raw_host.trim_matches(['[', ']']);
     match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_link_local(),
         Ok(std::net::IpAddr::V6(ip)) => {
             let first = ip.segments()[0];
             // fe80::/10 link-local, and AWS's fd00:ec2::/32 metadata range.
-            ip.is_loopback()
-                || first & 0xffc0 == 0xfe80
-                || (first == 0xfd00 && ip.segments()[1] == 0x0ec2)
+            first & 0xffc0 == 0xfe80 || (first == 0xfd00 && ip.segments()[1] == 0x0ec2)
         }
-        Err(_) => {
-            host.eq_ignore_ascii_case("metadata.google.internal")
-                || host.eq_ignore_ascii_case("localhost")
-        }
+        Err(_) => host.eq_ignore_ascii_case("metadata.google.internal"),
     }
 }
 
