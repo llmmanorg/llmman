@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -1139,6 +1139,39 @@ pub fn repo_name(reference: &str) -> &str {
     }
 }
 
+/// Splits `NAME[:TAG][@DIGEST]` into `(name_without_tag_or_digest, tag_or_digest)`,
+/// defaulting to `"latest"` when neither `:` (after the last `/`) nor `@` is present.
+/// Rejects an explicit empty tag (`app:`, `app:@sha256:...`), empty digest (`app@`),
+/// or unexpected `@` before the last `/`.
+pub fn split_name_and_reference(r: &str) -> anyhow::Result<(&str, String)> {
+    let last_slash = r.rfind('/').map_or(0, |i| i + 1);
+    let (before_at, digest) = match r[last_slash..].find('@') {
+        Some(at_off) => {
+            let at = last_slash + at_off;
+            let digest = &r[at + 1..];
+            if digest.is_empty() {
+                bail!("{r} has an empty digest");
+            }
+            (&r[..at], Some(digest))
+        }
+        None => (r, None),
+    };
+    let name = repo_name(before_at);
+    if name.contains('@') {
+        bail!("{r} has an unexpected '@'");
+    }
+    let tag = match before_at
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix(':'))
+    {
+        Some("") => bail!("{r} has an empty tag"),
+        Some(t) => Some(t),
+        None => None,
+    };
+    let reference = digest.or(tag).unwrap_or("latest").to_string();
+    Ok((name, reference))
+}
+
 /// The index of the entry in `manifests` that `find`/`remove` should
 /// treat as matching `reference`, or `None`.
 ///
@@ -1645,6 +1678,36 @@ mod tests {
         assert_eq!(repo_name("docker.io/ai/m:v9@sha256:aa"), "docker.io/ai/m");
         assert_eq!(repo_name("localhost:5000/m"), "localhost:5000/m");
         assert_eq!(repo_name("localhost:5000/m:v1"), "localhost:5000/m");
+    }
+
+    #[test]
+    fn split_name_and_reference_splits_tags_digests_and_rejects_empty_parts() {
+        assert_eq!(
+            split_name_and_reference("alpine").unwrap(),
+            ("alpine", "latest".to_string())
+        );
+        assert_eq!(
+            split_name_and_reference("localhost:5000/org/app").unwrap(),
+            ("localhost:5000/org/app", "latest".to_string())
+        );
+        assert_eq!(
+            split_name_and_reference("[::1]:5000/org/app:v1").unwrap(),
+            ("[::1]:5000/org/app", "v1".to_string())
+        );
+        assert_eq!(
+            split_name_and_reference("alpine@sha256:abc").unwrap(),
+            ("alpine", "sha256:abc".to_string())
+        );
+        assert_eq!(
+            split_name_and_reference("ghcr.io/org/app:v1@sha256:abc").unwrap(),
+            ("ghcr.io/org/app", "sha256:abc".to_string())
+        );
+        for bad in ["app@", "app:", "app:@sha256:abc", "user@host/org/app:v1"] {
+            assert!(
+                split_name_and_reference(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 
     /// A Hugging Face revision after the `@` is part of the name, not a digest.
