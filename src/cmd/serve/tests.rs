@@ -8255,14 +8255,9 @@ async fn split_gguf_v2_model_stages_normalized_shards_and_loads_through_serve() 
     let store_path = fake.dir.join("store");
     let store = OciStore::open(&store_path).unwrap();
 
-    let to_v2 = |mut bytes: Vec<u8>| -> Vec<u8> {
-        bytes[4..8].copy_from_slice(&2u32.to_le_bytes()); // GGUF v2 header
-        bytes
-    };
-
-    let shard1 = to_v2(crate::gguf::test_split_gguf_bytes(0, 2));
-    let shard2 = to_v2(crate::gguf::test_split_gguf_bytes(1, 2));
-    let mmproj = to_v2(crate::gguf::test_gguf_bytes_with(&[]));
+    let shard1 = crate::gguf::test_gguf_v2(crate::gguf::test_split_gguf_bytes(0, 2));
+    let shard2 = crate::gguf::test_gguf_v2(crate::gguf::test_split_gguf_bytes(1, 2));
+    let mmproj = crate::gguf::test_gguf_v2(crate::gguf::test_gguf_bytes_with(&[]));
 
     // Put `split.no = 1` first both in layer order and lexicographically to
     // verify staging follows `split.no` rather than original filenames.
