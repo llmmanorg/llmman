@@ -47,8 +47,8 @@ pub(super) fn check_pool_args(extra_args: &[String]) -> anyhow::Result<()> {
 }
 
 /// The model goes in the environment because `pool exec` has no `-m`. The
-/// window does too: Pool reads it from `/v1/models` only as `context_length`
-/// or `max_model_len`, which llmman does not report.
+/// window does too unless the model's `/v1/models` row has `context_length`,
+/// which Pool reads and the variable would override.
 pub(super) fn launch_pool(
     model: &str,
     api_key: &str,
@@ -59,6 +59,12 @@ pub(super) fn launch_pool(
     let bin = find_pool().ok_or_else(|| anyhow::anyhow!("pool is not installed"))?;
     let server = server();
     let forwarded = forwarded_model(extra_args);
+    // A forwarded model clears the variable whatever the list says: skip the fetch.
+    let context_window = if forwarded.is_some() {
+        context_window
+    } else {
+        context_window.filter(|_| crate::daemon::listed_context_length(model).is_none())
+    };
     let (mut env, remove) = pool_env(model, api_key, context_window, &server, forwarded);
     env.extend(daemon_no_proxy_env(&server));
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -101,9 +107,9 @@ fn pool_install_dirs(
 
 /// A forwarded `-m`/`--model` goes in the model variable too, so Pool runs it
 /// whether it reads the flag or the variable; with neither, Pool asks llmman
-/// for a Poolside model. When the window is unknown, as a forwarded model's
-/// is, the window variable is removed rather than set, so Pool cannot inherit
-/// a limit meant for another model.
+/// for a Poolside model. With no window to send, as for a forwarded model,
+/// the window variable is removed rather than set, so Pool cannot inherit a
+/// limit meant for another model.
 fn pool_env(
     model: &str,
     api_key: &str,

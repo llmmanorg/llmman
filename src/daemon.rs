@@ -1924,6 +1924,14 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
     ps_window(ps.models, reference)
 }
 
+/// `reference`'s `context_length` on `/v1/models`: `None` for a model the
+/// daemon does not list (a provider model, a pair), a daemon older than the
+/// field, or one that cannot be asked.
+pub fn listed_context_length(reference: &str) -> Option<u64> {
+    let list: ListedWindows = get_json("/v1/models").ok()?;
+    model_window(list.data, reference)
+}
+
 /// `reference`'s window among the models `/api/ps` reports loaded.
 ///
 /// The tag is defaulted on both sides: `/api/ps` answers under the
@@ -1931,11 +1939,15 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
 /// `default_tag` first, while a caller's own spelling is untagged
 /// (`resolve` leaves `gemma4` as `docker.io/ai/gemma4`). An
 /// exact match therefore finds nothing and reports no window at all.
-fn ps_window(models: Vec<PsWindow>, reference: &str) -> Option<u64> {
-    let local = crate::storage::default_tag(crate::hybrid::local_half(reference));
+fn ps_window(models: Vec<ModelWindow>, reference: &str) -> Option<u64> {
+    model_window(models, crate::hybrid::local_half(reference))
+}
+
+fn model_window(models: Vec<ModelWindow>, name: &str) -> Option<u64> {
+    let name = crate::storage::default_tag(name);
     models
         .into_iter()
-        .find(|m| crate::storage::default_tag(&m.name) == local)
+        .find(|m| crate::storage::default_tag(&m.name) == name)
         .and_then(|m| m.context_length)
 }
 
@@ -1943,17 +1955,23 @@ fn ps_window(models: Vec<PsWindow>, reference: &str) -> Option<u64> {
 /// own `cmd::ps` parses the rest for display.
 #[derive(serde::Deserialize)]
 struct PsWindows {
-    models: Vec<PsWindow>,
+    models: Vec<ModelWindow>,
 }
 
 #[derive(serde::Deserialize)]
-struct PsWindow {
+struct ListedWindows {
+    data: Vec<ModelWindow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelWindow {
+    #[serde(alias = "id")]
     name: String,
     context_length: Option<u64>,
 }
 
 #[cfg(test)]
-impl PsWindow {
+impl ModelWindow {
     fn new(name: &str, context_length: Option<u64>) -> Self {
         Self {
             name: name.to_string(),
@@ -3415,8 +3433,8 @@ mod tests {
     fn a_loaded_window_is_found_however_its_reference_is_tagged() {
         let loaded = || {
             vec![
-                PsWindow::new("docker.io/ai/other:latest", Some(4096)),
-                PsWindow::new("docker.io/ai/gemma4:latest", Some(32_768)),
+                ModelWindow::new("docker.io/ai/other:latest", Some(4096)),
+                ModelWindow::new("docker.io/ai/gemma4:latest", Some(32_768)),
             ]
         };
         assert_eq!(ps_window(loaded(), "docker.io/ai/gemma4"), Some(32_768));
@@ -3437,8 +3455,33 @@ mod tests {
         assert_eq!(ps_window(loaded(), "docker.io/ai/gemma4:8b"), None);
         assert_eq!(
             ps_window(
-                vec![PsWindow::new("docker.io/ai/gemma4:latest", None)],
+                vec![ModelWindow::new("docker.io/ai/gemma4:latest", None)],
                 "docker.io/ai/gemma4"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_listed_window_is_read_from_the_row_with_the_models_id() {
+        let listed = || {
+            serde_json::from_str::<ListedWindows>(
+                r#"{"data": [
+                    {"id": "docker.io/ai/gemma4:latest", "context_length": 32768},
+                    {"id": "docker.io/ai/older:latest", "meta": {"n_ctx": 4096}}
+                ]}"#,
+            )
+            .unwrap()
+            .data
+        };
+        assert_eq!(model_window(listed(), "docker.io/ai/gemma4"), Some(32_768));
+        // A daemon older than the field lists the row without it.
+        assert_eq!(model_window(listed(), "docker.io/ai/older"), None);
+        // `/v1/models` lists no pair, so its local half's row is not its own.
+        assert_eq!(
+            model_window(
+                listed(),
+                "llmman.hybrid/docker.io/ai/gemma4,anthropic/claude-sonnet-4-5"
             ),
             None
         );

@@ -13,8 +13,8 @@ use futures::StreamExt;
 use tokio::time::{sleep, Duration, Instant};
 
 use super::backend::{
-    backend_json, extra_args_from_env, gguf_engine_from_env, llama_sets_slot_context,
-    would_use_mlx, LLAMA_ARGS_VAR,
+    backend_json, ds4_models_context_length, extra_args_from_env, gguf_engine_from_env,
+    llama_sets_slot_context, would_use_mlx, LLAMA_ARGS_VAR,
 };
 use super::hybrid::{request_pin, send_with_hybrid_fallback};
 use super::ollama::{is_embedding_overflow, listed_rows, truncate_embedding};
@@ -53,23 +53,32 @@ pub(super) async fn handle_openai_models(
     .await
     .context("list models task panicked")??;
     // What serves each row, under its own name or, for a model loaded by
-    // digest, its digest: `Some(port)` for a llama-server (the one backend
-    // whose own `/v1/models` is read below).
-    let serving: Vec<Option<Option<u16>>> = {
+    // digest, its digest: the engine and port of a backend whose own
+    // `/v1/models` is read below.
+    let serving: Vec<Option<Option<(Engine, u16)>>> = {
         let mgr = state.0.manager.lock().await;
         rows.iter()
             .map(|(img, _)| {
                 let m = mgr.running.get(&img.reference).or_else(|| {
                     running_by_digest(&mgr.running, &img.reference, &img.digest).map(|(_, m)| m)
                 })?;
-                Some((m.process.engine() == Engine::LlamaServer).then_some(m.port))
+                let engine = m.process.engine();
+                Some(
+                    matches!(
+                        engine,
+                        Engine::LlamaServer | Engine::Vllm | Engine::Sglang | Engine::Ds4
+                    )
+                    .then_some((engine, m.port)),
+                )
             })
             .collect()
     };
     // Concurrently, each bounded, so a stuck backend cannot hold up the list.
-    let live = futures::future::join_all(serving.iter().map(|port| async {
-        match port {
-            Some(Some(port)) => backend_model_facts(&state.0.client, *port).await,
+    let live = futures::future::join_all(serving.iter().map(|serving| async {
+        match serving {
+            Some(Some((engine, port))) => {
+                backend_model_facts(&state.0.client, *engine, *port).await
+            }
             _ => None,
         }
     }))
@@ -124,11 +133,15 @@ pub(super) async fn handle_openai_models(
                         if m["status"]["value"] == "loaded"
                             && have["status"]["value"] != "loaded" =>
                     {
-                        // A local `n_ctx` is this daemon's prediction, not the peer's load.
+                        // A window already here, this daemon's or another peer's,
+                        // is a prediction, not this peer's load.
                         if let Some(meta) = have["meta"].as_object_mut() {
                             meta.remove("n_ctx");
                         }
-                        for key in ["status", "meta", "architecture"] {
+                        if let Some(have) = have.as_object_mut() {
+                            have.remove("context_length");
+                        }
+                        for key in ["status", "meta", "architecture", "context_length"] {
                             if let Some(value) = m.get(key) {
                                 have[key] = value.clone();
                             }
@@ -140,26 +153,45 @@ pub(super) async fn handle_openai_models(
             }
         }
     }
+    // After the peer merge, so a row that took a peer's `meta` uses its `n_ctx`.
+    for entry in &mut data {
+        if entry.get("context_length").is_none() {
+            if let Some(n_ctx) = entry["meta"]["n_ctx"].as_u64() {
+                entry["context_length"] = n_ctx.into();
+            }
+        }
+    }
     Ok(Json(serde_json::json!({ "object": "list", "data": data })))
 }
 
-/// The `meta` and `architecture` a running llama-server reports for its
-/// model on `/v1/models`, or `None` if it cannot be asked or reports neither.
+/// What a running backend reports for its model on `/v1/models`:
+/// llama-server's `meta` and `architecture`, and the window it serves as
+/// `context_length`. `None` if it cannot be asked or reports none of them.
 async fn backend_model_facts(
     client: &reqwest::Client,
+    engine: Engine,
     port: u16,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let body = backend_json(client, port, "/v1/models", Duration::from_millis(500))
         .await
         .ok()?;
     let entry = body["data"].as_array()?.first()?;
-    let facts: serde_json::Map<String, serde_json::Value> = ["meta", "architecture"]
-        .into_iter()
-        .filter_map(|key| {
-            let value = entry.get(key).filter(|v| v.is_object())?;
-            Some((key.to_string(), value.clone()))
-        })
-        .collect();
+    let mut facts = serde_json::Map::new();
+    if engine == Engine::LlamaServer {
+        for key in ["meta", "architecture"] {
+            if let Some(value) = entry.get(key).filter(|v| v.is_object()) {
+                facts.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    let window = match engine {
+        Engine::Vllm | Engine::Sglang => entry["max_model_len"].as_u64().filter(|n| *n > 0),
+        Engine::Ds4 => ds4_models_context_length(&body).map(u64::from),
+        _ => None,
+    };
+    if let Some(window) = window {
+        facts.insert("context_length".to_string(), window.into());
+    }
     (!facts.is_empty()).then_some(facts)
 }
 

@@ -982,7 +982,7 @@ pub(super) async fn ds4_context_length(client: &Client, port: u16) -> Option<u32
 
 /// `data[0].context_length` of a ds4 `/v1/models` body, if positive.
 /// Every entry is an alias of the one loaded model, so they share it.
-fn ds4_models_context_length(body: &serde_json::Value) -> Option<u32> {
+pub(super) fn ds4_models_context_length(body: &serde_json::Value) -> Option<u32> {
     let n = body.get("data")?.get(0)?.get("context_length")?.as_u64()?;
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
