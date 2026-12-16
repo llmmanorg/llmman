@@ -1100,6 +1100,10 @@ pub struct Options {
     /// and an unknown finish reason as a failure
     /// ([`super::FailureKind::Unsupported`]), not `completed`.
     pub honest_finish: bool,
+    /// Report a provider cutoff when tool calls were emitted, leaving
+    /// text-only replies and unknown finish reasons at their defaults.
+    /// Calls with a name and a complete JSON object keep their own status.
+    pub report_tool_truncation: bool,
     /// Return reasoning as `reasoning_text` content in an item whose id names
     /// the chat field it came in, and read it back into that field on the next
     /// request, as thinking models expect across tool calls. The default is a
@@ -1129,7 +1133,6 @@ pub struct StreamConverter {
     request: Value,
     created_at: u64,
     options: Options,
-    report_tool_truncation: bool,
     limits: Option<Limits>,
 
     // State.
@@ -1197,7 +1200,6 @@ impl StreamConverter {
             request: request.clone(),
             created_at,
             options: Options::default(),
-            report_tool_truncation: false,
             limits: None,
             first_write: true,
             output_index: 0,
@@ -1228,14 +1230,6 @@ impl StreamConverter {
     /// How the reply reports the chat completion ([`Options`]).
     pub fn options(mut self, options: Options) -> Self {
         self.options = options;
-        self
-    }
-
-    /// Keep Ollama's treatment of partial text for Codex, but don't
-    /// present a tool call cut short by the provider as complete.
-    #[cfg(feature = "daemon")]
-    pub(crate) fn report_tool_truncation(mut self) -> Self {
-        self.report_tool_truncation = true;
         self
     }
 
@@ -1474,6 +1468,19 @@ impl StreamConverter {
         } else {
             "completed"
         }
+    }
+
+    // Chat gives one finish reason for the whole choice. Parallel calls
+    // can interleave, so check the assembled arguments regardless of index.
+    fn tool_call_status(&self, call: &ToolCall) -> &'static str {
+        if self.incomplete.is_some()
+            && self.options.report_tool_truncation
+            && !call.name.is_empty()
+            && serde_json::from_str::<Map<String, Value>>(&call.arguments).is_ok()
+        {
+            return "completed";
+        }
+        self.item_status()
     }
 
     /// Ollama emits `created`/`in_progress` with the first chunk.
@@ -1813,6 +1820,7 @@ impl StreamConverter {
         let mut emitted = 0;
         for (i, call) in calls.into_values().enumerate() {
             let output_index = self.output_index + i;
+            let status = self.tool_call_status(&call);
             let custom = names.is_custom(&call.name);
             let item_id = format!("{}_{suffix}_{i}", if custom { "ctc" } else { "fc" });
             let call_id = call.id.unwrap_or_else(|| format!("call_{suffix}_{i}"));
@@ -1834,7 +1842,7 @@ impl StreamConverter {
                 payload_field: "",
             });
             let mut item = in_progress.clone();
-            item["status"] = json!(self.item_status());
+            item["status"] = json!(status);
             item[payload_field] = payload.clone();
             if !namespace.is_empty() {
                 in_progress["namespace"] = Value::String(namespace.clone());
@@ -1882,7 +1890,7 @@ impl StreamConverter {
             return String::new();
         }
         if self.options.honest_finish
-            || (self.report_tool_truncation && !self.tool_calls.is_empty())
+            || (self.options.report_tool_truncation && !self.tool_calls.is_empty())
         {
             match self.finish_reason.as_deref() {
                 None | Some("stop" | "tool_calls" | "function_call") => {}
