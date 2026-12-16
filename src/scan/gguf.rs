@@ -1130,16 +1130,23 @@ mod tests {
 
         // Version boundaries: v2 and v3 scan clean; v1, v9, and byte-swapped v3 are rejected.
         let bad_version: &[&str] = &["LLMMAN-GGUF-BAD-VERSION"];
-        for (version, expected) in [(1, bad_version), (2, &[]), (3, &[]), (9, bad_version)] {
+        for (version, expected, detail_substr) in [
+            (1, bad_version, None),
+            (2, &[], None),
+            (3, &[], None),
+            (9, bad_version, None),
+            (3u32.swap_bytes(), bad_version, Some("big-endian")),
+        ] {
             let b = crate::gguf::test_gguf_version(ok.clone(), version);
             let f = scan_bytes(&b);
             assert_eq!(ids(&f), expected, "version {version}: {f:#?}");
+            if let Some(substr) = detail_substr {
+                assert!(
+                    f.iter().any(|finding| finding.detail.contains(substr)),
+                    "version {version}: expected detail containing {substr:?}, got {f:#?}"
+                );
+            }
         }
-        let b = crate::gguf::test_gguf_version(ok.clone(), 3u32.swap_bytes());
-        let f = scan_bytes(&b);
-        assert!(f
-            .iter()
-            .any(|f| f.id == "LLMMAN-GGUF-BAD-VERSION" && f.detail.contains("big-endian")));
 
         // Absurd counts.
         let mut b = ok.clone();
