@@ -24,8 +24,9 @@ never edited. Expo changes between SDKs: check the docs for the SDK in
 Store builds go through EAS (`eas.json`): `eas build --profile production`
 then `eas submit`. EAS keeps the build number and raises it on each
 production build; `version` in `app.config.ts` is the one users see.
-`preview` makes an installable build for testers, `development` one with
-the dev client.
+`preview` makes an installable build for testers. The project is linked to
+EAS once with `eas init`, which prints the `extra.eas.projectId` to add to
+`app.config.ts` by hand, since it cannot edit a TypeScript config.
 
 `api/` is the only code that talks HTTP (lint enforces it), and API keys
 live in the platform's secure store (localStorage on the web), never in
