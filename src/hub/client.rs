@@ -101,14 +101,7 @@ pub(super) fn parse_authority(authority: &str) -> Option<url::Url> {
         return None;
     }
     let url = url::Url::parse(&format!("https://{authority}")).ok()?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.host_str().is_none()
-        || url.port() == Some(0)
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if url.host_str().is_none() || url.port() == Some(0) {
         return None;
     }
     Some(url)
@@ -1105,6 +1098,53 @@ mod tests {
             "user@ghcr.io/owner/model:v1",
         ] {
             assert!(Remote::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_authority_invariants_hold_without_post_parse_component_checks() {
+        for valid in [
+            "ghcr.io",
+            "ghcr.io:443",
+            "localhost:5000",
+            "127.0.0.1:5000",
+            "[::1]",
+            "[::1]:5000",
+            "[2001:db8::1]:443",
+        ] {
+            let url = parse_authority(valid).unwrap_or_else(|| panic!("expected valid: {valid:?}"));
+            assert!(url.username().is_empty(), "{valid:?}");
+            assert!(url.password().is_none(), "{valid:?}");
+            assert!(url.host_str().is_some(), "{valid:?}");
+            assert_ne!(url.port(), Some(0), "{valid:?}");
+            assert_eq!(url.path(), "/", "{valid:?}");
+            assert!(url.query().is_none(), "{valid:?}");
+            assert!(url.fragment().is_none(), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "user@example.com",
+            "user:pass@example.com",
+            "example.com/path",
+            r"example.com\path",
+            "example.com?q=1",
+            "example.com#frag",
+            "example.com:0",
+            "example.com:",
+            "example.com%2fpath",
+            "user%40example.com",
+            "example.com%3fq=1",
+            "example.com%23frag",
+            "user\u{ff20}example.com",
+            "example.com\u{ff0f}path",
+            "example.com\u{ff1f}q=1",
+            "example.com\u{ff03}frag",
+            "example.com\r\n",
+        ] {
+            assert!(
+                parse_authority(invalid).is_none(),
+                "expected invalid: {invalid:?}"
+            );
         }
     }
 }
