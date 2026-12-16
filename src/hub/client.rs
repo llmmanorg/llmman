@@ -922,95 +922,118 @@ async fn assemble(
 mod tests {
     use super::*;
 
+    const VALID_REMOTES: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "[::1]:5000/owner/model:v1",
+            "[::1]:5000",
+            "owner/model",
+            "v1",
+            "http://[::1]:5000",
+        ),
+        (
+            "[::1]/owner/model",
+            "[::1]",
+            "owner/model",
+            "latest",
+            "http://[::1]",
+        ),
+        (
+            "localhost:5000/owner/model:v1",
+            "localhost:5000",
+            "owner/model",
+            "v1",
+            "http://localhost:5000",
+        ),
+        (
+            "LOCALHOST:5000/owner/model:v1",
+            "LOCALHOST:5000",
+            "owner/model",
+            "v1",
+            "http://LOCALHOST:5000",
+        ),
+        (
+            "hub.LOCALHOST:5000/owner/model:v1",
+            "hub.LOCALHOST:5000",
+            "owner/model",
+            "v1",
+            "https://hub.LOCALHOST:5000",
+        ),
+        (
+            "127.0.0.1:5000/owner/model:v1",
+            "127.0.0.1:5000",
+            "owner/model",
+            "v1",
+            "http://127.0.0.1:5000",
+        ),
+        (
+            "127.0.0.2:5000/owner/model:v1",
+            "127.0.0.2:5000",
+            "owner/model",
+            "v1",
+            "http://127.0.0.2:5000",
+        ),
+        (
+            "[2001:db8::1]:5000/owner/model:v1",
+            "[2001:db8::1]:5000",
+            "owner/model",
+            "v1",
+            "https://[2001:db8::1]:5000",
+        ),
+        (
+            "[2001:db8::1]:443/owner/model:v1",
+            "[2001:db8::1]:443",
+            "owner/model",
+            "v1",
+            "https://[2001:db8::1]:443",
+        ),
+        (
+            "[2001:db8::1]/owner/model",
+            "[2001:db8::1]",
+            "owner/model",
+            "latest",
+            "https://[2001:db8::1]",
+        ),
+        (
+            ".localhost:5000/owner/model:v1",
+            ".localhost:5000",
+            "owner/model",
+            "v1",
+            "https://.localhost:5000",
+        ),
+        (
+            "ghcr.io/owner/model",
+            "ghcr.io",
+            "owner/model",
+            "latest",
+            "https://ghcr.io",
+        ),
+        (
+            "ghcr.io:443/owner/model:v1",
+            "ghcr.io:443",
+            "owner/model",
+            "v1",
+            "https://ghcr.io:443",
+        ),
+        (
+            "ghcr.io/owner/model:v1@sha256:abc",
+            "ghcr.io",
+            "owner/model",
+            "sha256:abc",
+            "https://ghcr.io",
+        ),
+        (
+            "127.0.0.1:5000/owner/model@sha256:abc",
+            "127.0.0.1:5000",
+            "owner/model",
+            "sha256:abc",
+            "http://127.0.0.1:5000",
+        ),
+    ];
+
     #[test]
     fn remote_parse_and_base_handle_ipv6_loopback_and_case() {
         let opts = ClientOpts::default();
-        for (input, authority, repo, reference, base) in [
-            (
-                "[::1]:5000/owner/model:v1",
-                "[::1]:5000",
-                "owner/model",
-                "v1",
-                "http://[::1]:5000",
-            ),
-            (
-                "[::1]/owner/model",
-                "[::1]",
-                "owner/model",
-                "latest",
-                "http://[::1]",
-            ),
-            (
-                "LOCALHOST:5000/owner/model:v1",
-                "LOCALHOST:5000",
-                "owner/model",
-                "v1",
-                "http://LOCALHOST:5000",
-            ),
-            (
-                "hub.LOCALHOST:5000/owner/model:v1",
-                "hub.LOCALHOST:5000",
-                "owner/model",
-                "v1",
-                "https://hub.LOCALHOST:5000",
-            ),
-            (
-                "127.0.0.1:5000/owner/model:v1",
-                "127.0.0.1:5000",
-                "owner/model",
-                "v1",
-                "http://127.0.0.1:5000",
-            ),
-            (
-                "127.0.0.2:5000/owner/model:v1",
-                "127.0.0.2:5000",
-                "owner/model",
-                "v1",
-                "http://127.0.0.2:5000",
-            ),
-            (
-                "[2001:db8::1]:5000/owner/model:v1",
-                "[2001:db8::1]:5000",
-                "owner/model",
-                "v1",
-                "https://[2001:db8::1]:5000",
-            ),
-            (
-                "[2001:db8::1]/owner/model",
-                "[2001:db8::1]",
-                "owner/model",
-                "latest",
-                "https://[2001:db8::1]",
-            ),
-            (
-                ".localhost:5000/owner/model:v1",
-                ".localhost:5000",
-                "owner/model",
-                "v1",
-                "https://.localhost:5000",
-            ),
-            (
-                "ghcr.io/owner/model",
-                "ghcr.io",
-                "owner/model",
-                "latest",
-                "https://ghcr.io",
-            ),
-            (
-                "ghcr.io/owner/model:v1@sha256:abc",
-                "ghcr.io",
-                "owner/model",
-                "sha256:abc",
-                "https://ghcr.io",
-            ),
-            (
-                "127.0.0.1:5000/owner/model@sha256:abc",
-                "127.0.0.1:5000",
-                "owner/model",
-                "sha256:abc",
-                "http://127.0.0.1:5000",
-            ),
-        ] {
+        for &(input, authority, repo, reference, base) in VALID_REMOTES {
             let r = Remote::parse(input).unwrap();
             assert_eq!(
                 (
@@ -1032,12 +1055,6 @@ mod tests {
                 .unwrap()
                 .base(&plain_opts),
             "http://hub.LOCALHOST:5000"
-        );
-        assert_eq!(
-            Remote::parse("ghcr.io:443/owner/model:v1")
-                .unwrap()
-                .base(&opts),
-            "https://ghcr.io:443"
         );
         assert_eq!(
             Remote {
@@ -1126,16 +1143,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_authority_invariants_hold_without_post_parse_component_checks() {
-        for valid in [
-            "ghcr.io",
-            "ghcr.io:443",
-            "localhost:5000",
-            "127.0.0.1:5000",
-            "[::1]",
-            "[::1]:5000",
-            "[2001:db8::1]:443",
-        ] {
+    fn parse_authority_invariants_hold_for_valid_authorities() {
+        for &(_, valid, _, _, _) in VALID_REMOTES {
             let url = parse_authority(valid).unwrap_or_else(|| panic!("expected valid: {valid:?}"));
             assert!(url.username().is_empty(), "{valid:?}");
             assert!(url.password().is_none(), "{valid:?}");
