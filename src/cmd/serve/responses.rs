@@ -205,7 +205,8 @@ pub(super) async fn relay_translated(
         ));
     }
 
-    let converter = StreamConverter::new(&canonical_model, req);
+    // A translated reply can stop partway through a tool's arguments.
+    let converter = StreamConverter::new(&canonical_model, req).report_tool_truncation();
     Ok(convert_upstream(upstream.body, activity, converter, streaming).await)
 }
 

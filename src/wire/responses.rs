@@ -1129,6 +1129,7 @@ pub struct StreamConverter {
     request: Value,
     created_at: u64,
     options: Options,
+    report_tool_truncation: bool,
     limits: Option<Limits>,
 
     // State.
@@ -1196,6 +1197,7 @@ impl StreamConverter {
             request: request.clone(),
             created_at,
             options: Options::default(),
+            report_tool_truncation: false,
             limits: None,
             first_write: true,
             output_index: 0,
@@ -1226,6 +1228,14 @@ impl StreamConverter {
     /// How the reply reports the chat completion ([`Options`]).
     pub fn options(mut self, options: Options) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Keep Ollama's treatment of partial text for Codex, but don't
+    /// present a tool call cut short by the provider as complete.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn report_tool_truncation(mut self) -> Self {
+        self.report_tool_truncation = true;
         self
     }
 
@@ -1871,16 +1881,19 @@ impl StreamConverter {
         if self.done {
             return String::new();
         }
-        if self.options.honest_finish {
+        if self.options.honest_finish
+            || (self.report_tool_truncation && !self.tool_calls.is_empty())
+        {
             match self.finish_reason.as_deref() {
                 None | Some("stop" | "tool_calls" | "function_call") => {}
                 Some("length") => self.incomplete = Some("max_output_tokens"),
                 Some("content_filter") => self.incomplete = Some("content_filter"),
-                Some(other) => {
+                Some(other) if self.options.honest_finish => {
                     let detail =
                         format!("the upstream finished with {other:?}, which is not known");
                     return self.response_failed(Failure::unsupported(detail));
                 }
+                Some(_) => {}
             }
         }
         self.done = true;
