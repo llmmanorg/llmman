@@ -1102,7 +1102,8 @@ pub struct Options {
     pub honest_finish: bool,
     /// Report a provider cutoff when tool calls were emitted, leaving
     /// text-only replies and unknown finish reasons at their defaults.
-    /// Calls with a name and a complete JSON object keep their own status.
+    /// Named calls with complete JSON arguments stay completed. For raw
+    /// freeform input, the last call to receive a fragment is presumed cut short.
     pub report_tool_truncation: bool,
     /// Return reasoning as `reasoning_text` content in an item whose id names
     /// the chat field it came in, and read it back into that field on the next
@@ -1161,6 +1162,7 @@ pub struct StreamConverter {
     /// text: a reasoning item ending does not give its bytes back.
     reasoning_bytes: usize,
     tool_calls: BTreeMap<usize, ToolCall>,
+    last_tool_fragment: Option<usize>,
     completed_items: Vec<Value>,
     usage: Option<Value>,
     saw_finish: bool,
@@ -1216,6 +1218,7 @@ impl StreamConverter {
             output_bytes: 0,
             reasoning_bytes: 0,
             tool_calls: BTreeMap::new(),
+            last_tool_fragment: None,
             completed_items: Vec::new(),
             usage: None,
             saw_finish: false,
@@ -1344,6 +1347,9 @@ impl StreamConverter {
                             )));
                             return out;
                         }
+                        if !name.is_empty() {
+                            self.last_tool_fragment = Some(index);
+                        }
                         entry.name.push_str(name);
                     }
                     if let Some(args) = function.get("arguments").and_then(Value::as_str) {
@@ -1355,6 +1361,9 @@ impl StreamConverter {
                                 "a tool call's arguments are longer than the limit allows",
                             )));
                             return out;
+                        }
+                        if !args.is_empty() {
+                            self.last_tool_fragment = Some(index);
                         }
                         entry.arguments.push_str(args);
                     }
@@ -1470,17 +1479,26 @@ impl StreamConverter {
         }
     }
 
-    // Chat gives one finish reason for the whole choice. Parallel calls
-    // can interleave, so check the assembled arguments regardless of index.
-    fn tool_call_status(&self, call: &ToolCall) -> &'static str {
-        if self.incomplete.is_some()
-            && self.options.report_tool_truncation
-            && !call.name.is_empty()
-            && serde_json::from_str::<Map<String, Value>>(&call.arguments).is_ok()
+    // Chat gives one finish reason for the whole choice. A complete
+    // object is evidence even for the last call (including wrapped input).
+    fn tool_call_status(&self, index: usize, call: &ToolCall, custom: bool) -> &'static str {
+        if self.incomplete.is_none() || !self.options.report_tool_truncation || call.name.is_empty()
         {
-            return "completed";
+            return self.item_status();
         }
-        self.item_status()
+        let args = call.arguments.trim_start();
+        let complete = if custom && !args.starts_with('{') {
+            // Raw input has no closing delimiter. Use arrival order, since
+            // parallel calls can interleave and resume at a lower index.
+            !args.is_empty() && self.last_tool_fragment != Some(index)
+        } else {
+            serde_json::from_str::<Map<String, Value>>(&call.arguments).is_ok()
+        };
+        if complete {
+            "completed"
+        } else {
+            self.item_status()
+        }
     }
 
     /// Ollama emits `created`/`in_progress` with the first chunk.
@@ -1818,10 +1836,10 @@ impl StreamConverter {
         let names = ToolNames::new(&tools);
         let suffix = self.response_id.trim_start_matches("resp_").to_string();
         let mut emitted = 0;
-        for (i, call) in calls.into_values().enumerate() {
+        for (i, (index, call)) in calls.into_iter().enumerate() {
             let output_index = self.output_index + i;
-            let status = self.tool_call_status(&call);
             let custom = names.is_custom(&call.name);
+            let status = self.tool_call_status(index, &call, custom);
             let item_id = format!("{}_{suffix}_{i}", if custom { "ctc" } else { "fc" });
             let call_id = call.id.unwrap_or_else(|| format!("call_{suffix}_{i}"));
             let (namespace, name) = names.client_name(&call.name);
