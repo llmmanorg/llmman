@@ -1049,14 +1049,19 @@ mod tests {
             r"https://registry.example\.LOCALHOST"
         );
         for bad_authority in [
+            "",
             r"registry.example\.LOCALHOST",
             r"registry.example\.LOCALHOST:5000",
             r"registry.example\",
+            r"example.com\path",
+            "example.com/path",
             "[::1]:5000@registry.example",
             "localhost:5000@registry.example",
             "127.0.0.1:5000@registry.example",
             "@localhost",
             ":pass@localhost",
+            "user@example.com",
+            "user:pass@example.com",
             "[::1]example.com",
             "[::1]:",
             "[::1]:abc",
@@ -1068,23 +1073,42 @@ mod tests {
             "localhost:0",
             "localhost:65536",
             "localhost:5000:6000",
+            "example.com:",
+            "example.com:0",
             "localhost?x=1",
+            "example.com?q=1",
             "localhost#frag",
+            "example.com#frag",
             "local\thost",
+            "example.com\r\n",
             "localhost%2fexample.com",
+            "example.com%2fpath",
+            "user%40example.com",
+            "example.com%3fq=1",
+            "example.com%23frag",
+            "user\u{ff20}example.com",
+            "example.com\u{ff0f}path",
+            "example.com\u{ff1f}q=1",
+            "example.com\u{ff03}frag",
             "[::1",
             "[not-ipv6]:5000",
             "[]:5000",
             ":5000",
         ] {
             assert!(
+                parse_authority(bad_authority).is_none(),
+                "invalid authority {bad_authority:?} must be rejected by parse_authority"
+            );
+            assert!(
                 !is_loopback_authority(bad_authority),
                 "invalid authority {bad_authority:?} must not match loopback"
             );
-            assert!(
-                Remote::parse(&format!("{bad_authority}/owner/model:v1")).is_err(),
-                "invalid authority {bad_authority:?} must be rejected by Remote::parse"
-            );
+            if !bad_authority.contains('/') {
+                assert!(
+                    Remote::parse(&format!("{bad_authority}/owner/model:v1")).is_err(),
+                    "invalid authority {bad_authority:?} must be rejected by Remote::parse"
+                );
+            }
         }
         for bad in [
             "",
@@ -1120,31 +1144,6 @@ mod tests {
             assert_eq!(url.path(), "/", "{valid:?}");
             assert!(url.query().is_none(), "{valid:?}");
             assert!(url.fragment().is_none(), "{valid:?}");
-        }
-        for invalid in [
-            "",
-            "user@example.com",
-            "user:pass@example.com",
-            "example.com/path",
-            r"example.com\path",
-            "example.com?q=1",
-            "example.com#frag",
-            "example.com:0",
-            "example.com:",
-            "example.com%2fpath",
-            "user%40example.com",
-            "example.com%3fq=1",
-            "example.com%23frag",
-            "user\u{ff20}example.com",
-            "example.com\u{ff0f}path",
-            "example.com\u{ff1f}q=1",
-            "example.com\u{ff03}frag",
-            "example.com\r\n",
-        ] {
-            assert!(
-                parse_authority(invalid).is_none(),
-                "expected invalid: {invalid:?}"
-            );
         }
     }
 }
