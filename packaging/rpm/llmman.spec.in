@@ -53,8 +53,8 @@ BuildRequires:  git-core
 #   LLMMAN_WEBUI_MARK    the PNG (Source2), checked against its pinned sha256
 #   GOFLAGS, GOPROXY     Go reads go-shim/vendor/ and never the network
 #   GOTOOLCHAIN          never fetch another Go release
-#   HF_TOKEN_PATH        ignore a Hugging Face token of the caller
-%global llmman_env export CARGO_NET_OFFLINE=true GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local GOCACHE=%{_builddir}/go-build-cache HF_TOKEN_PATH=/dev/null LLMMAN_GIT_DESCRIBE=v%{version} LLMMAN_WEBUI_MARK=%{SOURCE2}
+#   HF_TOKEN*            ignore a Hugging Face token of the caller (file and env)
+%global llmman_env unset HF_TOKEN HUGGING_FACE_HUB_TOKEN; export CARGO_NET_OFFLINE=true GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local GOCACHE=%{_builddir}/go-build-cache HF_TOKEN_PATH=/dev/null LLMMAN_GIT_DESCRIBE=v%{version} LLMMAN_WEBUI_MARK=%{SOURCE2}
 
 # Macro arguments cannot span lines, so the skip list is one macro.
 %global llmman_skips %{shrink:
