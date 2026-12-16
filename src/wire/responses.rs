@@ -1337,35 +1337,29 @@ impl StreamConverter {
                     entry.id.get_or_insert_with(|| id.to_string());
                 }
                 if let Some(function) = call.get("function") {
-                    if let Some(name) = function.get("name").and_then(Value::as_str) {
-                        let over = self.limits.is_some_and(|limits| {
-                            entry.name.len() + name.len() > limits.tool_argument_bytes
-                        });
-                        if over {
+                    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = function
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(limits) = self.limits {
+                        if entry.name.len() + name.len() > limits.tool_argument_bytes {
                             out.push_str(&self.response_failed(Failure::limit(
                                 "a tool call's name is longer than the limit allows",
                             )));
                             return out;
                         }
-                        if !name.is_empty() {
-                            self.last_tool_fragment = Some(index);
-                        }
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                        let over = self.limits.is_some_and(|limits| {
-                            entry.arguments.len() + args.len() > limits.tool_argument_bytes
-                        });
-                        if over {
+                        if entry.arguments.len() + args.len() > limits.tool_argument_bytes {
                             out.push_str(&self.response_failed(Failure::limit(
                                 "a tool call's arguments are longer than the limit allows",
                             )));
                             return out;
                         }
-                        if !args.is_empty() {
-                            self.last_tool_fragment = Some(index);
-                        }
-                        entry.arguments.push_str(args);
+                    }
+                    entry.name.push_str(name);
+                    entry.arguments.push_str(args);
+                    if !name.is_empty() || !args.is_empty() {
+                        self.last_tool_fragment = Some(index);
                     }
                 }
             }
