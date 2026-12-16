@@ -416,7 +416,9 @@ async fn call_remote_responses(base_url: &str, stream: bool) -> (StatusCode, Hea
 /// the middle of a JSON string.
 #[tokio::test]
 async fn translated_responses_report_a_truncated_tool_call() {
-    let chat = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Pra"}}]},"finish_reason":null}]}
+    let chat = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Pra"}}]},"finish_reason":null}]}
 
 data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
 
@@ -442,8 +444,9 @@ data: [DONE]
             response["incomplete_details"]["reason"],
             "max_output_tokens"
         );
-        assert_eq!(response["output"][0]["status"], "incomplete");
-        assert_eq!(response["output"][0]["arguments"], r#"{"city":"Pra"#);
+        assert_eq!(response["output"][0]["status"], "completed");
+        assert_eq!(response["output"][1]["status"], "incomplete");
+        assert_eq!(response["output"][1]["arguments"], r#"{"city":"Pra"#);
         assert_eq!(response["usage"]["total_tokens"], 4);
     }
 }

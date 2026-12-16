@@ -31,7 +31,7 @@ use super::relay::{
 };
 use super::sched::ActivityGuard;
 use super::{remote_status, send_chat_completion, AppError, AppState, Target};
-use crate::wire::responses::{from_responses_request, StreamConverter};
+use crate::wire::responses::{from_responses_request, Options, StreamConverter};
 
 /// Whether a status code means the provider does not implement
 /// `/v1/responses`: 404 Not Found, 405 Method Not Allowed, or
@@ -206,7 +206,10 @@ pub(super) async fn relay_translated(
     }
 
     // A translated reply can stop partway through a tool's arguments.
-    let converter = StreamConverter::new(&canonical_model, req).report_tool_truncation();
+    let converter = StreamConverter::new(&canonical_model, req).options(Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    });
     Ok(convert_upstream(upstream.body, activity, converter, streaming).await)
 }
 
