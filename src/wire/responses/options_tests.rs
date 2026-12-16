@@ -45,12 +45,14 @@ fn plain(request: Value, lines: &[String]) -> (StreamConverter, Vec<Value>) {
 
 const TEXT_MODE: Options = Options {
     honest_finish: false,
+    report_tool_truncation: false,
     reasoning_text: true,
     generic_errors: false,
 };
 
 const TRUTHFUL: Options = Options {
     honest_finish: true,
+    report_tool_truncation: false,
     reasoning_text: false,
     generic_errors: false,
 };
@@ -600,6 +602,60 @@ fn a_truncated_reply_is_incomplete_when_asked() {
             .options(TRUTHFUL)
             .fold(lines.iter().map(String::as_str));
         assert_eq!(response["status"], "incomplete");
+    }
+}
+
+#[test]
+fn a_cutoff_keeps_complete_parallel_calls_when_reporting_tool_truncation() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    for (reason, detail) in [
+        ("length", "max_output_tokens"),
+        ("content_filter", "content_filter"),
+    ] {
+        // Call 1 finishes while call 0 is still receiving arguments.
+        let lines = [
+            chunk(json!({ "tool_calls": [
+                { "index": 0, "function": { "name": "a", "arguments": "{" } },
+                { "index": 1, "function": { "name": "b", "arguments": "{}" } }
+            ] })),
+            chunk(json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "\"x\":" } }] })),
+            finish(reason),
+        ];
+        let (_, events) = run(json!({}), options, None, &lines);
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.incomplete");
+        let response = &last["response"];
+        assert_eq!(response["incomplete_details"]["reason"], detail);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output[0]["status"], "incomplete");
+        assert_eq!(output[0]["arguments"], r#"{"x":"#);
+        assert_eq!(output[1]["status"], "completed");
+        let done: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| &e["item"])
+            .collect();
+        assert_eq!(done, [&output[0], &output[1]]);
+
+        let (_, default) = plain(json!({}), &lines);
+        assert_eq!(default.last().unwrap()["type"], "response.completed");
+    }
+}
+
+#[test]
+fn reporting_tool_truncation_leaves_text_and_unknown_finishes_alone() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    let text = chunk(json!({ "content": "partial" }));
+    let call = chunk(json!({ "tool_calls": [{ "function": { "name": "f", "arguments": "{" } }] }));
+    for lines in [[text, finish("length")], [call, finish("mystery")]] {
+        let (_, events) = run(json!({}), options, None, &lines);
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
     }
 }
 
