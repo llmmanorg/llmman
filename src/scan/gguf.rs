@@ -1129,11 +1129,9 @@ mod tests {
         assert_eq!(ids(&scan_bytes(&b)), ["LLMMAN-GGUF-BAD-MAGIC"]);
 
         // Unsupported version.
-        let mut b = ok.clone();
-        b[4..8].copy_from_slice(&9u32.to_le_bytes());
+        let b = crate::gguf::test_gguf_version(ok.clone(), 9);
         assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-BAD-VERSION"));
-        let mut b = ok.clone();
-        b[4..8].copy_from_slice(&3u32.swap_bytes().to_le_bytes());
+        let b = crate::gguf::test_gguf_version(ok.clone(), 3u32.swap_bytes());
         let f = scan_bytes(&b);
         assert!(f
             .iter()
