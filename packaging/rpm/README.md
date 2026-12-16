@@ -72,17 +72,17 @@ sha256 `vendor.sh` printed.
   component.
 - `%check` runs.
 
+## Verified
+
+On Fedora 45 (cargo-rpm-macros 28.5, Rust 1.100, Go 1.27.5): `rpmlint` on the
+spec is clean, and `rpmbuild -bs` and `-bb` pass with the network off
+(loopback up), including `%check` (3359 library tests and 35 in `tests/cli.rs`).
+`rpmlint` on the RPMs reports only `no-manual-page-for-binary`.
+
 ## Not verified
 
-The spec has not been run through `rpmbuild`, `rpmspec`, `rpmlint` or mock
-(none were available where it was written). The offline build was checked by
-hand: the vendor tarball was unpacked into a copy of the tree and built with
-the network namespace off. Still unchecked:
-
-- the macro names and options (`%cargo_prep -v`, `%cargo_build --`,
-  `%cargo_test --`, `%cargo_license_summary`, `%cargo_license`,
-  `%cargo_vendor_manifest`) against the current cargo-rpm-macros;
-- that Fedora ships Go 1.27.3 or newer, which `go-shim/go.mod` requires;
+- other Fedora releases and EPEL, and mock itself (`rpmbuild` ran in a plain
+  container with the network namespace off);
 - the Go modules' license expression in `License:`, which was derived by
   reading the vendored license files, not by a license scanner such as
   `go_vendor_license` from go-vendor-tools.

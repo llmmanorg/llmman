@@ -55,6 +55,14 @@ BuildRequires:  git-core
 #   GOTOOLCHAIN          never fetch another Go release
 %global llmman_env export CARGO_NET_OFFLINE=true GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local GOCACHE=%{_builddir}/go-build-cache LLMMAN_GIT_DESCRIBE=v%{version} LLMMAN_WEBUI_MARK=%{SOURCE2}
 
+# Macro arguments cannot span lines, so the skip list is one macro.
+%global llmman_skips %{shrink:
+    --skip hf::download::tests::head_metadata_reads_the_intermediate_hop
+    --skip xet_fetch::tests::download_writes_and_hashes_a_real_small
+    --skip xet_fetch::tests::stream_to_writer_downloads_a_real_small
+    --skip xet_fetch::tests::stream_to_writer_rejects_an_invalid_hash
+}
+
 %description
 llmman runs any agent on any model: it starts a local inference server for
 a model, and launches a coding agent against it, or against a hosted
@@ -109,11 +117,7 @@ install -Dpm 0755 target/rpm/llmman %{buildroot}%{_bindir}/llmman
 # listeners and stand-in programs. The other test files start a daemon
 # against real registries or engines. Four unit tests fetch a real file from
 # huggingface.co and are skipped.
-%cargo_test -- --lib --test cli -- \
-    --skip hf::download::tests::head_metadata_reads_the_intermediate_hop \
-    --skip xet_fetch::tests::download_writes_and_hashes_a_real_small \
-    --skip xet_fetch::tests::stream_to_writer_downloads_a_real_small \
-    --skip xet_fetch::tests::stream_to_writer_rejects_an_invalid_hash
+%cargo_test -- --lib --test cli -- %{llmman_skips}
 
 %files
 %license LICENSE
