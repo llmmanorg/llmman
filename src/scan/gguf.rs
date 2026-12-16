@@ -1128,9 +1128,19 @@ mod tests {
         b[0] = b'X';
         assert_eq!(ids(&scan_bytes(&b)), ["LLMMAN-GGUF-BAD-MAGIC"]);
 
-        // Unsupported version.
-        let b = crate::gguf::test_gguf_version(ok.clone(), 9);
-        assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-BAD-VERSION"));
+        // Version boundaries: v2 scans clean; v1, v9, and byte-swapped v3 are rejected.
+        let b = crate::gguf::test_gguf_version(ok.clone(), 2);
+        let f = scan_bytes(&b);
+        assert!(f.is_empty(), "{f:#?}");
+        for version in [1, 9] {
+            let b = crate::gguf::test_gguf_version(ok.clone(), version);
+            let f = scan_bytes(&b);
+            assert_eq!(
+                ids(&f),
+                ["LLMMAN-GGUF-BAD-VERSION"],
+                "version {version}: {f:#?}"
+            );
+        }
         let b = crate::gguf::test_gguf_version(ok.clone(), 3u32.swap_bytes());
         let f = scan_bytes(&b);
         assert!(f
