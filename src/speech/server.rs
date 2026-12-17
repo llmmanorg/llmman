@@ -163,8 +163,20 @@ pub(crate) const COMMIT_EMPTY: &str = "input audio buffer is empty";
 pub struct Request {
     /// PCM16 mono 16 kHz samples from the `file` part.
     pub samples: Vec<i16>,
-    /// The `language` field, `en` when absent or empty.
+    /// The `language` field; absent, empty or `auto` resolves to [`default_language`].
     pub language: String,
+}
+
+/// The language a request or session takes when it names none: [`DEFAULT_LANGUAGE`] when
+/// `languages` lists it, else the model's first, so the reply always names one the model
+/// speaks. A model with no language gets the [`PromptError::UnsupportedLanguage`] 400.
+pub(crate) fn default_language(languages: &[String]) -> Result<String, Error> {
+    if languages.iter().any(|l| l == DEFAULT_LANGUAGE) {
+        return Ok(DEFAULT_LANGUAGE.to_owned());
+    }
+    languages.first().cloned().ok_or_else(|| {
+        Error::Invalid(PromptError::UnsupportedLanguage(DEFAULT_LANGUAGE.to_owned()).to_string())
+    })
 }
 
 /// Rejects a body longer than `max_body` before anything reads it.
@@ -205,7 +217,9 @@ pub(crate) struct Form {
 /// The set of fields a worker takes; anything outside it is a 400.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    /// `file`, `model`, `language` and `response_format=json`: Canary.
+    /// `file`, `model`, `language` and `response_format=json`, plus `temperature`
+    /// and `prompt`, taken and ignored, and `stream`, which must be `false`, from
+    /// generic OpenAI clients: Canary.
     Canary,
     /// The speech-LM worker's: Canary's plus `prompt`, `diarization` and the rest of its own.
     Extended,
@@ -217,7 +231,9 @@ pub(crate) enum Dialect {
 impl Dialect {
     fn fields(self) -> &'static str {
         match self {
-            Dialect::Canary => "file, model, language and response_format",
+            Dialect::Canary => {
+                "file, model, language, response_format, temperature, prompt and stream"
+            }
             Dialect::Extended => {
                 "file, model, language, prompt, response_format, timestamp_granularities[], \
                  diarization and target_language"
@@ -274,6 +290,9 @@ pub(crate) async fn parse_form(
     let mut diarization: Option<String> = None;
     let mut target_language: Option<String> = None;
     let mut chunk_ms: Option<String> = None;
+    let mut ignored_prompt: Option<String> = None;
+    let mut temperature: Option<String> = None;
+    let mut stream_field: Option<String> = None;
     while let Some(field) = multipart.next_field().await.map_err(malformed)? {
         let name = field
             .name()
@@ -291,6 +310,23 @@ pub(crate) async fn parse_form(
             "prompt" if dialect == Dialect::Extended => {
                 once(&mut prompt, &name, field.text().await.map_err(malformed)?)?
             }
+            // Canary's decoder prompt is fixed special tokens with no free text, so a generic
+            // client's `prompt` and `temperature` are read and dropped whole.
+            "prompt" if dialect == Dialect::Canary => once(
+                &mut ignored_prompt,
+                &name,
+                field.text().await.map_err(malformed)?,
+            )?,
+            "temperature" if dialect == Dialect::Canary => once(
+                &mut temperature,
+                &name,
+                field.text().await.map_err(malformed)?,
+            )?,
+            "stream" if dialect == Dialect::Canary => once(
+                &mut stream_field,
+                &name,
+                field.text().await.map_err(malformed)?,
+            )?,
             "timestamp_granularities[]" | "timestamp_granularities"
                 if dialect != Dialect::Canary =>
             {
@@ -324,6 +360,13 @@ pub(crate) async fn parse_form(
         if format != "json" {
             return Err(Error::Invalid(format!(
                 "response_format {format:?} is not supported, only json is"
+            )));
+        }
+    }
+    if let Some(stream) = stream_field.as_deref().map(str::trim) {
+        if !stream.is_empty() && !stream.eq_ignore_ascii_case("false") {
+            return Err(Error::Invalid(format!(
+                "stream {stream:?} is not supported, only false is"
             )));
         }
     }
@@ -361,16 +404,31 @@ pub(crate) fn decode_wav(file: &[u8], limits: &Limits) -> Result<Vec<i16>, Error
     })
 }
 
-/// Parses a Canary transcription body ([`parse_form`]); `language` defaults to `en`.
+/// Parses a Canary transcription body ([`parse_form`]); a `language` that is absent, empty or
+/// `auto` (Canary detects none, so it means the model's default) is [`default_language`] of
+/// `languages`, the model's.
 pub async fn parse_transcription(
     body: &[u8],
     content_type: &str,
     limits: &Limits,
+    languages: &[String],
 ) -> Result<Request, Error> {
     let form = parse_form(body, content_type, limits, Dialect::Canary).await?;
     let samples = decode_wav(&form.file, limits)?;
-    let language = form.language.unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned());
+    let language = match form.language {
+        Some(l) if !l.trim().is_empty() && !l.trim().eq_ignore_ascii_case("auto") => l,
+        _ => default_language(languages)?,
+    };
     Ok(Request { samples, language })
+}
+
+/// The `/v1/audio/transcriptions` reply: `text` plus OpenAI's `usage` of type `duration`, the
+/// audio length in seconds from `samples` at [`SAMPLE_RATE`] (`decode_wav` takes no other).
+pub(crate) fn transcription_reply(text: &str, samples: usize) -> Value {
+    json!({
+        "text": text,
+        "usage": {"type": "duration", "seconds": samples as f64 / SAMPLE_RATE as f64},
+    })
 }
 
 /// Classifies a pipeline failure. `cancelled` says the abort flag was
@@ -777,7 +835,7 @@ pub(crate) async fn read_transcription_with(
 
 /// POST /v1/audio/transcriptions: admitted by `inflight`, then the parsed
 /// request runs on a blocking thread under the worker lock; the reply is
-/// `{"text": ...}`.
+/// [`transcription_reply`].
 async fn transcriptions(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -785,12 +843,13 @@ async fn transcriptions(
 ) -> Result<Json<Value>, Error> {
     let (permit, body, content_type) =
         read_transcription(&s.inflight, &headers, body, &s.limits).await?;
-    let req = parse_transcription(&body, &content_type, &s.limits).await?;
+    let req = parse_transcription(&body, &content_type, &s.limits, &s.languages).await?;
     if !s.languages.contains(&req.language) {
         return Err(Error::Invalid(
             PromptError::UnsupportedLanguage(req.language).to_string(),
         ));
     }
+    let samples = req.samples.len();
     let guard = Guard::new();
     let gone = guard.gone.clone();
     let text = tokio::task::spawn_blocking(move || {
@@ -802,7 +861,7 @@ async fn transcriptions(
     // The guard drops here; its flag stays registered with the backend
     // until the next request replaces it, and nothing computes before then.
     drop(guard);
-    Ok(Json(json!({"text": text})))
+    Ok(Json(transcription_reply(&text, samples)))
 }
 
 /// The worker's routes over `worker`, with [`Limits::default`], plus the
@@ -901,8 +960,16 @@ pub(crate) mod tests {
         }
     }
 
+    fn languages(list: &[&str]) -> Vec<String> {
+        list.iter().map(|l| l.to_string()).collect()
+    }
+
     async fn parse(body: &[u8], limits: &Limits) -> Result<Request, Error> {
-        parse_transcription(body, &content_type(), limits).await
+        parse_transcription(body, &content_type(), limits, &languages(&["en", "de"])).await
+    }
+
+    async fn parse_for(body: &[u8], list: &[&str]) -> Result<Request, Error> {
+        parse_transcription(body, &content_type(), &small_limits(), &languages(list)).await
     }
 
     fn good_parts() -> Vec<Vec<u8>> {
@@ -948,16 +1015,105 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unknown_field_is_400() {
         let mut parts = good_parts();
-        parts.push(part("prompt", None, b"hello"));
+        parts.push(part("verbosity", None, b"high"));
         let err = parse(&multipart(&parts), &small_limits())
             .await
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(matches!(err, Error::Invalid(m) if m.contains("unknown field \"prompt\"")));
+        assert!(matches!(err, Error::Invalid(m) if m.contains("unknown field \"verbosity\"")));
+    }
+
+    /// Handy-Air's field set: `temperature` and `prompt` carry nothing Canary can use and
+    /// `stream=false` asks for the one reply shape there is.
+    #[tokio::test]
+    async fn generic_client_fields_are_accepted_and_ignored() {
+        let mut parts = good_parts();
+        parts.push(part("temperature", None, b"0"));
+        parts.push(part("prompt", None, b"canoe, kayak"));
+        parts.push(part("stream", None, b" False "));
+        let req = parse(&multipart(&parts), &small_limits()).await.unwrap();
+        assert_eq!(req.samples, SAMPLES);
+        let mut parts = good_parts();
+        parts.push(part("stream", None, b""));
+        parse(&multipart(&parts), &small_limits()).await.unwrap();
     }
 
     #[tokio::test]
-    async fn the_extended_dialect_takes_a_prompt_and_canary_does_not() {
+    async fn stream_true_is_400() {
+        let mut parts = good_parts();
+        parts.push(part("stream", None, b"true"));
+        let err = parse(&multipart(&parts), &small_limits())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Invalid("stream \"true\" is not supported, only false is".into())
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn repeated_temperature_is_400() {
+        let mut parts = good_parts();
+        parts.push(part("temperature", None, b"0"));
+        parts.push(part("temperature", None, b"1"));
+        let err = parse(&multipart(&parts), &small_limits())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Invalid("field \"temperature\" is repeated".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_auto_language_is_the_models_default() {
+        let body = multipart(&good_parts());
+        assert_eq!(
+            parse_for(&body, &["de", "fr"]).await.unwrap().language,
+            "de"
+        );
+        let mut parts = good_parts();
+        parts.push(part("language", None, b"Auto"));
+        let body = multipart(&parts);
+        assert_eq!(
+            parse_for(&body, &["de", "fr"]).await.unwrap().language,
+            "de"
+        );
+        let mut parts = good_parts();
+        parts.push(part("language", None, b"en"));
+        let body = multipart(&parts);
+        assert_eq!(
+            parse_for(&body, &["en", "de"]).await.unwrap().language,
+            "en"
+        );
+        let err = parse_for(&multipart(&good_parts()), &[]).await.unwrap_err();
+        assert_eq!(
+            err,
+            Error::Invalid(PromptError::UnsupportedLanguage("en".into()).to_string())
+        );
+    }
+
+    #[test]
+    fn default_language_is_en_else_the_first_else_an_error() {
+        assert_eq!(default_language(&languages(&["fr", "en"])).unwrap(), "en");
+        assert_eq!(default_language(&languages(&["de", "fr"])).unwrap(), "de");
+        assert_eq!(
+            default_language(&[]).unwrap_err(),
+            Error::Invalid(PromptError::UnsupportedLanguage("en".into()).to_string())
+        );
+    }
+
+    #[test]
+    fn transcription_reply_carries_the_duration_as_usage() {
+        let reply = transcription_reply("hi", 2 * SAMPLE_RATE);
+        assert_eq!(reply["text"], "hi");
+        assert_eq!(reply["usage"]["type"], "duration");
+        assert_eq!(reply["usage"]["seconds"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn the_extended_dialect_takes_a_prompt_and_canary_drops_it() {
         let mut parts = good_parts();
         parts.push(part("prompt", None, b"  Context terms: canoe.  "));
         let body = multipart(&parts);
@@ -965,15 +1121,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(form.prompt.as_deref(), Some("  Context terms: canoe.  "));
-        let err = parse_form(&body, &content_type(), &small_limits(), Dialect::Canary)
+        let form = parse_form(&body, &content_type(), &small_limits(), Dialect::Canary)
             .await
-            .map(|_| ())
-            .unwrap_err();
-        assert!(
-            matches!(&err, Error::Invalid(m)
-            if m.contains("file, model, language and response_format")),
-            "{err:?}"
-        );
+            .unwrap();
+        assert_eq!(form.prompt, None);
         let mut blank = good_parts();
         blank.push(part("prompt", None, b" \n"));
         let form = parse_form(
@@ -1068,7 +1219,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn non_multipart_content_type_is_400() {
-        let err = parse_transcription(b"{}", "application/json", &small_limits())
+        let err = parse_transcription(b"{}", "application/json", &small_limits(), &[])
             .await
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);

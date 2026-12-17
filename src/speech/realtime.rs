@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 
 use super::prompt::PromptError;
 use super::server::{
-    run_locked, Error, Guard, Request, Shared, CLIP_SECONDS, COMMIT_EMPTY, DEFAULT_LANGUAGE,
-    FRAMING_ALLOWANCE, SAMPLE_RATE,
+    default_language, run_locked, Error, Guard, Request, Shared, CLIP_SECONDS, COMMIT_EMPTY,
+    DEFAULT_LANGUAGE, FRAMING_ALLOWANCE, SAMPLE_RATE,
 };
 use super::wav;
 
@@ -217,20 +217,14 @@ impl Default for Session {
 
 impl Session {
     /// A new session over a model speaking `languages`: its language is
-    /// [`DEFAULT_LANGUAGE`] when the model has it, else the model's first,
-    /// so `session.created` always names one the client may keep. A model
-    /// with no language gets the error before `session.created`.
+    /// [`default_language`], so `session.created` always names one the
+    /// client may keep. A model with no language gets the error before
+    /// `session.created`.
     pub fn open(languages: &[String]) -> Result<Session, Error> {
-        let mut session = Session::default();
-        if !languages.contains(&session.language) {
-            let Some(first) = languages.first() else {
-                return Err(Error::Invalid(
-                    PromptError::UnsupportedLanguage(session.language).to_string(),
-                ));
-            };
-            session.language = first.clone();
-        }
-        Ok(session)
+        Ok(Session {
+            language: default_language(languages)?,
+            ..Session::default()
+        })
     }
 
     /// Samples the buffer still accepts.
@@ -270,7 +264,7 @@ impl Session {
 
     /// Applies a `session.update`. A rate other than [`SAMPLE_RATE`] or a
     /// language outside `languages` is refused and nothing changes; an
-    /// empty language means [`DEFAULT_LANGUAGE`], as on the one-shot route.
+    /// empty language means [`default_language`], as on the one-shot route.
     pub fn update(
         &mut self,
         rate: Option<u32>,
@@ -286,7 +280,7 @@ impl Session {
         }
         if let Some(language) = language {
             let language = if language.is_empty() {
-                DEFAULT_LANGUAGE.to_owned()
+                default_language(languages)?
             } else {
                 language
             };
@@ -1550,16 +1544,18 @@ mod tests {
             .unwrap();
         s.update(None, None, &languages).unwrap();
         assert_eq!((s.rate, s.language.as_str()), (16000, "de"));
-        // An empty language is the default, as on the one-shot route: it
-        // passes the membership check and resets the session to `en`.
+        // An empty language is the default, as on the one-shot route: `en`
+        // when the model lists it, else its first.
         s.update(None, Some(String::new()), &languages).unwrap();
         assert_eq!(s.language, "en");
         let without_en = vec!["de".to_string()];
+        s.update(None, Some(String::new()), &without_en).unwrap();
+        assert_eq!(s.language, "de");
         assert!(matches!(
-            s.update(None, Some(String::new()), &without_en),
+            s.update(None, Some(String::new()), &[]),
             Err(Error::Invalid(_))
         ));
-        assert_eq!(s.language, "en");
+        assert_eq!(s.language, "de");
     }
 
     #[test]
