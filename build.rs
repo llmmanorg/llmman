@@ -277,6 +277,20 @@ fn same_arch_linux_host() -> bool {
         && env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok(host_endian)
 }
 
+/// `CGO_CFLAGS` for a musl target, with `_FORTIFY_SOURCE` turned off. Some
+/// glibc toolchains (Ubuntu's gcc) define it by default, and the shim's C
+/// code then calls `__fprintf_chk` and friends, which musl does not have, so
+/// the Rust link fails. Setting `CGO_CFLAGS` replaces Go's own default, hence
+/// the explicit `-g -O2` when the environment has none.
+fn musl_cgo_cflags() -> String {
+    println!("cargo:rerun-if-env-changed=CGO_CFLAGS");
+    let flags = env::var("CGO_CFLAGS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "-g -O2".to_owned());
+    format!("{flags} -U_FORTIFY_SOURCE")
+}
+
 /// Point `go build` at the Cargo target for a Linux build whose target is
 /// not the host triple. GOOS and GOARCH are pinned to the Cargo target, so
 /// values inherited from the environment cannot build the shim for
@@ -300,6 +314,9 @@ fn configure_go_for_linux_target(cmd: &mut Command, same_arch: bool) {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rerun-if-env-changed=CC");
     cmd.env("GOOS", "linux");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        cmd.env("CGO_CFLAGS", musl_cgo_cflags());
+    }
     if same_arch {
         if let Some(cc) = target_env_var("CC", &triple) {
             cmd.env("CC", cc);

@@ -581,21 +581,17 @@ jobs:
   # Same-arch musl guard (#959): x86_64-unknown-linux-musl on an x86_64
   # host is a Linux target that is not the host triple, but needs no cross
   # compiler. build.rs once sent it down the cross path, which panics
-  # without CC. No CC or CC_<triple> is set here on purpose, so that path
-  # stays covered. Nothing is shipped, and the binary is not run: musl
-  # builds segfault now and then on --version, with or without #959, which
-  # would make this leg flaky.
+  # without CC. No CC, CC_<triple> or CGO_CFLAGS is set here on purpose:
+  # that path stays covered, and so does build.rs turning off the
+  # _FORTIFY_SOURCE that Ubuntu's gcc enables and musl cannot link. Nothing
+  # is shipped, and the binary is not run: musl builds segfault now and then
+  # on --version, with or without #959, which would make this leg flaky.
   build-linux-musl:
     name: Build (x86_64-unknown-linux-musl, same-arch guard)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      # Ubuntu's gcc turns _FORTIFY_SOURCE on by default, and the Go shim
-      # then calls glibc's __fprintf_chk, which musl does not have. Setting
-      # CC_<triple>=musl-gcc would avoid that too, but hide the path this
-      # leg is here to cover.
-      CGO_CFLAGS: -g -O2 -U_FORTIFY_SOURCE
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
