@@ -1110,6 +1110,8 @@ pub(crate) mod tests {
         assert_eq!(reply["text"], "hi");
         assert_eq!(reply["usage"]["type"], "duration");
         assert_eq!(reply["usage"]["seconds"], 2.0);
+        let reply = transcription_reply("", 3 * SAMPLE_RATE / 2);
+        assert_eq!(reply["usage"]["seconds"], 1.5);
     }
 
     #[tokio::test]
