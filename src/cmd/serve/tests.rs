@@ -10124,6 +10124,75 @@ async fn v1_models_reports_the_context_an_unloaded_model_would_start_with() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Take the same snapshot as a real load, with a known fallback window.
+async fn loaded_with_facts(
+    state: &AppState,
+    engine: Engine,
+    port: u16,
+    media: bool,
+) -> RunningModel {
+    let (context_window, facts) =
+        resolve_model_facts(&state.0.client, engine, media, port, Some(2_048)).await;
+    RunningModel {
+        port,
+        media,
+        context_window,
+        model_facts: Arc::new(facts),
+        ..running_model_fixture_with_engine(engine, None)
+    }
+}
+
+/// A new load replaces the snapshot. Listing never asks the backend, even
+/// when it gave no window at load time.
+#[tokio::test]
+async fn v1_models_probes_once_per_load_and_never_while_listing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let window = [4096, 0, 8192]
+                .get(seen.fetch_add(1, Ordering::SeqCst))
+                .copied();
+            async move { Json(serde_json::json!({"data": [{"context_length": window}]})) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (state, base, dir) = serve_store(
+        "snapshot",
+        &[("snapshot", GGUF_V3, "model.gguf", gguf_bytes(&[]))],
+    )
+    .await;
+    let key = running_key(&state, "docker.io/ai/snapshot:latest");
+    for (count, reported) in [(1, Some(4096)), (2, None), (3, Some(8192))] {
+        let loaded = loaded_with_facts(&state, Engine::Ds4, port, false).await;
+        assert_eq!(loaded.context_window, reported.or(Some(2048)));
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .insert(key.clone(), loaded);
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+        for _ in 0..2 {
+            let (_, v) = get_json(&base, "/v1/models").await;
+            let row = listed(&v, "snapshot");
+            assert_eq!(row["status"]["value"], "loaded");
+            assert_eq!(
+                row.get("context_length"),
+                reported.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), count);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loaded backend's own facts win. One that does not answer, or a diffusion
 /// worker, reports no window, whatever its load recorded.
 #[tokio::test]
@@ -10140,7 +10209,8 @@ async fn v1_models_prefers_what_a_loaded_backend_reports() {
     let vllm = serde_json::json!({ "data": [{ "max_model_len": 16384, "meta": { "n_ctx": 1 } }] });
     let sglang = serde_json::json!({ "data": [{ "max_model_len": 12288 }] });
     let ds4 = serde_json::json!({ "data": [{ "context_length": 6144 }] });
-    let media = serde_json::json!({ "data": [{ "id": "media", "object": "model" }] });
+    // Even a plausible reply from a diffusion worker is ignored.
+    let media = live.clone();
     // Bound but never served, so the port cannot be taken by another test:
     // the probe times out.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10184,16 +10254,9 @@ async fn v1_models_prefers_what_a_loaded_backend_reports() {
             mock_llama_server(&[("/v1/models", media)]).await,
         ),
     ] {
-        mark_loaded(&state, &format!("docker.io/ai/{name}:latest"), engine, port).await;
-    }
-    {
-        let mut manager = state.0.manager.lock().await;
-        for name in ["vllm", "dead", "media"] {
-            let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
-            manager.running.get_mut(&key).unwrap().context_window = Some(2_048);
-        }
-        let key = running_key(&state, "docker.io/ai/media:latest");
-        manager.running.get_mut(&key).unwrap().media = true;
+        let loaded = loaded_with_facts(&state, engine, port, name == "media").await;
+        let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
+        state.0.manager.lock().await.running.insert(key, loaded);
     }
     let (_, v) = get_json(&base, "/v1/models").await;
     drop(silent);
@@ -10225,6 +10288,7 @@ async fn v1_models_prefers_what_a_loaded_backend_reports() {
         assert_eq!(entry["context_length"], window, "{name}");
     }
     for name in ["dead", "media"] {
+        assert_eq!(listed(&v, name)["status"]["value"], "loaded", "{name}");
         assert_eq!(listed(&v, name).get("context_length"), None, "{name}");
     }
 }
@@ -10246,8 +10310,8 @@ async fn a_model_loaded_by_digest_is_found_through_its_tag() {
         .find("docker.io/ai/bydigest:latest")
         .unwrap()
         .digest;
-    let mut loaded = running_model_fixture_with_engine(Engine::LlamaServer, None);
-    (loaded.port, loaded.digest) = (port, digest.clone());
+    let mut loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+    loaded.digest = digest.clone();
     let key = format!("docker.io/ai/bydigest@{digest}");
     state.0.manager.lock().await.running.insert(key, loaded);
 
@@ -10303,13 +10367,9 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     let mut inner = test_inner(dir.clone());
     inner.peers = vec![format!("http://127.0.0.1:{peer}")];
     let state = AppState(Arc::new(inner));
-    mark_loaded(
-        &state,
-        "docker.io/ai/local:latest",
-        Engine::LlamaServer,
-        own,
-    )
-    .await;
+    let local = loaded_with_facts(&state, Engine::LlamaServer, own, false).await;
+    let key = running_key(&state, "docker.io/ai/local:latest");
+    state.0.manager.lock().await.running.insert(key, local);
     let base = serve_router(state).await;
     let (_, v) = get_json(&base, "/v1/models").await;
     let _ = std::fs::remove_dir_all(&dir);

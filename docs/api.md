@@ -151,6 +151,11 @@ clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded vLLM,
 SGLang or ds4-server the window it reports itself (`max_model_len`, or ds4's
 `context_length`). A row with neither has no `context_length`.
 
+The daemon reads these fields once when a local backend is ready. Listing
+models reuses that snapshot. If the backend does not answer, the model still
+shows as loaded with the available header fields. Reloading the model takes
+a fresh snapshot.
+
 `/props` is llama-server's router-mode endpoint: the router's own, or with
 `?model=` that model's llama-server's (context window, slots, modalities,
 chat template). A model that is not a loaded llama-server is a `404`. Unlike
