@@ -10430,6 +10430,117 @@ async fn v1_models_drops_a_peers_predicted_window_for_anothers_load() {
     assert_eq!(elsewhere["context_length"], 555);
 }
 
+/// A server answering every request with `body`: its port, and the count of
+/// requests it took.
+async fn counting_server(body: serde_json::Value) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().fallback(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = body.clone();
+        async move { Json(body) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, hits)
+}
+
+/// One model's row, under its reference or a short name, built from its own
+/// backend alone; a model the list does not hold is a 404.
+#[tokio::test]
+async fn v1_models_retrieves_one_models_row() {
+    let models: Vec<_> = ["one", "two"]
+        .into_iter()
+        .map(|name| (name, GGUF_V3, "model.gguf", gguf_bytes(&[])))
+        .collect();
+    let (state, base, dir) = serve_store("v1one", &models).await;
+    let one = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 32768 } }] }),
+    )])
+    .await;
+    let (two, two_asked) = counting_server(serde_json::json!({ "data": [] })).await;
+    for (name, port) in [("one", one), ("two", two)] {
+        let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+        let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
+        state.0.manager.lock().await.running.insert(key, loaded);
+    }
+    let asked_at_load = two_asked.load(std::sync::atomic::Ordering::SeqCst);
+
+    for path in ["/v1/models/docker.io/ai/one:latest", "/v1/models/one"] {
+        let (status, row) = get_json(&base, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(row["id"], "docker.io/ai/one:latest", "{path}");
+        assert_eq!(row["object"], "model", "{path}");
+        assert_eq!(row["context_length"], 32768, "{path}");
+    }
+    assert_eq!(
+        two_asked.load(std::sync::atomic::Ordering::SeqCst),
+        asked_at_load
+    );
+
+    for model in [
+        "docker.io/ai/missing:latest",
+        "llmman.provider/openai/gpt-5",
+        "llmman.hybrid/docker.io/ai/one,anthropic/claude-sonnet-4-5",
+    ] {
+        let (status, body) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+        assert_eq!(
+            body["error"],
+            format!("model '{model}' not found"),
+            "{model}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Peers are asked for one model only when it is not loaded here, the one
+/// case their rows can change.
+#[tokio::test]
+async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
+    let (peer, peer_asked) = counting_server(serde_json::json!({
+        "id": "docker.io/ai/elsewhere:latest", "object": "model",
+        "status": { "value": "loaded" }, "meta": { "n_ctx": 555 },
+    }))
+    .await;
+    let own = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 333 } }] }),
+    )])
+    .await;
+    let dir = fresh_store_dir("v1onepeer");
+    let store = OciStore::open(&dir).unwrap();
+    store_one_model(&store, "here", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let state = AppState(Arc::new(inner));
+    let loaded = loaded_with_facts(&state, Engine::LlamaServer, own, false).await;
+    let key = running_key(&state, "docker.io/ai/here:latest");
+    state.0.manager.lock().await.running.insert(key, loaded);
+    let base = serve_router(state).await;
+
+    let (_, here) = get_json(&base, "/v1/models/docker.io/ai/here:latest").await;
+    assert_eq!(here["context_length"], 333);
+    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Neither reaches a peer: `..` would leave `/v1/models` in its URL, and
+    // no peer holds a provider model.
+    for model in ["..%2F..%2Fapi%2Fps", "llmman.provider/openai/gpt-5"] {
+        let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+    }
+    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (status, elsewhere) = get_json(&base, "/v1/models/docker.io/ai/elsewhere:latest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(elsewhere["status"]["value"], "loaded");
+    assert_eq!(elsewhere["context_length"], 555);
+    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `/api/tags` reports what `/api/show` does for the same model. The GGUF is
 /// read once and kept by digest, and forgotten when the store drops it.
 #[tokio::test]

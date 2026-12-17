@@ -297,21 +297,29 @@ impl ModelFacts {
 }
 
 /// The rows of a model list: the store's, less those a mounted model shadows,
-/// then the mounted ones. Blocking.
+/// then the mounted ones; with `only`, a resolved reference, that model's
+/// alone. Blocking.
 pub(super) fn listed_rows(
     store_path: &Path,
     cache_path: &Path,
     mounted: &MountedModels,
+    only: Option<&str>,
 ) -> anyhow::Result<Vec<(crate::storage::oci::ImageSummary, Arc<ModelFacts>)>> {
     let store = OciStore::open(store_path)?;
     let mut list = store.list()?;
     list.retain(|img| mounted.find(&img.reference).is_none());
+    let mounts: Vec<&MountedModel> = match only {
+        // Before the facts, which may read a header per row.
+        Some(reference) => {
+            let stored = super::canonical_ref(store_path, reference);
+            list.retain(|img| img.reference == stored);
+            mounted.find(reference).into_iter().collect()
+        }
+        None => mounted.iter().collect(),
+    };
     let facts = listed_model_facts(&store, store_path, cache_path, &list);
-    Ok(list
-        .into_iter()
-        .zip(facts)
-        .chain(mounted.iter().map(|m| (m.summary(), mounted_facts(m))))
-        .collect())
+    let mounts = mounts.into_iter().map(|m| (m.summary(), mounted_facts(m)));
+    Ok(list.into_iter().zip(facts).chain(mounts).collect())
 }
 
 /// [`ModelFacts::mounted`], kept once read: a mounted directory is read-only.
@@ -416,7 +424,7 @@ pub(super) async fn handle_tags(
     let mounted = state.0.mounted.clone();
     // Off the worker: an uncached header is blocking reads.
     let mut models = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        Ok(listed_rows(&store_path, &cache_path, &mounted)?
+        Ok(listed_rows(&store_path, &cache_path, &mounted, None)?
             .into_iter()
             .map(|(img, facts)| OllamaModelInfo {
                 name: img.reference.clone(),
