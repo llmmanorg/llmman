@@ -43,6 +43,9 @@ BuildRequires:  zstd
 # %%check: some library tests run git (worktrees).
 BuildRequires:  git-core
 
+# The Go registry backend trusts the system CA store.
+Requires:       ca-certificates
+
 # Bundled Rust crates (Cargo.lock) and Go modules (go-shim/vendor/modules.txt).
 @PROVIDES@
 
