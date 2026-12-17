@@ -3587,6 +3587,12 @@ jobs:
           TAG: ${{ needs.release.outputs.tag_name }}
         run: |
           set -euo pipefail
+          # A rerun must not replace assets a packager may have pinned.
+          if gh release view "$TAG" --json assets -q '.assets[].name' \
+            | grep -xF "llmman-$VERSION-vendor.tar.zst" >/dev/null; then
+            echo "llmman-$VERSION-vendor.tar.zst already published"
+            exit 0
+          fi
           packaging/rpm/vendor.sh --version "$VERSION" --out-dir "$RUNNER_TEMP/rpm"
           gh release upload "$TAG" --clobber \
             "$RUNNER_TEMP/rpm/llmman-$VERSION-vendor.tar.zst" \
