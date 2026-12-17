@@ -611,7 +611,7 @@ pub(super) async fn handle_ps(
 /// vllm-backed model, which doesn't expose this endpoint at all) rather
 /// than failing the whole `ps` response over one unreachable model.
 async fn query_context_length(client: &Client, port: u16) -> Option<u64> {
-    let body = backend_json(client, port, "/props", Duration::from_millis(500))
+    let body = backend_json(client, port, "/props", BACKEND_PROBE_TIMEOUT)
         .await
         .ok()?;
     body.get("default_generation_settings")?
