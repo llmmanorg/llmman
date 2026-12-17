@@ -631,6 +631,14 @@ pub fn resolve(reference: &str) -> Result<String, InvalidReference> {
     Ok(resolve_inner(reference, parsed, aliases()))
 }
 
+/// Whether `reference` is a registry or Hugging Face name, not a path or an
+/// `s3://`, `gs://`, `ngc://` or ModelScope reference.
+#[cfg(feature = "daemon")]
+pub(crate) fn is_registry_or_hf_ref(reference: &str) -> bool {
+    parse_registry_ref(reference)
+        .is_ok_and(|r| matches!(r.scheme, None | Some("hf" | "huggingface")))
+}
+
 /// Docker's curated model namespace, where a bare name is looked up.
 const DOCKER_AI_PREFIX: &str = "docker.io/ai/";
 const HF_AI_PREFIX: &str = "hf.co/ai/";

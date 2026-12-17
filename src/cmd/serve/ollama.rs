@@ -297,21 +297,35 @@ impl ModelFacts {
 }
 
 /// The rows of a model list: the store's, less those a mounted model shadows,
-/// then the mounted ones. Blocking.
+/// then the mounted ones; with `only`, a resolved reference, that model's
+/// alone. Blocking.
 pub(super) fn listed_rows(
     store_path: &Path,
     cache_path: &Path,
     mounted: &MountedModels,
+    only: Option<&str>,
 ) -> anyhow::Result<Vec<(crate::storage::oci::ImageSummary, Arc<ModelFacts>)>> {
+    if let Some(mount) = only.and_then(|reference| mounted.find(reference)) {
+        return Ok(vec![(mount.summary(), mounted_facts(mount))]);
+    }
+
     let store = OciStore::open(store_path)?;
-    let mut list = store.list()?;
+    let (mut list, mounts): (Vec<_>, Vec<&MountedModel>) = match only {
+        Some(reference) => {
+            let descriptor = match store.find(reference) {
+                Ok(descriptor) => descriptor,
+                Err(e) if e.is::<crate::storage::oci::NotFound>() => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            (vec![store.summary(descriptor)], Vec::new())
+        }
+        None => (store.list()?, mounted.iter().collect()),
+    };
+    // A digest can resolve to a stored tag shadowed by a mount.
     list.retain(|img| mounted.find(&img.reference).is_none());
-    let facts = listed_model_facts(&store, store_path, cache_path, &list);
-    Ok(list
-        .into_iter()
-        .zip(facts)
-        .chain(mounted.iter().map(|m| (m.summary(), mounted_facts(m))))
-        .collect())
+    let facts = listed_model_facts(&store, store_path, cache_path, &list, only.is_none());
+    let mounts = mounts.into_iter().map(|m| (m.summary(), mounted_facts(m)));
+    Ok(list.into_iter().zip(facts).chain(mounts).collect())
 }
 
 /// [`ModelFacts::mounted`], kept once read: a mounted directory is read-only.
@@ -346,13 +360,14 @@ static MODEL_FACTS: LazyLock<StdMutex<ModelFactsCache>> =
 /// The cache's rows: `(store, manifest digest)` to the facts read for it.
 type ModelFactsCache = HashMap<(PathBuf, String), Arc<ModelFacts>>;
 
-/// The [`ModelFacts`] of each of `list` (the whole store), cached where
-/// possible, forgetting models the store no longer lists. Blocking.
+/// The [`ModelFacts`] of each of `list`, cached where possible. When `list` is
+/// the `whole_store`, models the store no longer lists are forgotten. Blocking.
 pub(super) fn listed_model_facts(
     store: &OciStore,
     store_path: &Path,
     cache_path: &Path,
     list: &[crate::storage::oci::ImageSummary],
+    whole_store: bool,
 ) -> Vec<Arc<ModelFacts>> {
     let key = |digest: &str| (store_path.to_path_buf(), digest.to_string());
     let facts = list
@@ -391,11 +406,13 @@ pub(super) fn listed_model_facts(
             facts
         })
         .collect();
-    let listed: HashSet<&str> = list.iter().map(|img| img.digest.as_str()).collect();
-    MODEL_FACTS
-        .lock()
-        .unwrap()
-        .retain(|(store, digest), _| store != store_path || listed.contains(digest.as_str()));
+    if whole_store {
+        let listed: HashSet<&str> = list.iter().map(|img| img.digest.as_str()).collect();
+        MODEL_FACTS
+            .lock()
+            .unwrap()
+            .retain(|(store, digest), _| store != store_path || listed.contains(digest.as_str()));
+    }
     facts
 }
 
@@ -416,7 +433,7 @@ pub(super) async fn handle_tags(
     let mounted = state.0.mounted.clone();
     // Off the worker: an uncached header is blocking reads.
     let mut models = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        Ok(listed_rows(&store_path, &cache_path, &mounted)?
+        Ok(listed_rows(&store_path, &cache_path, &mounted, None)?
             .into_iter()
             .map(|(img, facts)| OllamaModelInfo {
                 name: img.reference.clone(),
@@ -479,7 +496,7 @@ pub(super) async fn local_models(state: &AppState) -> Result<Vec<LocalModelRespo
     let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let store = OciStore::open(&store_path)?;
         let list = store.list()?;
-        let facts = listed_model_facts(&store, &store_path, &cache_path, &list);
+        let facts = listed_model_facts(&store, &store_path, &cache_path, &list, true);
         Ok(list.into_iter().zip(facts).collect::<Vec<_>>())
     })
     .await

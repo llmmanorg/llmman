@@ -5,7 +5,7 @@
 
 use anyhow::Context;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -44,11 +44,47 @@ pub(super) async fn handle_openai_models(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
+    let data = model_rows(&state, &headers, None).await?;
+    Ok(Json(serde_json::json!({ "object": "list", "data": data })))
+}
+
+/// `GET /v1/models/{model}`: the row `/v1/models` lists for `model`.
+pub(super) async fn handle_openai_model(
+    State(state): State<AppState>,
+    Path(model): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    let not_found =
+        || AppError::status(StatusCode::NOT_FOUND, format!("model '{model}' not found"));
+    // A registry or Hugging Face name only: resolve passes paths and
+    // object-store keys through, `..` included, and an alias can map to one.
+    // No store holds a provider model.
+    let reference = crate::shortnames::resolve(&model)
+        .ok()
+        .filter(|r| {
+            crate::shortnames::is_registry_or_hf_ref(r) && !crate::providers::is_remote_ref(r)
+        })
+        .ok_or_else(not_found)?;
+    model_rows(&state, &headers, Some(&reference))
+        .await?
+        .into_iter()
+        .next()
+        .map(Json)
+        .ok_or_else(not_found)
+}
+
+/// The rows of `/v1/models`, or with `only` that model's alone.
+async fn model_rows(
+    state: &AppState,
+    headers: &HeaderMap,
+    only: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AppError> {
     let (store_path, cache_path) = (state.0.store_path.clone(), state.0.cache_path.clone());
     let mounted = state.0.mounted.clone();
+    let only_model = only.map(str::to_owned);
     // Off the worker: an uncached header is blocking reads.
     let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        listed_rows(&store_path, &cache_path, &mounted)
+        listed_rows(&store_path, &cache_path, &mounted, only_model.as_deref())
     })
     .await
     .context("list models task panicked")??;
@@ -88,7 +124,7 @@ pub(super) async fn handle_openai_models(
             if let Some(trained) = facts.context_length() {
                 entry["meta"] = serde_json::json!({ "n_ctx_train": trained });
                 if serving.is_none() && !user_sizes_slots {
-                    if let Some(n_ctx) = facts.starting_context_window(&state, gguf_engine) {
+                    if let Some(n_ctx) = facts.starting_context_window(state, gguf_engine) {
                         entry["meta"]["n_ctx"] = n_ctx.into();
                     }
                 }
@@ -105,10 +141,20 @@ pub(super) async fn handle_openai_models(
             entry
         })
         .collect();
-    // As `handle_tags`; loaded anywhere counts as loaded.
-    if aggregation::aggregates(&state, &headers) {
-        for (_, peer) in aggregation::poll::<serde_json::Value>(&state, "/v1/models").await {
-            for m in peer["data"].as_array().into_iter().flatten() {
+    // As `handle_tags`; loaded anywhere counts as loaded. A peer's row only
+    // changes one not loaded here, so peers are not asked about one that is.
+    let loaded_here = only.is_some()
+        && data
+            .first()
+            .is_some_and(|m| m["status"]["value"] == "loaded");
+    if aggregation::aggregates(state, headers) && !loaded_here {
+        let path = only.map_or_else(|| "/v1/models".to_string(), crate::daemon::model_path);
+        for (_, peer) in aggregation::poll::<serde_json::Value>(state, &path).await {
+            let peer_rows = match only {
+                Some(_) => std::slice::from_ref(&peer),
+                None => peer["data"].as_array().map_or(&[][..], Vec::as_slice),
+            };
+            for m in peer_rows {
                 match data.iter_mut().find(|have| have["id"] == m["id"]) {
                     // Loaded only there: its live facts too.
                     Some(have)
@@ -143,7 +189,7 @@ pub(super) async fn handle_openai_models(
             }
         }
     }
-    Ok(Json(serde_json::json!({ "object": "list", "data": data })))
+    Ok(data)
 }
 
 /// What a backend reports for its model on `/v1/models` at load time:

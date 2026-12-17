@@ -1924,12 +1924,31 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
     ps_window(ps.models, reference)
 }
 
-/// `reference`'s `context_length` on `/v1/models`: `None` for a model the
-/// daemon does not list (a provider model, a pair), a daemon older than the
-/// field, or one that cannot be asked.
+/// `reference`'s `context_length` in its `/v1/models` row, from
+/// `GET /v1/models/{reference}`: `None` for a model the daemon does not list
+/// (a provider model, a pair), a daemon older than the field or the route, or
+/// one that cannot be asked.
 pub fn listed_context_length(reference: &str) -> Option<u64> {
-    let list: ListedWindows = get_json("/v1/models").ok()?;
-    model_window(list.data, reference)
+    listed_context_length_at(&server(), reference)
+}
+
+/// [`listed_context_length`] from the daemon at `origin`.
+pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<u64> {
+    if !crate::shortnames::is_registry_or_hf_ref(reference) {
+        return None;
+    }
+    let row = get_json_at::<ModelWindow>(origin, &model_path(reference)).ok()?;
+    // Pool looks its model up by this reference: a row under another ID,
+    // such as the tag a digest resolves to, is no window it will find.
+    if crate::storage::default_tag(&row.name) != crate::storage::default_tag(reference) {
+        return None;
+    }
+    row.context_length
+}
+
+/// `/v1/models/{reference}`, the reference percent-encoded as one path segment.
+pub(crate) fn model_path(reference: &str) -> String {
+    format!("/v1/models/{}", encode_path_segment(reference))
 }
 
 /// `reference`'s window among the models `/api/ps` reports loaded.
@@ -1940,14 +1959,10 @@ pub fn listed_context_length(reference: &str) -> Option<u64> {
 /// (`resolve` leaves `gemma4` as `docker.io/ai/gemma4`). An
 /// exact match therefore finds nothing and reports no window at all.
 fn ps_window(models: Vec<ModelWindow>, reference: &str) -> Option<u64> {
-    model_window(models, crate::hybrid::local_half(reference))
-}
-
-fn model_window(models: Vec<ModelWindow>, name: &str) -> Option<u64> {
-    let name = crate::storage::default_tag(name);
+    let local = crate::storage::default_tag(crate::hybrid::local_half(reference));
     models
         .into_iter()
-        .find(|m| crate::storage::default_tag(&m.name) == name)
+        .find(|m| crate::storage::default_tag(&m.name) == local)
         .and_then(|m| m.context_length)
 }
 
@@ -1956,11 +1971,6 @@ fn model_window(models: Vec<ModelWindow>, name: &str) -> Option<u64> {
 #[derive(serde::Deserialize)]
 struct PsWindows {
     models: Vec<ModelWindow>,
-}
-
-#[derive(serde::Deserialize)]
-struct ListedWindows {
-    data: Vec<ModelWindow>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3457,31 +3467,6 @@ mod tests {
             ps_window(
                 vec![ModelWindow::new("docker.io/ai/gemma4:latest", None)],
                 "docker.io/ai/gemma4"
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_listed_window_is_read_from_the_row_with_the_models_id() {
-        let listed = || {
-            serde_json::from_str::<ListedWindows>(
-                r#"{"data": [
-                    {"id": "docker.io/ai/gemma4:latest", "context_length": 32768},
-                    {"id": "docker.io/ai/older:latest", "meta": {"n_ctx": 4096}}
-                ]}"#,
-            )
-            .unwrap()
-            .data
-        };
-        assert_eq!(model_window(listed(), "docker.io/ai/gemma4"), Some(32_768));
-        // A daemon older than the field lists the row without it.
-        assert_eq!(model_window(listed(), "docker.io/ai/older"), None);
-        // `/v1/models` lists no pair, so its local half's row is not its own.
-        assert_eq!(
-            model_window(
-                listed(),
-                "llmman.hybrid/docker.io/ai/gemma4,anthropic/claude-sonnet-4-5"
             ),
             None
         );

@@ -95,7 +95,7 @@ use ollama::{
 };
 use openai::{
     handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
-    handle_openai_models, handle_openai_speech, handle_openai_systemone,
+    handle_openai_model, handle_openai_models, handle_openai_speech, handle_openai_systemone,
     handle_openai_transcriptions, handle_openai_translations, handle_openai_video_get,
     handle_openai_videos, handle_tts, local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
@@ -5352,6 +5352,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         .merge(ollama_router())
         // OpenAI API
         .route("/v1/models", get(handle_openai_models))
+        .route("/v1/models/*model", get(handle_openai_model))
         .route("/v1/embeddings", post(handle_openai_embeddings))
         .route(
             "/v1/systemone",
