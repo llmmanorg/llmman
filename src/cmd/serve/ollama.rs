@@ -306,18 +306,22 @@ pub(super) fn listed_rows(
     only: Option<&str>,
 ) -> anyhow::Result<Vec<(crate::storage::oci::ImageSummary, Arc<ModelFacts>)>> {
     let store = OciStore::open(store_path)?;
-    let mut list = store.list()?;
-    list.retain(|img| mounted.find(&img.reference).is_none());
-    let mounts: Vec<&MountedModel> = match only {
-        // Before the facts, which may read a header per row.
+    let (list, mounts): (Vec<_>, Vec<&MountedModel>) = match only {
         Some(reference) => {
-            let stored = super::canonical_ref(store_path, reference);
-            list.retain(|img| img.reference == stored);
-            mounted.find(reference).into_iter().collect()
+            let mount = mounted.find(reference);
+            let stored = store.find(reference).ok().filter(|_| mount.is_none());
+            (
+                stored.map(|m| store.summary(m)).into_iter().collect(),
+                mount.into_iter().collect(),
+            )
         }
-        None => mounted.iter().collect(),
+        None => {
+            let mut list = store.list()?;
+            list.retain(|img| mounted.find(&img.reference).is_none());
+            (list, mounted.iter().collect())
+        }
     };
-    let facts = listed_model_facts(&store, store_path, cache_path, &list);
+    let facts = listed_model_facts(&store, store_path, cache_path, &list, only.is_none());
     let mounts = mounts.into_iter().map(|m| (m.summary(), mounted_facts(m)));
     Ok(list.into_iter().zip(facts).chain(mounts).collect())
 }
@@ -354,13 +358,14 @@ static MODEL_FACTS: LazyLock<StdMutex<ModelFactsCache>> =
 /// The cache's rows: `(store, manifest digest)` to the facts read for it.
 type ModelFactsCache = HashMap<(PathBuf, String), Arc<ModelFacts>>;
 
-/// The [`ModelFacts`] of each of `list` (the whole store), cached where
-/// possible, forgetting models the store no longer lists. Blocking.
+/// The [`ModelFacts`] of each of `list`, cached where possible. When `list` is
+/// the `whole_store`, models the store no longer lists are forgotten. Blocking.
 pub(super) fn listed_model_facts(
     store: &OciStore,
     store_path: &Path,
     cache_path: &Path,
     list: &[crate::storage::oci::ImageSummary],
+    whole_store: bool,
 ) -> Vec<Arc<ModelFacts>> {
     let key = |digest: &str| (store_path.to_path_buf(), digest.to_string());
     let facts = list
@@ -399,11 +404,13 @@ pub(super) fn listed_model_facts(
             facts
         })
         .collect();
-    let listed: HashSet<&str> = list.iter().map(|img| img.digest.as_str()).collect();
-    MODEL_FACTS
-        .lock()
-        .unwrap()
-        .retain(|(store, digest), _| store != store_path || listed.contains(digest.as_str()));
+    if whole_store {
+        let listed: HashSet<&str> = list.iter().map(|img| img.digest.as_str()).collect();
+        MODEL_FACTS
+            .lock()
+            .unwrap()
+            .retain(|(store, digest), _| store != store_path || listed.contains(digest.as_str()));
+    }
     facts
 }
 
@@ -487,7 +494,7 @@ pub(super) async fn local_models(state: &AppState) -> Result<Vec<LocalModelRespo
     let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let store = OciStore::open(&store_path)?;
         let list = store.list()?;
-        let facts = listed_model_facts(&store, &store_path, &cache_path, &list);
+        let facts = listed_model_facts(&store, &store_path, &cache_path, &list, true);
         Ok(list.into_iter().zip(facts).collect::<Vec<_>>())
     })
     .await

@@ -1929,7 +1929,12 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
 /// (a provider model, a pair), a daemon older than the field or the route, or
 /// one that cannot be asked.
 pub fn listed_context_length(reference: &str) -> Option<u64> {
-    get_json::<ModelWindow>(&format!("/v1/models/{reference}"))
+    listed_context_length_at(&server(), reference)
+}
+
+/// [`listed_context_length`] from the daemon at `origin`.
+pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<u64> {
+    get_json_at::<ModelWindow>(origin, &format!("/v1/models/{reference}"))
         .ok()?
         .context_length
 }
@@ -3451,24 +3456,6 @@ mod tests {
                 vec![ModelWindow::new("docker.io/ai/gemma4:latest", None)],
                 "docker.io/ai/gemma4"
             ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_listed_window_is_read_from_the_models_row() {
-        let window = |row: &str| {
-            serde_json::from_str::<ModelWindow>(row)
-                .unwrap()
-                .context_length
-        };
-        assert_eq!(
-            window(r#"{"id": "docker.io/ai/gemma4:latest", "context_length": 32768}"#),
-            Some(32_768)
-        );
-        // A daemon older than the field gives the row without it.
-        assert_eq!(
-            window(r#"{"id": "docker.io/ai/older:latest", "meta": {"n_ctx": 4096}}"#),
             None
         );
     }

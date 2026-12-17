@@ -10430,43 +10430,52 @@ async fn v1_models_drops_a_peers_predicted_window_for_anothers_load() {
     assert_eq!(elsewhere["context_length"], 555);
 }
 
-/// A server answering every request with `body`: its port, and the count of
-/// requests it took.
-async fn counting_server(body: serde_json::Value) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = hits.clone();
-    let app = Router::new().fallback(move || {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+/// A server answering every request with `body`: its port, and the paths it
+/// was asked for.
+async fn recording_server(body: serde_json::Value) -> (u16, Arc<StdMutex<Vec<String>>>) {
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = asked.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        recorded.lock().unwrap().push(uri.path().to_string());
         let body = body.clone();
         async move { Json(body) }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (port, hits)
+    (port, asked)
 }
 
-/// One model's row, under its reference or a short name, built from its own
-/// backend alone; a model the list does not hold is a 404.
+/// One model's row, under its reference or a short name, asking no backend and
+/// leaving the other models' cached facts; a model the list does not hold is a
+/// 404.
 #[tokio::test]
 async fn v1_models_retrieves_one_models_row() {
-    let models: Vec<_> = ["one", "two"]
-        .into_iter()
-        .map(|name| (name, GGUF_V3, "model.gguf", gguf_bytes(&[])))
-        .collect();
+    // Distinct headers, so each has its own cached facts.
+    let models = [
+        ("one", GGUF_V3, "model.gguf", gguf_bytes(&[])),
+        (
+            "two",
+            GGUF_V3,
+            "model.gguf",
+            gguf_bytes(&[("general.file_type", 15)]),
+        ),
+    ];
     let (state, base, dir) = serve_store("v1one", &models).await;
     let one = mock_llama_server(&[(
         "/v1/models",
         serde_json::json!({ "data": [{ "meta": { "n_ctx": 32768 } }] }),
     )])
     .await;
-    let (two, two_asked) = counting_server(serde_json::json!({ "data": [] })).await;
+    let (two, two_asked) = recording_server(serde_json::json!({ "data": [] })).await;
     for (name, port) in [("one", one), ("two", two)] {
         let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
         let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
         state.0.manager.lock().await.running.insert(key, loaded);
     }
-    let asked_at_load = two_asked.load(std::sync::atomic::Ordering::SeqCst);
+    get_json(&base, "/v1/models").await;
+    assert_eq!(ollama::cached_model_facts(&dir), 2);
+    two_asked.lock().unwrap().clear();
 
     for path in ["/v1/models/docker.io/ai/one:latest", "/v1/models/one"] {
         let (status, row) = get_json(&base, path).await;
@@ -10475,10 +10484,8 @@ async fn v1_models_retrieves_one_models_row() {
         assert_eq!(row["object"], "model", "{path}");
         assert_eq!(row["context_length"], 32768, "{path}");
     }
-    assert_eq!(
-        two_asked.load(std::sync::atomic::Ordering::SeqCst),
-        asked_at_load
-    );
+    assert!(two_asked.lock().unwrap().is_empty());
+    assert_eq!(ollama::cached_model_facts(&dir), 2);
 
     for model in [
         "docker.io/ai/missing:latest",
@@ -10500,7 +10507,7 @@ async fn v1_models_retrieves_one_models_row() {
 /// case their rows can change.
 #[tokio::test]
 async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
-    let (peer, peer_asked) = counting_server(serde_json::json!({
+    let (peer, peer_asked) = recording_server(serde_json::json!({
         "id": "docker.io/ai/elsewhere:latest", "object": "model",
         "status": { "value": "loaded" }, "meta": { "n_ctx": 555 },
     }))
@@ -10523,21 +10530,69 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
 
     let (_, here) = get_json(&base, "/v1/models/docker.io/ai/here:latest").await;
     assert_eq!(here["context_length"], 333);
-    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(peer_asked.lock().unwrap().is_empty());
 
     // Neither reaches a peer: `..` would leave `/v1/models` in its URL, and
     // no peer holds a provider model.
-    for model in ["..%2F..%2Fapi%2Fps", "llmman.provider/openai/gpt-5"] {
+    for model in [
+        "..%2F..%2Fapi%2Fps",
+        "example.com%2F..%2F..%2Fapi%2Fps",
+        "llmman.provider/openai/gpt-5",
+    ] {
         let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
     }
-    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(peer_asked.lock().unwrap().is_empty());
 
     let (status, elsewhere) = get_json(&base, "/v1/models/docker.io/ai/elsewhere:latest").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(elsewhere["status"]["value"], "loaded");
     assert_eq!(elsewhere["context_length"], 555);
-    assert_eq!(peer_asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        *peer_asked.lock().unwrap(),
+        ["/v1/models/docker.io/ai/elsewhere:latest"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `llmman launch` reads through the daemon client: a loaded model's
+/// window, and none for a row without one or a model not listed.
+#[tokio::test]
+async fn launch_reads_one_models_window_from_its_row() {
+    let models = [
+        ("windowed", GGUF_V3, "model.gguf", gguf_bytes(&[])),
+        (
+            "unwindowed",
+            "application/vnd.cncf.model.weight.v1.tar",
+            "model.safetensors",
+            b"weights".to_vec(),
+        ),
+    ];
+    let (state, base, dir) = serve_store("v1launch", &models).await;
+    let port = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 32768 } }] }),
+    )])
+    .await;
+    let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+    let key = running_key(&state, "docker.io/ai/windowed:latest");
+    state.0.manager.lock().await.running.insert(key, loaded);
+    let window = |model: &'static str| {
+        let base = base.clone();
+        tokio::task::spawn_blocking(move || crate::daemon::listed_context_length_at(&base, model))
+    };
+
+    assert_eq!(
+        window("docker.io/ai/windowed:latest").await.unwrap(),
+        Some(32_768)
+    );
+    for model in [
+        "docker.io/ai/unwindowed:latest",
+        "docker.io/ai/missing:latest",
+        "llmman.provider/openai/gpt-5",
+    ] {
+        assert_eq!(window(model).await.unwrap(), None, "{model}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -635,31 +635,34 @@ impl OciStore {
     // ------------------------------------------------------------------
 
     pub fn list(&self) -> anyhow::Result<Vec<ImageSummary>> {
-        let refs = self.list_refs();
-        Ok(refs
+        Ok(self
+            .list_refs()
             .into_iter()
-            .map(|m| {
-                let reference = m
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.get("org.opencontainers.image.ref.name"))
-                    .cloned()
-                    .unwrap_or_else(|| m.digest.clone());
-                let modified_at = self
-                    .blob_path(&m.digest)
-                    .ok()
-                    .and_then(|p| fs::metadata(p).ok())
-                    .and_then(|meta| meta.modified().ok());
-                let size = self.total_size(&m);
-                ImageSummary {
-                    reference,
-                    digest: m.digest,
-                    media_type: m.media_type,
-                    size,
-                    modified_at,
-                }
-            })
+            .map(|m| self.summary(m))
             .collect())
+    }
+
+    /// What [`list`](Self::list) reports for the stored entry `m`.
+    pub fn summary(&self, m: Descriptor) -> ImageSummary {
+        let reference = m
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("org.opencontainers.image.ref.name"))
+            .cloned()
+            .unwrap_or_else(|| m.digest.clone());
+        let modified_at = self
+            .blob_path(&m.digest)
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|meta| meta.modified().ok());
+        let size = self.total_size(&m);
+        ImageSummary {
+            reference,
+            digest: m.digest,
+            media_type: m.media_type,
+            size,
+            modified_at,
+        }
     }
 
     /// Remove the same single entry `find` would return for `reference`
