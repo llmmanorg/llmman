@@ -13,8 +13,8 @@ use futures::StreamExt;
 use tokio::time::{sleep, Duration, Instant};
 
 use super::backend::{
-    backend_json, ds4_models_context_length, extra_args_from_env, gguf_engine_from_env,
-    llama_sets_slot_context, would_use_mlx, LLAMA_ARGS_VAR,
+    backend_json, extra_args_from_env, gguf_engine_from_env, llama_sets_slot_context,
+    would_use_mlx, LLAMA_ARGS_VAR,
 };
 use super::hybrid::{request_pin, send_with_hybrid_fallback};
 use super::ollama::{is_embedding_overflow, listed_rows, truncate_embedding};
@@ -52,45 +52,27 @@ pub(super) async fn handle_openai_models(
     })
     .await
     .context("list models task panicked")??;
-    // What serves each row, under its own name or, for a model loaded by
-    // digest, its digest: the engine and port of a backend whose own
-    // `/v1/models` is read below.
-    let serving: Vec<Option<Option<(Engine, u16)>>> = {
+    // A load with no reported fields is still loaded. A tag can also
+    // refer to a model loaded by digest.
+    let serving: Vec<_> = {
         let mgr = state.0.manager.lock().await;
         rows.iter()
             .map(|(img, _)| {
                 let m = mgr.running.get(&img.reference).or_else(|| {
                     running_by_digest(&mgr.running, &img.reference, &img.digest).map(|(_, m)| m)
                 })?;
-                let engine = m.process.engine();
-                Some(
-                    matches!(
-                        engine,
-                        Engine::LlamaServer | Engine::Vllm | Engine::Sglang | Engine::Ds4
-                    )
-                    .then_some((engine, m.port)),
-                )
+                Some(m.model_facts.clone())
             })
             .collect()
     };
-    // Concurrently, each bounded, so a stuck backend cannot hold up the list.
-    let live = futures::future::join_all(serving.iter().map(|serving| async {
-        match serving {
-            Some(Some((engine, port))) => {
-                backend_model_facts(&state.0.client, *engine, *port).await
-            }
-            _ => None,
-        }
-    }))
-    .await;
     // The environment counts even for a container, which does not inherit
     // it: whether llama-server runs in one is settled only at the load.
     let user_sizes_slots = llama_sets_slot_context(&extra_args_from_env(LLAMA_ARGS_VAR), true);
     let gguf_engine = gguf_engine_from_env();
     let mut data: Vec<serde_json::Value> = rows
         .into_iter()
-        .zip(serving.iter().zip(live))
-        .map(|((img, facts), (serving, live))| {
+        .zip(serving)
+        .map(|((img, facts), serving)| {
             let mut entry = serde_json::json!({
                 "id": img.reference,
                 "object": "model",
@@ -117,8 +99,8 @@ pub(super) async fn handle_openai_models(
                     "output_modalities": facts.output_modalities(),
                 });
             }
-            if let Some(live) = live {
-                entry.as_object_mut().unwrap().extend(live);
+            if let Some(reported) = serving {
+                entry.as_object_mut().unwrap().extend((*reported).clone());
             }
             entry
         })
@@ -164,10 +146,10 @@ pub(super) async fn handle_openai_models(
     Ok(Json(serde_json::json!({ "object": "list", "data": data })))
 }
 
-/// What a running backend reports for its model on `/v1/models`:
+/// What a backend reports for its model on `/v1/models` at load time:
 /// llama-server's `meta` and `architecture`, and the window it serves as
 /// `context_length`. `None` if it cannot be asked or reports none of them.
-async fn backend_model_facts(
+pub(super) async fn backend_model_facts(
     client: &reqwest::Client,
     engine: Engine,
     port: u16,
@@ -186,7 +168,6 @@ async fn backend_model_facts(
     }
     let window = match engine {
         Engine::Vllm | Engine::Sglang => entry["max_model_len"].as_u64().filter(|n| *n > 0),
-        Engine::Ds4 => ds4_models_context_length(&body).map(u64::from),
         _ => None,
     };
     if let Some(window) = window {
