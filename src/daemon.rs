@@ -1937,9 +1937,13 @@ pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<
     if !crate::shortnames::is_registry_or_hf_ref(reference) {
         return None;
     }
-    get_json_at::<ModelWindow>(origin, &model_path(reference))
-        .ok()?
-        .context_length
+    let row = get_json_at::<ModelWindow>(origin, &model_path(reference)).ok()?;
+    // Pool looks its model up by this reference: a row under another ID,
+    // such as the tag a digest resolves to, is no window it will find.
+    if crate::storage::default_tag(&row.name) != crate::storage::default_tag(reference) {
+        return None;
+    }
+    row.context_length
 }
 
 /// `/v1/models/{reference}`, the reference percent-encoded as one path segment.

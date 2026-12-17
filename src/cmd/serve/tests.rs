@@ -10618,17 +10618,37 @@ async fn v1_models_forwards_a_hugging_face_revision_as_one_segment() {
     let mut inner = test_inner(dir.clone());
     inner.peers = vec![format!("http://127.0.0.1:{peer}")];
     let base = serve_router(AppState(Arc::new(inner))).await;
-    let window = tokio::task::spawn_blocking(move || {
-        crate::daemon::listed_context_length_at(&base, "hf://org/model@main")
+    let windows = tokio::task::spawn_blocking(move || {
+        ["hf.co/org/model@main", "hf://org/model@main"]
+            .map(|model| crate::daemon::listed_context_length_at(&base, model))
     })
     .await
     .unwrap();
-    assert_eq!(window, Some(8192));
+    // Pool would look `hf://` up under that ID, not the row's `hf.co/` one.
+    assert_eq!(windows, [Some(8192), None]);
     assert_eq!(
         *asked.lock().unwrap(),
-        ["/v1/models/hf.co%2Forg%2Fmodel%40main"]
+        ["/v1/models/hf.co%2Forg%2Fmodel%40main"; 2]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn launch_uses_a_listed_digest_window_only_for_the_same_digest() {
+    let pinned = format!("docker.io/ai/one@sha256:{}", "a".repeat(64));
+    let other = format!("docker.io/ai/one@sha256:{}", "b".repeat(64));
+    let (port, _) = recording_server(serde_json::json!({
+        "id": pinned, "object": "model", "context_length": 8192,
+    }))
+    .await;
+    tokio::task::spawn_blocking(move || {
+        let origin = format!("http://127.0.0.1:{port}");
+        let window = |model| crate::daemon::listed_context_length_at(&origin, model);
+        assert_eq!(window(&pinned), Some(8192));
+        assert_eq!(window(&other), None);
+    })
+    .await
+    .unwrap();
 }
 
 /// What `llmman launch` reads through the daemon client: a loaded model's
@@ -10653,15 +10673,30 @@ async fn launch_reads_one_models_window_from_its_row() {
     let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
     let key = running_key(&state, "docker.io/ai/windowed:latest");
     state.0.manager.lock().await.running.insert(key, loaded);
-    let window = |model: &'static str| {
+    let window = |model: &str| {
         let base = base.clone();
-        tokio::task::spawn_blocking(move || crate::daemon::listed_context_length_at(&base, model))
+        let model = model.to_owned();
+        tokio::task::spawn_blocking(move || crate::daemon::listed_context_length_at(&base, &model))
     };
 
-    assert_eq!(
-        window("docker.io/ai/windowed:latest").await.unwrap(),
-        Some(32_768)
-    );
+    for model in ["docker.io/ai/windowed:latest", "docker.io/ai/windowed"] {
+        assert_eq!(window(model).await.unwrap(), Some(32_768), "{model}");
+    }
+
+    // Retrieval resolves the digest to a tag, but Pool keeps the digest as
+    // its model ID and needs the launcher's fallback window.
+    let digest = OciStore::open(&dir)
+        .unwrap()
+        .find("docker.io/ai/windowed:latest")
+        .unwrap()
+        .digest;
+    let pinned = format!("docker.io/ai/windowed@{digest}");
+    let (status, row) = get_json(&base, &format!("/v1/models/{pinned}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "docker.io/ai/windowed:latest");
+    assert_eq!(row["context_length"], 32_768);
+    assert_eq!(window(&pinned).await.unwrap(), None);
+
     for model in [
         "docker.io/ai/unwindowed:latest",
         "docker.io/ai/missing:latest",
