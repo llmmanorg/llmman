@@ -679,6 +679,28 @@ fn a_cutoff_uses_the_last_fragment_for_unwrapped_freeform_input() {
 }
 
 #[test]
+fn a_name_fragment_alone_can_be_the_last_part_of_a_freeform_call() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    let lines = [
+        chunk(json!({ "tool_calls": [
+            { "index": 0, "function": { "name": "apply_", "arguments": "begin" } },
+            { "index": 1, "function": { "name": "files_write", "arguments": "hello" } }
+        ] })),
+        chunk(json!({ "tool_calls": [{ "index": 0, "function": { "name": "patch" } }] })),
+        chunk(json!({ "tool_calls": [{ "index": 1, "function": { "name": "" } }] })),
+        finish("length"),
+    ];
+    let (_, events) = run(freeform_request(), options, None, &lines);
+    let items = &events.last().unwrap()["response"]["output"];
+    assert_eq!(items[0]["name"], "apply_patch");
+    assert_eq!(items[0]["status"], "incomplete");
+    assert_eq!(items[1]["status"], "completed");
+}
+
+#[test]
 fn a_cutoff_keeps_json_checks_for_wrapped_and_ordinary_calls() {
     let options = Options {
         report_tool_truncation: true,
