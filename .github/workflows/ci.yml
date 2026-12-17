@@ -3587,16 +3587,19 @@ jobs:
           TAG: ${{ needs.release.outputs.tag_name }}
         run: |
           set -euo pipefail
-          # A rerun must not replace assets a packager may have pinned.
-          if gh release view "$TAG" --json assets -q '.assets[].name' \
-            | grep -xF "llmman-$VERSION-vendor.tar.zst" >/dev/null; then
-            echo "llmman-$VERSION-vendor.tar.zst already published"
+          # A rerun must not replace assets a packager may have pinned; it
+          # uploads only the missing ones.
+          have="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+          files=()
+          for f in "llmman-$VERSION-vendor.tar.zst" llmman.spec; do
+            grep -qxF "$f" <<<"$have" || files+=("$RUNNER_TEMP/rpm/$f")
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "RPM sources already published"
             exit 0
           fi
           packaging/rpm/vendor.sh --version "$VERSION" --out-dir "$RUNNER_TEMP/rpm"
-          gh release upload "$TAG" --clobber \
-            "$RUNNER_TEMP/rpm/llmman-$VERSION-vendor.tar.zst" \
-            "$RUNNER_TEMP/rpm/llmman.spec"
+          gh release upload "$TAG" "${files[@]}"
 
   # --------------------------------------------------------------------------
   # Package repos, one matrix entry each. render.sh lays rendered/<id> out
