@@ -223,8 +223,12 @@ carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
 which have their own). A Canary speech model, the Nemotron streaming ASR models and
 Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
-`file`, `model`, `language` and `response_format=json` only. Nemotron Transcribe takes
-more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
+`file`, `model`, `language`, `response_format=json`, `temperature`, `prompt` and `stream`:
+`temperature` and `prompt` are ignored, since Canary takes no text prompt; `stream` must be
+`false` (or empty); `language` may be omitted or `auto`, which means the model's default
+(`en` when it lists it, else its first language; Canary detects none). Its reply is
+`{"text": ..., "usage": {"type": "duration", "seconds": ...}}`, the audio length. Nemotron
+Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 
 | Field | |
 |---|---|
