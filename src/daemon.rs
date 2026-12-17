@@ -1934,9 +1934,17 @@ pub fn listed_context_length(reference: &str) -> Option<u64> {
 
 /// [`listed_context_length`] from the daemon at `origin`.
 pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<u64> {
-    get_json_at::<ModelWindow>(origin, &format!("/v1/models/{reference}"))
+    if !crate::shortnames::is_registry_or_hf_ref(reference) {
+        return None;
+    }
+    get_json_at::<ModelWindow>(origin, &model_path(reference))
         .ok()?
         .context_length
+}
+
+/// `/v1/models/{reference}`, the reference percent-encoded as one path segment.
+pub(crate) fn model_path(reference: &str) -> String {
+    format!("/v1/models/{}", encode_path_segment(reference))
 }
 
 /// `reference`'s window among the models `/api/ps` reports loaded.

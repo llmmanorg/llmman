@@ -10532,9 +10532,15 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
     assert_eq!(here["context_length"], 333);
     assert!(peer_asked.lock().unwrap().is_empty());
 
-    // Neither reaches a peer: `..` would leave `/v1/models` in its URL, and
-    // no peer holds a provider model.
+    // Refused before any peer is asked: paths, object-store and ModelScope
+    // references, `..` traversals and a provider model.
     for model in [
+        "%2F..%2F..%2F..%2Fllmman%2Fdevices",
+        "%2Fmodels%2Fone.gguf",
+        "s3%3A%2F%2Fbucket%2F..%2F..%2Fone",
+        "gs://bucket/one",
+        "ngc://org/one",
+        "ms://org/one",
         "..%2F..%2Fapi%2Fps",
         "example.com%2F..%2F..%2Fapi%2Fps",
         "llmman.provider/openai/gpt-5",
@@ -10550,7 +10556,31 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
     assert_eq!(elsewhere["context_length"], 555);
     assert_eq!(
         *peer_asked.lock().unwrap(),
-        ["/v1/models/docker.io/ai/elsewhere:latest"]
+        ["/v1/models/docker.io%2Fai%2Felsewhere%3Alatest"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Hugging Face revision stays one segment from the client through the peer.
+#[tokio::test]
+async fn v1_models_forwards_a_hugging_face_revision_as_one_segment() {
+    let (peer, asked) = recording_server(serde_json::json!({
+        "id": "hf.co/org/model@main", "object": "model", "context_length": 8192,
+    }))
+    .await;
+    let dir = fresh_store_dir("v1hfpeer");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let window = tokio::task::spawn_blocking(move || {
+        crate::daemon::listed_context_length_at(&base, "hf://org/model@main")
+    })
+    .await
+    .unwrap();
+    assert_eq!(window, Some(8192));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["/v1/models/hf.co%2Forg%2Fmodel%40main"]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

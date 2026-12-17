@@ -56,11 +56,14 @@ pub(super) async fn handle_openai_model(
 ) -> Result<impl IntoResponse, AppError> {
     let not_found =
         || AppError::status(StatusCode::NOT_FOUND, format!("model '{model}' not found"));
-    // Resolved as on the other routes, so a peer is asked only for a valid
-    // reference; no store holds a provider model.
+    // A registry or Hugging Face name only: resolve passes paths and
+    // object-store keys through, `..` included, and an alias can map to one.
+    // No store holds a provider model.
     let reference = crate::shortnames::resolve(&model)
         .ok()
-        .filter(|r| !crate::providers::is_remote_ref(r))
+        .filter(|r| {
+            crate::shortnames::is_registry_or_hf_ref(r) && !crate::providers::is_remote_ref(r)
+        })
         .ok_or_else(not_found)?;
     model_rows(&state, &headers, Some(&reference))
         .await?
@@ -145,7 +148,7 @@ async fn model_rows(
             .first()
             .is_some_and(|m| m["status"]["value"] == "loaded");
     if aggregation::aggregates(state, headers) && !loaded_here {
-        let path = only.map_or_else(|| "/v1/models".to_string(), |m| format!("/v1/models/{m}"));
+        let path = only.map_or_else(|| "/v1/models".to_string(), crate::daemon::model_path);
         for (_, peer) in aggregation::poll::<serde_json::Value>(state, &path).await {
             let peer_rows = match only {
                 Some(_) => std::slice::from_ref(&peer),
