@@ -305,22 +305,24 @@ pub(super) fn listed_rows(
     mounted: &MountedModels,
     only: Option<&str>,
 ) -> anyhow::Result<Vec<(crate::storage::oci::ImageSummary, Arc<ModelFacts>)>> {
+    if let Some(mount) = only.and_then(|reference| mounted.find(reference)) {
+        return Ok(vec![(mount.summary(), mounted_facts(mount))]);
+    }
+
     let store = OciStore::open(store_path)?;
-    let (list, mounts): (Vec<_>, Vec<&MountedModel>) = match only {
+    let (mut list, mounts): (Vec<_>, Vec<&MountedModel>) = match only {
         Some(reference) => {
-            let mount = mounted.find(reference);
-            let stored = store.find(reference).ok().filter(|_| mount.is_none());
-            (
-                stored.map(|m| store.summary(m)).into_iter().collect(),
-                mount.into_iter().collect(),
-            )
+            let descriptor = match store.find(reference) {
+                Ok(descriptor) => descriptor,
+                Err(e) if e.is::<crate::storage::oci::NotFound>() => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            (vec![store.summary(descriptor)], Vec::new())
         }
-        None => {
-            let mut list = store.list()?;
-            list.retain(|img| mounted.find(&img.reference).is_none());
-            (list, mounted.iter().collect())
-        }
+        None => (store.list()?, mounted.iter().collect()),
     };
+    // A digest can resolve to a stored tag shadowed by a mount.
+    list.retain(|img| mounted.find(&img.reference).is_none());
     let facts = listed_model_facts(&store, store_path, cache_path, &list, only.is_none());
     let mounts = mounts.into_iter().map(|m| (m.summary(), mounted_facts(m)));
     Ok(list.into_iter().zip(facts).chain(mounts).collect())

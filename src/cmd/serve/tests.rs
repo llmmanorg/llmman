@@ -10503,6 +10503,52 @@ async fn v1_models_retrieves_one_models_row() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn v1_models_hides_a_shadowed_tag_even_when_asked_by_digest() {
+    let (state, _mount) = mounted_state("stored");
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    store_one_model(&store, "stored", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let digest = store.find("docker.io/ai/stored:latest").unwrap().digest;
+    let path = format!("/v1/models/docker.io/ai/stored@{digest}");
+
+    let unmounted = serve_router(test_state_at(state.0.store_path.clone())).await;
+    assert_eq!(get_json(&unmounted, &path).await.0, StatusCode::OK);
+
+    let base = serve_router(state.clone()).await;
+    assert_eq!(get_json(&base, &path).await.0, StatusCode::NOT_FOUND);
+    let (status, row) = get_json(&base, "/v1/models/stored").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "stored");
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
+#[tokio::test]
+async fn v1_models_reports_a_corrupt_pointer_unless_a_mount_shadows_it() {
+    let (state, _mount) = mounted_state("broken");
+    store_safetensors(&state, "broken");
+    let path =
+        crate::storage::oci::manifest_ref_path(&state.0.store_path, "docker.io/ai/broken:latest");
+    std::fs::write(path, b"not json").unwrap();
+
+    let (peer, asked) =
+        recording_server(serde_json::json!({"id": "docker.io/ai/broken:latest"})).await;
+    let mut inner = test_inner(state.0.store_path.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let route = "/v1/models/docker.io/ai/broken:latest";
+    assert_eq!(
+        get_json(&base, route).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(asked.lock().unwrap().is_empty());
+
+    let mounted = serve_router(state.clone()).await;
+    let (status, row) = get_json(&mounted, route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "broken");
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
 /// Peers are asked for one model only when it is not loaded here, the one
 /// case their rows can change.
 #[tokio::test]
