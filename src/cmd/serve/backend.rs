@@ -954,6 +954,9 @@ pub(super) async fn spawn_ds4_server(
     spawn_piped(cmd, &resolved, "ds4-server")
 }
 
+/// Timeout for the short context and slot probes on a running backend.
+pub(super) const BACKEND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// `GET path` on the loopback backend at `port`, as JSON.
 pub(super) async fn backend_json(
     client: &Client,
@@ -974,7 +977,7 @@ pub(super) async fn backend_json(
 /// The context window a running ds4-server reports in `GET /v1/models`:
 /// its `--ctx`, or its default.
 pub(super) async fn ds4_context_length(client: &Client, port: u16) -> Option<u32> {
-    let body = backend_json(client, port, "/v1/models", Duration::from_millis(500))
+    let body = backend_json(client, port, "/v1/models", BACKEND_PROBE_TIMEOUT)
         .await
         .ok()?;
     ds4_models_context_length(&body)
@@ -992,7 +995,7 @@ pub(super) fn ds4_models_context_length(body: &serde_json::Value) -> Option<u32>
 /// itself (`LLMMAN_NUM_PARALLEL` unset or dropped for lack of `--ctx-size`,
 /// or the caller passed `--parallel` via `LLMMAN_LLAMA_ARGS` / `LLAMA_ARG_N_PARALLEL`).
 pub(super) async fn llama_total_slots(client: &Client, port: u16) -> Option<u32> {
-    let body = backend_json(client, port, "/props", Duration::from_millis(500))
+    let body = backend_json(client, port, "/props", BACKEND_PROBE_TIMEOUT)
         .await
         .ok()?;
     props_total_slots(&body)
