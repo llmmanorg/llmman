@@ -172,7 +172,7 @@ async fn backend_model_facts(
     engine: Engine,
     port: u16,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let body = backend_json(client, port, "/v1/models", Duration::from_millis(500))
+    let body = backend_json(client, port, "/v1/models", Duration::from_secs(1))
         .await
         .ok()?;
     let entry = body["data"].as_array()?.first()?;
