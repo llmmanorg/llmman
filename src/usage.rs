@@ -744,11 +744,7 @@ impl Decoder {
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let (head, tail) = (&rest[..pos], &rest[pos + 1..]);
             if self.buf.is_empty() && !self.skipping {
-                if head.len() <= self.line_limit {
-                    self.line(head);
-                } else {
-                    self.over_limit();
-                }
+                self.line(head);
             } else if !self.skipping {
                 if self.buf.len() + head.len() <= self.line_limit {
                     let mut line = std::mem::take(&mut self.buf);
@@ -789,6 +785,10 @@ impl Decoder {
 
     /// An SSE `data:` line or an NDJSON object.
     fn line(&mut self, line: &[u8]) {
+        if line.len() > self.line_limit {
+            self.over_limit();
+            return;
+        }
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
         if !self.marked(payload) {
@@ -814,8 +814,13 @@ impl Decoder {
             // A stream under the wrong content type is read by its own
             // rules: it is as complete as it says.
             Err(_) => {
-                body.split(|&b| b == b'\n').for_each(|line| self.line(line));
-                self.complete |= self.stopped;
+                self.lines = true;
+                for line in body.split(|&b| b == b'\n') {
+                    self.line(line);
+                    if self.halted {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1866,6 +1871,7 @@ mod tests {
             .unwrap();
         assert_eq!(cut.tokens, Tokens::new(3, 0, 0, 1));
         assert!(!cut.complete);
+        assert_eq!(whole(Dialect::Responses, interim), None);
         let closed = format!(
             "{interim}data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":3,\"output_tokens\":9}}}}}}\n\n"
         );
@@ -1874,10 +1880,38 @@ mod tests {
             .unwrap();
         assert_eq!(done.tokens, Tokens::new(3, 0, 0, 9));
         assert!(done.complete);
+        assert_eq!(whole(Dialect::Responses, &closed), Some(done));
         let whole = Decoder::document(Dialect::Responses)
             .read_evidence(br#"{"usage":{"input_tokens":3,"output_tokens":9}}"#)
             .unwrap();
         assert!(whole.complete, "a real document is whole");
+    }
+
+    #[test]
+    fn a_mislabelled_messages_stream_still_needs_the_delta() {
+        let start = format!("data: {}\n\n", SPLIT[0]);
+        assert_eq!(whole(Dialect::Anthropic, &start), None);
+        let delta = format!("{start}data: {}\n\n", SPLIT[2]);
+        let interim = whole(Dialect::Anthropic, &delta).unwrap();
+        assert_eq!(interim.tokens.output, 250);
+        assert!(!interim.complete);
+        let stopped = format!("{delta}data: {{\"type\":\"message_stop\"}}");
+        assert!(whole(Dialect::Anthropic, &stopped).unwrap().complete);
+    }
+
+    #[test]
+    fn a_mislabelled_stream_obeys_the_line_limit() {
+        let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+        let body = format!(": {}\n\n{usage}", "x".repeat(usage.len()));
+        let read = |mut decoder: Decoder| {
+            decoder.observe(body.as_bytes());
+            decoder.finish();
+            assert!(decoder.overflowed());
+            decoder.tokens()
+        };
+        let decoder = || Decoder::document(Dialect::OpenAi).line_limit(usage.len());
+        assert_eq!(read(decoder().metered()), None);
+        assert_eq!(read(decoder()), Some(Tokens::new(7, 0, 0, 2)));
     }
 
     /// A usage chunk with no choices ends a single-choice stream; with
