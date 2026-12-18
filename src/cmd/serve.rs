@@ -596,11 +596,10 @@ impl Engine {
 
 /// A running inference backend: either a local `llama-server`/`vllm`/
 /// `sglang`/`mlx_lm.server` process (killed via `Child::kill_on_drop`,
-/// except `Engine::Vllm`-like engines — see this Drop impl) or an
-/// attached `docker run`/`podman run` process running
-/// `Engine::LlamaServer`, `Engine::Vllm` or `Engine::Sglang`, gracefully
-/// stopped via SIGTERM on drop since `kill_on_drop`'s SIGKILL can't be
-/// forwarded to (and so doesn't stop) the container.
+/// except `Engine::Vllm`-like engines — see this Drop impl) or a
+/// `crate::container::Container` running any containerised engine, which
+/// stops and removes its container by name on drop, since killing the
+/// attached `docker run` client leaves the container running.
 enum ModelProcess {
     // `Option<u32>` is the pid captured right after spawn, not
     // `child.id()` at drop time: `is_alive`'s `try_wait` reaps the child
@@ -617,20 +616,16 @@ enum ModelProcess {
     Container(
         crate::container::ContainerManager,
         Engine,
-        tokio::process::Child,
+        crate::container::Container,
     ),
 }
 
 impl Drop for ModelProcess {
     fn drop(&mut self) {
         match self {
-            // Either engine: `--init` forwards the SIGTERM, and a vllm
-            // worker tree dies with its container.
-            ModelProcess::Container(_, _, child) => {
-                if let Some(pid) = child.id() {
-                    crate::container::stop(pid);
-                }
-            }
+            // The container stops itself, by name, as it drops; its
+            // engine's whole process tree dies with it.
+            ModelProcess::Container(..) => {}
             // vllm forks API-server/engine-core workers (sglang a
             // scheduler and detokenizer) that `kill_on_drop`'s single-pid
             // kill can't reach — SIGKILLing just the top pid orphans
@@ -702,23 +697,24 @@ impl ModelProcess {
 
     fn child_mut(&mut self) -> &mut tokio::process::Child {
         match self {
-            ModelProcess::Local(_, child, _) | ModelProcess::Container(_, _, child) => child,
+            ModelProcess::Local(_, child, _) => child,
+            ModelProcess::Container(_, _, container) => container,
         }
     }
 
     /// Stops this process and waits for it to actually exit, unlike this
     /// same cleanup on `Drop` above: `kill_on_drop`/a bare SIGTERM signal
     /// is fire-and-forget and doesn't wait for the OS to reap the
-    /// process. Used by `ensure_model`'s OOM retry loop before spawning a
+    /// process (a container is waited for until it is gone, so its memory
+    /// is free when this returns). Used by `ensure_model`'s OOM retry loop before spawning a
     /// replacement, so a still-exiting old server can't linger and race
     /// the new one (each retry also gets its own fresh port as a second
     /// safety net — see that loop's own comment).
     async fn stop_and_wait(&mut self) {
         match self {
-            ModelProcess::Container(_, _, child) => {
-                if let Some(pid) = child.id() {
-                    crate::container::stop(pid);
-                }
+            ModelProcess::Container(_, _, container) => {
+                container.stop().await;
+                return;
             }
             #[cfg(unix)]
             ModelProcess::Local(Engine::Vllm | Engine::VllmOmni | Engine::Sglang, _, pid) => {
@@ -1294,16 +1290,10 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
         let resolved = crate::shortnames::resolve(model).map_err(AppError::bad_request)?;
         canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
     };
-    if state
-        .0
-        .manager
-        .lock()
-        .await
-        .running
-        .remove(&canonical)
-        .is_some()
-    {
+    let unloaded = state.0.manager.lock().await.running.remove(&canonical);
+    if let Some(running) = unloaded {
         metrics::record_model_unload(&canonical, UnloadReason::Requested);
+        stop_all(vec![running]).await;
         return Ok(());
     }
     // Nothing was loaded under that key. A provider-routed model never is,
@@ -1339,8 +1329,9 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
             })
             .map(|(key, _)| key.clone())
             .min_by_key(|key| *key != spelled);
-        if let Some(key) = key {
-            mgr.running.remove(&key);
+        if let Some(running) = key.and_then(|key| mgr.running.remove(&key)) {
+            drop(mgr);
+            stop_all(vec![running]).await;
             return Ok(());
         }
     }
@@ -1485,6 +1476,16 @@ async fn check_running_by_digest(
     m.in_flight += 1;
     let port = m.port;
     Some((key.clone(), port, ActivityGuard::new(state, &key)))
+}
+
+/// Stops each of `models`' backends at once and waits until every one is
+/// gone, so a model that has left `running` is not still holding memory
+/// when its unloader returns.
+async fn stop_all(models: Vec<RunningModel>) {
+    futures::future::join_all(models.into_iter().map(|mut running| async move {
+        running.process.stop_and_wait().await;
+    }))
+    .await;
 }
 
 /// Evicts every currently-running model other than `model_ref` that
@@ -4921,8 +4922,20 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     if let (Some(port), Some(model)) = (args.port, &args.model) {
         return tokio::runtime::Runtime::new()?.block_on(model_backend(model, port, args));
     }
-    tokio::runtime::Runtime::new()?.block_on(serve_async(args))
+    let runtime = tokio::runtime::Runtime::new()?;
+    let served = runtime.block_on(serve_async(args));
+    // Dropping the runtime drops what its tasks still hold, a loaded model
+    // among it. Container stops run on threads of their own: wait for them
+    // here, so none is cut off by the process exiting.
+    drop(runtime);
+    crate::container::wait_for_stops(CONTAINER_STOP_WAIT);
+    served
 }
+
+/// How long the daemon waits at exit for its containers to be stopped:
+/// the runtime's own grace period plus its removal, inside what a parent
+/// gives a stopping daemon ([`crate::childproc::STOP_BUDGET`]).
+const CONTAINER_STOP_WAIT: Duration = Duration::from_secs(15);
 
 impl ServeArgs {
     /// The child is an ordinary foreground `serve`, never another `--detach`.
@@ -6144,8 +6157,10 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // explicit unload `ollama serve` does when it traps SIGINT/SIGTERM
     // (server/routes.go's signal handler calling sched.unloadAllRunners).
     // Dropping each RunningModel kills local llama-server/vllm children
-    // (kill_on_drop) and SIGTERMs container ones (ModelProcess::drop), so
-    // nothing is left orphaned with a model still loaded in memory.
+    // (kill_on_drop) and stops and removes container ones by name
+    // (`container::Container`'s drop, which `run` waits for before the
+    // process exits), so nothing is left orphaned with a model still
+    // loaded in memory.
     state.0.manager.lock().await.running.clear();
     Ok(())
 }

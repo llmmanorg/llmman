@@ -324,6 +324,7 @@ pub(super) async fn reap_idle_models_once(state: &AppState) {
             (m.last_active.elapsed() >= deadline).then(|| name.clone())
         })
         .collect();
+    let mut unloaded = Vec::new();
     for name in expired {
         // Report what actually happened, not what woke the reaper.
         // `check_running` only notices a dead backend when a request
@@ -340,8 +341,11 @@ pub(super) async fn reap_idle_models_once(state: &AppState) {
                 eprintln!("[llmman] unloading {name}: its backend had already exited");
                 metrics::record_model_unload(&name, UnloadReason::Crashed);
             }
+            unloaded.push(running);
         }
     }
+    drop(mgr);
+    super::stop_all(unloaded).await;
 }
 
 #[cfg(test)]

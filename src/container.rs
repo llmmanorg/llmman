@@ -28,7 +28,9 @@
 //! `--device`/`--gpus` flags* to run, which `crate::hostgpu` has no
 //! reason to know about.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -903,11 +905,9 @@ pub struct LlamaOptions<'a> {
     pub extra_args: &'a [String],
 }
 
-/// Callers must stop this gracefully (SIGTERM, not the default
-/// `Child::kill()`/`kill_on_drop`, which sends SIGKILL) — see
-/// `cmd::serve::ModelProcess`'s Drop impl. SIGKILL cannot be caught or
-/// forwarded by the CLI process at all (that's what SIGKILL means), so
-/// it was also verified live to leave the container running.
+/// The container is named and stopped by name (see [`Container`]), which
+/// dropping the result does too: signalling the attached `docker run`
+/// client does not stop it.
 ///
 /// `llama_cpp_version` selects the image's release tag, and the digest
 /// at the default (see [`GpuBackend::image_ref`]).
@@ -924,7 +924,7 @@ pub fn spawn(
     mmproj_path: Option<&Path>,
     llama_cpp_version: &LlamaPin,
     opts: LlamaOptions<'_>,
-) -> Result<tokio::process::Child> {
+) -> Result<Container> {
     let backend = detect_backend();
     let image = backend.image_ref(llama_cpp_version);
     eprintln!(
@@ -1647,7 +1647,7 @@ pub fn spawn_engine(
     cpus: Option<f64>,
     hardened: bool,
     serve_args: impl FnOnce(&str, &str) -> Vec<String>,
-) -> Result<tokio::process::Child> {
+) -> Result<Container> {
     let backend = VllmBackend::detect();
     let image = backend.engine_image(engine, version, vllm_image)?;
     let Some((launcher, env_prefix)) = engine.launcher() else {
@@ -1732,19 +1732,221 @@ fn engine_run_args(
     args
 }
 
-fn run(ociman: ContainerManager, args: Vec<String>) -> Result<tokio::process::Child> {
-    crate::debug_log!("spawning {} {}", ociman.binary(), args.join(" "));
+fn run(ociman: ContainerManager, args: Vec<String>) -> Result<Container> {
+    run_via(ociman.binary().into(), args)
+}
+
+/// [`run`] with the runtime CLI given as a path, so a test can stand in
+/// for it. `args` starts with `run`; the container gets a name of our own
+/// choosing right after it, which is how [`Container`] reaches it later.
+fn run_via(cli: PathBuf, mut args: Vec<String>) -> Result<Container> {
+    debug_assert_eq!(args.first().map(String::as_str), Some("run"));
+    let name = container_name();
+    args.splice(1..1, ["--name".to_string(), name.clone()]);
+    crate::debug_log!("spawning {} {}", cli.display(), args.join(" "));
     // Piped, not inherited, so cmd::serve can tail the container's
     // startup output (an OOM abort, a missing library, ...) exactly as it
     // does a local llama-server's. With `-t` the CLI merges the
     // container's stdout+stderr onto its own stdout, CRLF-terminated.
-    tokio::process::Command::new(ociman.binary())
+    let child = tokio::process::Command::new(&cli)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawn {} {}", ociman.binary(), args.join(" ")))
+        .with_context(|| format!("spawn {} {}", cli.display(), args.join(" ")))?;
+    Ok(Container {
+        child,
+        cli,
+        name,
+        stop: StopState::Running,
+    })
+}
+
+/// A name no other container of this daemon, or of an earlier one that
+/// left a container behind, carries.
+fn container_name() -> String {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(
+        "llmman-{}-{}-{nanos:x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A container started by `<cli> run`: the attached CLI process, which
+/// derefs to its [`tokio::process::Child`] for the output and the exit
+/// status, and the container's name.
+///
+/// The CLI is only a client of the container runtime. Signalling it (or
+/// killing it, which cannot be forwarded at all) does not reliably stop
+/// the container, which the runtime's daemon owns and which keeps its
+/// memory until it is told to stop by name. So the container is stopped
+/// and removed by name ([`Container::stop`]), and dropping a `Container`
+/// does the same without waiting, so no way of discarding a backend
+/// (eviction, an expired keep-alive, a failed start, a request that gave
+/// up, the daemon exiting) can leave one running.
+pub struct Container {
+    child: tokio::process::Child,
+    cli: PathBuf,
+    name: String,
+    stop: StopState,
+}
+
+enum StopState {
+    Running,
+    Stopping(Option<std::thread::JoinHandle<()>>),
+}
+
+impl std::ops::Deref for Container {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Container {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        self.begin_stop();
+    }
+}
+
+/// How long the runtime lets the engine shut down after SIGTERM before it
+/// kills it.
+const STOP_GRACE_SECS: &str = "10";
+/// How long a stop keeps looking for a container the CLI has not created
+/// yet.
+const CREATE_WAIT: Duration = Duration::from_secs(10);
+/// Stops under way, for [`wait_for_stops`].
+static STOPS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        STOPS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        STOPS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits, up to `timeout`, for every stop started by a dropped or stopped
+/// [`Container`] to finish. The daemon calls it before exiting, since a
+/// stop runs on a thread of its own.
+pub fn wait_for_stops(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while STOPS_IN_FLIGHT.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Container {
+    /// The container's name, for the runtime's own commands.
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Starts stopping and removing the container on a thread of its own,
+    /// once; returns at once.
+    fn begin_stop(&mut self) {
+        if matches!(self.stop, StopState::Stopping(_)) {
+            return;
+        }
+        // Whether the CLI may still be creating the container.
+        let creating = matches!(self.child.try_wait(), Ok(None));
+        let (cli, name) = (self.cli.clone(), self.name.clone());
+        let in_flight = InFlight::new();
+        let (thread_cli, thread_name) = (cli.clone(), name.clone());
+        let handle = std::thread::Builder::new()
+            .name("container-stop".into())
+            .spawn(move || {
+                let _in_flight = in_flight;
+                remove_container(&thread_cli, &thread_name, creating);
+            })
+            .ok();
+        // A thread that cannot be had is no reason to leave the container.
+        if handle.is_none() {
+            remove_container(&cli, &name, creating);
+        }
+        self.stop = StopState::Stopping(handle);
+    }
+
+    /// Stops the container and waits until it is gone, then reaps the CLI
+    /// process, so the memory is free when this returns.
+    pub async fn stop(&mut self) {
+        self.begin_stop();
+        if let StopState::Stopping(handle) = &mut self.stop {
+            if let Some(handle) = handle.take() {
+                let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+            }
+        }
+        // The CLI exits with its container; this reaps it, and ends one
+        // whose container never came up.
+        let _ = self.child.kill().await;
+    }
+}
+
+/// Stops `name` (SIGTERM to the engine, then SIGKILL after
+/// [`STOP_GRACE_SECS`]) and removes it. The container is `--rm`, so the
+/// runtime removes it by itself once it exits; the forced removal is for
+/// one that was created and never started, or whose removal hung. Both
+/// fail for a container that no longer exists, which is the goal reached,
+/// so a failure is only retried while the CLI that creates the container
+/// (`creating`) may not have yet.
+fn remove_container(cli: &Path, name: &str, creating: bool) {
+    let deadline = Instant::now() + CREATE_WAIT;
+    loop {
+        let stopped = runtime_ok(cli, &["stop", "--time", STOP_GRACE_SECS, name]);
+        let removed = runtime_ok(cli, &["rm", "--force", name]);
+        if stopped == Some(true) || removed == Some(true) {
+            return;
+        }
+        // The CLI itself will not run.
+        if stopped.is_none() || !creating || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether `<cli> <args>` succeeded; `None` when it could not be run, which
+/// is logged. Not a [`crate::childproc`] child: those are refused once the
+/// daemon is stopping, which is when this matters most. Its own process
+/// group, so a Ctrl-C in the daemon's terminal does not cut it short.
+fn runtime_ok(cli: &Path, args: &[&str]) -> Option<bool> {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    match cmd.status() {
+        Ok(status) => Some(status.success()),
+        Err(e) => {
+            eprintln!(
+                "[llmman] warning: {} {} failed: {e}",
+                cli.display(),
+                args.join(" ")
+            );
+            None
+        }
+    }
 }
 
 /// Runs this binary as `model_ref`'s backend (`llmman serve MODEL --port
@@ -1764,7 +1966,7 @@ pub(crate) fn spawn_mediagen(
     port: u16,
     cpus: Option<f64>,
     hardened: bool,
-) -> Result<tokio::process::Child> {
+) -> Result<Container> {
     let image = backend.image_ref(llama_cpp_version);
     eprintln!(
         "[llmman] {}: {:?} backend, using image {:?} for {model_ref}'s worker",
@@ -1855,34 +2057,154 @@ fn mediagen_run_args(
     args
 }
 
-/// Gracefully stops a container started by [`spawn`] by sending SIGTERM to
-/// the attached `docker`/`podman` CLI process — see `spawn`'s doc comment
-/// for why this must be SIGTERM (forwarded to the container's `--init`
-/// PID 1) and not the default forceful kill. Best-effort: called from a
-/// synchronous `Drop` impl (see `ModelProcess` in cmd::serve), so errors
-/// are only logged, never propagated. Unix only (matching the container
-/// runtimes themselves, which cmd::serve::serve_async already rejects on other
-/// platforms) — `libc::kill` is not meaningful on Windows.
-#[cfg(unix)]
-pub fn stop(pid: u32) {
-    // SAFETY: kill(2) with an existing pid and a valid signal number is
-    // always safe to call; a stale/already-reaped pid just returns ESRCH,
-    // which is not a memory-safety concern.
-    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if result != 0 {
-        let err = std::io::Error::last_os_error();
-        eprintln!("[llmman] warning: SIGTERM to container process {pid} failed: {err}");
-    }
-}
+/// A stand-in container runtime CLI for tests, as a script in a directory
+/// of its own: it records every command line, and its `run` starts a
+/// "container" (a `sleep`) that outlives the client, as a real one does,
+/// until `stop` or `rm` is given its name.
+#[cfg(all(test, unix))]
+pub(crate) mod fake_runtime {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
-/// Unreachable in practice (container runtimes are rejected on non-Linux before
-/// `spawn` is ever called — see cmd::serve::serve_async), but this needs
-/// to compile on every platform llmman ships for, and a plain forceful
-/// kill here is at least no worse than the SIGKILL callers were already
-/// relying on before this module existed.
-#[cfg(not(unix))]
-pub fn stop(_pid: u32) {
-    eprintln!("[llmman] warning: container::stop is a no-op on non-Unix platforms");
+    pub(crate) struct FakeRuntime {
+        dir: PathBuf,
+    }
+
+    const SCRIPT: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/commands.log"
+case "$1" in
+  run)
+    # `run --name <name> ...`
+    name=$3
+    sleep "$(cat "$dir/create-delay" 2>/dev/null || echo 0)"
+    sleep 300 &
+    echo $! > "$dir/$name.pid"
+    wait
+    ;;
+  stop|rm)
+    for name; do :; done
+    if [ ! -f "$dir/$name.pid" ]; then
+      echo "Error: No such container: $name" >&2
+      exit 1
+    fi
+    kill "$(cat "$dir/$name.pid")"
+    rm -f "$dir/$name.pid"
+    echo "$name" >> "$dir/killed.log"
+    ;;
+esac
+"#;
+
+    impl FakeRuntime {
+        pub(crate) fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "llmman-fake-runtime-{test}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cli = dir.join("docker");
+            std::fs::write(&cli, SCRIPT).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A fork in another test while the script was open for writing
+            // leaves it "text file busy" to exec for a moment.
+            for attempt in 0.. {
+                match std::process::Command::new(&cli).arg("version").status() {
+                    Ok(_) => break,
+                    Err(e) if e.raw_os_error() == Some(26) && attempt < 100 => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("the fake runtime will not run: {e}"),
+                }
+            }
+            let _ = std::fs::remove_file(dir.join("commands.log"));
+            Self { dir }
+        }
+
+        /// How long `run` takes to create its container.
+        pub(crate) fn create_delay(&self, secs: u32) {
+            std::fs::write(self.dir.join("create-delay"), secs.to_string()).unwrap();
+        }
+
+        /// `<cli> run` the way [`run`] does it.
+        pub(crate) fn run(&self) -> Container {
+            run_via(
+                self.dir.join("docker"),
+                ["run", "--rm", "--init", "-t", "image"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+
+        /// The commands the runtime has been given, one line each.
+        pub(crate) fn commands(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("commands.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The containers that `stop` or `rm` ended.
+        pub(crate) fn ended_containers(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("killed.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn container_pid(&self, name: &str) -> Option<u32> {
+            std::fs::read_to_string(self.dir.join(format!("{name}.pid")))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+
+        /// Waits for the container to be started, and returns its pid.
+        pub(crate) fn started(&self, container: &Container) -> u32 {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(pid) = self.container_pid(container.name()) {
+                    return pid;
+                }
+                assert!(Instant::now() < deadline, "the container never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for FakeRuntime {
+        fn drop(&mut self) {
+            for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "pid") {
+                    if let Some(pid) = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                    {
+                        // SAFETY: a pid this test's fake runtime started.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Whether the process is gone, or only a zombie waiting to be reaped.
+    pub(crate) fn ended(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3576,5 +3898,114 @@ mod tests {
             args.iter().filter(|a| *a == "--tmpfs").count(),
             ENGINE_TMPFS.len()
         );
+    }
+
+    #[cfg(unix)]
+    mod stop {
+        use super::super::fake_runtime::{ended, FakeRuntime};
+        use super::super::*;
+
+        #[tokio::test]
+        async fn run_names_each_container_right_after_the_subcommand() {
+            let runtime = FakeRuntime::new("names");
+            let (a, b) = (runtime.run(), runtime.run());
+            runtime.started(&a);
+            runtime.started(&b);
+            assert_ne!(a.name(), b.name());
+            let commands = runtime.commands();
+            for container in [&a, &b] {
+                let want = format!("run --name {} --rm --init -t image", container.name());
+                assert!(commands.contains(&want), "{want:?} not in {commands:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn stopping_a_container_ends_it_by_name_before_returning() {
+            let runtime = FakeRuntime::new("stop");
+            let mut container = runtime.run();
+            let pid = runtime.started(&container);
+            container.stop().await;
+            assert!(ended(pid), "the container is still running");
+            let name = container.name().to_owned();
+            let commands = runtime.commands();
+            assert!(
+                commands.contains(&format!("stop --time {STOP_GRACE_SECS} {name}")),
+                "{commands:?}"
+            );
+            assert!(
+                commands.contains(&format!("rm --force {name}")),
+                "{commands:?}"
+            );
+            assert!(
+                container.try_wait().unwrap().is_some(),
+                "the CLI process is left unreaped"
+            );
+        }
+
+        /// What eviction and `llmman stop` used to do to a container: the
+        /// CLI is signalled and killed, and the container goes on.
+        #[tokio::test]
+        async fn killing_the_cli_alone_leaves_the_container_running() {
+            let runtime = FakeRuntime::new("cli-only");
+            let mut container = runtime.run();
+            let pid = runtime.started(&container);
+            container.kill().await.unwrap();
+            assert!(!ended(pid), "the fake runtime does not model a client");
+            container.stop().await;
+            assert!(ended(pid));
+        }
+
+        #[tokio::test]
+        async fn dropping_a_container_stops_it() {
+            let runtime = FakeRuntime::new("drop");
+            let container = runtime.run();
+            let pid = runtime.started(&container);
+            drop(container);
+            wait_for_stops(Duration::from_secs(30));
+            assert!(ended(pid), "the container is still running");
+        }
+
+        #[tokio::test]
+        async fn a_container_is_stopped_once_however_it_is_discarded() {
+            let runtime = FakeRuntime::new("once");
+            let mut container = runtime.run();
+            runtime.started(&container);
+            container.stop().await;
+            container.stop().await;
+            drop(container);
+            wait_for_stops(Duration::from_secs(30));
+            let stops = runtime
+                .commands()
+                .iter()
+                .filter(|c| c.starts_with("stop "))
+                .count();
+            assert_eq!(stops, 1, "{:?}", runtime.commands());
+        }
+
+        /// A backend discarded while its CLI is still creating the
+        /// container (a request that gave up, a failed start) must not
+        /// leave it behind to appear a moment later.
+        #[tokio::test]
+        async fn a_container_still_being_created_is_stopped_when_it_appears() {
+            let runtime = FakeRuntime::new("creating");
+            runtime.create_delay(1);
+            let container = runtime.run();
+            let name = container.name().to_owned();
+            drop(container);
+            wait_for_stops(Duration::from_secs(30));
+            assert_eq!(
+                runtime.ended_containers(),
+                [name],
+                "{:?}",
+                runtime.commands()
+            );
+        }
+
+        #[test]
+        fn a_missing_runtime_is_not_retried_forever() {
+            let started = Instant::now();
+            remove_container(Path::new("/nonexistent/llmman-fake-runtime"), "x", true);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 }

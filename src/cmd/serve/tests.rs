@@ -9,6 +9,8 @@ use super::refusal::{explain_missing_route, unsupported_on_wire};
 use super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES_ROUTE};
 use super::sched::{reap_idle_models_once, DEFAULT_KEEP_ALIVE};
 use super::stream::stream_ollama;
+#[cfg(unix)]
+use super::test_support::running_container_fixture;
 use super::test_support::{
     headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
@@ -2104,9 +2106,13 @@ async fn a_dead_local_half_is_budgeted_as_if_it_were_not_loaded() {
     let mut dead = running_model_fixture(None, Duration::ZERO, 0);
     dead.context_window = Some(32_768);
     match &mut dead.process {
-        ModelProcess::Local(_, child, _) | ModelProcess::Container(_, _, child) => {
+        ModelProcess::Local(_, child, _) => {
             child.kill().await.expect("kill the placeholder process")
         }
+        ModelProcess::Container(_, _, container) => container
+            .kill()
+            .await
+            .expect("kill the placeholder process"),
     }
     let key = running_key(&state, "gemma4");
     state.0.manager.lock().await.running.insert(key, dead);
@@ -3529,6 +3535,111 @@ async fn enforce_max_loaded_models_reserves_its_own_slot_when_evicting() {
     );
     drop(mgr);
     drop(guard);
+}
+
+/// The loaded-model limit's own promise: once an eviction returns, the
+/// evicted model's container is gone, not merely its `docker run` client,
+/// so the next load does not start beside it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn eviction_stops_the_evicted_models_container_before_returning() {
+    use crate::container::fake_runtime::{ended, FakeRuntime};
+    let runtime = FakeRuntime::new("evict");
+    let state = test_state();
+    let (victim, container) = running_container_fixture(&runtime, Duration::from_secs(300));
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("victim".into(), victim);
+
+    let guard = enforce_max_loaded_models(&state, 1).await.unwrap();
+
+    assert!(ended(container), "the evicted container is still running");
+    drop(guard);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn evicting_for_an_oom_retry_stops_the_containers_it_frees() {
+    use crate::container::fake_runtime::{ended, FakeRuntime};
+    let _serialised = metrics::GLOBAL_COUNTER_TEST_LOCK.lock().await;
+    let runtime = FakeRuntime::new("evict-oom");
+    let state = test_state();
+    let (idle, container) = running_container_fixture(&runtime, Duration::ZERO);
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("idle".into(), idle);
+
+    assert!(evict_other_models(&state, "the-new-model").await);
+
+    assert!(ended(container), "the evicted container is still running");
+}
+
+/// An expired keep-alive drops the model without waiting on it, so its
+/// container has to be stopped by the drop.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reaper_stops_an_expired_models_container() {
+    use crate::container::fake_runtime::{ended, FakeRuntime};
+    let runtime = FakeRuntime::new("reap");
+    let state = test_state();
+    let (mut expired, container) = running_container_fixture(&runtime, Duration::from_secs(10));
+    expired.keep_alive = Some(Duration::from_secs(1));
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("expired".into(), expired);
+
+    reap_idle_models_once(&state).await;
+    tokio::task::spawn_blocking(|| crate::container::wait_for_stops(Duration::from_secs(30)))
+        .await
+        .unwrap();
+
+    assert!(
+        !state.0.manager.lock().await.running.contains_key("expired"),
+        "the model is still listed"
+    );
+    assert!(ended(container), "the container is still running");
+}
+
+/// What the daemon does on SIGTERM or SIGINT, after the listener closes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_the_running_models_stops_every_container() {
+    use crate::container::fake_runtime::{ended, FakeRuntime};
+    let runtime = FakeRuntime::new("clear");
+    let state = test_state();
+    let mut pids = Vec::new();
+    for name in ["one", "two"] {
+        let (model, pid) = running_container_fixture(&runtime, Duration::ZERO);
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .insert(name.into(), model);
+        pids.push(pid);
+    }
+
+    state.0.manager.lock().await.running.clear();
+    tokio::task::spawn_blocking(|| crate::container::wait_for_stops(Duration::from_secs(30)))
+        .await
+        .unwrap();
+
+    for pid in pids {
+        assert!(ended(pid), "a container is still running");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5736,9 +5847,13 @@ async fn the_reaper_labels_an_already_dead_backend_crashed_not_idle() {
         let mut dead =
             running_model_fixture(Some(Duration::from_secs(1)), Duration::from_secs(10), 0);
         match &mut dead.process {
-            ModelProcess::Local(_, child, _) | ModelProcess::Container(_, _, child) => {
+            ModelProcess::Local(_, child, _) => {
                 child.kill().await.expect("kill the placeholder process")
             }
+            ModelProcess::Container(_, _, container) => container
+                .kill()
+                .await
+                .expect("kill the placeholder process"),
         }
         mgr.running.insert("died-then-expired".into(), dead);
     }

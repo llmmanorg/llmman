@@ -236,6 +236,25 @@ pub(super) fn running_model_fixture(
     }
 }
 
+/// A model backed by a container the fake runtime started, as a
+/// container-run backend is: its `docker run` client dies with
+/// `kill`, and the container goes on until it is stopped by name.
+#[cfg(unix)]
+pub(super) fn running_container_fixture(
+    runtime: &crate::container::fake_runtime::FakeRuntime,
+    idle_for: Duration,
+) -> (RunningModel, u32) {
+    let container = runtime.run();
+    let pid = runtime.started(&container);
+    let mut model = running_model_fixture(None, idle_for, 0);
+    model.process = ModelProcess::Container(
+        crate::container::ContainerManager::Docker,
+        Engine::LlamaServer,
+        container,
+    );
+    (model, pid)
+}
+
 /// Like `running_model_fixture`, but with a caller-chosen `Engine`
 /// and `backend_model_path` — used by `backend_wire_model`'s own
 /// tests below, which need to distinguish an `Engine::Mlx` backend
