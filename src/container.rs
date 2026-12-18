@@ -1826,6 +1826,9 @@ const STOP_GRACE_SECS: &str = "10";
 /// How long a stop keeps looking for a container the CLI has not created
 /// yet.
 const CREATE_WAIT: Duration = Duration::from_secs(10);
+/// How long one runtime command may take before it is killed, so a stalled
+/// CLI cannot hang an unload or the daemon's shutdown.
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stops under way, for [`wait_for_stops`].
 static STOPS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1869,6 +1872,11 @@ impl Container {
         }
         // Whether the CLI may still be creating the container.
         let creating = matches!(self.child.try_wait(), Ok(None));
+        // Ends a create that is still in flight; the loop below finds
+        // whatever it already made.
+        if creating {
+            let _ = self.child.start_kill();
+        }
         let (cli, name) = (self.cli.clone(), self.name.clone());
         let in_flight = InFlight::new();
         let (thread_cli, thread_name) = (cli.clone(), name.clone());
@@ -1929,6 +1937,12 @@ fn remove_container(cli: &Path, name: &str, creating: bool) {
 /// daemon is stopping, which is when this matters most. Its own process
 /// group, so a Ctrl-C in the daemon's terminal does not cut it short.
 fn runtime_ok(cli: &Path, args: &[&str]) -> Option<bool> {
+    runtime_ok_within(cli, args, CMD_TIMEOUT)
+}
+
+/// [`runtime_ok`] that kills the command after `timeout` and reports it as
+/// failed.
+fn runtime_ok_within(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
     let mut cmd = std::process::Command::new(cli);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -1936,15 +1950,37 @@ fn runtime_ok(cli: &Path, args: &[&str]) -> Option<bool> {
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    match cmd.status() {
-        Ok(status) => Some(status.success()),
+    let warn = |what: &dyn std::fmt::Display| {
+        eprintln!(
+            "[llmman] warning: {} {} {what}",
+            cli.display(),
+            args.join(" ")
+        );
+    };
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
         Err(e) => {
-            eprintln!(
-                "[llmman] warning: {} {} failed: {e}",
-                cli.display(),
-                args.join(" ")
-            );
-            None
+            warn(&format_args!("failed: {e}"));
+            return None;
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                warn(&"timed out");
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(false);
+            }
+            Err(e) => {
+                warn(&format_args!("failed: {e}"));
+                return None;
+            }
         }
     }
 }
@@ -2077,9 +2113,13 @@ case "$1" in
   run)
     # `run --name <name> ...`
     name=$3
-    sleep "$(cat "$dir/create-delay" 2>/dev/null || echo 0)"
-    sleep 300 &
-    echo $! > "$dir/$name.pid"
+    # The daemon creates it even if the client is killed meanwhile.
+    (
+      sleep "$(cat "$dir/create-delay" 2>/dev/null || echo 0)"
+      sleep 300 &
+      echo $! > "$dir/$name.pid"
+    ) &
+    touch "$dir/$name.client"
     wait
     ;;
   stop|rm)
@@ -2166,6 +2206,16 @@ esac
                 .ok()
         }
 
+        /// Waits until the client has asked for the container.
+        pub(crate) fn requested(&self, container: &Container) {
+            let marker = self.dir.join(format!("{}.client", container.name()));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "the client never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         /// Waits for the container to be started, and returns its pid.
         pub(crate) fn started(&self, container: &Container) -> u32 {
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -2199,11 +2249,15 @@ esac
 
     /// Whether the process is gone, or only a zombie waiting to be reaped.
     pub(crate) fn ended(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-            stat.rsplit(')')
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return stat
+                .rsplit(')')
                 .next()
-                .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-        })
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'));
+        }
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid as i32, 0) != 0 }
     }
 }
 
@@ -3990,6 +4044,7 @@ mod tests {
             let runtime = FakeRuntime::new("creating");
             runtime.create_delay(1);
             let container = runtime.run();
+            runtime.requested(&container);
             let name = container.name().to_owned();
             drop(container);
             wait_for_stops(Duration::from_secs(30));
@@ -3999,6 +4054,14 @@ mod tests {
                 "{:?}",
                 runtime.commands()
             );
+        }
+
+        #[test]
+        fn a_stalled_runtime_command_is_killed() {
+            let started = Instant::now();
+            let ok = runtime_ok_within(Path::new("sleep"), &["30"], Duration::from_millis(200));
+            assert_eq!(ok, Some(false));
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
 
         #[test]
