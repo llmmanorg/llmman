@@ -408,6 +408,9 @@ struct ModelManager {
 /// Everything `handle_ps` (and, transitively, `llmman ps`) needs to know
 /// about a running model — see cmd::ps for the CLI side of this.
 struct RunningModel {
+    /// Tells this load from a later one under the same name; see
+    /// `ActivityGuard::for_runner`.
+    runner_id: u64,
     process: ModelProcess,
     port: u16,
     /// Full manifest digest (e.g. "sha256:abcd...") from the OCI store,
@@ -1418,7 +1421,10 @@ async fn check_running_for(
                 return None;
             }
             m.in_flight += 1;
-            return Some((m.port, ActivityGuard::new(state, model_ref)));
+            return Some((
+                m.port,
+                ActivityGuard::for_runner(state, model_ref, m.runner_id),
+            ));
         }
         eprintln!(
             "[llmman] {model_ref} was marked running on port {} but its process has exited — reloading",
@@ -1484,7 +1490,8 @@ async fn check_running_by_digest(
     }
     m.in_flight += 1;
     let port = m.port;
-    Some((key.clone(), port, ActivityGuard::new(state, &key)))
+    let guard = ActivityGuard::for_runner(state, &key, m.runner_id);
+    Some((key, port, guard))
 }
 
 /// Evicts every currently-running model other than `model_ref` that
@@ -3251,9 +3258,11 @@ async fn resolve_target(
         ),
     );
     let mut mgr = state.0.manager.lock().await;
+    let runner_id = sched::next_runner_id();
     mgr.running.insert(
         model_ref.to_string(),
         RunningModel {
+            runner_id,
             process,
             port,
             digest,
@@ -3285,7 +3294,7 @@ async fn resolve_target(
     Ok((
         model_ref.to_string(),
         Target::Local(port),
-        ActivityGuard::new(state, model_ref),
+        ActivityGuard::for_runner(state, model_ref, runner_id),
     ))
 }
 

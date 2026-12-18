@@ -7,9 +7,11 @@
 //! have gone unused past their own deadline. `ActivityGuard` is what keeps
 //! that timer from firing mid-generation.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tokio::time::{Duration, Instant};
 
-use super::AppState;
+use super::{AppState, RunningModel};
 use crate::metrics::{self, UnloadReason};
 
 /// Ollama's documented default `keep_alive`: an idle, unused model is
@@ -156,6 +158,18 @@ pub(crate) fn parse_keep_alive_str(s: &str) -> Option<Option<Duration>> {
     matched_any.then_some(Some(total))
 }
 
+/// A new id for each runner loaded, so a guard can tell its own runner from a
+/// later one registered under the same name.
+pub(super) fn next_runner_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether `m` is the runner `claimed` names; no runner when it names none.
+fn is_claimed_runner(claimed: Option<u64>, m: &RunningModel) -> bool {
+    claimed.is_some_and(|runner| runner == m.runner_id)
+}
+
 /// Represents `ensure_model`'s own `in_flight` claim (see its doc
 /// comment), from the moment it's first made inside `ensure_model`
 /// until this guard drops. While outstanding, `reap_idle_models`/
@@ -188,6 +202,10 @@ pub(super) struct ActivityGuard {
     pub(super) keep_alive: Option<Option<Duration>>,
     /// Whether dropping counts as activity (refreshes `last_active`).
     touch: bool,
+    /// The runner whose `in_flight` this guard claimed. A runner registered
+    /// under the same name later is left alone. `None` for a guard that
+    /// claimed nothing local, which then touches no runner.
+    runner: Option<u64>,
 }
 
 impl ActivityGuard {
@@ -200,7 +218,15 @@ impl ActivityGuard {
             model_key: model_key.to_string(),
             keep_alive: None,
             touch: true,
+            runner: None,
         }
+    }
+
+    /// A guard for the claim made on `runner`'s `in_flight`.
+    pub(super) fn for_runner(state: &AppState, model_key: &str, runner: u64) -> Self {
+        let mut guard = Self::new(state, model_key);
+        guard.runner = Some(runner);
+        guard
     }
 
     /// Drops the claim without counting it as activity, for a request
@@ -216,6 +242,7 @@ impl Drop for ActivityGuard {
         let model_key = std::mem::take(&mut self.model_key);
         let keep_alive = self.keep_alive;
         let touch = self.touch;
+        let runner = self.runner;
         // Drop can't be async; the update is best-effort and doesn't need
         // to happen before this function returns. tokio::spawn panics
         // outside a running Tokio runtime (e.g. this guard outliving the
@@ -226,7 +253,8 @@ impl Drop for ActivityGuard {
         };
         handle.spawn(async move {
             let mut mgr = state.0.manager.lock().await;
-            if let Some(m) = mgr.running.get_mut(&model_key) {
+            let claimed = |m: &&mut RunningModel| is_claimed_runner(runner, m);
+            if let Some(m) = mgr.running.get_mut(&model_key).filter(claimed) {
                 m.in_flight = m.in_flight.saturating_sub(1);
                 if touch {
                     m.last_active = Instant::now();
@@ -255,7 +283,11 @@ pub(super) async fn begin_activity(
 ) -> ActivityGuard {
     {
         let mut mgr = guard.state.0.manager.lock().await;
-        if let Some(m) = mgr.running.get_mut(&guard.model_key) {
+        if let Some(m) = mgr
+            .running
+            .get_mut(&guard.model_key)
+            .filter(|m| is_claimed_runner(guard.runner, m))
+        {
             m.last_active = Instant::now();
             m.last_active_wall = chrono::Utc::now();
             if let Some(kx) = keep_alive {
@@ -276,7 +308,11 @@ pub(super) async fn begin_activity(
 /// claim, whether or not this update ever landed.
 pub(super) async fn refresh_activity(guard: ActivityGuard, keep_alive: Option<Duration>) {
     let mut mgr = guard.state.0.manager.lock().await;
-    if let Some(m) = mgr.running.get_mut(&guard.model_key) {
+    if let Some(m) = mgr
+        .running
+        .get_mut(&guard.model_key)
+        .filter(|m| is_claimed_runner(guard.runner, m))
+    {
         m.last_active = Instant::now();
         m.last_active_wall = chrono::Utc::now();
         m.keep_alive = keep_alive;

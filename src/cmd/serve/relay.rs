@@ -84,9 +84,9 @@ async fn post_proxied(
         Err(e) if body_len > 0 && closed_during_upload(&e) => Err(AppError::status(
             StatusCode::BAD_GATEWAY,
             format!(
-                "the {} closed the connection while the {body_len}-byte request body was being \
-                 sent: it answered without reading all of it, which a body over its size limit \
-                 or a full queue does",
+                "the {} closed the connection before answering, while or just after the \
+                 {body_len}-byte request body was sent: a body over its size limit or a full \
+                 queue does that",
                 target.describe()
             ),
         )),
@@ -96,14 +96,19 @@ async fn post_proxied(
     }
 }
 
+/// hyper's error for a close before any answer; its error type is not a dependency, so match the text.
+const HYPER_INCOMPLETE_MESSAGE: &str = "connection closed before message completed";
+
 /// Whether `e` is the connection dying (broken pipe or reset) while the body was still being
-/// written; any answer was lost with it.
+/// written; any answer was lost with it. Also hyper's incomplete message, which is what the same
+/// close looks like when it is read before the write fails (Windows).
 pub(super) fn closed_during_upload(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
     e.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| matches!(io.kind(), BrokenPipe | ConnectionReset | ConnectionAborted))
+            || cause.to_string() == HYPER_INCOMPLETE_MESSAGE
     })
 }
 
@@ -627,7 +632,8 @@ mod tests {
 
     /// A backend that answers 413 after the headers (and the whole body if `drain`), then
     /// closes; without `drain` it hangs up before answering, resetting the client's write.
-    async fn early_refusing_backend(drain: bool) -> Target {
+    /// Without `answer` it reads as `drain` says and then closes without a word.
+    async fn early_refusing_backend(drain: bool, answer: bool) -> Target {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // a small receive buffer keeps the client writing while the answer goes out
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -669,6 +675,9 @@ mod tests {
                             }
                         }
                     }
+                    if !answer {
+                        return;
+                    }
                     let msg = br#"{"error":{"code":413,"message":"too big","type":"invalid_request_error"}}"#;
                     let _ = sock
                         .write_all(
@@ -690,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn a_backend_that_refuses_a_large_body_without_reading_it_is_a_502_not_a_broken_pipe() {
         let state = super::super::test_support::test_state();
-        let target = early_refusing_backend(false).await;
+        let target = early_refusing_backend(false, true).await;
         let body = Bytes::from(vec![7u8; 32 << 20]);
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -716,9 +725,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_backend_that_closes_without_answering_a_body_is_a_502() {
+        let state = super::super::test_support::test_state();
+        let target = early_refusing_backend(true, false).await;
+        let body = Bytes::from(vec![7u8; 1 << 20]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "multipart/form-data; boundary=x".parse().unwrap(),
+        );
+        let activity =
+            super::super::sched::begin_activity(ActivityGuard::new(&state, "m"), None).await;
+        let err = proxy(
+            &state.0.client,
+            &target,
+            "/v1/audio/transcriptions",
+            &headers,
+            body,
+            activity,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, StatusCode::BAD_GATEWAY, "{:?}", err.0);
+        let msg = format!("{:#}", err.0);
+        assert!(msg.contains("1048576-byte request body"), "{msg}");
+    }
+
+    #[tokio::test]
     async fn a_backend_that_reads_the_body_before_refusing_gets_its_413_relayed() {
         let state = super::super::test_support::test_state();
-        let target = early_refusing_backend(true).await;
+        let target = early_refusing_backend(true, true).await;
         let body = Bytes::from(vec![7u8; 32 << 20]);
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -753,5 +789,9 @@ mod tests {
             anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(!closed_during_upload(&refused));
         assert!(!closed_during_upload(&anyhow::anyhow!("something else")));
+        let incomplete = anyhow::anyhow!("connection closed before message completed")
+            .context("client error (SendRequest)")
+            .context("error sending request");
+        assert!(closed_during_upload(&incomplete));
     }
 }
