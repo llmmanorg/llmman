@@ -56,14 +56,10 @@ pub(super) async fn handle_openai_model(
 ) -> Result<impl IntoResponse, AppError> {
     let not_found =
         || AppError::status(StatusCode::NOT_FOUND, format!("model '{model}' not found"));
-    // A registry or Hugging Face name only: resolve passes paths and
-    // object-store keys through, `..` included, and an alias can map to one.
     // No store holds a provider model.
     let reference = crate::shortnames::resolve(&model)
         .ok()
-        .filter(|r| {
-            crate::shortnames::is_registry_or_hf_ref(r) && !crate::providers::is_remote_ref(r)
-        })
+        .filter(|r| !crate::providers::is_remote_ref(r))
         .ok_or_else(not_found)?;
     model_rows(&state, &headers, Some(&reference))
         .await?
@@ -143,11 +139,18 @@ async fn model_rows(
         .collect();
     // As `handle_tags`; loaded anywhere counts as loaded. A peer's row only
     // changes one not loaded here, so peers are not asked about one that is.
-    let loaded_here = only.is_some()
-        && data
-            .first()
-            .is_some_and(|m| m["status"]["value"] == "loaded");
-    if aggregation::aggregates(state, headers) && !loaded_here {
+    // Only for a registry or Hugging Face name: `resolve` passes paths and
+    // other schemes through unchecked, `..` included, and an alias can map to one.
+    let ask_peers = match only {
+        Some(reference) => {
+            crate::shortnames::is_registry_or_hf_ref(reference)
+                && data
+                    .first()
+                    .is_none_or(|m| m["status"]["value"] != "loaded")
+        }
+        None => true,
+    };
+    if aggregation::aggregates(state, headers) && ask_peers {
         let path = only.map_or_else(|| "/v1/models".to_string(), crate::daemon::model_path);
         for (_, peer) in aggregation::poll::<serde_json::Value>(state, &path).await {
             let peer_rows = match only {
