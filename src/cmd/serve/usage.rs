@@ -15,7 +15,7 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use crate::providers::Cost;
-use crate::usage::{Decoder, Dialect, Entry};
+use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine};
 
 use super::{aggregation, now_rfc3339, AppState, Target};
 
@@ -205,14 +205,16 @@ struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.decoder.finish();
-        let Some(tokens) = self.decoder.tokens() else {
+        let tokens = self.decoder.tokens();
+        let overflowed = self.decoder.overflowed();
+        if tokens.is_none() && !overflowed {
             return;
-        };
+        }
         let id = self
             .id
             .take()
             .unwrap_or_else(|| crate::promptlog::new_id(&self.time, &self.route, b""));
-        let mut entry = Entry {
+        let mut entry = LedgerEntry {
             id,
             time: std::mem::take(&mut self.time),
             route: std::mem::take(&mut self.route),
@@ -226,8 +228,55 @@ impl Drop for Pending {
         if let Some(cost) = &self.routed.cost {
             entry.price(cost);
         }
-        if let Err(e) = crate::usage::append(&self.log, &entry) {
+        let line = LedgerLine { entry, overflowed };
+        if let Err(e) = crate::promptlog::append_line(&self.log, &line) {
             eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ledger_marks_skipped_lines_even_if_the_only_report_was_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::usage::FILE);
+        let usage = r#"data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+        let record = |body: &str| {
+            let mut pending = Pending {
+                log: log.clone(),
+                id: Some("a".repeat(40)),
+                time: "2026-09-10T14:02:11Z".into(),
+                route: "/v1/chat/completions".into(),
+                client: None,
+                routed: Routed {
+                    model: "m".into(),
+                    provider: Some("p".into()),
+                    cost: Some(Cost::flat(1.0, 2.0)),
+                },
+                decoder: Decoder::stream(Dialect::OpenAi).line_limit(usage.len()),
+            };
+            pending.decoder.observe(body.as_bytes());
+        };
+        record("data: [DONE]\n");
+        record(usage);
+        record(&format!("{usage} \n{usage}"));
+        record(&format!("{usage} "));
+        let lines: Vec<Value> = crate::promptlog::read_lines(&log).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].get("overflowed").is_none());
+        assert_eq!(lines[1]["overflowed"], true);
+        assert_eq!(lines[0]["tokens"]["output"], 2);
+        assert!(lines[0]["cost"].as_f64().unwrap() > 0.0);
+        assert_eq!(lines[1]["tokens"], lines[0]["tokens"]);
+        assert_eq!(lines[1]["cost"], lines[0]["cost"]);
+        assert_eq!(lines[2]["overflowed"], true);
+        assert_eq!(lines[2].get("tokens"), Some(&Value::Null));
+        assert!(lines[2].get("cost").is_none() && lines[2].get("rate").is_none());
+        assert_eq!(crate::usage::read(&log).unwrap().len(), 2);
+        let raw: Vec<LedgerLine> = crate::promptlog::read_lines(&log).unwrap();
+        assert_eq!(serde_json::to_value(raw).unwrap(), Value::Array(lines));
     }
 }

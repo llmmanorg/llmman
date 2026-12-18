@@ -26,8 +26,8 @@
 //! ```
 //!
 //! The ledger file (`usage.jsonl`) is the daemon's: `llmman serve` appends a
-//! line per reply that reports usage, apart from the prompt log, and
-//! `LLMMAN_NOUSAGE` turns it off.
+//! line per reply that reports usage or exceeds a decoder limit. The raw
+//! ledger marks the latter with `overflowed`. `LLMMAN_NOUSAGE` turns it off.
 
 #[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
@@ -216,9 +216,12 @@ impl Cost {
     }
 }
 
-/// One line of the ledger.
+/// A ledger entry with reported token counts.
+pub type Entry = LedgerEntry<Tokens>;
+
+/// The raw ledger can also record a reply whose counts were lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
+pub struct LedgerEntry<T> {
     /// The prompt log's id for the request when it has one.
     pub id: String,
     /// RFC 3339, UTC, when the request arrived.
@@ -232,7 +235,7 @@ pub struct Entry {
     /// `User-Agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    pub tokens: Tokens,
+    pub tokens: T,
     /// The price at the time; absent (not zero) where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<Rate>,
@@ -241,12 +244,26 @@ pub struct Entry {
     pub cost: Option<f64>,
 }
 
-impl Entry {
+impl<T: Copy + Into<Option<Tokens>>> LedgerEntry<T> {
     pub fn price(&mut self, cost: &Cost) {
-        let rate = Rate::of(cost, self.tokens.input);
-        self.cost = Some(rate.cost(&self.tokens));
+        let Some(tokens) = self.tokens.into() else {
+            return;
+        };
+        let rate = Rate::of(cost, tokens.input);
+        self.cost = Some(rate.cost(&tokens));
         self.rate = Some(rate);
     }
+}
+
+/// The raw ledger also shows readings lost to a limit. A null token
+/// report stays out of the regular reader and its totals.
+#[cfg(feature = "daemon")]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LedgerLine {
+    #[serde(flatten)]
+    pub entry: LedgerEntry<Option<Tokens>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflowed: bool,
 }
 
 #[cfg(feature = "daemon")]
@@ -728,6 +745,14 @@ impl Decoder {
         }
     }
 
+    fn check_line_limit(&mut self, len: usize) -> bool {
+        if len > self.line_limit {
+            self.over_limit();
+            return false;
+        }
+        true
+    }
+
     fn inspect(&mut self, chunk: &[u8]) {
         if !self.lines {
             if self.skipping {
@@ -745,21 +770,15 @@ impl Decoder {
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let (head, tail) = (&rest[..pos], &rest[pos + 1..]);
-            if self.buf.is_empty() && !self.skipping {
-                if head.len() <= self.line_limit {
+            if !self.skipping && self.check_line_limit(self.buf.len() + head.len()) {
+                if self.buf.is_empty() {
                     self.line(head);
                 } else {
-                    self.over_limit();
-                }
-            } else if !self.skipping {
-                if self.buf.len() + head.len() <= self.line_limit {
                     let mut line = std::mem::take(&mut self.buf);
                     line.extend_from_slice(head);
                     self.line(&line);
                     line.clear();
                     self.buf = line;
-                } else {
-                    self.over_limit();
                 }
             }
             if self.halted {
@@ -772,12 +791,11 @@ impl Decoder {
         if self.skipping {
             return;
         }
-        if self.buf.len() + rest.len() > self.line_limit {
-            self.skipping = true;
-            self.over_limit();
-            self.buf.clear();
-        } else {
+        if self.check_line_limit(self.buf.len() + rest.len()) {
             self.buf.extend_from_slice(rest);
+        } else {
+            self.skipping = true;
+            self.buf.clear();
         }
     }
 
@@ -820,8 +838,7 @@ impl Decoder {
                 for line in body.split(|&b| b == b'\n') {
                     // A ledger already buffered the whole reply under the
                     // body limit. Keep its final report even on a long line.
-                    if self.metered && line.len() > self.line_limit {
-                        self.over_limit();
+                    if self.metered && !self.check_line_limit(line.len()) {
                         break;
                     }
                     self.line(line);
