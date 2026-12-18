@@ -10607,6 +10607,46 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A peer's row is returned for any spelling of the name asked for, a mount's
+/// short ID included, and never for a digest.
+#[tokio::test]
+async fn v1_models_takes_a_peers_row_only_under_the_name_asked_for() {
+    let (other, other_asked) = recording_server(serde_json::json!({
+        "id": "docker.io/ai/other:latest", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 555,
+    }))
+    .await;
+    let (mounted, _) = recording_server(serde_json::json!({
+        "id": "stored", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 777,
+    }))
+    .await;
+    let dir = fresh_store_dir("v1peerid");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = [other, mounted]
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .to_vec();
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    for (model, window) in [
+        ("docker.io/ai/other:latest", 555),
+        ("other", 555),
+        ("stored", 777),
+        ("docker.io/ai/stored:latest", 777),
+    ] {
+        let (status, row) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(row["context_length"], window, "{model}");
+    }
+    let digest = format!("docker.io/ai/other@sha256:{}", "a".repeat(64));
+    for model in ["docker.io/ai/elsewhere:latest", digest.as_str()] {
+        let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+    }
+    assert_eq!(other_asked.lock().unwrap().len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A listed path, object-store or ModelScope ID is retrievable, and no peer is
 /// asked about it.
 #[tokio::test]
