@@ -305,6 +305,7 @@ jobs:
           x86_64) goarch=amd64 image=quay.io/pypa/manylinux_2_28_x86_64@sha256:55a36963bc0504cdf004011001c1072306402f0b8b83be5a5eba7068f93eec53 ;;
           aarch64) goarch=arm64 image=quay.io/pypa/manylinux_2_28_aarch64@sha256:126d9eea9d6b1717f3e17b2b3ac51da04ef159a5f935dac36fe92d621dc8f246 ;;
           esac
+          packaging/pull.sh "$image"
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
             -e HOME=/p -e CARGO_TARGET_DIR=/p/target -e GOTOOLCHAIN=local -e GOARCH="$goarch" \
@@ -322,6 +323,7 @@ jobs:
           echo "newest glibc symbol: $max"
           [ "$(printf '%s\nGLIBC_2.28\n' "$max" | sort -V | tail -1)" = GLIBC_2.28 ] || { echo "::error::needs $max, not 2.28"; exit 1; }
           for img in rockylinux:8 ubuntu:22.04 debian:12; do
+            packaging/pull.sh "$img"
             docker run --rm -v "$PWD/dist-docker/llmman:/llmman:ro" "$img" /llmman --version
           done
 
@@ -362,6 +364,8 @@ jobs:
         run: |
           set -euo pipefail
           LLAMA_CPP_RELEASE="$(tr -d '[:space:]' < LLAMA_CPP_RELEASE)"
+          # docker build's own pulls have no retry; fetch the Hub bases first.
+          packaging/pull.sh ubuntu:26.04 golang:1.27
           cp dist-docker/llmman packaging/llmman-amd64
           docker build packaging -t llmman-check \
             --build-arg "BASE=ghcr.io/ggml-org/llama.cpp:server-$LLAMA_CPP_RELEASE"
@@ -387,7 +391,10 @@ jobs:
           cp dist-docker/llmman deploy/hub/llmman-amd64
           docker build deploy/hub -t llmman-hub-check --build-arg "VERSION=$(packaging/version.sh)"
           docker run --rm --entrypoint llmman llmman-hub-check --version
-          docker run --rm llmman-hub-check --help | grep -q -- '--sign-auto'
+          # Not `| grep -q`: it exits at the first match and docker's later
+          # write fails with a broken pipe, which pipefail reports.
+          usage="$(docker run --rm llmman-hub-check --help)"
+          grep -q -- '--sign-auto' <<<"$usage"
           rm deploy/hub/llmman-amd64
 
       # ── Diagnostics: inspect the Go shim library on Windows ARM64 ───────────
@@ -714,12 +721,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pull() { for _ in 1 2 3 4; do docker pull -q "$1" >/dev/null && return; sleep 5; done; return 1; }
           case "$(uname -m)" in
           x86_64) image=quay.io/pypa/manylinux_2_28_x86_64@sha256:55a36963bc0504cdf004011001c1072306402f0b8b83be5a5eba7068f93eec53 ;;
           aarch64) image=quay.io/pypa/manylinux_2_28_aarch64@sha256:126d9eea9d6b1717f3e17b2b3ac51da04ef159a5f935dac36fe92d621dc8f246 ;;
           esac
-          pull "$image"
+          packaging/pull.sh "$image"
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
             -e HOME=/p -e CARGO_TARGET_DIR=/p/target "$image" bash -euxc '
@@ -731,7 +737,7 @@ jobs:
           echo "newest glibc symbol: $max"
           [ "$(printf '%s\nGLIBC_2.28\n' "$max" | sort -V | tail -1)" = GLIBC_2.28 ] || { echo "::error::needs $max, not 2.28"; exit 1; }
           for img in rockylinux:8 ubuntu:22.04 debian:12; do
-            pull "$img"
+            packaging/pull.sh "$img"
             docker run --rm -v "$bin:/llmman-desktop:ro" "$img" /llmman-desktop --version
           done
           cp "$bin" "desktop/target/${{ matrix.target }}/release/llmman-desktop"
@@ -815,7 +821,8 @@ jobs:
           version="$(packaging/version.sh)"
           mnt="$RUNNER_TEMP/dmg"
           mkdir -p "$mnt"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
+          # attach sometimes fails with "Resource temporarily unavailable"
+          packaging/retry.sh -n 4 -d 5 -- hdiutil attach -nobrowse -readonly -mountpoint "$mnt" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
           trap 'hdiutil detach -force "$mnt" || true' EXIT
           app="$mnt/llmman.app"
           [ -L "$mnt/Applications" ] || { echo "::error::no /Applications symlink"; exit 1; }
@@ -1187,9 +1194,12 @@ jobs:
           # a compile error included, ends the step at once.
           transient='could not resolve plugin artifact|Could not resolve |Could not (GET|HEAD|download)|Connection (reset|refused)|(Read|Connect) timed out|UnknownHostException|SSLHandshakeException|Remote host terminated|Premature end of Content-Length|Received status code 5[0-9][0-9]'
           log="$RUNNER_TEMP/assemble-release.log"
-          max_attempts=3
+          max_attempts=4
+          # Gradle caches a dependency it could not find for 24 h; refresh on
+          # retries or they fail again from the cache.
+          refresh=()
           for attempt in $(seq 1 "$max_attempts"); do
-            if ./gradlew --no-daemon assembleRelease 2>&1 | tee "$log"; then
+            if ./gradlew --no-daemon "${refresh[@]}" assembleRelease 2>&1 | tee "$log"; then
               exit 0
             fi
             if ! grep -Eq "$transient" "$log"; then
@@ -1201,7 +1211,8 @@ jobs:
               exit 1
             fi
             echo "::warning::assembleRelease could not resolve or fetch a dependency (attempt $attempt/$max_attempts); retrying"
-            sleep "$((10 * attempt))"
+            refresh=(--refresh-dependencies)
+            sleep "$((15 * 2 ** (attempt - 1)))"
           done
 
       # The APK must carry this commit's version and the full native
@@ -1222,7 +1233,9 @@ jobs:
           for lib in libllmman.so libllmman_shim.so libllama-server.so libllama-server-impl.so libllama.so libggml.so libggml-base.so libmtmd.so libllama-common.so; do
             unzip -l "$apk" "lib/arm64-v8a/$lib" >/dev/null || { echo "::error::$lib missing from APK"; exit 1; }
           done
-          unzip -l "$apk" | grep -q "lib/arm64-v8a/libggml-cpu-android_" || { echo "::error::no ggml-cpu variants in APK"; exit 1; }
+          # Not `unzip -l | grep -q`: pipefail reports unzip's SIGPIPE as a miss.
+          listing="$(unzip -l "$apk")"
+          grep -q "lib/arm64-v8a/libggml-cpu-android_" <<<"$listing" || { echo "::error::no ggml-cpu variants in APK"; exit 1; }
           # A release must be signed with the release key: the debug key is
           # generated per runner, so a debug-signed release could never be
           # installed over the previous one.
@@ -1275,7 +1288,28 @@ jobs:
 
       # ── Packaging ────────────────────────────────────────────────────────
       - name: shellcheck
-        run: shellcheck packaging/version.sh packaging/render.sh packaging/release-tag.sh packaging/llama-build.sh packaging/desktop-dmg.sh
+        run: shellcheck packaging/version.sh packaging/render.sh packaging/release-tag.sh packaging/llama-build.sh packaging/desktop-dmg.sh packaging/retry.sh packaging/pull.sh
+
+      # It must stop at the first success and return the command's own status
+      # when the attempts run out.
+      - name: retry.sh
+        run: |
+          set -euo pipefail
+          flaky="$RUNNER_TEMP/flaky.sh"
+          cat > "$flaky" <<'EOF'
+          #!/usr/bin/env bash
+          n=$(cat "$1" 2>/dev/null || echo 0); echo $((n + 1)) > "$1"
+          [ "$n" -ge "$2" ] || { echo "flaky: failing" >&2; exit 7; }
+          EOF
+          chmod +x "$flaky"
+          rm -f "$RUNNER_TEMP/count"
+          packaging/retry.sh -n 4 -d 1 -m 2 -- "$flaky" "$RUNNER_TEMP/count" 2
+          [ "$(cat "$RUNNER_TEMP/count")" = 3 ] || { echo "::error::retry.sh did not stop at the first success"; exit 1; }
+          rm -f "$RUNNER_TEMP/count"
+          status=0
+          packaging/retry.sh -n 3 -d 1 -m 2 -- "$flaky" "$RUNNER_TEMP/count" 99 >"$RUNNER_TEMP/retry.log" 2>&1 || status=$?
+          [ "$status" = 7 ] || { cat "$RUNNER_TEMP/retry.log"; echo "::error::retry.sh exited $status, not the command's 7"; exit 1; }
+          [ "$(cat "$RUNNER_TEMP/count")" = 3 ] || { cat "$RUNNER_TEMP/retry.log"; echo "::error::retry.sh did not stop at 3 attempts"; exit 1; }
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

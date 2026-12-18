@@ -162,8 +162,9 @@ shows as loaded with the available header fields. Reloading the model takes
 a fresh snapshot.
 
 `/v1/models/{model}` is one model's row, under its reference or a short name,
-and a `404` for a model the list does not hold. Peers are asked only when the
-model is not loaded on this node.
+and a `404` for a model the list does not hold. Peers are asked only for a
+registry or Hugging Face name, and only when the model is not loaded on this
+node.
 
 `/props` is llama-server's router-mode endpoint: the router's own, or with
 `?model=` that model's llama-server's (context window, slots, modalities,

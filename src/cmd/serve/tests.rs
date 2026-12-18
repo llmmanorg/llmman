@@ -12,7 +12,7 @@ use super::stream::stream_ollama;
 #[cfg(unix)]
 use super::test_support::running_container_fixture;
 use super::test_support::{
-    headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
+    claim_running, headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
     serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
     test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
@@ -3693,19 +3693,16 @@ async fn enforce_max_loaded_models_reserves_a_pending_slot_for_an_in_flight_load
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own claim (fresh load or
-        // cache hit — either way it always claims one) already left
-        // it before this test's begin_activity call, same as a real
-        // handler would see it.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // in_flight: 1, as ensure_model's own claim (fresh load or
+    // cache hit — either way it always claims one) already left
+    // it before this test's begin_activity call, same as a real
+    // handler would see it.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
     let guard = begin_activity(claim, Some(Some(Duration::from_secs(42)))).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3731,6 +3728,38 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
     assert_eq!(m.keep_alive, Some(Duration::from_secs(42)));
 }
 
+/// A request that ends after its runner was unloaded and the model loaded
+/// again must not release, re-time or re-configure the new runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_outliving_its_runner_leaves_the_runner_that_replaced_it_alone() {
+    let state = test_state();
+    // The runner the request claimed is gone: unloaded, and loaded again.
+    let old = running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1);
+    let claim = ActivityGuard::for_runner(&state, "m", old.runner_id);
+    drop(old);
+    let replacement_idle_for = Duration::from_secs(120);
+    {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert(
+            "m".into(),
+            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), replacement_idle_for, 1),
+        );
+    }
+
+    let guard = begin_activity(claim, Some(None)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mgr = state.0.manager.lock().await;
+    let m = &mgr.running["m"];
+    assert_eq!(m.in_flight, 1, "the replacement's own claim was released");
+    assert_eq!(m.keep_alive, Some(DEFAULT_KEEP_ALIVE));
+    assert!(
+        m.last_active.elapsed() >= replacement_idle_for,
+        "the replacement's idle clock was reset"
+    );
+}
+
 /// Regression test: a `None` `keep_alive` override (what the
 /// OpenAI-compatible and Anthropic Messages routes pass, since
 /// neither has a `keep_alive` field of its own to read one from) must
@@ -3745,17 +3774,14 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(None, Duration::from_secs(600), 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(None, Duration::from_secs(600), 1),
+    )
+    .await;
     let guard = begin_activity(claim, None).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3788,15 +3814,14 @@ async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() 
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_releases_ensure_models_own_claim() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "m"), None).await;
+    refresh_activity(claim, None).await;
     // The guard's own Drop (releasing the claim) spawns a task —
     // give it a moment to run, same as every other ActivityGuard
     // drop test in this file.
@@ -3819,16 +3844,15 @@ async fn refresh_activity_releases_ensure_models_own_claim() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_with_none_pins_a_model_to_never_unload() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "preloaded".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "preloaded",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "preloaded"), None).await;
+    refresh_activity(claim, None).await;
 
     let mgr = state.0.manager.lock().await;
     assert_eq!(
@@ -10693,7 +10717,7 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
     assert_eq!(here["context_length"], 333);
     assert!(peer_asked.lock().unwrap().is_empty());
 
-    // Refused before any peer is asked: paths, object-store and ModelScope
+    // Not held here, and never forwarded: paths, object-store and ModelScope
     // references, `..` traversals and a provider model.
     for model in [
         "%2F..%2F..%2F..%2Fllmman%2Fdevices",
@@ -10719,6 +10743,80 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
         *peer_asked.lock().unwrap(),
         ["/v1/models/docker.io%2Fai%2Felsewhere%3Alatest"]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A peer's row is returned for any spelling of the name asked for, a mount's
+/// short ID included, and never for a digest.
+#[tokio::test]
+async fn v1_models_takes_a_peers_row_only_under_the_name_asked_for() {
+    let (other, other_asked) = recording_server(serde_json::json!({
+        "id": "docker.io/ai/other:latest", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 555,
+    }))
+    .await;
+    let (mounted, _) = recording_server(serde_json::json!({
+        "id": "stored", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 777,
+    }))
+    .await;
+    let dir = fresh_store_dir("v1peerid");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = [other, mounted]
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .to_vec();
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    for (model, window) in [
+        ("docker.io/ai/other:latest", 555),
+        ("other", 555),
+        ("stored", 777),
+        ("docker.io/ai/stored:latest", 777),
+    ] {
+        let (status, row) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(row["context_length"], window, "{model}");
+    }
+    let digest = format!("docker.io/ai/other@sha256:{}", "a".repeat(64));
+    for model in ["docker.io/ai/elsewhere:latest", digest.as_str()] {
+        let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+    }
+    assert_eq!(other_asked.lock().unwrap().len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listed path, object-store or ModelScope ID is retrievable, and no peer is
+/// asked about it.
+#[tokio::test]
+async fn v1_models_retrieves_a_locally_held_model_under_any_listed_id() {
+    let (peer, asked) = recording_server(serde_json::json!({ "data": [] })).await;
+    let dir = fresh_store_dir("v1opaque");
+    let store = OciStore::open(&dir).unwrap();
+    store_one_model(&store, "one", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let desc = store.find("docker.io/ai/one:latest").unwrap();
+    let opaque = ["/models/one.gguf", "s3://bucket/a/../one", "ms://org/one"];
+    for reference in opaque {
+        store.tag(desc.clone(), reference).unwrap();
+    }
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    let (_, list) = get_json(&base, "/v1/models").await;
+    let rows = list["data"].as_array().unwrap().clone();
+    asked.lock().unwrap().clear();
+    for reference in opaque {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == reference)
+            .unwrap_or_else(|| panic!("{reference} not listed: {list}"));
+        let path = crate::daemon::model_path(reference);
+        let (status, got) = get_json(&base, &path).await;
+        assert_eq!(status, StatusCode::OK, "{reference}");
+        assert_eq!(&got, row, "{reference}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
