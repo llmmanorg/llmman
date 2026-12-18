@@ -43,17 +43,9 @@ pub(super) fn launch_dsh(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let launcher = dsh_launcher(extra_args);
-    if has_flag(launcher.args, "--patch", None) {
-        anyhow::bail!("llmman launch dsh manages --patch itself; pass other dsh flags after --");
-    }
-    if let Some(command) = launcher.command {
-        anyhow::bail!(
-            "dsh's `{command}` command cannot be combined with the --patch llmman passes it.\n\
-             Select a profile with `--profile {}` instead, or omit it for the default.",
-            if command == "web" { "web" } else { "<name>" }
-        );
-    }
+    // `run` has already rejected these arguments before starting the
+    // daemon; repeated so a direct call to `launch` rejects them too.
+    check_dsh_args(extra_args)?;
     let (bin, prefix) = find_dsh().ok_or_else(|| anyhow::anyhow!("{DSH_MISSING}"))?;
 
     let dir = dsh_config_dir()?;
@@ -94,6 +86,24 @@ fn dsh_command(
         Some(bin) => Some((bin, Vec::new())),
         None => Some((npx()?, vec!["--yes".into(), DSH_NPM_PACKAGE.into()])),
     }
+}
+
+/// Refuses a caller's `--patch`, which llmman injects itself, and a `web`
+/// or `plugin` command, which dsh won't combine with `--patch`. `run` calls
+/// this before `ensure_server`, so a refusal costs no daemon start or pull.
+pub(super) fn check_dsh_args(extra_args: &[String]) -> anyhow::Result<()> {
+    let launcher = dsh_launcher(extra_args);
+    if has_flag(launcher.args, "--patch", None) {
+        anyhow::bail!("llmman launch dsh manages --patch itself; pass other dsh flags after --");
+    }
+    if let Some(command) = launcher.command {
+        anyhow::bail!(
+            "dsh's `{command}` command cannot be combined with the --patch llmman passes it.\n\
+             Select a profile with `--profile {}` instead, or omit it for the default.",
+            if command == "web" { "web" } else { "<name>" }
+        );
+    }
+    Ok(())
 }
 
 /// The tokens dsh reads as its own launcher flags, rather than forwards
@@ -306,6 +316,10 @@ fn dsh_patch_document(settings_path: &Path, sections: &DshSections) -> String {
 mod tests {
     use super::*;
     use crate::daemon;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
 
     fn hosted(provider: &str, id: &str) -> ModelEntry {
         ModelEntry::unlisted(&crate::providers::format_remote_ref(provider, id))
@@ -536,22 +550,16 @@ mod tests {
     /// suppress the default `web`.
     #[test]
     fn dsh_checks_stop_at_dshs_own_argument_boundary() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-
-        // Asserted on the boundary helper, never by calling `launch_dsh`
-        // itself: past the refusal it goes on to exec dsh and
-        // `std::process::exit`, which on a machine that has dsh
+        // Asserted on the boundary helper and `check_dsh_args`, never by
+        // calling `launch_dsh` itself: past the refusal it goes on to exec
+        // dsh and `std::process::exit`, which on a machine that has dsh
         // installed would take the test runner with it.
         let forwarded_patch = args(&["--profile", "headless", "--", "--patch"]);
         assert_eq!(
             dsh_launcher(&forwarded_patch).args,
             args(&["--profile", "headless"])
         );
-        assert!(!has_flag(
-            dsh_launcher(&forwarded_patch).args,
-            "--patch",
-            None
-        ));
+        check_dsh_args(&forwarded_patch).unwrap();
 
         let forwarded_profile = args(&["--", "--profile", "headless"]);
         assert!(dsh_launcher(&forwarded_profile).args.is_empty());
@@ -570,11 +578,7 @@ mod tests {
             dsh_launcher(&task_mentions_patch).args,
             args(&["--profile", "headless"])
         );
-        assert!(!has_flag(
-            dsh_launcher(&task_mentions_patch).args,
-            "--patch",
-            None
-        ));
+        check_dsh_args(&task_mentions_patch).unwrap();
 
         // An app-level `--profile` past that boundary must not suppress
         // the default `web`.
@@ -604,14 +608,13 @@ mod tests {
         );
 
         // dsh's command spellings are found where dsh itself reads them
-        // (before any app argument), so `launch_dsh` can refuse them up
-        // front: dsh rejects a command combined with a parent --patch,
+        // (before any app argument), so `check_dsh_args` can refuse them
+        // up front: dsh rejects a command combined with a parent --patch,
         // which this always injects (verified against 0.1.2-rc.1).
         for command in ["web", "plugin"] {
             let via_command = args(&[command, "--port", "8080"]);
             assert_eq!(dsh_launcher(&via_command).command, Some(command));
-            let err =
-                launch_dsh("m", "k", false, None, &ModelList::default(), &via_command).unwrap_err();
+            let err = check_dsh_args(&via_command).unwrap_err();
             assert!(err.to_string().contains("--profile"), "{err}");
         }
         // `--profile web`'s *value* is not the `web` command — refusing
@@ -641,13 +644,24 @@ mod tests {
 
     /// A caller-supplied `--patch` after `--` must be refused, however spelled.
     #[test]
-    fn launch_dsh_refuses_a_conflicting_patch_flag() {
-        let word = vec!["--patch".to_string(), "/tmp/x.yml".to_string()];
-        let err = launch_dsh("m", "k", false, None, &ModelList::default(), &word).unwrap_err();
-        assert!(err.to_string().contains("--patch"), "{err}");
-        let joined = vec!["--patch=/tmp/x.yml".to_string()];
-        let err = launch_dsh("m", "k", false, None, &ModelList::default(), &joined).unwrap_err();
-        assert!(err.to_string().contains("--patch"), "{err}");
+    fn check_dsh_args_refuses_a_conflicting_patch_flag() {
+        for patch in [
+            args(&["--patch", "/tmp/x.yml"]),
+            args(&["--patch=/tmp/x.yml"]),
+        ] {
+            let err = check_dsh_args(&patch).unwrap_err();
+            assert!(err.to_string().contains("--patch"), "{err}");
+        }
+    }
+
+    #[test]
+    fn launch_dsh_refuses_what_check_dsh_args_refuses() {
+        for refused in [args(&["--patch", "/tmp/x.yml"]), args(&["web"])] {
+            let err = launch_dsh("m", "k", false, None, &ModelList::default(), &refused)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, check_dsh_args(&refused).unwrap_err().to_string());
+        }
     }
 
     /// A caller-supplied `--profile` (however spelled) must win over the
