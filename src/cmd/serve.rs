@@ -1729,6 +1729,10 @@ async fn enforce_max_loaded_models(
         // it while `stop_and_wait` below is still in flight, briefly
         // running one backend over the configured cap.
         mgr.pending_loads += 1;
+        let reserved = PendingLoadGuard {
+            state: state.clone(),
+            armed: true,
+        };
         let mut running = mgr
             .running
             .remove(&victim)
@@ -1739,10 +1743,7 @@ async fn enforce_max_loaded_models(
             "[llmman] evicting {victim} to free a loaded-model slot (LLMMAN_MAX_LOADED_MODELS={max_loaded})"
         );
         running.process.stop_and_wait().await;
-        return Ok(PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        });
+        return Ok(reserved);
     }
 }
 

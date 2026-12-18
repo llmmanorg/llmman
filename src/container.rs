@@ -1826,9 +1826,12 @@ const STOP_GRACE_SECS: &str = "10";
 /// How long a stop keeps looking for a container the CLI has not created
 /// yet.
 const CREATE_WAIT: Duration = Duration::from_secs(10);
-/// How long one runtime command may take before it is killed, so a stalled
-/// CLI cannot hang an unload or the daemon's shutdown.
-const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `stop` may take before it is killed: the grace period plus
+/// slack. A stalled CLI cannot hang an unload or the daemon's shutdown.
+const STOP_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long the forced removal may take. With [`STOP_TIMEOUT`] it fits the
+/// daemon's exit wait, so a stalled `stop` still leaves time for it.
+const RM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stops under way, for [`wait_for_stops`].
 static STOPS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1919,8 +1922,12 @@ impl Container {
 fn remove_container(cli: &Path, name: &str, creating: bool) {
     let deadline = Instant::now() + CREATE_WAIT;
     loop {
-        let stopped = runtime_ok(cli, &["stop", "--time", STOP_GRACE_SECS, name]);
-        let removed = runtime_ok(cli, &["rm", "--force", name]);
+        let stopped = runtime_ok(
+            cli,
+            &["stop", "--time", STOP_GRACE_SECS, name],
+            STOP_TIMEOUT,
+        );
+        let removed = runtime_ok(cli, &["rm", "--force", name], RM_TIMEOUT);
         if stopped == Some(true) || removed == Some(true) {
             return;
         }
@@ -1933,16 +1940,11 @@ fn remove_container(cli: &Path, name: &str, creating: bool) {
 }
 
 /// Whether `<cli> <args>` succeeded; `None` when it could not be run, which
-/// is logged. Not a [`crate::childproc`] child: those are refused once the
-/// daemon is stopping, which is when this matters most. Its own process
-/// group, so a Ctrl-C in the daemon's terminal does not cut it short.
-fn runtime_ok(cli: &Path, args: &[&str]) -> Option<bool> {
-    runtime_ok_within(cli, args, CMD_TIMEOUT)
-}
-
-/// [`runtime_ok`] that kills the command after `timeout` and reports it as
-/// failed.
-fn runtime_ok_within(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
+/// is logged. The command is killed after `timeout` and reported as failed.
+/// Not a [`crate::childproc`] child: those are refused once the daemon is
+/// stopping, which is when this matters most. Its own process group, so a
+/// Ctrl-C in the daemon's terminal does not cut it short.
+fn runtime_ok(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
     let mut cmd = std::process::Command::new(cli);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -4059,7 +4061,7 @@ mod tests {
         #[test]
         fn a_stalled_runtime_command_is_killed() {
             let started = Instant::now();
-            let ok = runtime_ok_within(Path::new("sleep"), &["30"], Duration::from_millis(200));
+            let ok = runtime_ok(Path::new("sleep"), &["30"], Duration::from_millis(200));
             assert_eq!(ok, Some(false));
             assert!(started.elapsed() < Duration::from_secs(10));
         }
