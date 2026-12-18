@@ -1940,9 +1940,12 @@ pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<
         .send()
         .ok()?;
     let rows = if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // The route's own 404: the daemon lists no such model.
+        // The route's own 404: the daemon lists no such model. v0.1.836 to
+        // v0.1.839 sent it for every ID but a registry or Hugging Face name.
         let not_found = format!("model '{reference}' not found");
-        if api_error(&resp.text().unwrap_or_default()).is_some_and(|e| e == not_found) {
+        if crate::shortnames::is_registry_or_hf_ref(reference)
+            && api_error(&resp.text().unwrap_or_default()).is_some_and(|e| e == not_found)
+        {
             return None;
         }
         get_json_at::<ListedModels>(origin, "/v1/models").ok()?.data
@@ -3521,12 +3524,14 @@ mod tests {
         (origin, asked)
     }
 
-    /// The list is fetched after a bare 404, never after the route's own.
+    /// The list is fetched after a bare 404, and after the route's own only for
+    /// an ID that is not a registry or Hugging Face name.
     #[test]
     fn a_listed_window_comes_from_the_models_row_or_the_list_on_an_older_daemon() {
         let list = r#"{"data": [
             {"id": "docker.io/ai/old:latest", "context_length": 4096},
-            {"id": "s3://bucket/old", "context_length": 2048}
+            {"id": "s3://bucket/old", "context_length": 2048},
+            {"id": "/models/import", "context_length": 512}
         ]}"#;
         let (origin, asked) = routes_server(vec![
             ("/v1/models", 200, list.to_string()),
@@ -3540,6 +3545,11 @@ mod tests {
                 404,
                 r#"{"error": "model 'docker.io/ai/gone:latest' not found"}"#.to_string(),
             ),
+            (
+                "/v1/models/%2Fmodels%2Fimport",
+                404,
+                r#"{"error": "model '/models/import' not found"}"#.to_string(),
+            ),
         ]);
         let windows = [
             "s3://bucket/new",
@@ -3547,9 +3557,13 @@ mod tests {
             "docker.io/ai/old",
             "s3://bucket/old",
             "docker.io/ai/missing:latest",
+            "/models/import",
         ]
         .map(|model| listed_context_length_at(&origin, model));
-        assert_eq!(windows, [Some(1024), None, Some(4096), Some(2048), None]);
+        assert_eq!(
+            windows,
+            [Some(1024), None, Some(4096), Some(2048), None, Some(512)]
+        );
         assert_eq!(
             *asked.lock().unwrap(),
             [
@@ -3560,6 +3574,8 @@ mod tests {
                 "/v1/models/s3%3A%2F%2Fbucket%2Fold",
                 "/v1/models",
                 "/v1/models/docker.io%2Fai%2Fmissing%3Alatest",
+                "/v1/models",
+                "/v1/models/%2Fmodels%2Fimport",
                 "/v1/models",
             ]
         );
