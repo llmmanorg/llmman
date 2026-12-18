@@ -1925,25 +1925,36 @@ pub fn running_context_length(reference: &str) -> Option<u64> {
 }
 
 /// `reference`'s `context_length` in its `/v1/models` row, from
-/// `GET /v1/models/{reference}`: `None` for a model the daemon does not list
-/// (a provider model, a pair), a daemon older than the field or the route, or
-/// one that cannot be asked.
+/// `GET /v1/models/{reference}`, or the whole list on a daemon older than that
+/// route: `None` for a model the daemon does not list (a provider model, a
+/// pair), a daemon older than the field, or one that cannot be asked.
 pub fn listed_context_length(reference: &str) -> Option<u64> {
     listed_context_length_at(&server(), reference)
 }
 
 /// [`listed_context_length`] from the daemon at `origin`.
 pub(crate) fn listed_context_length_at(origin: &str, reference: &str) -> Option<u64> {
-    if !crate::shortnames::is_registry_or_hf_ref(reference) {
-        return None;
-    }
-    let row = get_json_at::<ModelWindow>(origin, &model_path(reference)).ok()?;
+    let resp = client()
+        .ok()?
+        .get(format!("{origin}{}", model_path(reference)))
+        .send()
+        .ok()?;
+    let rows = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // The route's own 404: the daemon lists no such model.
+        let not_found = format!("model '{reference}' not found");
+        if api_error(&resp.text().unwrap_or_default()).is_some_and(|e| e == not_found) {
+            return None;
+        }
+        get_json_at::<ListedModels>(origin, "/v1/models").ok()?.data
+    } else {
+        vec![resp.error_for_status().ok()?.json::<ModelWindow>().ok()?]
+    };
     // Pool looks its model up by this reference: a row under another ID,
     // such as the tag a digest resolves to, is no window it will find.
-    if crate::storage::default_tag(&row.name) != crate::storage::default_tag(reference) {
-        return None;
-    }
-    row.context_length
+    let name = crate::storage::default_tag(reference);
+    rows.into_iter()
+        .find(|row| crate::storage::default_tag(&row.name) == name)?
+        .context_length
 }
 
 /// `/v1/models/{reference}`, the reference percent-encoded as one path segment.
@@ -1971,6 +1982,11 @@ fn ps_window(models: Vec<ModelWindow>, reference: &str) -> Option<u64> {
 #[derive(serde::Deserialize)]
 struct PsWindows {
     models: Vec<ModelWindow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedModels {
+    data: Vec<ModelWindow>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3469,6 +3485,83 @@ mod tests {
                 "docker.io/ai/gemma4"
             ),
             None
+        );
+    }
+
+    /// Answers each `(path, status, body)` in `routes`, and any other path
+    /// with the bare 404 a daemon's fallback sends; returns its origin and
+    /// the paths asked.
+    fn routes_server(
+        routes: Vec<(&'static str, u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(route, ..)| *route == path)
+                    .map_or((404, ""), |(_, status, body)| (*status, body.as_str()));
+                recorded.lock().unwrap().push(path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (origin, asked)
+    }
+
+    /// The list is fetched after a bare 404, never after the route's own.
+    #[test]
+    fn a_listed_window_comes_from_the_models_row_or_the_list_on_an_older_daemon() {
+        let list = r#"{"data": [
+            {"id": "docker.io/ai/old:latest", "context_length": 4096},
+            {"id": "s3://bucket/old", "context_length": 2048}
+        ]}"#;
+        let (origin, asked) = routes_server(vec![
+            ("/v1/models", 200, list.to_string()),
+            (
+                "/v1/models/s3%3A%2F%2Fbucket%2Fnew",
+                200,
+                r#"{"id": "s3://bucket/new", "context_length": 1024}"#.to_string(),
+            ),
+            (
+                "/v1/models/docker.io%2Fai%2Fgone%3Alatest",
+                404,
+                r#"{"error": "model 'docker.io/ai/gone:latest' not found"}"#.to_string(),
+            ),
+        ]);
+        let windows = [
+            "s3://bucket/new",
+            "docker.io/ai/gone:latest",
+            "docker.io/ai/old",
+            "s3://bucket/old",
+            "docker.io/ai/missing:latest",
+        ]
+        .map(|model| listed_context_length_at(&origin, model));
+        assert_eq!(windows, [Some(1024), None, Some(4096), Some(2048), None]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "/v1/models/s3%3A%2F%2Fbucket%2Fnew",
+                "/v1/models/docker.io%2Fai%2Fgone%3Alatest",
+                "/v1/models/docker.io%2Fai%2Fold",
+                "/v1/models",
+                "/v1/models/s3%3A%2F%2Fbucket%2Fold",
+                "/v1/models",
+                "/v1/models/docker.io%2Fai%2Fmissing%3Alatest",
+                "/v1/models",
+            ]
         );
     }
 

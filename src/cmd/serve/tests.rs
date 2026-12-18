@@ -10578,7 +10578,7 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
     assert_eq!(here["context_length"], 333);
     assert!(peer_asked.lock().unwrap().is_empty());
 
-    // Refused before any peer is asked: paths, object-store and ModelScope
+    // Not held here, and never forwarded: paths, object-store and ModelScope
     // references, `..` traversals and a provider model.
     for model in [
         "%2F..%2F..%2F..%2Fllmman%2Fdevices",
@@ -10604,6 +10604,40 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
         *peer_asked.lock().unwrap(),
         ["/v1/models/docker.io%2Fai%2Felsewhere%3Alatest"]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listed path, object-store or ModelScope ID is retrievable, and no peer is
+/// asked about it.
+#[tokio::test]
+async fn v1_models_retrieves_a_locally_held_model_under_any_listed_id() {
+    let (peer, asked) = recording_server(serde_json::json!({ "data": [] })).await;
+    let dir = fresh_store_dir("v1opaque");
+    let store = OciStore::open(&dir).unwrap();
+    store_one_model(&store, "one", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let desc = store.find("docker.io/ai/one:latest").unwrap();
+    let opaque = ["/models/one.gguf", "s3://bucket/a/../one", "ms://org/one"];
+    for reference in opaque {
+        store.tag(desc.clone(), reference).unwrap();
+    }
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    let (_, list) = get_json(&base, "/v1/models").await;
+    let rows = list["data"].as_array().unwrap().clone();
+    asked.lock().unwrap().clear();
+    for reference in opaque {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == reference)
+            .unwrap_or_else(|| panic!("{reference} not listed: {list}"));
+        let path = crate::daemon::model_path(reference);
+        let (status, got) = get_json(&base, &path).await;
+        assert_eq!(status, StatusCode::OK, "{reference}");
+        assert_eq!(&got, row, "{reference}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
