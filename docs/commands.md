@@ -13,7 +13,7 @@ reference; this is the one-line summary of each subcommand.
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
 | `ps`      | List models currently loaded |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
-| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route |
+| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. `--raw` marks replies that exceeded a line or body limit with `"overflowed":true`. If no counts survived, `tokens` is `null` and the reply is excluded from totals. |
 | `providers` | List the hosted providers `--provider` can route to |
 | `stop`    | Stop (unload) a running model |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
