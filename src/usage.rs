@@ -627,6 +627,8 @@ impl Decoder {
 
     /// The longest stream line read, in bytes (default 16 MiB). A line over
     /// it is skipped, or with [`Decoder::metered`] ends the reading.
+    /// When a buffered document turns out to be a stream, a metered reader
+    /// still checks each line. A ledger keeps the document's body limit.
     pub fn line_limit(mut self, bytes: usize) -> Self {
         self.line_limit = bytes;
         self
@@ -744,7 +746,11 @@ impl Decoder {
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let (head, tail) = (&rest[..pos], &rest[pos + 1..]);
             if self.buf.is_empty() && !self.skipping {
-                self.line(head);
+                if head.len() <= self.line_limit {
+                    self.line(head);
+                } else {
+                    self.over_limit();
+                }
             } else if !self.skipping {
                 if self.buf.len() + head.len() <= self.line_limit {
                     let mut line = std::mem::take(&mut self.buf);
@@ -785,10 +791,6 @@ impl Decoder {
 
     /// An SSE `data:` line or an NDJSON object.
     fn line(&mut self, line: &[u8]) {
-        if line.len() > self.line_limit {
-            self.over_limit();
-            return;
-        }
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
         if !self.marked(payload) {
@@ -816,10 +818,13 @@ impl Decoder {
             Err(_) => {
                 self.lines = true;
                 for line in body.split(|&b| b == b'\n') {
-                    self.line(line);
-                    if self.halted {
+                    // A ledger already buffered the whole reply under the
+                    // body limit. Keep its final report even on a long line.
+                    if self.metered && line.len() > self.line_limit {
+                        self.over_limit();
                         break;
                     }
+                    self.line(line);
                 }
             }
         }
@@ -1900,18 +1905,32 @@ mod tests {
     }
 
     #[test]
-    fn a_mislabelled_stream_obeys_the_line_limit() {
+    fn a_buffered_ledger_keeps_a_large_delta_before_message_stop() {
+        let body = format!(
+            "data: {}\n\ndata: {}{}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            SPLIT[0],
+            " ".repeat(256),
+            SPLIT[2]
+        );
+        let evidence = Decoder::document(Dialect::Anthropic)
+            .line_limit(256)
+            .read_evidence(body.as_bytes())
+            .unwrap();
+        assert_eq!(evidence.tokens.output, 250);
+        assert!(evidence.complete);
+    }
+
+    #[test]
+    fn a_mislabelled_metered_stream_stops_at_the_line_limit() {
         let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
         let body = format!(": {}\n\n{usage}", "x".repeat(usage.len()));
-        let read = |mut decoder: Decoder| {
-            decoder.observe(body.as_bytes());
-            decoder.finish();
-            assert!(decoder.overflowed());
-            decoder.tokens()
-        };
-        let decoder = || Decoder::document(Dialect::OpenAi).line_limit(usage.len());
-        assert_eq!(read(decoder().metered()), None);
-        assert_eq!(read(decoder()), Some(Tokens::new(7, 0, 0, 2)));
+        let mut metered = Decoder::document(Dialect::OpenAi)
+            .metered()
+            .line_limit(usage.len());
+        metered.observe(body.as_bytes());
+        metered.finish();
+        assert!(metered.overflowed());
+        assert_eq!(metered.evidence(), None);
     }
 
     /// A usage chunk with no choices ends a single-choice stream; with
