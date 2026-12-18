@@ -259,16 +259,27 @@ impl<T: Copy + Into<Option<Tokens>>> LedgerEntry<T> {
 /// report stays out of the regular reader and its totals.
 #[cfg(feature = "daemon")]
 #[derive(Serialize, Deserialize)]
-pub(crate) struct LedgerLine {
+pub(crate) struct LedgerLine<E = LedgerEntry<Option<Tokens>>> {
     #[serde(flatten)]
-    pub entry: LedgerEntry<Option<Tokens>>,
+    pub entry: E,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overflowed: bool,
 }
 
 #[cfg(feature = "daemon")]
+impl<E: Serialize> LedgerLine<E> {
+    pub(crate) fn append(&self, path: &Path) -> std::io::Result<()> {
+        crate::promptlog::append_line(path, self)
+    }
+}
+
+#[cfg(feature = "daemon")]
 pub fn append(path: &Path, entry: &Entry) -> std::io::Result<()> {
-    crate::promptlog::append_line(path, entry)
+    LedgerLine {
+        entry,
+        overflowed: false,
+    }
+    .append(path)
 }
 
 #[cfg(feature = "daemon")]
@@ -1440,8 +1451,12 @@ mod tests {
         };
         append(&path, &priced).unwrap();
         append(&path, &local).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![priced, local]);
         let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            serde_json::to_string(&priced).unwrap()
+        );
+        assert_eq!(read(&path).unwrap(), vec![priced, local]);
         let lines: Vec<Value> = text
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())

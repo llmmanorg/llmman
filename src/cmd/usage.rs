@@ -84,7 +84,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
     let path = crate::usage::path()?;
     let mut entries: Vec<LedgerLine> = crate::promptlog::read_lines(&path)
         .with_context(|| format!("read usage ledger {}", path.display()))?;
-    filter(&mut entries, args, Utc::now())?;
+    let limited = filter(&mut entries, args, Utc::now())?;
 
     let out = if args.raw {
         let mut out = String::new();
@@ -101,7 +101,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&row_json(&total, None))?
             )
         } else {
-            table(&[total], None)
+            table(&[total], None, limited)
         }
     } else {
         let rows = group(&entries, args.by);
@@ -109,25 +109,27 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
             let rows: Vec<Value> = rows.iter().map(|r| row_json(r, Some(args.by))).collect();
             format!("{}\n", serde_json::to_string_pretty(&rows)?)
         } else {
-            table(&rows, Some(args.by))
+            table(&rows, Some(args.by), limited)
         }
     };
     crate::pager::emit("usage", &out, false)
 }
 
+/// Count matching replies that hit a limit before dropping those with
+/// no tokens from the summaries.
 fn filter(
     entries: &mut Vec<LedgerLine>,
     args: &UsageArgs,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     let in_window = window(args.since.as_deref(), args.until.as_deref(), now)?;
     let model = patterns(&args.model, args.ignore_case)?;
     let client = patterns(&args.client, args.ignore_case)?;
     let route = patterns(&args.route, args.ignore_case)?;
+    let mut limited = 0;
     entries.retain(|line| {
         let e = &line.entry;
-        (e.tokens.is_some() || (args.raw && line.overflowed))
-            && in_window(&e.time)
+        let matches = in_window(&e.time)
             && model.as_ref().is_none_or(|m| m.is_match(&e.model))
             && route.as_ref().is_none_or(|r| r.is_match(&e.route))
             && client
@@ -137,9 +139,13 @@ fn filter(
                 || args
                     .provider
                     .iter()
-                    .any(|p| p == e.provider.as_deref().unwrap_or("-")))
+                    .any(|p| p == e.provider.as_deref().unwrap_or("-")));
+        if matches && line.overflowed {
+            limited += 1;
+        }
+        matches && (e.tokens.is_some() || (args.raw && line.overflowed))
     });
-    Ok(())
+    Ok(limited)
 }
 
 /// A group's sums.
@@ -220,7 +226,7 @@ fn day(time: &str) -> String {
 
 /// Aligned columns as `llmman providers` prints; `by` is `None` for the
 /// `--total` row, which has no group column.
-fn table(rows: &[Row], by: Option<By>) -> String {
+fn table(rows: &[Row], by: Option<By>, limited: usize) -> String {
     let mut lines: Vec<Vec<String>> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     if let Some(by) = by {
@@ -245,6 +251,10 @@ fn table(rows: &[Row], by: Option<By>) -> String {
         line.push(crate::fmt::human_count(row.tokens.output));
         line.push(dollars(row));
         lines.push(line);
+    }
+    if limited != 0 {
+        let noun = if limited == 1 { "reply" } else { "replies" };
+        lines.push(vec![format!("{limited} {noun} hit a limit")]);
     }
     crate::fmt::columns(&lines, 4)
 }
@@ -368,7 +378,7 @@ mod tests {
         assert!((rows[0].cost - 4.0).abs() < 1e-9);
         assert_eq!(rows[2].provider, None);
 
-        let text = table(&rows, Some(By::Model));
+        let text = table(&rows, Some(By::Model), 0);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),

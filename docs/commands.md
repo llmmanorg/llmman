@@ -33,6 +33,10 @@ reference; this is the one-line summary of each subcommand.
 
 ## Raw usage exports
 
+The `llmman usage` table (including `--total`) shows how many matching
+replies hit a line or body limit, even if none of their counts survived.
+The note is absent when no reply hit a limit and never appears in JSON.
+
 `llmman usage --raw` marks a reply that exceeded a line or body limit with
 `"overflowed": true`. Any counts the decoder could read still contribute to
 totals. If it could read none, the raw row has `"tokens": null` and no cost,
