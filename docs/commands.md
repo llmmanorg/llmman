@@ -35,7 +35,13 @@ reference; this is the one-line summary of each subcommand.
 
 The `llmman usage` table (including `--total`) shows how many matching
 replies hit a line or body limit, even if none of their counts survived.
-The note is absent when no reply hit a limit and never appears in JSON.
+The note is absent when no reply hit a limit.
+
+`llmman usage --json` includes a numeric `limitedReplies` count per group,
+or one count for all matching replies with `--total`. A reply that hit a
+limit counts once, even if it kept some tokens. If a group lost every
+report, its JSON row has zero `requests` and a positive `limitedReplies`.
+The text table includes that group only in the note.
 
 `llmman usage --raw` marks a reply that exceeded a line or body limit with
 `"overflowed": true`. Any counts the decoder could read still contribute to

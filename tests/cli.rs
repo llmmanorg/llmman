@@ -89,6 +89,19 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     let total: serde_json::Value = serde_json::from_str(&usage(&["--total", "--json"])).unwrap();
     assert_eq!(total["requests"], 1);
     assert_eq!(total["outputTokens"], 3);
+    assert_eq!(total["limitedReplies"], 2);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&usage(&["--json"])).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["model"], "kept");
+    assert_eq!(rows[0]["limitedReplies"], 1);
+    assert_eq!(rows[1]["model"], "lost");
+    assert_eq!(rows[1]["limitedReplies"], 1);
+    assert_eq!(rows[1]["requests"], 0);
+    assert_eq!(rows[1]["unpricedRequests"], 0);
+    assert!(rows[1]["cost"].is_null());
+    let filtered: serde_json::Value =
+        serde_json::from_str(&usage(&["--total", "--json", "--model", "other"])).unwrap();
+    assert_eq!(filtered["limitedReplies"], 0);
     assert_eq!(usage(&["--raw"]).lines().count(), 2);
 }
 
