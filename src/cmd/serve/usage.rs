@@ -229,7 +229,7 @@ impl Drop for Pending {
             entry.price(cost);
         }
         let line = LedgerLine { entry, overflowed };
-        if let Err(e) = crate::promptlog::append_line(&self.log, &line) {
+        if let Err(e) = line.append(&self.log) {
             eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
         }
     }

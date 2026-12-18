@@ -54,6 +54,44 @@ fn serve_detach_conflicts_with_non_daemon_modes() {
     }
 }
 
+#[test]
+fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    for (model, tokens) in [
+        ("lost", None),
+        ("kept", Some(llmman::usage::Tokens::new(10, 0, 0, 3))),
+    ] {
+        let line = serde_json::json!({
+            "id": model, "model": model, "route": "/api/chat",
+            "time": "2026-10-06T12:00:00Z", "tokens": tokens, "overflowed": true,
+        });
+        llmman::promptlog::append_line(&path, &line).unwrap();
+    }
+    let usage = |args: &[&str]| {
+        let out = llmman()
+            .arg("usage")
+            .args(args)
+            .env("LLMMAN_MODELS", dir.path().join("store"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let table = usage(&[]);
+    assert!(table.ends_with("2 replies hit a limit\n"), "{table}");
+    assert!(table.contains("kept") && !table.contains("lost"));
+    let lost = usage(&["--model", "lost"]);
+    assert!(lost.ends_with("1 reply hit a limit\n"), "{lost}");
+    assert_eq!(lost.lines().count(), 2, "header and note only");
+    assert!(!usage(&["--model", "other"]).contains("limit"));
+    assert!(usage(&["--total"]).ends_with("2 replies hit a limit\n"));
+    let total: serde_json::Value = serde_json::from_str(&usage(&["--total", "--json"])).unwrap();
+    assert_eq!(total["requests"], 1);
+    assert_eq!(total["outputTokens"], 3);
+    assert_eq!(usage(&["--raw"]).lines().count(), 2);
+}
+
 #[cfg(unix)]
 #[test]
 fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
