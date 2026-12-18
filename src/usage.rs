@@ -627,6 +627,8 @@ impl Decoder {
 
     /// The longest stream line read, in bytes (default 16 MiB). A line over
     /// it is skipped, or with [`Decoder::metered`] ends the reading.
+    /// When a buffered document turns out to be a stream, a metered reader
+    /// still checks each line. A ledger keeps the document's body limit.
     pub fn line_limit(mut self, bytes: usize) -> Self {
         self.line_limit = bytes;
         self
@@ -814,8 +816,16 @@ impl Decoder {
             // A stream under the wrong content type is read by its own
             // rules: it is as complete as it says.
             Err(_) => {
-                body.split(|&b| b == b'\n').for_each(|line| self.line(line));
-                self.complete |= self.stopped;
+                self.lines = true;
+                for line in body.split(|&b| b == b'\n') {
+                    // A ledger already buffered the whole reply under the
+                    // body limit. Keep its final report even on a long line.
+                    if self.metered && line.len() > self.line_limit {
+                        self.over_limit();
+                        break;
+                    }
+                    self.line(line);
+                }
             }
         }
     }
@@ -1866,6 +1876,7 @@ mod tests {
             .unwrap();
         assert_eq!(cut.tokens, Tokens::new(3, 0, 0, 1));
         assert!(!cut.complete);
+        assert_eq!(whole(Dialect::Responses, interim), None);
         let closed = format!(
             "{interim}data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":3,\"output_tokens\":9}}}}}}\n\n"
         );
@@ -1874,10 +1885,52 @@ mod tests {
             .unwrap();
         assert_eq!(done.tokens, Tokens::new(3, 0, 0, 9));
         assert!(done.complete);
+        assert_eq!(whole(Dialect::Responses, &closed), Some(done));
         let whole = Decoder::document(Dialect::Responses)
             .read_evidence(br#"{"usage":{"input_tokens":3,"output_tokens":9}}"#)
             .unwrap();
         assert!(whole.complete, "a real document is whole");
+    }
+
+    #[test]
+    fn a_mislabelled_messages_stream_still_needs_the_delta() {
+        let start = format!("data: {}\n\n", SPLIT[0]);
+        assert_eq!(whole(Dialect::Anthropic, &start), None);
+        let delta = format!("{start}data: {}\n\n", SPLIT[2]);
+        let interim = whole(Dialect::Anthropic, &delta).unwrap();
+        assert_eq!(interim.tokens.output, 250);
+        assert!(!interim.complete);
+        let stopped = format!("{delta}data: {{\"type\":\"message_stop\"}}");
+        assert!(whole(Dialect::Anthropic, &stopped).unwrap().complete);
+    }
+
+    #[test]
+    fn a_buffered_ledger_keeps_a_large_delta_before_message_stop() {
+        let body = format!(
+            "data: {}\n\ndata: {}{}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            SPLIT[0],
+            " ".repeat(256),
+            SPLIT[2]
+        );
+        let evidence = Decoder::document(Dialect::Anthropic)
+            .line_limit(256)
+            .read_evidence(body.as_bytes())
+            .unwrap();
+        assert_eq!(evidence.tokens.output, 250);
+        assert!(evidence.complete);
+    }
+
+    #[test]
+    fn a_mislabelled_metered_stream_stops_at_the_line_limit() {
+        let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+        let body = format!(": {}\n\n{usage}", "x".repeat(usage.len()));
+        let mut metered = Decoder::document(Dialect::OpenAi)
+            .metered()
+            .line_limit(usage.len());
+        metered.observe(body.as_bytes());
+        metered.finish();
+        assert!(metered.overflowed());
+        assert_eq!(metered.evidence(), None);
     }
 
     /// A usage chunk with no choices ends a single-choice stream; with
