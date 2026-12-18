@@ -1334,7 +1334,7 @@ pub(super) async fn handle_openai_video_get(
             .filter(|(_, m)| m.media)
             .map(|(key, m)| {
                 m.in_flight += 1;
-                (m.port, ActivityGuard::new(&state, key))
+                (m.port, ActivityGuard::for_runner(&state, key, m.runner_id))
             })
             .collect();
         (ports, claims)

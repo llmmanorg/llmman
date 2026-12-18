@@ -213,6 +213,7 @@ pub(super) fn running_model_fixture(
     in_flight: u32,
 ) -> RunningModel {
     RunningModel {
+        runner_id: super::sched::next_runner_id(),
         process: ModelProcess::Local(Engine::LlamaServer, spawn_placeholder_process(), None),
         port: 0,
         digest: String::new(),
@@ -236,6 +237,24 @@ pub(super) fn running_model_fixture(
     }
 }
 
+/// Registers `model` under `key` and returns the claim on it that
+/// `ensure_model` would have handed back.
+pub(super) async fn claim_running(
+    state: &AppState,
+    key: &str,
+    model: RunningModel,
+) -> ActivityGuard {
+    let runner_id = model.runner_id;
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(key.into(), model);
+    ActivityGuard::for_runner(state, key, runner_id)
+}
+
 /// Like `running_model_fixture`, but with a caller-chosen `Engine`
 /// and `backend_model_path` — used by `backend_wire_model`'s own
 /// tests below, which need to distinguish an `Engine::Mlx` backend
@@ -245,6 +264,7 @@ pub(super) fn running_model_fixture_with_engine(
     backend_model_path: Option<&str>,
 ) -> RunningModel {
     RunningModel {
+        runner_id: super::sched::next_runner_id(),
         process: ModelProcess::Local(engine, spawn_placeholder_process(), None),
         port: 0,
         digest: String::new(),

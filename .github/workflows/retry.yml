@@ -28,25 +28,36 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           # Whole messages, from the start: a test that prints one of these
           # phrases is not a runner problem
           TRANSIENT: ^(The job was not acquired by Runner|The hosted runner lost communication with the server|The runner has received a shutdown signal|The job running on runner .* has exceeded the maximum execution time)
         run: |
           jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\(.id)\t\(.name)"')
+            --jq '.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\(.id)\t\(.conclusion)\t\(.name)"')
           [ -n "$jobs" ] || exit 0
           # Every failed job must have failed only by losing its runner or
           # timing out. A cancelled job also says "The operation was
           # canceled."; ignore it, the message left is the reason.
-          while IFS=$'\t' read -r id name; do
+          transient=0
+          while IFS=$'\t' read -r id conclusion name; do
             msgs=$(gh api --paginate "repos/$GH_REPO/check-runs/$id/annotations?per_page=100" \
               --jq '.[] | select(.annotation_level == "failure") | .message | gsub("\n"; " ") | select(. != "The operation was canceled.")')
             echo "$name: ${msgs:-no failure annotation}"
+            # A runner shutdown can leave a job cancelled with no message
+            # (job 152913180595). In a run that ended "failure" that is no
+            # reason to stay red if another job lost its runner (checked
+            # below); a run someone cancelled ends "cancelled" and is skipped.
+            if [ -z "$msgs" ] && [ "$conclusion" = cancelled ] && [ "$CONCLUSION" = failure ]; then
+              continue
+            fi
             if [ -z "$msgs" ] || grep -vqE "$TRANSIENT" <<<"$msgs"; then
               echo "not a runner problem, not retrying"
               exit 0
             fi
+            transient=1
           done <<<"$jobs"
+          [ "$transient" = 1 ] || { echo "no job lost its runner, not retrying"; exit 0; }
           # A newer commit has its own run; do not re-run a stale one beside it
           latest=$(gh run list --workflow ci.yml --branch main --event push --limit 1 --json databaseId --jq '.[0].databaseId')
           [ "$latest" = "$RUN" ] || { echo "superseded by run $latest"; exit 0; }

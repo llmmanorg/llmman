@@ -10,7 +10,7 @@ use super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES
 use super::sched::{reap_idle_models_once, DEFAULT_KEEP_ALIVE};
 use super::stream::stream_ollama;
 use super::test_support::{
-    headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
+    claim_running, headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
     serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
     test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
@@ -3582,19 +3582,16 @@ async fn enforce_max_loaded_models_reserves_a_pending_slot_for_an_in_flight_load
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own claim (fresh load or
-        // cache hit — either way it always claims one) already left
-        // it before this test's begin_activity call, same as a real
-        // handler would see it.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // in_flight: 1, as ensure_model's own claim (fresh load or
+    // cache hit — either way it always claims one) already left
+    // it before this test's begin_activity call, same as a real
+    // handler would see it.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
     let guard = begin_activity(claim, Some(Some(Duration::from_secs(42)))).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3620,6 +3617,38 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
     assert_eq!(m.keep_alive, Some(Duration::from_secs(42)));
 }
 
+/// A request that ends after its runner was unloaded and the model loaded
+/// again must not release, re-time or re-configure the new runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_outliving_its_runner_leaves_the_runner_that_replaced_it_alone() {
+    let state = test_state();
+    // The runner the request claimed is gone: unloaded, and loaded again.
+    let old = running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1);
+    let claim = ActivityGuard::for_runner(&state, "m", old.runner_id);
+    drop(old);
+    let replacement_idle_for = Duration::from_secs(120);
+    {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert(
+            "m".into(),
+            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), replacement_idle_for, 1),
+        );
+    }
+
+    let guard = begin_activity(claim, Some(None)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mgr = state.0.manager.lock().await;
+    let m = &mgr.running["m"];
+    assert_eq!(m.in_flight, 1, "the replacement's own claim was released");
+    assert_eq!(m.keep_alive, Some(DEFAULT_KEEP_ALIVE));
+    assert!(
+        m.last_active.elapsed() >= replacement_idle_for,
+        "the replacement's idle clock was reset"
+    );
+}
+
 /// Regression test: a `None` `keep_alive` override (what the
 /// OpenAI-compatible and Anthropic Messages routes pass, since
 /// neither has a `keep_alive` field of its own to read one from) must
@@ -3634,17 +3663,14 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(None, Duration::from_secs(600), 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(None, Duration::from_secs(600), 1),
+    )
+    .await;
     let guard = begin_activity(claim, None).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3677,15 +3703,14 @@ async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() 
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_releases_ensure_models_own_claim() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "m"), None).await;
+    refresh_activity(claim, None).await;
     // The guard's own Drop (releasing the claim) spawns a task —
     // give it a moment to run, same as every other ActivityGuard
     // drop test in this file.
@@ -3708,16 +3733,15 @@ async fn refresh_activity_releases_ensure_models_own_claim() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_with_none_pins_a_model_to_never_unload() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "preloaded".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "preloaded",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "preloaded"), None).await;
+    refresh_activity(claim, None).await;
 
     let mgr = state.0.manager.lock().await;
     assert_eq!(
