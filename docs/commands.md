@@ -48,6 +48,10 @@ The text table includes that group only in the note.
 totals. If it could read none, the raw row has `"tokens": null` and no cost,
 and totals exclude that reply.
 
+Use `llmman usage --raw --limited` to list just the replies that hit a
+limit, including those with no counts. The filter also works with summaries
+and other filters, for example `llmman usage --limited --since yesterday --by model`.
+
 Use a CLI that understands `overflowed` to export `usage.jsonl`. Older CLIs
 silently drop the flag and skip rows with null tokens. After a rollback,
 you can repeat the export with the newer CLI using the original ledger.
