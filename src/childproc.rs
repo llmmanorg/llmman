@@ -230,17 +230,8 @@ mod tests {
         registry
     }
 
-    /// Gone, or a zombie that may stay unreaped.
     fn ended(pid: i32) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return stat
-                .rsplit(')')
-                .next()
-                .is_some_and(|rest| rest.trim_start().starts_with('Z'));
-        }
-        // SAFETY: signal 0 only checks that the pid exists.
-        unsafe { libc::kill(pid, 0) != 0 }
+        crate::container::fake_runtime::ended(pid as u32)
     }
 
     fn wait_ended(pid: i32) {
