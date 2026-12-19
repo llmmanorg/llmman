@@ -42,7 +42,8 @@ on `/api/generate`) unloads immediately.
 Whichever way a model is unloaded, and when the daemon exits on SIGINT or
 SIGTERM, its backend is stopped with it; a container backend is stopped
 and removed by name, so none keeps running (or holding GPU memory) once
-`llmman ps` no longer lists its model.
+`llmman ps` no longer lists its model. If the runtime cannot confirm a container is gone, the
+unload fails with 503 and the model stays listed.
 
 ## Ollama API notes
 

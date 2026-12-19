@@ -1800,7 +1800,8 @@ pub struct Container {
 
 enum StopState {
     Running,
-    Stopping(Option<std::thread::JoinHandle<()>>),
+    Stopping(std::thread::JoinHandle<bool>),
+    Gone,
 }
 
 impl std::ops::Deref for Container {
@@ -1875,7 +1876,7 @@ impl Container {
     /// Starts stopping and removing the container on a thread of its own,
     /// once; returns at once.
     fn begin_stop(&mut self) {
-        if matches!(self.stop, StopState::Stopping(_)) {
+        if !matches!(self.stop, StopState::Running) {
             return;
         }
         // Until when the container may still appear: the runtime can finish
@@ -1898,28 +1899,47 @@ impl Container {
             .name("container-stop".into())
             .spawn(move || {
                 let _in_flight = in_flight;
-                remove_container(&thread_cli, &thread_name, retry_until);
-            })
-            .ok();
-        // A thread that cannot be had is no reason to leave the container.
-        if handle.is_none() {
-            remove_container(&cli, &name, retry_until);
+                remove_container(&thread_cli, &thread_name, retry_until)
+            });
+        self.stop = match handle {
+            Ok(handle) => StopState::Stopping(handle),
+            // A thread that cannot be had is no reason to leave the container.
+            Err(_) => Self::settled(remove_container(&cli, &name, retry_until)),
+        };
+    }
+
+    fn settled(gone: bool) -> StopState {
+        if gone {
+            StopState::Gone
+        } else {
+            StopState::Running
         }
-        self.stop = StopState::Stopping(handle);
     }
 
     /// Stops the container and waits until it is gone, then reaps the CLI
-    /// process, so the memory is free when this returns.
-    pub async fn stop(&mut self) {
+    /// process, so the memory is free when this returns. Fails when the
+    /// runtime cannot confirm the container is gone; it may still hold its
+    /// memory, and the next `stop` or the drop tries again.
+    pub async fn stop(&mut self) -> Result<()> {
         self.begin_stop();
-        if let StopState::Stopping(handle) = &mut self.stop {
-            if let Some(handle) = handle.take() {
-                let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        match std::mem::replace(&mut self.stop, StopState::Running) {
+            StopState::Stopping(handle) => {
+                let gone = tokio::task::spawn_blocking(move || handle.join().unwrap_or(false))
+                    .await
+                    .unwrap_or(false);
+                self.stop = Self::settled(gone);
             }
+            other => self.stop = other,
         }
         // The CLI exits with its container; this reaps it, and ends one
         // whose container never came up.
         let _ = self.child.kill().await;
+        anyhow::ensure!(
+            matches!(self.stop, StopState::Gone),
+            "could not confirm that container {} is gone",
+            self.name
+        );
+        Ok(())
     }
 }
 
@@ -1930,8 +1950,8 @@ impl Container {
 /// fail for a container that no longer exists, which is the goal reached,
 /// so a failure is only retried until `retry_until`, while the CLI that
 /// creates the container may not have yet. The whole cleanup stays within
-/// [`CLEANUP_BUDGET`].
-fn remove_container(cli: &Path, name: &str, retry_until: Instant) {
+/// [`CLEANUP_BUDGET`]. Returns whether the container is confirmed gone.
+fn remove_container(cli: &Path, name: &str, retry_until: Instant) -> bool {
     let end = Instant::now() + CLEANUP_BUDGET;
     let left = || end.saturating_duration_since(Instant::now());
     loop {
@@ -1944,11 +1964,11 @@ fn remove_container(cli: &Path, name: &str, retry_until: Instant) {
         );
         let removed = runtime_ok(cli, &["rm", "--force", name], RM_TIMEOUT.min(left()));
         if stopped == Some(true) || removed == Some(true) {
-            return;
+            return true;
         }
         // The CLI itself will not run, and said so.
         if stopped.is_none() {
-            return;
+            return false;
         }
         if Instant::now() >= retry_until {
             break;
@@ -1958,9 +1978,11 @@ fn remove_container(cli: &Path, name: &str, retry_until: Instant) {
     // Both commands fail for a container that is gone and for a runtime
     // that cannot be reached; only a listing that comes back empty tells
     // them apart.
-    if !confirmed_gone(cli, name, Duration::from_secs(2).min(left())) {
+    let gone = confirmed_gone(cli, name, Duration::from_secs(2).min(left()));
+    if !gone {
         eprintln!("[llmman] warning: could not confirm that container {name} is gone");
     }
+    gone
 }
 
 /// Whether the runtime answers and lists no container called `name`.
@@ -2185,6 +2207,10 @@ case "$1" in
     ;;
   stop|rm)
     for name; do :; done
+    if [ -f "$dir/unreachable" ]; then
+      echo "Cannot connect to the daemon" >&2
+      exit 1
+    fi
     if [ ! -f "$dir/$name.pid" ]; then
       echo "Error: No such container: $name" >&2
       exit 1
@@ -2227,6 +2253,12 @@ esac
 
         pub(crate) fn cli(&self) -> PathBuf {
             self.dir.join("docker")
+        }
+
+        /// Points `container` at a runtime CLI that does not exist, so its
+        /// stop cannot be confirmed.
+        pub(crate) fn lose_cli(container: &mut Container) {
+            container.cli = PathBuf::from("/nonexistent/llmman-fake-runtime");
         }
 
         /// Makes every `ps` fail, as with a daemon that is down.
@@ -4048,7 +4080,7 @@ mod tests {
             let runtime = FakeRuntime::new("stop");
             let mut container = runtime.run();
             let pid = runtime.started(&container);
-            container.stop().await;
+            container.stop().await.unwrap();
             assert!(ended(pid), "the container is still running");
             let name = container.name().to_owned();
             let commands = runtime.commands();
@@ -4075,7 +4107,7 @@ mod tests {
             let pid = runtime.started(&container);
             container.kill().await.unwrap();
             assert!(!ended(pid), "the fake runtime does not model a client");
-            container.stop().await;
+            container.stop().await.unwrap();
             assert!(ended(pid));
         }
 
@@ -4094,8 +4126,8 @@ mod tests {
             let runtime = FakeRuntime::new("once");
             let mut container = runtime.run();
             runtime.started(&container);
-            container.stop().await;
-            container.stop().await;
+            container.stop().await.unwrap();
+            container.stop().await.unwrap();
             drop(container);
             wait_for_stops(Duration::from_secs(30));
             let stops = runtime
@@ -4136,7 +4168,7 @@ mod tests {
             runtime.requested(&container);
             let name = container.name().to_owned();
             container.kill().await.unwrap();
-            container.stop().await;
+            container.stop().await.unwrap();
             assert_eq!(
                 runtime.ended_containers(),
                 [name],
@@ -4163,6 +4195,21 @@ mod tests {
             ));
         }
 
+        /// A stop the runtime cannot confirm is an error, and the container
+        /// is stopped by a later attempt.
+        #[tokio::test]
+        async fn a_stop_that_cannot_be_confirmed_fails_and_can_be_retried() {
+            let runtime = FakeRuntime::new("unconfirmed");
+            let mut container = runtime.run();
+            let pid = runtime.started(&container);
+            let cli = std::mem::replace(&mut container.cli, PathBuf::from("/nonexistent/cli"));
+            assert!(container.stop().await.is_err());
+            assert!(!ended(pid), "the container was never told to stop");
+            container.cli = cli;
+            container.stop().await.unwrap();
+            assert!(ended(pid));
+        }
+
         #[test]
         fn a_stalled_runtime_command_is_killed() {
             let started = Instant::now();
@@ -4174,11 +4221,12 @@ mod tests {
         #[test]
         fn a_missing_runtime_is_not_retried_forever() {
             let started = Instant::now();
-            remove_container(
+            let gone = remove_container(
                 Path::new("/nonexistent/llmman-fake-runtime"),
                 "x",
                 Instant::now() + CREATE_WAIT,
             );
+            assert!(!gone);
             assert!(started.elapsed() < Duration::from_secs(5));
         }
     }

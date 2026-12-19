@@ -713,11 +713,12 @@ impl ModelProcess {
     /// replacement, so a still-exiting old server can't linger and race
     /// the new one (each retry also gets its own fresh port as a second
     /// safety net — see that loop's own comment).
-    async fn stop_and_wait(&mut self) {
+    ///
+    /// Fails when a container cannot be confirmed gone.
+    async fn stop_and_wait(&mut self) -> anyhow::Result<()> {
         match self {
             ModelProcess::Container(_, _, container) => {
-                container.stop().await;
-                return;
+                return container.stop().await;
             }
             #[cfg(unix)]
             ModelProcess::Local(Engine::Vllm | Engine::VllmOmni | Engine::Sglang, _, pid) => {
@@ -731,6 +732,7 @@ impl ModelProcess {
         // an already-successful graceful stop above, this is a no-op
         // beyond confirming the process is actually gone.
         let _ = self.child_mut().kill().await;
+        Ok(())
     }
 }
 
@@ -1293,10 +1295,13 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
         let resolved = crate::shortnames::resolve(model).map_err(AppError::bad_request)?;
         canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
     };
-    let unloaded = state.0.manager.lock().await.running.remove(&canonical);
-    if let Some(running) = unloaded {
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        take_reserved(state, &mut mgr, &canonical)
+    };
+    if let Some(unloaded) = unloaded {
         metrics::record_model_unload(&canonical, UnloadReason::Requested);
-        stop_all(vec![running]).await;
+        stop_all(state, vec![unloaded]).await?;
         return Ok(());
     }
     // Nothing was loaded under that key. A provider-routed model never is,
@@ -1332,9 +1337,9 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
             })
             .map(|(key, _)| key.clone())
             .min_by_key(|key| *key != spelled);
-        if let Some(running) = key.and_then(|key| mgr.running.remove(&key)) {
+        if let Some(unloaded) = key.and_then(|key| take_reserved(state, &mut mgr, &key)) {
             drop(mgr);
-            stop_all(vec![running]).await;
+            stop_all(state, vec![unloaded]).await?;
             return Ok(());
         }
     }
@@ -1485,14 +1490,59 @@ async fn check_running_by_digest(
     Some((key, port, guard))
 }
 
+/// A model taken out of `running`, with its slot reserved until its
+/// backend has stopped.
+type Unloaded = (String, RunningModel, PendingLoadGuard);
+
+/// Removes `key` from `running` and reserves its slot under the same lock,
+/// so a concurrent load cannot count the slot as free while the backend
+/// still holds its memory.
+fn take_reserved(state: &AppState, mgr: &mut ModelManager, key: &str) -> Option<Unloaded> {
+    let running = mgr.running.remove(key)?;
+    let slot = PendingLoadGuard::reserve(state, mgr);
+    Some((key.to_owned(), running, slot))
+}
+
+/// Stops `running`'s backend. If it cannot be confirmed gone, the model
+/// goes back into `running`, so its slot stays taken and a later unload,
+/// eviction or the daemon's exit stops it again.
+async fn stop_or_restore(
+    state: &AppState,
+    key: String,
+    mut running: RunningModel,
+) -> anyhow::Result<()> {
+    let stopped = running.process.stop_and_wait().await;
+    if let Err(e) = &stopped {
+        eprintln!("[llmman] {key}: {e:#}");
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .entry(key)
+            .or_insert(running);
+    }
+    stopped
+}
+
 /// Stops each of `models`' backends at once and waits until every one is
 /// gone, so a model that has left `running` is not still holding memory
-/// when its unloader returns.
-async fn stop_all(models: Vec<RunningModel>) {
-    futures::future::join_all(models.into_iter().map(|mut running| async move {
-        running.process.stop_and_wait().await;
-    }))
-    .await;
+/// when its unloader returns. Fails if any could not be stopped.
+async fn stop_all(state: &AppState, models: Vec<Unloaded>) -> Result<(), AppError> {
+    let results =
+        futures::future::join_all(models.into_iter().map(|(key, running, _slot)| async move {
+            let stopped = stop_or_restore(state, key.clone(), running).await;
+            stopped.map_err(|e| anyhow!("{key}: {e:#}"))
+        }))
+        .await;
+    match results.into_iter().find_map(Result::err) {
+        Some(e) => Err(AppError::status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not stop {e:#}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Evicts every currently-running model other than `model_ref` that
@@ -1507,10 +1557,10 @@ async fn stop_all(models: Vec<RunningModel>) {
 /// this knows whether retrying is actually worth it.
 async fn evict_other_models(state: &AppState, model_ref: &str) -> bool {
     let (evicted, _) = take_idle(state, model_ref, |_| true, UnloadReason::Oom, false).await;
-    let any = !evicted.is_empty();
-    for (name, mut running) in evicted {
+    let mut any = false;
+    for (name, running) in evicted {
         eprintln!("[llmman] evicting {name} to free memory before retrying {model_ref}");
-        running.process.stop_and_wait().await;
+        any |= stop_or_restore(state, name, running).await.is_ok();
     }
     any
 }
@@ -1541,13 +1591,7 @@ async fn take_idle(
             taken.push((key, running));
         }
     }
-    let slot = (reserve && !taken.is_empty()).then(|| {
-        mgr.pending_loads += 1;
-        PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        }
-    });
+    let slot = (reserve && !taken.is_empty()).then(|| PendingLoadGuard::reserve(state, &mut mgr));
     (taken, slot)
 }
 
@@ -1601,11 +1645,7 @@ async fn retire_for_context(
             continue;
         }
         let mut retired = mgr.running.remove(model_ref)?;
-        mgr.pending_loads += 1;
-        let reserved = PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        };
+        let reserved = PendingLoadGuard::reserve(state, &mut mgr);
         metrics::record_model_unload(model_ref, UnloadReason::Reloaded);
         drop(mgr);
         eprintln!(
@@ -1615,7 +1655,7 @@ async fn retire_for_context(
                 .map_or_else(|| "an unknown size".to_string(), |n| n.to_string()),
             effective_ctx(want, retired.trained_ctx),
         );
-        retired.process.stop_and_wait().await;
+        let _ = retired.process.stop_and_wait().await;
         return Some(reserved);
     }
 }
@@ -1637,6 +1677,15 @@ struct PendingLoadGuard {
 }
 
 impl PendingLoadGuard {
+    /// Takes a slot under the manager lock the caller holds.
+    fn reserve(state: &AppState, mgr: &mut ModelManager) -> Self {
+        mgr.pending_loads += 1;
+        Self {
+            state: state.clone(),
+            armed: true,
+        }
+    }
+
     /// Releases the reservation immediately, under a lock the caller
     /// already holds, and disarms so `Drop` doesn't release it twice.
     fn release_into(&mut self, mgr: &mut ModelManager) {
@@ -1693,20 +1742,13 @@ async fn enforce_max_loaded_models(
         // what `llmman_models_loading` counts, and unbounded is the
         // default, so an unarmed guard here would leave that gauge
         // reading zero on almost every daemon.
-        state.0.manager.lock().await.pending_loads += 1;
-        return Ok(PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        });
+        let mut mgr = state.0.manager.lock().await;
+        return Ok(PendingLoadGuard::reserve(state, &mut mgr));
     }
     loop {
         let mut mgr = state.0.manager.lock().await;
         if mgr.running.len() + mgr.pending_loads < max_loaded {
-            mgr.pending_loads += 1;
-            return Ok(PendingLoadGuard {
-                state: state.clone(),
-                armed: true,
-            });
+            return Ok(PendingLoadGuard::reserve(state, &mut mgr));
         }
         if mgr.running.len() < max_loaded {
             // Capacity is only used up by other loads' reservations,
@@ -1735,12 +1777,8 @@ async fn enforce_max_loaded_models(
         // could see the room this eviction is about to free and steal
         // it while `stop_and_wait` below is still in flight, briefly
         // running one backend over the configured cap.
-        mgr.pending_loads += 1;
-        let reserved = PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        };
-        let mut running = mgr
+        let reserved = PendingLoadGuard::reserve(state, &mut mgr);
+        let running = mgr
             .running
             .remove(&victim)
             .expect("victim key was just looked up under this same lock");
@@ -1749,7 +1787,15 @@ async fn enforce_max_loaded_models(
         eprintln!(
             "[llmman] evicting {victim} to free a loaded-model slot (LLMMAN_MAX_LOADED_MODELS={max_loaded})"
         );
-        running.process.stop_and_wait().await;
+        if stop_or_restore(state, victim.clone(), running)
+            .await
+            .is_err()
+        {
+            return Err(AppError::status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("could not stop {victim} to free a loaded-model slot — try again"),
+            ));
+        }
         return Ok(reserved);
     }
 }
@@ -3142,7 +3188,7 @@ async fn resolve_target(
                     return Err(e.into());
                 }
                 // See ModelProcess::stop_and_wait's own doc comment.
-                process.stop_and_wait().await;
+                let _ = process.stop_and_wait().await;
 
                 // Cheapest fallback first: free memory without changing
                 // anything about how this model itself gets loaded, by

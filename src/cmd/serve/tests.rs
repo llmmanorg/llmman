@@ -3561,6 +3561,89 @@ async fn eviction_stops_the_evicted_models_container_before_returning() {
     drop(guard);
 }
 
+/// A model that has left `running` for good keeps its slot taken until its
+/// container is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unloaded_models_slot_is_reserved_until_its_container_is_gone() {
+    use crate::container::fake_runtime::{ended, FakeRuntime};
+    let runtime = FakeRuntime::new("slot");
+    let state = test_state();
+    let (model, pid) = running_container_fixture(&runtime, Duration::ZERO);
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert("m".into(), model);
+        let unloaded = take_reserved(&state, &mut mgr, "m").unwrap();
+        assert_eq!((mgr.running.len(), mgr.pending_loads), (0, 1));
+        unloaded
+    };
+
+    stop_all(&state, vec![unloaded]).await.unwrap();
+
+    assert!(ended(pid));
+    for _ in 0..100 {
+        if state.0.manager.lock().await.pending_loads == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the slot was never released");
+}
+
+/// A stop the runtime cannot confirm is reported, and the model stays in
+/// `running` so its slot is not handed to another load.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_stop_fails_the_unload_and_keeps_the_model() {
+    use crate::container::fake_runtime::FakeRuntime;
+    let runtime = FakeRuntime::new("unconfirmed-unload");
+    let state = test_state();
+    let (mut model, pid) = running_container_fixture(&runtime, Duration::ZERO);
+    let ModelProcess::Container(_, _, container) = &mut model.process else {
+        unreachable!()
+    };
+    FakeRuntime::lose_cli(container);
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert("m".into(), model);
+        take_reserved(&state, &mut mgr, "m").unwrap()
+    };
+
+    let err = stop_all(&state, vec![unloaded]).await.unwrap_err();
+
+    assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.0.manager.lock().await.running.contains_key("m"));
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+/// Eviction must not start a replacement beside a container it could not
+/// stop.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn eviction_fails_when_the_victims_container_cannot_be_confirmed_gone() {
+    use crate::container::fake_runtime::FakeRuntime;
+    let runtime = FakeRuntime::new("unconfirmed-evict");
+    let state = test_state();
+    let (mut victim, pid) = running_container_fixture(&runtime, Duration::from_secs(300));
+    let ModelProcess::Container(_, _, container) = &mut victim.process else {
+        unreachable!()
+    };
+    FakeRuntime::lose_cli(container);
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("victim".into(), victim);
+
+    let err = enforce_max_loaded_models(&state, 1).await.unwrap_err();
+
+    assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.0.manager.lock().await.running.contains_key("victim"));
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn evicting_for_an_oom_retry_stops_the_containers_it_frees() {

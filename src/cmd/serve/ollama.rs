@@ -1256,11 +1256,11 @@ async fn evict_if_retagged(state: &AppState, reference: &str, digest: &str) {
         .collect();
     let mut unloaded = Vec::new();
     for key in stale {
-        unloaded.extend(mgr.running.remove(&key));
+        unloaded.extend(super::take_reserved(state, &mut mgr, &key));
         metrics::record_model_unload(&key, UnloadReason::Requested);
     }
     drop(mgr);
-    super::stop_all(unloaded).await;
+    let _ = super::stop_all(state, unloaded).await;
 }
 
 // -- Ollama /api/blobs, /api/create --------------------------------------------
