@@ -731,11 +731,14 @@ const USER_AGENT: &str = concat!("llmman/", env!("CARGO_PKG_VERSION"));
 /// since these responses are small. Shared with `crate::sources`, whose
 /// own listing APIs (ModelScope, NGC, GCS) have the same shape.
 pub(crate) fn api_client() -> Result<reqwest::Client> {
-    crate::auth::trusted_client()?
+    api_client_builder()?.build().context("build HF API client")
+}
+
+/// [`api_client`] before it is built, for a caller that adds a setting.
+pub(crate) fn api_client_builder() -> Result<reqwest::ClientBuilder> {
+    Ok(crate::auth::trusted_client()?
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(120))
-        .build()
-        .context("build HF API client")
+        .timeout(Duration::from_secs(120)))
 }
 
 /// The HTTP client used for actually downloading HuggingFace file

@@ -48,6 +48,15 @@ pub(crate) async fn pull(reference: &str, target: &Target<'_>) -> Result<()> {
     pull_with(reference, target, Settings::from_config()?).await
 }
 
+/// The lock file of the staging directory `dir`. It sits beside the
+/// directory, not in it, so removing the directory never replaces the file
+/// that other pulls wait on.
+pub(crate) fn staging_lock_path(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
 /// The staging directory of one torrent: its downloaded files, a copy of its
 /// metainfo, and a lock so two pulls of it do not share the files.
 struct Staging {
@@ -59,18 +68,18 @@ struct Staging {
 
 impl Staging {
     fn open(layout: &Path, hash: &InfoHash) -> Result<Self> {
-        let dir = layout
-            .join("blobs")
-            .join("tmp")
-            .join(format!("{STAGING_PREFIX}{}", hash.hex()));
-        let lock = crate::managed::InstallLock::acquire_noting(
-            &dir,
+        let tmp = layout.join("blobs").join("tmp");
+        std::fs::create_dir_all(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let dir = tmp.join(format!("{STAGING_PREFIX}{}", hash.hex()));
+        let lock = crate::managed::InstallLock::acquire_file(
+            &staging_lock_path(&dir),
             "another llmman process is pulling this torrent; waiting for it to finish",
         )?;
         Ok(Self {
+            // What an earlier pull left is not lost when this one fails early.
+            keep: dir.join("data").is_dir(),
             dir,
             lock: Some(lock),
-            keep: false,
         })
     }
 
@@ -90,10 +99,10 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if !self.keep {
-            // Closed first: Windows will not delete a locked file.
-            self.lock.take();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+        // Released last, so a waiting pull never sees a half-removed directory.
+        self.lock.take();
     }
 }
 
@@ -126,6 +135,10 @@ async fn pull_with(reference: &str, target: &Target<'_>, settings: Settings) -> 
     }
 
     let mut staging = Staging::open(target.layout_dir, &swarm.hash)?;
+    // A pull that held the lock may have stored it while this one waited.
+    if cached(target, &canonical, &swarm.hash, &label)? {
+        return Ok(());
+    }
     let mut client: Option<Client> = None;
     let result = fetch(
         reference,
@@ -145,7 +158,7 @@ async fn pull_with(reference: &str, target: &Target<'_>, settings: Settings) -> 
     let data = staging.data();
     let mut packed = Vec::with_capacity(plan.files.len());
     for (_, rel, len) in &plan.files {
-        let path = rel.split('/').fold(data.clone(), |p, part| p.join(part));
+        let path = staged_path(&data, rel);
         let found = std::fs::symlink_metadata(&path)
             .with_context(|| format!("the download left no file {rel}"))?;
         if !found.file_type().is_file() || found.len() != *len {
@@ -169,6 +182,28 @@ async fn pull_with(reference: &str, target: &Target<'_>, settings: Settings) -> 
     )?;
     staging.finish();
     Ok(())
+}
+
+fn staged_path(data: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(data.to_path_buf(), |p, part| p.join(part))
+}
+
+/// The bytes a file of `len` still needs on disk: what `path` already holds
+/// on disk is not needed again. Counts blocks, not length, because the client
+/// may preallocate a sparse file. Only Unix reports blocks; elsewhere the
+/// whole length counts.
+fn bytes_needed(path: &Path, len: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(found) = std::fs::symlink_metadata(path) {
+            return len.saturating_sub(found.blocks().saturating_mul(512));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    len
 }
 
 fn progress_status(target: &Target<'_>, status: &str) {
@@ -242,14 +277,16 @@ async fn fetch(
             ""
         },
     );
+    let data = staging.data();
     ensure_room(
         reference,
         target,
-        plan.files.iter().map(|(_, _, len)| *len as i64),
+        plan.files
+            .iter()
+            .map(|(_, rel, len)| bytes_needed(&staged_path(&data, rel), *len) as i64),
     )?;
 
-    std::fs::create_dir_all(staging.data())
-        .with_context(|| format!("create {}", staging.data().display()))?;
+    std::fs::create_dir_all(&data).with_context(|| format!("create {}", data.display()))?;
     write_saved_metainfo(staging, &meta.torrent)?;
     // From here a later pull can use what the client writes.
     staging.keep = true;
@@ -261,7 +298,7 @@ async fn fetch(
     let client = client.insert(started);
     let only: Vec<usize> = plan.files.iter().map(|(i, _, _)| *i).collect();
     client
-        .download(&meta, &only, plan.bytes, &staging.data(), swarm, key)
+        .download(&meta, &only, plan.bytes, &data, swarm, key)
         .await?;
     Ok((meta, plan))
 }
@@ -329,15 +366,23 @@ async fn fetch_bounded(url: &str) -> Result<Vec<u8>> {
     use futures::StreamExt as _;
 
     let shown = reference::display(url);
-    let response = crate::hf::api_client()?
+    // The reference says https, and no redirect hop may drop to http.
+    let response = crate::hf::api_client_builder()?
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                attempt.error("redirected to a URL that is not https")
+            } else if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .context("build the metainfo client")?
         .get(url)
         .send()
         .await
         .with_context(|| format!("fetch {shown}"))?;
-    // The reference says https; a redirect must not quietly drop to http.
-    if url.to_ascii_lowercase().starts_with("https:") && response.url().scheme() != "https" {
-        bail!("{shown} redirected to a URL that is not https");
-    }
     let status = response.status();
     if !status.is_success() {
         let err = anyhow::anyhow!("fetch {shown}: HTTP {}", status.as_u16());

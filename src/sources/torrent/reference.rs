@@ -123,8 +123,8 @@ fn url_path(rest: &str) -> &str {
 }
 
 fn ends_with_torrent(path: &str) -> bool {
-    path.len() >= ".torrent".len()
-        && path[path.len() - ".torrent".len()..].eq_ignore_ascii_case(".torrent")
+    let (path, suffix) = (path.as_bytes(), ".torrent".as_bytes());
+    path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn is_https_torrent(reference: &str) -> bool {
@@ -395,6 +395,32 @@ pub(crate) fn remember(swarm: &Swarm) {
     }
 }
 
+/// What a `run` or `launch` sends the daemon to pull `reference`: a
+/// `torrent://` name becomes a magnet link again when this process
+/// [remembers](remember) trackers or peers for it, since the daemon cannot
+/// see them. Anything else is returned as it is.
+pub(crate) fn pull_reference(reference: &str) -> String {
+    let Ok(Some(Parsed::Swarm(swarm))) = parse(reference) else {
+        return reference.to_string();
+    };
+    let swarm = with_hints(swarm);
+    if swarm.trackers.is_empty() && swarm.peers.is_empty() {
+        return reference.to_string();
+    }
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("xt", &format!("urn:btih:{}", swarm.hash.hex()));
+    if let Some(name) = &swarm.name {
+        query.append_pair("dn", name);
+    }
+    for tracker in &swarm.trackers {
+        query.append_pair("tr", tracker);
+    }
+    for peer in &swarm.peers {
+        query.append_pair("x.pe", &peer.to_string());
+    }
+    format!("magnet:?{}", query.finish())
+}
+
 /// `swarm` with the trackers and peers [remembered](remember) for its hash.
 pub(crate) fn with_hints(mut swarm: Swarm) -> Swarm {
     let hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -578,6 +604,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_sends_the_daemon_the_hints_this_process_holds() {
+        let hash = "ffeeddccbbaa99887766554433221100ffeeddcc";
+        let bare = format!("torrent://{hash}/pulled");
+        assert_eq!(pull_reference(&bare), bare);
+        normalize(&format!(
+            "magnet:?xt=urn:btih:{hash}&dn=pulled&tr=udp%3A%2F%2Ft.example%3A1%2Fannounce&x.pe=127.0.0.1:9"
+        ))
+        .unwrap();
+        let sent = pull_reference(&bare);
+        let again = swarm(&sent);
+        assert_eq!(canonical(&again), bare);
+        assert_eq!(again.trackers, ["udp://t.example:1/announce"]);
+        assert_eq!(again.peers, ["127.0.0.1:9".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(pull_reference("hf://owner/repo"), "hf://owner/repo");
+    }
+
+    #[test]
     fn a_metainfo_path_is_told_by_its_form_on_every_host() {
         for path in ["/srv/m.torrent", "/srv/M.TORRENT", "/m.torrent"] {
             for windows in [false, true] {
@@ -605,6 +648,8 @@ mod tests {
             "\\\\server\\share\\m.torrent",
             "C:",
             "",
+            "/\u{6a21}\u{578b}abc",
+            "/\u{e9}1234567",
         ] {
             for windows in [false, true] {
                 assert!(!names_metainfo_path(path, windows), "{path} {windows}");

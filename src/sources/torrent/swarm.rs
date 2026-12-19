@@ -25,6 +25,9 @@ use crate::hf::progress;
 const MAX_PIECE_LENGTH: u32 = 256 * 1024 * 1024;
 /// Most bytes of payload one torrent may claim (64 TiB).
 const MAX_TOTAL_BYTES: u64 = 64 << 40;
+/// How many pieces' worth of bytes may arrive without one passing its hash
+/// before they stop counting as a peer still sending data.
+const UNCHECKED_PIECES: u64 = 16;
 const POLL: Duration = Duration::from_millis(250);
 
 /// How a pull talks to the network. [`Settings::from_config`] is what
@@ -249,12 +252,21 @@ impl Client {
             initial_peers: (!swarm.peers.is_empty()).then(|| swarm.peers.clone()),
             ..Default::default()
         };
-        let adding = self
-            .session
-            .add_torrent(AddTorrent::from_url(magnet_uri(swarm)), Some(options));
+        // The library validates a peer's metadata inside `add_torrent` and
+        // divides by its piece length there, before `metadata_of` can refuse
+        // it. A task turns that panic into an error.
+        let session = self.session.clone();
+        let uri = magnet_uri(swarm);
+        let adding = tokio::spawn(async move {
+            session
+                .add_torrent(AddTorrent::from_url(uri), Some(options))
+                .await
+        });
+        let abort = adding.abort_handle();
         let response = tokio::time::timeout(self.settings.metadata_timeout, adding)
             .await
             .map_err(|_| {
+                abort.abort();
                 anyhow::anyhow!(
                     "no peer sent the torrent's metadata within {}s{}",
                     self.settings.metadata_timeout.as_secs(),
@@ -265,6 +277,7 @@ impl Client {
                     }
                 )
             })?
+            .map_err(|_| anyhow::anyhow!("a peer sent metadata the BitTorrent client cannot read"))?
             .context("fetch the torrent's metadata")?;
         match response {
             AddTorrentResponse::ListOnly(listed) => {
@@ -325,6 +338,12 @@ impl Client {
         progress::add_total(progress_key, wanted_bytes as i64);
         let mut reported = 0u64;
         let mut last_data = Instant::now();
+        // Bytes received, checked or not. A piece only counts as progress once
+        // it passes its hash, so a large piece on a slow link needs this to
+        // show that data is arriving.
+        let mut last_fetched = 0u64;
+        let mut fetched_at_progress = 0u64;
+        let unchecked_limit = u64::from(meta.piece_length).saturating_mul(UNCHECKED_PIECES);
         let mut ticker = tokio::time::interval(POLL);
         let outcome: Result<()> = loop {
             ticker.tick().await;
@@ -350,11 +369,21 @@ impl Client {
                     break Err(anyhow::anyhow!("the download stopped ({})", stats.state));
                 }
             }
+            let fetched = stats
+                .live
+                .as_ref()
+                .map_or(0, |live| live.snapshot.fetched_bytes);
             if have > reported {
                 progress::add_completed(progress_key, (have - reported) as i64);
                 reported = have;
+                fetched_at_progress = fetched;
+                last_data = Instant::now();
+            } else if fetched > last_fetched
+                && fetched.saturating_sub(fetched_at_progress) <= unchecked_limit
+            {
                 last_data = Instant::now();
             }
+            last_fetched = fetched;
             if have >= wanted_bytes {
                 break Ok(());
             }
@@ -393,5 +422,13 @@ impl Client {
     /// Stops the session and every connection it holds.
     pub(crate) async fn stop(self) {
         self.session.stop().await;
+    }
+}
+
+impl Drop for Client {
+    /// A pull that is cancelled never reaches [`Client::stop`], and the
+    /// listener task keeps the session alive after this last handle is gone.
+    fn drop(&mut self) {
+        self.session.cancellation_token().cancel();
     }
 }

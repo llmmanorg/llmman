@@ -119,7 +119,15 @@ fn remove_stale_torrent_staging(tmp_dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("torrent-"));
-        if !named || !path.is_dir() || !torrent_staging_is_stale(&path) {
+        if !named || !path.is_dir() {
+            continue;
+        }
+        // Held from the age check through the removal, so a pull cannot
+        // start using the directory in between.
+        let Some(_lock) = try_lock_staging(&path) else {
+            continue;
+        };
+        if !torrent_staging_is_stale(&path) {
             continue;
         }
         match std::fs::remove_dir_all(&path) {
@@ -135,8 +143,15 @@ fn remove_stale_torrent_staging(tmp_dir: &Path) {
     }
 }
 
-/// Whether nothing under `dir` is newer than [`STALE_TORRENT_STAGING_AGE`] and
-/// no pull holds `dir`'s lock. An entry whose time cannot be read counts as new.
+/// Takes the lock of the staging directory `dir` unless a pull holds it.
+fn try_lock_staging(dir: &Path) -> Option<std::fs::File> {
+    let lock =
+        crate::managed::open_lock_file(&crate::sources::torrent::staging_lock_path(dir)).ok()?;
+    lock.try_lock().ok().map(|()| lock)
+}
+
+/// Whether nothing under `dir` is newer than [`STALE_TORRENT_STAGING_AGE`].
+/// An entry whose time cannot be read counts as new.
 fn torrent_staging_is_stale(dir: &Path) -> bool {
     let newest = walkdir::WalkDir::new(dir)
         .into_iter()
@@ -144,20 +159,11 @@ fn torrent_staging_is_stale(dir: &Path) -> bool {
         .try_fold(SystemTime::UNIX_EPOCH, |newest, at| {
             at.map(|at| newest.max(at))
         });
-    let Some(newest) = newest else {
-        return false;
-    };
-    if !SystemTime::now()
-        .duration_since(newest)
-        .is_ok_and(|age| age >= STALE_TORRENT_STAGING_AGE)
-    {
-        return false;
-    }
-    match crate::managed::open_lock_file(&dir.join(".lock")) {
-        // Held by a pull that has been quiet for a week: leave it be.
-        Ok(lock) => lock.try_lock().is_ok(),
-        Err(_) => false,
-    }
+    newest.is_some_and(|newest| {
+        SystemTime::now()
+            .duration_since(newest)
+            .is_ok_and(|age| age >= STALE_TORRENT_STAGING_AGE)
+    })
 }
 
 fn remove_stale_temp_files(blobs_dir: &Path) -> anyhow::Result<()> {
@@ -414,11 +420,7 @@ mod tests {
         let staged = |name: &str, old: bool| {
             let dir = tmp.join(name);
             std::fs::create_dir_all(dir.join("data")).unwrap();
-            for file in [
-                dir.join(".lock"),
-                dir.join("metainfo.torrent"),
-                dir.join("data/w.bin"),
-            ] {
+            for file in [dir.join("metainfo.torrent"), dir.join("data/w.bin")] {
                 std::fs::write(&file, b"x").unwrap();
                 if old {
                     age(&file, week);
@@ -436,7 +438,9 @@ mod tests {
         let busy = staged("torrent-busy", true);
         std::fs::write(busy.join("data/w.bin"), b"more").unwrap();
         let locked = staged("torrent-locked", true);
-        let holder = crate::managed::open_lock_file(&locked.join(".lock")).unwrap();
+        let holder =
+            crate::managed::open_lock_file(&crate::sources::torrent::staging_lock_path(&locked))
+                .unwrap();
         holder.lock().unwrap();
         let other = tmp.join("hf-123.part");
         std::fs::write(&other, b"x").unwrap();

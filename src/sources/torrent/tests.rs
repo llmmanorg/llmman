@@ -147,6 +147,13 @@ impl Seeder {
     }
 }
 
+impl Drop for Seeder {
+    /// The session's listener task keeps it alive after the last handle goes.
+    fn drop(&mut self) {
+        self._session.cancellation_token().cancel();
+    }
+}
+
 fn settings() -> Settings {
     Settings {
         listen: None,
@@ -216,11 +223,26 @@ fn bytes_under(dir: &Path) -> u64 {
         .sum()
 }
 
+/// What a pull left in `blobs/tmp` besides the lock files, which stay.
+fn staging_left(layout: &Path) -> Vec<PathBuf> {
+    let tmp = layout.join("blobs").join("tmp");
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_none_or(|ext| ext != "lock"))
+        .collect()
+}
+
+/// The files under `dir`, not counting the lock files a pull leaves.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
+        .filter(|e| e.path().extension().is_none_or(|ext| ext != "lock"))
         .map(|e| e.path().to_path_buf())
         .collect()
 }
@@ -292,7 +314,7 @@ async fn a_magnet_pull_stores_what_a_local_import_of_the_same_files_stores() {
         "{stored} bytes under blobs for {packed_bytes} of payload"
     );
     assert!(
-        files_under(&layout.path().join("blobs").join("tmp")).is_empty(),
+        staging_left(layout.path()).is_empty(),
         "nothing is left in blobs/tmp"
     );
 }
@@ -611,9 +633,8 @@ async fn assert_refused(torrent: Vec<u8>, what: &str) -> String {
     .await
     .unwrap_or_else(|_| panic!("{what}: the pull hangs"))
     .expect_err(what);
-    let tmp = layout.path().join("blobs").join("tmp");
     assert!(
-        !tmp.exists() || std::fs::read_dir(&tmp).unwrap().next().is_none(),
+        staging_left(layout.path()).is_empty(),
         "{what}: staging left behind"
     );
     assert!(
@@ -817,6 +838,10 @@ async fn a_torrent_url_is_fetched_with_a_size_limit_and_its_errors_are_clear() {
         )
         .route("/missing.torrent", get(|| async { StatusCode::NOT_FOUND }))
         .route(
+            "/hop.torrent",
+            get(|| async { axum::response::Redirect::temporary("/ok.torrent") }),
+        )
+        .route(
             "/huge.torrent",
             get(|| async { vec![0u8; files::MAX_METAINFO_BYTES + 1024] }),
         );
@@ -833,6 +858,11 @@ async fn a_torrent_url_is_fetched_with_a_size_limit_and_its_errors_are_clear() {
         .await
         .unwrap_err();
     assert!(crate::storage::oci::is_source_not_found(&err), "{err:#}");
+    // A redirect to a URL that is not https is refused, not followed.
+    let err = read_metainfo_source(&Metainfo::Url(format!("{base}/hop.torrent")))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not https"), "{err:#}");
     let err = read_metainfo_source(&Metainfo::Url(format!("{base}/huge.torrent")))
         .await
         .unwrap_err();
@@ -1512,4 +1542,38 @@ async fn a_transfer_stores_the_model_under_its_destination_name_and_trusts_no_ca
         layers(layout.path(), destination),
         layers(layout.path(), &reference)
     );
+}
+
+#[test]
+fn staging_from_an_earlier_pull_survives_a_pull_that_fails_early() {
+    let layout = tempfile::tempdir().unwrap();
+    let hash = InfoHash([7; 20]);
+    let dir = staging_of(layout.path(), &hash);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data").join("w.bin"), b"kept").unwrap();
+    drop(Staging::open(layout.path(), &hash).unwrap());
+    assert!(dir.join("data").join("w.bin").exists());
+
+    let fresh = InfoHash([8; 20]);
+    let created = staging_of(layout.path(), &fresh);
+    std::fs::create_dir_all(&created).unwrap();
+    drop(Staging::open(layout.path(), &fresh).unwrap());
+    assert!(!created.exists(), "an empty directory is cleaned up");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_blocks_not_yet_on_disk_count_as_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.bin");
+    assert_eq!(bytes_needed(&path, 1 << 20), 1 << 20);
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(1 << 20).unwrap();
+    assert_eq!(
+        bytes_needed(&path, 1 << 20),
+        1 << 20,
+        "a sparse file is empty"
+    );
+    std::fs::write(&path, vec![1u8; 1 << 20]).unwrap();
+    assert_eq!(bytes_needed(&path, 1 << 20), 0);
 }

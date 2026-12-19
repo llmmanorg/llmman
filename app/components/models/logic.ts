@@ -54,7 +54,12 @@ function magnetName(link: string): string {
 
 /** A full reference (registry host, scheme or magnet link) to pull as typed, rather than a search. */
 export function isReference(text: string): boolean {
-  return isMagnet(text) || text.includes("://") || /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text);
+  return (
+    isMagnet(text) ||
+    text.includes("://") ||
+    /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text) ||
+    /^(\/|[a-z]:[\\/]).*\.torrent$/i.test(text)
+  );
 }
 
 /** Whether any tag of repository `name` is already in the local store. */
@@ -253,6 +258,12 @@ export function holdsRef(ref: string, local: readonly LocalModel[]): boolean {
   if (hash) return local.some((m) => infoHashOf(m.id) === hash);
   if (tagOf(ref) === ref) return isPulled(ref, local);
   return local.some((m) => sameRef(m.id, ref));
+}
+
+/** The stored model a magnet link or `torrent://` reference names, whatever its `dn`; else null. */
+export function storedTorrent<M extends LocalModel>(ref: string, local: readonly M[]): M | null {
+  const hash = infoHashOf(ref);
+  return (hash && local.find((m) => infoHashOf(m.id) === hash)) || null;
 }
 
 /** What a screen reader says for a version: `Q4_K_M, default, 17 GB, Fits this computer, on this computer`. */
