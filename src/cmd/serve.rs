@@ -95,7 +95,7 @@ use ollama::{
 };
 use openai::{
     handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
-    handle_openai_models, handle_openai_speech, handle_openai_systemone,
+    handle_openai_model, handle_openai_models, handle_openai_speech, handle_openai_systemone,
     handle_openai_transcriptions, handle_openai_translations, handle_openai_video_get,
     handle_openai_videos, handle_tts, local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
@@ -408,6 +408,9 @@ struct ModelManager {
 /// Everything `handle_ps` (and, transitively, `llmman ps`) needs to know
 /// about a running model — see cmd::ps for the CLI side of this.
 struct RunningModel {
+    /// Tells this load from a later one under the same name; see
+    /// `ActivityGuard::for_runner`.
+    runner_id: u64,
     process: ModelProcess,
     port: u16,
     /// Full manifest digest (e.g. "sha256:abcd...") from the OCI store,
@@ -449,6 +452,9 @@ struct RunningModel {
     /// `Some(sglang_served_model_name(..))` for `Engine::Sglang` (`:` is
     /// its LoRA separator), `None` otherwise.
     backend_model_path: Option<String>,
+    /// The backend's `/v1/models` fields for this load. Empty if it gave
+    /// none. Take only an Arc under the manager lock when listing.
+    model_facts: Arc<serde_json::Map<String, serde_json::Value>>,
     /// The per-request context window this load ended up with — see
     /// [`loaded_context_window`], which resolves it per engine. `None`
     /// only where the backend was left to pick its own (`Engine::Mlx`,
@@ -1415,7 +1421,10 @@ async fn check_running_for(
                 return None;
             }
             m.in_flight += 1;
-            return Some((m.port, ActivityGuard::new(state, model_ref)));
+            return Some((
+                m.port,
+                ActivityGuard::for_runner(state, model_ref, m.runner_id),
+            ));
         }
         eprintln!(
             "[llmman] {model_ref} was marked running on port {} but its process has exited — reloading",
@@ -1481,7 +1490,8 @@ async fn check_running_by_digest(
     }
     m.in_flight += 1;
     let port = m.port;
-    Some((key.clone(), port, ActivityGuard::new(state, &key)))
+    let guard = ActivityGuard::for_runner(state, &key, m.runner_id);
+    Some((key, port, guard))
 }
 
 /// Evicts every currently-running model other than `model_ref` that
@@ -3210,13 +3220,6 @@ async fn resolve_target(
         num_parallel,
         ctx_explicit,
     );
-    // ds4 reports its window, including the default it uses without --ctx.
-    let context_window = match process.engine() {
-        Engine::Ds4 => ds4_context_length(&state.0.client, port)
-            .await
-            .or(configured_window),
-        _ => configured_window,
-    };
     // A container gets LLMMAN_LLAMA_ARGS but not this environment.
     let inherits_env = matches!(process, ModelProcess::Local(..));
     let (thinking, budgeted) = match (&thinking_controls, process.engine()) {
@@ -3236,19 +3239,30 @@ async fn resolve_target(
     );
 
     let is_diffusion = matches!(model_path, ModelPath::Diffusion(_));
-    let parallel_slots = resolve_parallel_slots(
-        &state.0.client,
-        process.engine(),
-        is_diffusion,
-        num_parallel,
-        backend::llama_sets_parallel(&llama_extra_args, inherits_env),
-        port,
-    )
-    .await;
+    // Both probes are best effort. Overlap them before taking the manager lock.
+    let (parallel_slots, (context_window, model_facts)) = tokio::join!(
+        resolve_parallel_slots(
+            &state.0.client,
+            process.engine(),
+            is_diffusion,
+            num_parallel,
+            backend::llama_sets_parallel(&llama_extra_args, inherits_env),
+            port,
+        ),
+        resolve_model_facts(
+            &state.0.client,
+            process.engine(),
+            is_diffusion,
+            port,
+            configured_window
+        ),
+    );
     let mut mgr = state.0.manager.lock().await;
+    let runner_id = sched::next_runner_id();
     mgr.running.insert(
         model_ref.to_string(),
         RunningModel {
+            runner_id,
             process,
             port,
             digest,
@@ -3257,6 +3271,7 @@ async fn resolve_target(
             last_active: Instant::now(),
             last_active_wall: chrono::Utc::now(),
             backend_model_path,
+            model_facts: Arc::new(model_facts),
             context_window,
             keep_alive: default_keep_alive(),
             // 1, not 0 — see this function's own doc comment.
@@ -3279,8 +3294,37 @@ async fn resolve_target(
     Ok((
         model_ref.to_string(),
         Target::Local(port),
-        ActivityGuard::new(state, model_ref),
+        ActivityGuard::for_runner(state, model_ref, runner_id),
     ))
+}
+
+/// The window for local budgeting and the fields to show in `/v1/models`.
+/// Only ds4 uses the same reported window for both. Its configured fallback
+/// is for budgeting alone, never a claim about what the backend reported.
+async fn resolve_model_facts(
+    client: &Client,
+    engine: Engine,
+    is_diffusion: bool,
+    port: u16,
+    configured_window: Option<u32>,
+) -> (Option<u32>, serde_json::Map<String, serde_json::Value>) {
+    if engine == Engine::Ds4 {
+        let reported = ds4_context_length(client, port).await;
+        let mut facts = serde_json::Map::new();
+        if let Some(window) = reported {
+            facts.insert("context_length".to_string(), window.into());
+        }
+        return (reported.or(configured_window), facts);
+    }
+    let facts =
+        if !is_diffusion && matches!(engine, Engine::LlamaServer | Engine::Vllm | Engine::Sglang) {
+            openai::backend_model_facts(client, engine, port)
+                .await
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
+    (configured_window, facts)
 }
 
 /// Slot count for [`RunningModel::parallel_slots`]: llmman's own
@@ -5317,6 +5361,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         .merge(ollama_router())
         // OpenAI API
         .route("/v1/models", get(handle_openai_models))
+        .route("/v1/models/*model", get(handle_openai_model))
         .route("/v1/embeddings", post(handle_openai_embeddings))
         .route(
             "/v1/systemone",

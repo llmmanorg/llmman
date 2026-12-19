@@ -203,11 +203,17 @@ off by default.
   and tool name, and the bytes of text and of reasoning. A reply over a bound
   fails, and a Responses client is told with `response.failed`. A reply held
   whole is not held to the line bound, which its replayed stream would break.
-- `wire::responses::Options`: `honest_finish` reports a reply cut short as
-  `incomplete` and an unknown finish reason as a failure; `reasoning_text`
-  returns reasoning as `reasoning_text` content and reads it back on the next
-  request, as thinking models expect across tool calls; `generic_errors` makes
-  `response.failed` say only what kind of failure it was.
+- `wire::responses::Options` has four independent flags.
+  - `honest_finish` reports a cutoff as `incomplete` and an unknown finish
+    reason as a failure.
+  - `report_tool_truncation` reports a cutoff when the reply contains tool
+    calls. The daemon enables this flag. Named calls with complete JSON
+    objects stay `completed`, including wrapped freeform inputs. For raw
+    freeform text, the converter assumes the call that received the last
+    fragment was cut short. Earlier nonempty inputs are presumed complete.
+  - `reasoning_text` returns reasoning as `reasoning_text` content and reads
+    it back on the next request, as thinking models expect across tool calls.
+  - `generic_errors` limits `response.failed` to the kind of failure.
 - `Transcoder::failure` and `TranslatedResponse::failure` say why a Responses
   reply failed: a `wire::Failure` whose `FailureKind` (`Upstream`,
   `Unsupported`, `Limit`, `Malformed`) is safe to log and whose `detail` may

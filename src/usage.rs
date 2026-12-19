@@ -26,8 +26,8 @@
 //! ```
 //!
 //! The ledger file (`usage.jsonl`) is the daemon's: `llmman serve` appends a
-//! line per reply that reports usage, apart from the prompt log, and
-//! `LLMMAN_NOUSAGE` turns it off.
+//! line per reply that reports usage or exceeds a decoder limit. The raw
+//! ledger marks the latter with `overflowed`. `LLMMAN_NOUSAGE` turns it off.
 
 #[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
@@ -216,9 +216,12 @@ impl Cost {
     }
 }
 
-/// One line of the ledger.
+/// A ledger entry with reported token counts.
+pub type Entry = LedgerEntry<Tokens>;
+
+/// The raw ledger can also record a reply whose counts were lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
+pub struct LedgerEntry<T> {
     /// The prompt log's id for the request when it has one.
     pub id: String,
     /// RFC 3339, UTC, when the request arrived.
@@ -232,7 +235,7 @@ pub struct Entry {
     /// `User-Agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    pub tokens: Tokens,
+    pub tokens: T,
     /// The price at the time; absent (not zero) where there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<Rate>,
@@ -241,17 +244,42 @@ pub struct Entry {
     pub cost: Option<f64>,
 }
 
-impl Entry {
+impl<T: Copy + Into<Option<Tokens>>> LedgerEntry<T> {
     pub fn price(&mut self, cost: &Cost) {
-        let rate = Rate::of(cost, self.tokens.input);
-        self.cost = Some(rate.cost(&self.tokens));
+        let Some(tokens) = self.tokens.into() else {
+            return;
+        };
+        let rate = Rate::of(cost, tokens.input);
+        self.cost = Some(rate.cost(&tokens));
         self.rate = Some(rate);
+    }
+}
+
+/// The raw ledger also shows readings lost to a limit. A null token
+/// report stays out of the regular reader and its totals.
+#[cfg(feature = "daemon")]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LedgerLine<E = LedgerEntry<Option<Tokens>>> {
+    #[serde(flatten)]
+    pub entry: E,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflowed: bool,
+}
+
+#[cfg(feature = "daemon")]
+impl<E: Serialize> LedgerLine<E> {
+    pub(crate) fn append(&self, path: &Path) -> std::io::Result<()> {
+        crate::promptlog::append_line(path, self)
     }
 }
 
 #[cfg(feature = "daemon")]
 pub fn append(path: &Path, entry: &Entry) -> std::io::Result<()> {
-    crate::promptlog::append_line(path, entry)
+    LedgerLine {
+        entry,
+        overflowed: false,
+    }
+    .append(path)
 }
 
 #[cfg(feature = "daemon")]
@@ -627,6 +655,8 @@ impl Decoder {
 
     /// The longest stream line read, in bytes (default 16 MiB). A line over
     /// it is skipped, or with [`Decoder::metered`] ends the reading.
+    /// When a buffered document turns out to be a stream, a metered reader
+    /// still checks each line. A ledger keeps the document's body limit.
     pub fn line_limit(mut self, bytes: usize) -> Self {
         self.line_limit = bytes;
         self
@@ -726,6 +756,14 @@ impl Decoder {
         }
     }
 
+    fn check_line_limit(&mut self, len: usize) -> bool {
+        if len > self.line_limit {
+            self.over_limit();
+            return false;
+        }
+        true
+    }
+
     fn inspect(&mut self, chunk: &[u8]) {
         if !self.lines {
             if self.skipping {
@@ -743,21 +781,15 @@ impl Decoder {
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let (head, tail) = (&rest[..pos], &rest[pos + 1..]);
-            if self.buf.is_empty() && !self.skipping {
-                if head.len() <= self.line_limit {
+            if !self.skipping && self.check_line_limit(self.buf.len() + head.len()) {
+                if self.buf.is_empty() {
                     self.line(head);
                 } else {
-                    self.over_limit();
-                }
-            } else if !self.skipping {
-                if self.buf.len() + head.len() <= self.line_limit {
                     let mut line = std::mem::take(&mut self.buf);
                     line.extend_from_slice(head);
                     self.line(&line);
                     line.clear();
                     self.buf = line;
-                } else {
-                    self.over_limit();
                 }
             }
             if self.halted {
@@ -770,12 +802,11 @@ impl Decoder {
         if self.skipping {
             return;
         }
-        if self.buf.len() + rest.len() > self.line_limit {
-            self.skipping = true;
-            self.over_limit();
-            self.buf.clear();
-        } else {
+        if self.check_line_limit(self.buf.len() + rest.len()) {
             self.buf.extend_from_slice(rest);
+        } else {
+            self.skipping = true;
+            self.buf.clear();
         }
     }
 
@@ -814,8 +845,15 @@ impl Decoder {
             // A stream under the wrong content type is read by its own
             // rules: it is as complete as it says.
             Err(_) => {
-                body.split(|&b| b == b'\n').for_each(|line| self.line(line));
-                self.complete |= self.stopped;
+                self.lines = true;
+                for line in body.split(|&b| b == b'\n') {
+                    // A ledger already buffered the whole reply under the
+                    // body limit. Keep its final report even on a long line.
+                    if self.metered && !self.check_line_limit(line.len()) {
+                        break;
+                    }
+                    self.line(line);
+                }
             }
         }
     }
@@ -1413,8 +1451,12 @@ mod tests {
         };
         append(&path, &priced).unwrap();
         append(&path, &local).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![priced, local]);
         let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            serde_json::to_string(&priced).unwrap()
+        );
+        assert_eq!(read(&path).unwrap(), vec![priced, local]);
         let lines: Vec<Value> = text
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -1866,6 +1908,7 @@ mod tests {
             .unwrap();
         assert_eq!(cut.tokens, Tokens::new(3, 0, 0, 1));
         assert!(!cut.complete);
+        assert_eq!(whole(Dialect::Responses, interim), None);
         let closed = format!(
             "{interim}data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"input_tokens\":3,\"output_tokens\":9}}}}}}\n\n"
         );
@@ -1874,10 +1917,52 @@ mod tests {
             .unwrap();
         assert_eq!(done.tokens, Tokens::new(3, 0, 0, 9));
         assert!(done.complete);
+        assert_eq!(whole(Dialect::Responses, &closed), Some(done));
         let whole = Decoder::document(Dialect::Responses)
             .read_evidence(br#"{"usage":{"input_tokens":3,"output_tokens":9}}"#)
             .unwrap();
         assert!(whole.complete, "a real document is whole");
+    }
+
+    #[test]
+    fn a_mislabelled_messages_stream_still_needs_the_delta() {
+        let start = format!("data: {}\n\n", SPLIT[0]);
+        assert_eq!(whole(Dialect::Anthropic, &start), None);
+        let delta = format!("{start}data: {}\n\n", SPLIT[2]);
+        let interim = whole(Dialect::Anthropic, &delta).unwrap();
+        assert_eq!(interim.tokens.output, 250);
+        assert!(!interim.complete);
+        let stopped = format!("{delta}data: {{\"type\":\"message_stop\"}}");
+        assert!(whole(Dialect::Anthropic, &stopped).unwrap().complete);
+    }
+
+    #[test]
+    fn a_buffered_ledger_keeps_a_large_delta_before_message_stop() {
+        let body = format!(
+            "data: {}\n\ndata: {}{}\n\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            SPLIT[0],
+            " ".repeat(256),
+            SPLIT[2]
+        );
+        let evidence = Decoder::document(Dialect::Anthropic)
+            .line_limit(256)
+            .read_evidence(body.as_bytes())
+            .unwrap();
+        assert_eq!(evidence.tokens.output, 250);
+        assert!(evidence.complete);
+    }
+
+    #[test]
+    fn a_mislabelled_metered_stream_stops_at_the_line_limit() {
+        let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+        let body = format!(": {}\n\n{usage}", "x".repeat(usage.len()));
+        let mut metered = Decoder::document(Dialect::OpenAi)
+            .metered()
+            .line_limit(usage.len());
+        metered.observe(body.as_bytes());
+        metered.finish();
+        assert!(metered.overflowed());
+        assert_eq!(metered.evidence(), None);
     }
 
     /// A usage chunk with no choices ends a single-choice stream; with

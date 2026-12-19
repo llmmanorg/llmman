@@ -277,37 +277,55 @@ fn same_arch_linux_host() -> bool {
         && env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok(host_endian)
 }
 
-/// Same-arch Linux target (see `same_arch_linux_host`): no cross compiler is
-/// required, but a `CC_<triple>` set for the target (e.g. musl-gcc) is still
-/// handed to Go, as the cross path does; without one Go keeps the host `cc`
-/// (or a plain `CC` from the environment). GOOS and GOARCH are pinned to the
-/// Cargo target, so values inherited from the environment cannot build the
-/// shim for something else.
-fn configure_go_for_same_arch_linux(cmd: &mut Command) {
+/// `CGO_CFLAGS` for a musl target, with `_FORTIFY_SOURCE` turned off. Some
+/// glibc toolchains (Ubuntu's gcc) define it by default, and the shim's C
+/// code then calls `__fprintf_chk` and friends, which musl does not have, so
+/// the Rust link fails. Setting `CGO_CFLAGS` replaces Go's own default, hence
+/// the explicit `-g -O2` when the environment has none.
+fn musl_cgo_cflags() -> String {
+    println!("cargo:rerun-if-env-changed=CGO_CFLAGS");
+    let flags = env::var("CGO_CFLAGS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "-g -O2".to_owned());
+    format!("{flags} -U_FORTIFY_SOURCE")
+}
+
+/// Point `go build` at the Cargo target for a Linux build whose target is
+/// not the host triple. GOOS and GOARCH are pinned to the Cargo target, so
+/// values inherited from the environment cannot build the shim for
+/// something else, and `CC_<triple>` (the variable the `cc` crate reads for
+/// the same target) is handed to Go, so one setting serves both.
+///
+/// The two cases differ only in what is required:
+///
+/// - Same-arch target (see `same_arch_linux_host`, e.g. x86_64 musl on an
+///   x86_64 host): no cross compiler is needed. Without `CC_<triple>` Go
+///   keeps the host `cc` (or a plain `CC` from the environment).
+/// - Cross target (CI builds riscv64gc-unknown-linux-gnu from x86_64 this
+///   way, as no hosted riscv64 runner exists): Go would otherwise pick
+///   GOARCH from the host and the Rust link fails on a host-arch shim
+///   archive, so a C compiler for the target is required, with plain `CC`
+///   as the fallback. An architecture `go_arch` does not know still builds
+///   when GOARCH is set by hand. No wrapper is needed: a GNU cross gcc takes
+///   Go's flags as-is.
+fn configure_go_for_linux_target(cmd: &mut Command, same_arch: bool) {
     let triple = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rerun-if-env-changed=CC");
-    if let Some(cc) = target_env_var("CC", &triple) {
-        cmd.env("CC", cc);
-    }
     cmd.env("GOOS", "linux");
-    if let Some(goarch) = go_arch(&arch) {
-        cmd.env("GOARCH", goarch);
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        cmd.env("CGO_CFLAGS", musl_cgo_cflags());
     }
-}
-
-/// Point `go build` at a cross C compiler for a Linux target other than the
-/// host (CI builds riscv64gc-unknown-linux-gnu from x86_64 this way, as no
-/// hosted riscv64 runner exists). Go picks GOARCH from the host otherwise,
-/// and the Rust link then fails on a host-arch shim archive. `CC_<triple>`
-/// is the variable the `cc` crate reads for the same target, so one setting
-/// serves both; plain `CC` is the fallback. No wrapper is needed: a GNU
-/// cross gcc takes Go's flags as-is.
-fn configure_go_for_linux_cross(cmd: &mut Command) {
-    let triple = env::var("TARGET").unwrap();
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    // An architecture the table does not know still builds when GOARCH is
-    // set by hand, as it did before this function existed.
+    if same_arch {
+        if let Some(cc) = target_env_var("CC", &triple) {
+            cmd.env("CC", cc);
+        }
+        if let Some(goarch) = go_arch(&arch) {
+            cmd.env("GOARCH", goarch);
+        }
+        return;
+    }
     println!("cargo:rerun-if-env-changed=GOARCH");
     let goarch = go_arch(&arch)
         .map(str::to_owned)
@@ -315,9 +333,6 @@ fn configure_go_for_linux_cross(cmd: &mut Command) {
         .unwrap_or_else(|| {
             panic!("unsupported Linux cross arch for the Go shim: {arch} (set GOARCH to override)")
         });
-    // Plain CC as a fallback: a cross setup that already exports CC for
-    // the target (and passed it to Go through the environment) keeps working.
-    println!("cargo:rerun-if-env-changed=CC");
     let cc = target_env_var("CC", &triple)
         .or_else(|| env::var("CC").ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| {
@@ -327,7 +342,7 @@ fn configure_go_for_linux_cross(cmd: &mut Command) {
                 triple.replace('-', "_")
             )
         });
-    cmd.env("GOOS", "linux").env("GOARCH", goarch).env("CC", cc);
+    cmd.env("GOARCH", goarch).env("CC", cc);
 }
 
 /// Point `go build` at the Android NDK for a `*-linux-android` target.
@@ -524,11 +539,7 @@ fn main() {
     if target_os == "android" {
         configure_go_for_android(&mut cmd, &out_dir);
     } else if target_os == "linux" && env::var("HOST").ok() != env::var("TARGET").ok() {
-        if same_arch_linux_host() {
-            configure_go_for_same_arch_linux(&mut cmd);
-        } else {
-            configure_go_for_linux_cross(&mut cmd);
-        }
+        configure_go_for_linux_target(&mut cmd, same_arch_linux_host());
     }
 
     // The package pattern must come last: Go stops parsing flags at it, and

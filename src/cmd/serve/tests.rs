@@ -10,7 +10,7 @@ use super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES
 use super::sched::{reap_idle_models_once, DEFAULT_KEEP_ALIVE};
 use super::stream::stream_ollama;
 use super::test_support::{
-    headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
+    claim_running, headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
     remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
     serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
     test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
@@ -354,30 +354,30 @@ async fn a_providers_missing_responses_route_is_explained() {
 /// A fake provider for `remote_responses`: `/v1/responses` answers
 /// with `native`, `/v1/chat/completions` streams one "OK" reply.
 async fn fake_provider(native: StatusCode) -> String {
+    let chat = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n\
+         data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n\
+         data: [DONE]\n\n";
+    fake_provider_with_chat(native, chat).await
+}
+
+async fn fake_provider_with_chat(native: StatusCode, chat: &'static str) -> String {
     use axum::routing::post;
     let app = Router::new()
-            .route(
-                "/v1/responses",
-                post(move || async move {
-                    (
-                        native,
-                        [("x-provider", "native")],
-                        r#"{"error":{"message":"native"}}"#,
-                    )
-                }),
-            )
-            .route(
-                "/v1/chat/completions",
-                post(|| async {
-                    (
-                        [("content-type", "text/event-stream")],
-                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n\
-                         data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n\
-                         data: [DONE]\n\n",
-                    )
-                }),
-            );
+        .route(
+            "/v1/responses",
+            post(move || async move {
+                (
+                    native,
+                    [("x-provider", "native")],
+                    r#"{"error":{"message":"native"}}"#,
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || async move { ([("content-type", "text/event-stream")], chat) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -410,6 +410,45 @@ async fn call_remote_responses_target(
 
 async fn call_remote_responses(base_url: &str, stream: bool) -> (StatusCode, HeaderMap, String) {
     call_remote_responses_target(remote_target(base_url), stream).await
+}
+
+/// Truncated text can still be displayed, but a tool call can end in
+/// the middle of a JSON string.
+#[tokio::test]
+async fn translated_responses_report_a_truncated_tool_call() {
+    let chat = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Pra"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
+
+data: [DONE]
+
+"#;
+    let base = fake_provider_with_chat(StatusCode::NOT_FOUND, chat).await;
+    for stream in [false, true] {
+        let (status, _, body) = call_remote_responses(&base, stream).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = if stream {
+            let events = sse_payloads(&body);
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.incomplete");
+            last["response"].clone()
+        } else {
+            serde_json::from_str(&body).unwrap()
+        };
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(
+            response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(response["output"][0]["status"], "completed");
+        assert_eq!(response["output"][1]["status"], "incomplete");
+        assert_eq!(response["output"][1]["arguments"], r#"{"city":"Pra"#);
+        assert_eq!(response["usage"]["total_tokens"], 4);
+    }
 }
 
 /// The provider's own answer on `/v1/responses` decides: a missing or
@@ -3543,19 +3582,16 @@ async fn enforce_max_loaded_models_reserves_a_pending_slot_for_an_in_flight_load
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own claim (fresh load or
-        // cache hit — either way it always claims one) already left
-        // it before this test's begin_activity call, same as a real
-        // handler would see it.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // in_flight: 1, as ensure_model's own claim (fresh load or
+    // cache hit — either way it always claims one) already left
+    // it before this test's begin_activity call, same as a real
+    // handler would see it.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
     let guard = begin_activity(claim, Some(Some(Duration::from_secs(42)))).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3581,6 +3617,38 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
     assert_eq!(m.keep_alive, Some(Duration::from_secs(42)));
 }
 
+/// A request that ends after its runner was unloaded and the model loaded
+/// again must not release, re-time or re-configure the new runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_outliving_its_runner_leaves_the_runner_that_replaced_it_alone() {
+    let state = test_state();
+    // The runner the request claimed is gone: unloaded, and loaded again.
+    let old = running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1);
+    let claim = ActivityGuard::for_runner(&state, "m", old.runner_id);
+    drop(old);
+    let replacement_idle_for = Duration::from_secs(120);
+    {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert(
+            "m".into(),
+            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), replacement_idle_for, 1),
+        );
+    }
+
+    let guard = begin_activity(claim, Some(None)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mgr = state.0.manager.lock().await;
+    let m = &mgr.running["m"];
+    assert_eq!(m.in_flight, 1, "the replacement's own claim was released");
+    assert_eq!(m.keep_alive, Some(DEFAULT_KEEP_ALIVE));
+    assert!(
+        m.last_active.elapsed() >= replacement_idle_for,
+        "the replacement's idle clock was reset"
+    );
+}
+
 /// Regression test: a `None` `keep_alive` override (what the
 /// OpenAI-compatible and Anthropic Messages routes pass, since
 /// neither has a `keep_alive` field of its own to read one from) must
@@ -3595,17 +3663,14 @@ async fn begin_activity_marks_in_flight_and_its_drop_releases_it_and_updates_kee
 #[tokio::test(flavor = "multi_thread")]
 async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(None, Duration::from_secs(600), 1),
-        );
-    }
-
-    let claim = ActivityGuard::new(&state, "m");
+    // "Forever" — as if pinned via `/api/chat`'s `keep_alive: -1`.
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(None, Duration::from_secs(600), 1),
+    )
+    .await;
     let guard = begin_activity(claim, None).await;
     {
         let mgr = state.0.manager.lock().await;
@@ -3638,15 +3703,14 @@ async fn begin_activity_with_no_override_never_touches_an_existing_keep_alive() 
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_releases_ensure_models_own_claim() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        mgr.running.insert(
-            "m".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    let claim = claim_running(
+        &state,
+        "m",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "m"), None).await;
+    refresh_activity(claim, None).await;
     // The guard's own Drop (releasing the claim) spawns a task —
     // give it a moment to run, same as every other ActivityGuard
     // drop test in this file.
@@ -3669,16 +3733,15 @@ async fn refresh_activity_releases_ensure_models_own_claim() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_activity_with_none_pins_a_model_to_never_unload() {
     let state = test_state();
-    {
-        let mut mgr = state.0.manager.lock().await;
-        // in_flight: 1, as ensure_model's own prior claim.
-        mgr.running.insert(
-            "preloaded".into(),
-            running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
-        );
-    }
+    // in_flight: 1, as ensure_model's own prior claim.
+    let claim = claim_running(
+        &state,
+        "preloaded",
+        running_model_fixture(Some(DEFAULT_KEEP_ALIVE), Duration::ZERO, 1),
+    )
+    .await;
 
-    refresh_activity(ActivityGuard::new(&state, "preloaded"), None).await;
+    refresh_activity(claim, None).await;
 
     let mgr = state.0.manager.lock().await;
     assert_eq!(
@@ -8255,14 +8318,9 @@ async fn split_gguf_v2_model_stages_normalized_shards_and_loads_through_serve() 
     let store_path = fake.dir.join("store");
     let store = OciStore::open(&store_path).unwrap();
 
-    let to_v2 = |mut bytes: Vec<u8>| -> Vec<u8> {
-        bytes[4..8].copy_from_slice(&2u32.to_le_bytes()); // GGUF v2 header
-        bytes
-    };
-
-    let shard1 = to_v2(crate::gguf::test_split_gguf_bytes(0, 2));
-    let shard2 = to_v2(crate::gguf::test_split_gguf_bytes(1, 2));
-    let mmproj = to_v2(crate::gguf::test_gguf_bytes_with(&[]));
+    let shard1 = crate::gguf::test_gguf_version(crate::gguf::test_split_gguf_bytes(0, 2), 2);
+    let shard2 = crate::gguf::test_gguf_version(crate::gguf::test_split_gguf_bytes(1, 2), 2);
+    let mmproj = crate::gguf::test_gguf_version(crate::gguf::test_gguf_bytes_with(&[]), 2);
 
     // Put `split.no = 1` first both in layer order and lexicographically to
     // verify staging follows `split.no` rather than original filenames.
@@ -10008,6 +10066,7 @@ async fn v1_models_carries_the_trained_context_of_models_that_are_not_loaded() {
         serde_json::json!({ "input_modalities": ["text"], "output_modalities": ["text"] })
     );
     assert_eq!(text["status"]["value"], "unloaded");
+    assert_eq!(text["context_length"], 4096);
 
     let embed = listed(&v, "modelsembed");
     assert_eq!(
@@ -10015,9 +10074,11 @@ async fn v1_models_carries_the_trained_context_of_models_that_are_not_loaded() {
         serde_json::json!({ "n_ctx": 4096, "n_ctx_train": 4096 })
     );
     assert_eq!(embed.get("architecture"), None);
+    assert_eq!(embed["context_length"], 4096);
 
     let st = listed(&v, "modelsst");
     assert_eq!(st.get("meta"), None);
+    assert_eq!(st.get("context_length"), None);
     assert_eq!(
         st["architecture"]["input_modalities"],
         serde_json::json!(["text"])
@@ -10078,16 +10139,88 @@ async fn v1_models_reports_the_context_an_unloaded_model_would_start_with() {
              embedding {embedding_ctx:?}"
         );
         assert_eq!(listed(&v, "text")["meta"]["n_ctx"], text, "{case}");
+        assert_eq!(listed(&v, "text")["context_length"], text, "{case}");
         assert_eq!(listed(&v, "embed")["meta"]["n_ctx"], embedding, "{case}");
+        assert_eq!(listed(&v, "embed")["context_length"], embedding, "{case}");
         assert_eq!(listed(&v, "image")["meta"].get("n_ctx"), None, "{case}");
+        assert_eq!(listed(&v, "image").get("context_length"), None, "{case}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A loaded llama-server's own `meta` and `architecture` win, key by key; a
-/// backend that is another engine, or does not answer, is left out.
+/// Take the same snapshot as a real load, with a known fallback window.
+async fn loaded_with_facts(
+    state: &AppState,
+    engine: Engine,
+    port: u16,
+    media: bool,
+) -> RunningModel {
+    let (context_window, facts) =
+        resolve_model_facts(&state.0.client, engine, media, port, Some(2_048)).await;
+    RunningModel {
+        port,
+        media,
+        context_window,
+        model_facts: Arc::new(facts),
+        ..running_model_fixture_with_engine(engine, None)
+    }
+}
+
+/// A new load replaces the snapshot. Listing never asks the backend, even
+/// when it gave no window at load time.
 #[tokio::test]
-async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
+async fn v1_models_probes_once_per_load_and_never_while_listing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let window = [4096, 0, 8192]
+                .get(seen.fetch_add(1, Ordering::SeqCst))
+                .copied();
+            async move { Json(serde_json::json!({"data": [{"context_length": window}]})) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (state, base, dir) = serve_store(
+        "snapshot",
+        &[("snapshot", GGUF_V3, "model.gguf", gguf_bytes(&[]))],
+    )
+    .await;
+    let key = running_key(&state, "docker.io/ai/snapshot:latest");
+    for (count, reported) in [(1, Some(4096)), (2, None), (3, Some(8192))] {
+        let loaded = loaded_with_facts(&state, Engine::Ds4, port, false).await;
+        assert_eq!(loaded.context_window, reported.or(Some(2048)));
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .insert(key.clone(), loaded);
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+        for _ in 0..2 {
+            let (_, v) = get_json(&base, "/v1/models").await;
+            let row = listed(&v, "snapshot");
+            assert_eq!(row["status"]["value"], "loaded");
+            assert_eq!(
+                row.get("context_length"),
+                reported.map(serde_json::Value::from).as_ref()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), count);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loaded backend's own facts win. One that does not answer, or a diffusion
+/// worker, reports no window, whatever its load recorded.
+#[tokio::test]
+async fn v1_models_prefers_what_a_loaded_backend_reports() {
     let live = serde_json::json!({
         "data": [{
             "id": "/blobs/sha256/abc",
@@ -10096,13 +10229,18 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         }]
     });
     let older = serde_json::json!({ "data": [{ "meta": { "n_ctx": 8192 } }] });
-    let wrong_engine = serde_json::json!({ "data": [{ "meta": { "n_ctx": 1 } }] });
+    // Only llama-server's `meta` is read.
+    let vllm = serde_json::json!({ "data": [{ "max_model_len": 16384, "meta": { "n_ctx": 1 } }] });
+    let sglang = serde_json::json!({ "data": [{ "max_model_len": 12288 }] });
+    let ds4 = serde_json::json!({ "data": [{ "context_length": 6144 }] });
+    // Even a plausible reply from a diffusion worker is ignored.
+    let media = live.clone();
     // Bound but never served, so the port cannot be taken by another test:
     // the probe times out.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = silent.local_addr().unwrap().port();
 
-    let models: Vec<_> = ["full", "older", "vllm", "dead"]
+    let models: Vec<_> = ["full", "older", "vllm", "sglang", "ds4", "dead", "media"]
         .into_iter()
         .map(|name| (name, GGUF_V3, "model.gguf", gguf_bytes(&[])))
         .collect();
@@ -10121,11 +10259,28 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
         (
             "vllm",
             Engine::Vllm,
-            mock_llama_server(&[("/v1/models", wrong_engine)]).await,
+            mock_llama_server(&[("/v1/models", vllm)]).await,
         ),
-        ("dead", Engine::LlamaServer, dead_port),
+        (
+            "sglang",
+            Engine::Sglang,
+            mock_llama_server(&[("/v1/models", sglang)]).await,
+        ),
+        (
+            "ds4",
+            Engine::Ds4,
+            mock_llama_server(&[("/v1/models", ds4)]).await,
+        ),
+        ("dead", Engine::Vllm, dead_port),
+        (
+            "media",
+            Engine::LlamaServer,
+            mock_llama_server(&[("/v1/models", media)]).await,
+        ),
     ] {
-        mark_loaded(&state, &format!("docker.io/ai/{name}:latest"), engine, port).await;
+        let loaded = loaded_with_facts(&state, engine, port, name == "media").await;
+        let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
+        state.0.manager.lock().await.running.insert(key, loaded);
     }
     let (_, v) = get_json(&base, "/v1/models").await;
     drop(silent);
@@ -10136,15 +10291,17 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
     assert_eq!(full["meta"], live["data"][0]["meta"]);
     assert_eq!(full["architecture"], live["data"][0]["architecture"]);
     assert_eq!(full["id"], "docker.io/ai/full:latest");
+    assert_eq!(full["context_length"], 32768);
 
     let older = listed(&v, "older");
     assert_eq!(older["meta"], serde_json::json!({ "n_ctx": 8192 }));
+    assert_eq!(older["context_length"], 8192);
     assert_eq!(
         older["architecture"]["input_modalities"],
         serde_json::json!(["text"])
     );
 
-    for name in ["vllm", "dead"] {
+    for (name, window) in [("vllm", 16_384), ("sglang", 12_288), ("ds4", 6_144)] {
         let entry = listed(&v, name);
         assert_eq!(entry["status"]["value"], "loaded", "{name}");
         assert_eq!(
@@ -10152,6 +10309,11 @@ async fn v1_models_prefers_what_a_loaded_llama_server_reports() {
             serde_json::json!({ "n_ctx_train": 4096 }),
             "{name}"
         );
+        assert_eq!(entry["context_length"], window, "{name}");
+    }
+    for name in ["dead", "media"] {
+        assert_eq!(listed(&v, name)["status"]["value"], "loaded", "{name}");
+        assert_eq!(listed(&v, name).get("context_length"), None, "{name}");
     }
 }
 
@@ -10172,8 +10334,8 @@ async fn a_model_loaded_by_digest_is_found_through_its_tag() {
         .find("docker.io/ai/bydigest:latest")
         .unwrap()
         .digest;
-    let mut loaded = running_model_fixture_with_engine(Engine::LlamaServer, None);
-    (loaded.port, loaded.digest) = (port, digest.clone());
+    let mut loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+    loaded.digest = digest.clone();
     let key = format!("docker.io/ai/bydigest@{digest}");
     state.0.manager.lock().await.running.insert(key, loaded);
 
@@ -10183,6 +10345,7 @@ async fn a_model_loaded_by_digest_is_found_through_its_tag() {
     let entry = listed(&v, "bydigest");
     assert_eq!(entry["status"]["value"], "loaded");
     assert_eq!(entry["meta"], serde_json::json!({ "n_ctx": 65536 }));
+    assert_eq!(entry["context_length"], 65536);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10203,10 +10366,15 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
         "id": "docker.io/ai/metaless:latest", "object": "model",
         "status": { "value": "loaded" },
     });
+    let windowed = serde_json::json!({
+        "id": "docker.io/ai/windowed:latest", "object": "model",
+        "status": { "value": "loaded" },
+        "context_length": 444,
+    });
     let peer = mock_llama_server(&[(
         "/v1/models",
         serde_json::json!({
-            "data": [peer_row("remote", 111), peer_row("local", 222), metaless],
+            "data": [peer_row("remote", 111), peer_row("local", 222), metaless, windowed],
         }),
     )])
     .await;
@@ -10217,19 +10385,15 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     .await;
     let dir = fresh_store_dir("peerfacts");
     let store = OciStore::open(&dir).unwrap();
-    for name in ["remote", "local", "metaless"] {
+    for name in ["remote", "local", "metaless", "windowed"] {
         store_one_model(&store, name, GGUF_V3, "model.gguf", &gguf_bytes(&[]));
     }
     let mut inner = test_inner(dir.clone());
     inner.peers = vec![format!("http://127.0.0.1:{peer}")];
     let state = AppState(Arc::new(inner));
-    mark_loaded(
-        &state,
-        "docker.io/ai/local:latest",
-        Engine::LlamaServer,
-        own,
-    )
-    .await;
+    let local = loaded_with_facts(&state, Engine::LlamaServer, own, false).await;
+    let key = running_key(&state, "docker.io/ai/local:latest");
+    state.0.manager.lock().await.running.insert(key, local);
     let base = serve_router(state).await;
     let (_, v) = get_json(&base, "/v1/models").await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -10237,6 +10401,7 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
     let remote = listed(&v, "remote");
     assert_eq!(remote["status"]["value"], "loaded");
     assert_eq!(remote["meta"], serde_json::json!({ "n_ctx": 111 }));
+    assert_eq!(remote["context_length"], 111);
     assert_eq!(
         remote["architecture"]["input_modalities"],
         serde_json::json!(["text", "image"])
@@ -10245,9 +10410,399 @@ async fn v1_models_takes_a_peers_live_facts_for_a_model_loaded_only_there() {
         listed(&v, "local")["meta"],
         serde_json::json!({ "n_ctx": 333 })
     );
+    assert_eq!(listed(&v, "local")["context_length"], 333);
     let metaless = listed(&v, "metaless");
     assert_eq!(metaless["status"]["value"], "loaded");
     assert_eq!(metaless["meta"], serde_json::json!({ "n_ctx_train": 4096 }));
+    assert_eq!(metaless.get("context_length"), None);
+    let windowed = listed(&v, "windowed");
+    assert_eq!(windowed["meta"], serde_json::json!({ "n_ctx_train": 4096 }));
+    assert_eq!(windowed["context_length"], 444);
+}
+
+/// One peer's predicted window gives way to another's load, which an older
+/// daemon sends without `context_length`.
+#[tokio::test]
+async fn v1_models_drops_a_peers_predicted_window_for_anothers_load() {
+    let id = "docker.io/ai/elsewhere:latest";
+    let predicting = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{
+            "id": id, "status": { "value": "unloaded" },
+            "meta": { "n_ctx": 999 }, "context_length": 999,
+        }] }),
+    )])
+    .await;
+    let loading = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{
+            "id": id, "status": { "value": "loaded" }, "meta": { "n_ctx": 555 },
+        }] }),
+    )])
+    .await;
+    let dir = fresh_store_dir("peerwindow");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = [predicting, loading]
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .to_vec();
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let (_, v) = get_json(&base, "/v1/models").await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let elsewhere = listed(&v, "elsewhere");
+    assert_eq!(elsewhere["status"]["value"], "loaded");
+    assert_eq!(elsewhere["context_length"], 555);
+}
+
+/// A server answering every request with `body`: its port, and the paths it
+/// was asked for.
+async fn recording_server(body: serde_json::Value) -> (u16, Arc<StdMutex<Vec<String>>>) {
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = asked.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        recorded.lock().unwrap().push(uri.path().to_string());
+        let body = body.clone();
+        async move { Json(body) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, asked)
+}
+
+/// One model's row, under its reference or a short name, asking no backend and
+/// leaving the other models' cached facts; a model the list does not hold is a
+/// 404.
+#[tokio::test]
+async fn v1_models_retrieves_one_models_row() {
+    // Distinct headers, so each has its own cached facts.
+    let models = [
+        ("one", GGUF_V3, "model.gguf", gguf_bytes(&[])),
+        (
+            "two",
+            GGUF_V3,
+            "model.gguf",
+            gguf_bytes(&[("general.file_type", 15)]),
+        ),
+    ];
+    let (state, base, dir) = serve_store("v1one", &models).await;
+    let one = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 32768 } }] }),
+    )])
+    .await;
+    let (two, two_asked) = recording_server(serde_json::json!({ "data": [] })).await;
+    for (name, port) in [("one", one), ("two", two)] {
+        let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+        let key = running_key(&state, &format!("docker.io/ai/{name}:latest"));
+        state.0.manager.lock().await.running.insert(key, loaded);
+    }
+    get_json(&base, "/v1/models").await;
+    assert_eq!(ollama::cached_model_facts(&dir), 2);
+    two_asked.lock().unwrap().clear();
+
+    for path in ["/v1/models/docker.io/ai/one:latest", "/v1/models/one"] {
+        let (status, row) = get_json(&base, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(row["id"], "docker.io/ai/one:latest", "{path}");
+        assert_eq!(row["object"], "model", "{path}");
+        assert_eq!(row["context_length"], 32768, "{path}");
+    }
+    assert!(two_asked.lock().unwrap().is_empty());
+    assert_eq!(ollama::cached_model_facts(&dir), 2);
+
+    for model in [
+        "docker.io/ai/missing:latest",
+        "llmman.provider/openai/gpt-5",
+        "llmman.hybrid/docker.io/ai/one,anthropic/claude-sonnet-4-5",
+    ] {
+        let (status, body) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+        assert_eq!(
+            body["error"],
+            format!("model '{model}' not found"),
+            "{model}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn v1_models_hides_a_shadowed_tag_even_when_asked_by_digest() {
+    let (state, _mount) = mounted_state("stored");
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    store_one_model(&store, "stored", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let digest = store.find("docker.io/ai/stored:latest").unwrap().digest;
+    let path = format!("/v1/models/docker.io/ai/stored@{digest}");
+
+    let unmounted = serve_router(test_state_at(state.0.store_path.clone())).await;
+    assert_eq!(get_json(&unmounted, &path).await.0, StatusCode::OK);
+
+    let base = serve_router(state.clone()).await;
+    assert_eq!(get_json(&base, &path).await.0, StatusCode::NOT_FOUND);
+    let (status, row) = get_json(&base, "/v1/models/stored").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "stored");
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
+#[tokio::test]
+async fn v1_models_reports_a_corrupt_pointer_unless_a_mount_shadows_it() {
+    let (state, _mount) = mounted_state("broken");
+    store_safetensors(&state, "broken");
+    let path =
+        crate::storage::oci::manifest_ref_path(&state.0.store_path, "docker.io/ai/broken:latest");
+    std::fs::write(path, b"not json").unwrap();
+
+    let (peer, asked) =
+        recording_server(serde_json::json!({"id": "docker.io/ai/broken:latest"})).await;
+    let mut inner = test_inner(state.0.store_path.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let route = "/v1/models/docker.io/ai/broken:latest";
+    assert_eq!(
+        get_json(&base, route).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(asked.lock().unwrap().is_empty());
+
+    let mounted = serve_router(state.clone()).await;
+    let (status, row) = get_json(&mounted, route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "broken");
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
+/// Peers are asked for one model only when it is not loaded here, the one
+/// case their rows can change.
+#[tokio::test]
+async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
+    let (peer, peer_asked) = recording_server(serde_json::json!({
+        "id": "docker.io/ai/elsewhere:latest", "object": "model",
+        "status": { "value": "loaded" }, "meta": { "n_ctx": 555 },
+    }))
+    .await;
+    let own = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 333 } }] }),
+    )])
+    .await;
+    let dir = fresh_store_dir("v1onepeer");
+    let store = OciStore::open(&dir).unwrap();
+    store_one_model(&store, "here", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let state = AppState(Arc::new(inner));
+    let loaded = loaded_with_facts(&state, Engine::LlamaServer, own, false).await;
+    let key = running_key(&state, "docker.io/ai/here:latest");
+    state.0.manager.lock().await.running.insert(key, loaded);
+    let base = serve_router(state).await;
+
+    let (_, here) = get_json(&base, "/v1/models/docker.io/ai/here:latest").await;
+    assert_eq!(here["context_length"], 333);
+    assert!(peer_asked.lock().unwrap().is_empty());
+
+    // Not held here, and never forwarded: paths, object-store and ModelScope
+    // references, `..` traversals and a provider model.
+    for model in [
+        "%2F..%2F..%2F..%2Fllmman%2Fdevices",
+        "%2Fmodels%2Fone.gguf",
+        "s3%3A%2F%2Fbucket%2F..%2F..%2Fone",
+        "gs://bucket/one",
+        "ngc://org/one",
+        "ms://org/one",
+        "..%2F..%2Fapi%2Fps",
+        "example.com%2F..%2F..%2Fapi%2Fps",
+        "llmman.provider/openai/gpt-5",
+    ] {
+        let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+    }
+    assert!(peer_asked.lock().unwrap().is_empty());
+
+    let (status, elsewhere) = get_json(&base, "/v1/models/docker.io/ai/elsewhere:latest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(elsewhere["status"]["value"], "loaded");
+    assert_eq!(elsewhere["context_length"], 555);
+    assert_eq!(
+        *peer_asked.lock().unwrap(),
+        ["/v1/models/docker.io%2Fai%2Felsewhere%3Alatest"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A peer's row is returned for any spelling of the name asked for, a mount's
+/// short ID included, and never for a digest.
+#[tokio::test]
+async fn v1_models_takes_a_peers_row_only_under_the_name_asked_for() {
+    let (other, other_asked) = recording_server(serde_json::json!({
+        "id": "docker.io/ai/other:latest", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 555,
+    }))
+    .await;
+    let (mounted, _) = recording_server(serde_json::json!({
+        "id": "stored", "object": "model",
+        "status": { "value": "loaded" }, "context_length": 777,
+    }))
+    .await;
+    let dir = fresh_store_dir("v1peerid");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = [other, mounted]
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .to_vec();
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    for (model, window) in [
+        ("docker.io/ai/other:latest", 555),
+        ("other", 555),
+        ("stored", 777),
+        ("docker.io/ai/stored:latest", 777),
+    ] {
+        let (status, row) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(row["context_length"], window, "{model}");
+    }
+    let digest = format!("docker.io/ai/other@sha256:{}", "a".repeat(64));
+    for model in ["docker.io/ai/elsewhere:latest", digest.as_str()] {
+        let (status, _) = get_json(&base, &format!("/v1/models/{model}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
+    }
+    assert_eq!(other_asked.lock().unwrap().len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listed path, object-store or ModelScope ID is retrievable, and no peer is
+/// asked about it.
+#[tokio::test]
+async fn v1_models_retrieves_a_locally_held_model_under_any_listed_id() {
+    let (peer, asked) = recording_server(serde_json::json!({ "data": [] })).await;
+    let dir = fresh_store_dir("v1opaque");
+    let store = OciStore::open(&dir).unwrap();
+    store_one_model(&store, "one", GGUF_V3, "model.gguf", &gguf_bytes(&[]));
+    let desc = store.find("docker.io/ai/one:latest").unwrap();
+    let opaque = ["/models/one.gguf", "s3://bucket/a/../one", "ms://org/one"];
+    for reference in opaque {
+        store.tag(desc.clone(), reference).unwrap();
+    }
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    let (_, list) = get_json(&base, "/v1/models").await;
+    let rows = list["data"].as_array().unwrap().clone();
+    asked.lock().unwrap().clear();
+    for reference in opaque {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == reference)
+            .unwrap_or_else(|| panic!("{reference} not listed: {list}"));
+        let path = crate::daemon::model_path(reference);
+        let (status, got) = get_json(&base, &path).await;
+        assert_eq!(status, StatusCode::OK, "{reference}");
+        assert_eq!(&got, row, "{reference}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Hugging Face revision stays one segment from the client through the peer.
+#[tokio::test]
+async fn v1_models_forwards_a_hugging_face_revision_as_one_segment() {
+    let (peer, asked) = recording_server(serde_json::json!({
+        "id": "hf.co/org/model@main", "object": "model", "context_length": 8192,
+    }))
+    .await;
+    let dir = fresh_store_dir("v1hfpeer");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![format!("http://127.0.0.1:{peer}")];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let windows = tokio::task::spawn_blocking(move || {
+        ["hf.co/org/model@main", "hf://org/model@main"]
+            .map(|model| crate::daemon::listed_context_length_at(&base, model))
+    })
+    .await
+    .unwrap();
+    // Pool would look `hf://` up under that ID, not the row's `hf.co/` one.
+    assert_eq!(windows, [Some(8192), None]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["/v1/models/hf.co%2Forg%2Fmodel%40main"; 2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn launch_uses_a_listed_digest_window_only_for_the_same_digest() {
+    let pinned = format!("docker.io/ai/one@sha256:{}", "a".repeat(64));
+    let other = format!("docker.io/ai/one@sha256:{}", "b".repeat(64));
+    let (port, _) = recording_server(serde_json::json!({
+        "id": pinned, "object": "model", "context_length": 8192,
+    }))
+    .await;
+    tokio::task::spawn_blocking(move || {
+        let origin = format!("http://127.0.0.1:{port}");
+        let window = |model| crate::daemon::listed_context_length_at(&origin, model);
+        assert_eq!(window(&pinned), Some(8192));
+        assert_eq!(window(&other), None);
+    })
+    .await
+    .unwrap();
+}
+
+/// What `llmman launch` reads through the daemon client: a loaded model's
+/// window, and none for a row without one or a model not listed.
+#[tokio::test]
+async fn launch_reads_one_models_window_from_its_row() {
+    let models = [
+        ("windowed", GGUF_V3, "model.gguf", gguf_bytes(&[])),
+        (
+            "unwindowed",
+            "application/vnd.cncf.model.weight.v1.tar",
+            "model.safetensors",
+            b"weights".to_vec(),
+        ),
+    ];
+    let (state, base, dir) = serve_store("v1launch", &models).await;
+    let port = mock_llama_server(&[(
+        "/v1/models",
+        serde_json::json!({ "data": [{ "meta": { "n_ctx": 32768 } }] }),
+    )])
+    .await;
+    let loaded = loaded_with_facts(&state, Engine::LlamaServer, port, false).await;
+    let key = running_key(&state, "docker.io/ai/windowed:latest");
+    state.0.manager.lock().await.running.insert(key, loaded);
+    let window = |model: &str| {
+        let base = base.clone();
+        let model = model.to_owned();
+        tokio::task::spawn_blocking(move || crate::daemon::listed_context_length_at(&base, &model))
+    };
+
+    for model in ["docker.io/ai/windowed:latest", "docker.io/ai/windowed"] {
+        assert_eq!(window(model).await.unwrap(), Some(32_768), "{model}");
+    }
+
+    // Retrieval resolves the digest to a tag, but Pool keeps the digest as
+    // its model ID and needs the launcher's fallback window.
+    let digest = OciStore::open(&dir)
+        .unwrap()
+        .find("docker.io/ai/windowed:latest")
+        .unwrap()
+        .digest;
+    let pinned = format!("docker.io/ai/windowed@{digest}");
+    let (status, row) = get_json(&base, &format!("/v1/models/{pinned}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], "docker.io/ai/windowed:latest");
+    assert_eq!(row["context_length"], 32_768);
+    assert_eq!(window(&pinned).await.unwrap(), None);
+
+    for model in [
+        "docker.io/ai/unwindowed:latest",
+        "docker.io/ai/missing:latest",
+        "llmman.provider/openai/gpt-5",
+    ] {
+        assert_eq!(window(model).await.unwrap(), None, "{model}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `/api/tags` reports what `/api/show` does for the same model. The GGUF is

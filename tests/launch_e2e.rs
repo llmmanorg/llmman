@@ -146,10 +146,9 @@ fn lock_serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Guards `warm_model` so its real (slow, first-time) work happens only
-/// once per test binary run, no matter how many of the three tests below
-/// actually reach it.
-static WARM: Once = Once::new();
+/// `warm_model`'s outcome, kept so a failed warm-up reaches every later test: a
+/// panic inside `Once::call_once` poisoned it (CI run 49661603335: 26 tests).
+static WARM: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 /// The window `warm_model` loaded `MODEL` with; see [`restore_model_window`].
 static DEFAULT_WINDOW: OnceLock<u64> = OnceLock::new();
@@ -552,7 +551,7 @@ fn try_spawn_with_timeout(
 /// against a real windows-2025/macos-15 run — see this repo's own git
 /// history) to occasionally degenerate into repeating the same handful of
 /// reasoning sentences indefinitely instead of ever reaching an answer,
-/// hanging this warm-up for the full `TIMEOUT` and poisoning `WARM` for
+/// hanging this warm-up for the full `TIMEOUT` and failing `WARM` for
 /// every other test in the same run. That failure mode lives entirely
 /// inside the "Thinking:" block this flag skips outright.
 ///
@@ -571,34 +570,54 @@ fn try_spawn_with_timeout(
 /// would run them, unable to pass either flag those clients don't
 /// themselves expose.
 fn warm_model() {
-    WARM.call_once(|| {
-        eprintln!("[warm_model] starting");
-        let output = reload_model("llmman run (model warm-up)")
-            .unwrap_or_else(|message| panic!("{message}"));
-        eprintln!("[warm_model] done, status={:?}", output.status);
-        assert!(
-            output.status.success(),
+    if let Err(why) = warmed(&WARM, run_warm_up) {
+        panic!("the model warm-up failed (the first test to need it reported it first): {why}");
+    }
+    restore_model_window();
+}
+
+/// `work`'s result, from the first call: later calls get that same result
+/// without running `work` again, a failure included.
+fn warmed(
+    state: &Mutex<Option<Result<(), String>>>,
+    work: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(work)
+        .clone()
+}
+
+/// The work behind [`warm_model`]. It reports a failure instead of
+/// panicking, so [`WARM`] can keep it for every test that follows.
+fn run_warm_up() -> Result<(), String> {
+    eprintln!("[warm_model] starting");
+    let output = reload_model("llmman run (model warm-up)")?;
+    eprintln!("[warm_model] done, status={:?}", output.status);
+    if !output.status.success() {
+        return Err(format!(
             "llmman run {MODEL} {PROMPT:?} (model warm-up) failed (status: {:?})\n\
              --- stdout ---\n{}\n--- stderr ---\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
-        );
-        // Only a measured window is a baseline, so a transient miss is retried.
-        let window = (0..3).find_map(|attempt| {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            llmman::daemon::running_context_length(&model_reference())
-        });
-        match window {
-            Some(window) => {
-                let _ = DEFAULT_WINDOW.set(window);
-            }
-            None => eprintln!("[warm_model] no context window reported; not restoring it"),
+        ));
+    }
+    // Only a measured window is a baseline, so a transient miss is retried.
+    let window = (0..3).find_map(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(1));
         }
+        llmman::daemon::running_context_length(&model_reference())
     });
-    restore_model_window();
+    match window {
+        Some(window) => {
+            let _ = DEFAULT_WINDOW.set(window);
+        }
+        None => eprintln!("[warm_model] no context window reported; not restoring it"),
+    }
+    Ok(())
 }
 
 /// `MODEL` as the daemon names it, which is how `/api/ps` lists it.
@@ -614,7 +633,69 @@ fn reload_model(description: &str) -> Result<std::process::Output, String> {
         llmman::daemon::unload(&model_reference())
             .map_err(|error| format!("unloading {MODEL} failed: {error:#}"))?;
     }
-    run_model_prompt(TIMEOUT, description, true).map_err(|timed_out| timed_out.message)
+    retry_registry_flake(description, registry_retry_delay, || {
+        run_model_prompt(TIMEOUT, description, true).map_err(|timed_out| timed_out.message)
+    })
+}
+
+/// Tries of a `llmman run` that pulls from Docker Hub; see [`registry_pull_flake`].
+const REGISTRY_ATTEMPTS: u32 = 4;
+
+/// The wait after the `attempt`th refusal: 30 s, 60 s, 120 s (no `Retry-After` reaches us).
+fn registry_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(30 << (attempt - 1))
+}
+
+/// Whether `stderr` shows the registry refusing a pull before any layer came
+/// down (a 403 from its token endpoint, `toomanyrequests`). A bare "too many
+/// requests" counts only beside a pull stage in the same stderr, so a 429 from
+/// the llmman daemon is not retried.
+fn registry_pull_flake(stderr: &str) -> bool {
+    const PULL_STAGES: [&str; 6] = [
+        ": resolve: ",
+        ": create fetcher: ",
+        ": fetch manifest: ",
+        ": fetch config: ",
+        ": fetch layer ",
+        "unexpected status from ",
+    ];
+    let stderr = stderr.to_lowercase();
+    let registry_reply = [
+        "failed to fetch oauth token",
+        "toomanyrequests",
+        "too many failed login attempts",
+    ]
+    .iter()
+    .any(|shape| stderr.contains(shape));
+    registry_reply
+        || (stderr.contains("too many requests")
+            && PULL_STAGES.iter().any(|stage| stderr.contains(stage)))
+}
+
+/// Runs `run` again after `delay(attempt)` while it fails with a
+/// [`registry_pull_flake`], up to [`REGISTRY_ATTEMPTS`] runs. Any other failure,
+/// a timeout, and the last refusal are returned as they came.
+fn retry_registry_flake<E>(
+    description: &str,
+    delay: impl Fn(u32) -> Duration,
+    mut run: impl FnMut() -> Result<std::process::Output, E>,
+) -> Result<std::process::Output, E> {
+    let mut attempt = 1;
+    loop {
+        let output = run()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || attempt >= REGISTRY_ATTEMPTS || !registry_pull_flake(&stderr)
+        {
+            return Ok(output);
+        }
+        let wait = delay(attempt);
+        eprintln!(
+            "[test] {description}: the registry refused the pull (attempt {attempt}/\
+             {REGISTRY_ATTEMPTS}); retrying in {wait:?}\n{stderr}"
+        );
+        std::thread::sleep(wait);
+        attempt += 1;
+    }
 }
 
 /// Reloads `MODEL` unless it has at least the window `warm_model` gave it.
@@ -701,6 +782,44 @@ fn daemon_still_answers(integration: &str) -> bool {
             false
         }
     }
+}
+
+/// Unloads [`MODEL`] after a client was killed at its timeout: its request keeps
+/// running in llama-server and slowed the next test (CI run 49786854012).
+/// Best effort; the next `warm_model` loads the model again.
+fn stop_abandoned_requests(integration: &str) {
+    if !llmman::daemon::server_alive() {
+        return;
+    }
+    let reference = model_reference();
+    match llmman::daemon::unload(&reference) {
+        Err(error) => {
+            eprintln!(
+                "[test] {integration}: unloading {MODEL} after the timeout failed: {error:#}"
+            );
+            return;
+        }
+        Ok(false) => {
+            eprintln!("[test] {integration}: {MODEL} was not loaded after the timeout");
+            return;
+        }
+        Ok(true) => {}
+    }
+    let start = Instant::now();
+    let mut listed = llmman::daemon::running_context_length(&reference).is_some();
+    while listed && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(500));
+        listed = llmman::daemon::running_context_length(&reference).is_some();
+    }
+    let outcome = if listed {
+        "is still listed as loaded"
+    } else {
+        "is no longer listed as loaded"
+    };
+    eprintln!(
+        "[test] {integration}: unload sent after the timeout; {MODEL} {outcome} after {:?}",
+        start.elapsed()
+    );
 }
 
 /// The shared daemon's output from one launch attempt on: its llama-server
@@ -955,10 +1074,13 @@ fn warm_integration_runtime(integration: &str, extra_args: &[&str]) {
                 started.elapsed(),
                 output.status
             ),
-            Err(timed_out) => eprintln!(
-                "[test] {integration}: runtime warm-up timed out\n{}",
-                timed_out.message
-            ),
+            Err(timed_out) => {
+                eprintln!(
+                    "[test] {integration}: runtime warm-up timed out\n{}",
+                    timed_out.message
+                );
+                stop_abandoned_requests(integration);
+            }
         }
         let _ = std::fs::remove_dir_all(&home);
     });
@@ -1154,6 +1276,9 @@ enum AgentFlake {
     /// The agent says the provider returned "an empty or unparsable
     /// response" (Cline, on tool calls it cannot process).
     UnparsableReply,
+    /// The model answered with a tool call and Pool, which cannot ask for
+    /// approval without a terminal, exits 1 instead of saying "pong".
+    ApprovalRequired,
 }
 
 impl AgentFlake {
@@ -1161,6 +1286,7 @@ impl AgentFlake {
         match self {
             Self::GatewayUnreachable => "the agent's own gateway connection failed",
             Self::UnparsableReply => "the agent could not parse the model's reply",
+            Self::ApprovalRequired => "the model called a tool the agent will not run unattended",
         }
     }
 }
@@ -1173,7 +1299,12 @@ fn agent_flake_shape(stdout: &str, stderr: &str) -> Option<AgentFlake> {
     let unparsable = |text: &str| {
         text.contains("Invalid API Response") && text.contains("empty or unparsable response")
     };
-    (unparsable(stdout) || unparsable(stderr)).then_some(AgentFlake::UnparsableReply)
+    if unparsable(stdout) || unparsable(stderr) {
+        return Some(AgentFlake::UnparsableReply);
+    }
+    stderr
+        .contains("approval required in non-interactive mode")
+        .then_some(AgentFlake::ApprovalRequired)
 }
 
 /// Whether the daemon's output shows llmman failing: a backend exit, a failed
@@ -1207,7 +1338,7 @@ fn known_agent_flake(
     }
     let served = timing_summary(daemon_log).is_some();
     let proven = match shape {
-        AgentFlake::UnparsableReply => served,
+        AgentFlake::UnparsableReply | AgentFlake::ApprovalRequired => served,
         AgentFlake::GatewayUnreachable => served || daemon_answers(),
     };
     proven.then(|| shape.label())
@@ -1344,6 +1475,9 @@ fn launch_and_assert_with(
     // A strict timeout is tolerated only once the daemon is shown to be
     // fine: then the CLI, not llmman, was the slow party.
     let tolerated = !strict || (timed_out && daemon_still_answers(integration));
+    if timed_out {
+        stop_abandoned_requests(integration);
+    }
     assert!(
         tolerated,
         "`llmman launch {integration} --model {MODEL} -- {extra_args:?}` gave up via {why}\n\
@@ -1710,7 +1844,10 @@ fn launch_at_variant(
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ),
-        Err(timed_out) => timed_out.message,
+        Err(timed_out) => {
+            stop_abandoned_requests(integration);
+            timed_out.message
+        }
     };
     let sent = String::from_utf8_lossy(&relay.sent.lock().unwrap()).into_owned();
     VariantLaunch { home, sent, output }
@@ -1968,6 +2105,9 @@ fallback\n";
 
 const HERMES_DAEMON_LOG: &str = "[llmman] /api/show model=\"docker.io/ai/qwen3.5:0.8b\"\n";
 
+const POOL_APPROVAL_STDERR: &str = "\nUnexpected error: approval required in non-interactive \
+mode: encountered unexpected error\n";
+
 const CLINE_UNPARSABLE_STDOUT: &str = r#"{"type":"error","message":"Invalid API Response: The provider returned an empty or unparsable response. This is a provider-side issue."}
 "#;
 
@@ -1987,9 +2127,14 @@ fn the_ci_failure_shapes_are_recognized_as_agent_side() {
         agent_flake_shape(CLINE_UNPARSABLE_STDOUT, ""),
         Some(AgentFlake::UnparsableReply)
     );
+    assert_eq!(
+        agent_flake_shape("", POOL_APPROVAL_STDERR),
+        Some(AgentFlake::ApprovalRequired)
+    );
     for (stdout, stderr) in [
         ("", ""),
         ("", "Error: Gateway connection failed"),
+        ("", "Unexpected error: approval required"),
         (
             "",
             "Error: 500 Internal Server Error from http://127.0.0.1:17434/v1",
@@ -2010,6 +2155,10 @@ fn a_known_flake_is_retried_only_when_the_daemon_is_shown_not_to_be_the_cause() 
     assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", CLINE_DAEMON_LOG, never).is_some());
     assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", HERMES_DAEMON_LOG, never).is_none());
 
+    // Pool: the model's tool call was served, so the daemon did its part.
+    assert!(known_agent_flake("", POOL_APPROVAL_STDERR, CLINE_DAEMON_LOG, never).is_some());
+    assert!(known_agent_flake("", POOL_APPROVAL_STDERR, HERMES_DAEMON_LOG, never).is_none());
+
     // Hermes: nothing served, so the daemon must answer the probe.
     assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, HERMES_DAEMON_LOG, || true).is_some());
     assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, HERMES_DAEMON_LOG, || false).is_none());
@@ -2025,9 +2174,159 @@ fn a_known_flake_is_retried_only_when_the_daemon_is_shown_not_to_be_the_cause() 
         assert!(daemon_reported_failure(&log), "{failure}");
         assert!(known_agent_flake(CLINE_UNPARSABLE_STDOUT, "", &log, never).is_none());
         assert!(known_agent_flake("", HERMES_GATEWAY_STDERR, &log, || true).is_none());
+        assert!(known_agent_flake("", POOL_APPROVAL_STDERR, &log, never).is_none());
     }
     assert!(!daemon_reported_failure(CLINE_DAEMON_LOG));
     assert!(known_agent_flake("", "Error: model not found", CLINE_DAEMON_LOG, never).is_none());
+}
+
+/// A finished process's output, for the registry retry tests.
+fn finished(code: i32, stderr: &str) -> std::process::Output {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    #[cfg(unix)]
+    let status = std::process::ExitStatus::from_raw(code << 8);
+    #[cfg(windows)]
+    let status = std::process::ExitStatus::from_raw(code as u32);
+    std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+const DOCKER_HUB_REFUSAL: &str = "Error: docker.io/ai/qwen3.5:0.8b: resolve: failed to authorize: \
+    failed to fetch oauth token: unexpected status from POST request to \
+    https://auth.docker.io/token: 403 Forbidden";
+
+#[test]
+fn only_a_registry_refusing_the_pull_counts_as_a_registry_flake() {
+    assert!(registry_pull_flake(DOCKER_HUB_REFUSAL));
+    assert!(registry_pull_flake(
+        "toomanyrequests: too many failed login attempts for username or IP address"
+    ));
+    // What llmman prints when the registry answers a pull with a 429.
+    assert!(registry_pull_flake(
+        "Error: docker.io/ai/qwen3.5:0.8b: resolve: unexpected status from HEAD request to \
+         https://registry-1.docker.io/v2/ai/qwen3.5/manifests/0.8b: 429 Too Many Requests"
+    ));
+    assert!(registry_pull_flake(
+        "Error: pulling docker.io/ai/qwen3.5:0.8b: fetch layer sha256:abc: unexpected status \
+         from GET request to https://registry-1.docker.io/v2/ai/qwen3.5/blobs/sha256:abc: \
+         429 Too Many Requests"
+    ));
+    // A 429 with no registry in it, e.g. from the daemon's own API, is a
+    // product problem and must reach the assertion at once.
+    assert!(!registry_pull_flake(
+        "Error: request to http://127.0.0.1:8080/v1/chat/completions failed: 429 Too Many Requests"
+    ));
+    assert!(!registry_pull_flake("429 Too Many Requests"));
+    assert!(!registry_pull_flake(
+        "Error: too many requests, retry shortly"
+    ));
+    assert!(!registry_pull_flake("Error: model not found"));
+    assert!(!registry_pull_flake(
+        "Error: docker.io/ai/nope: manifest unknown"
+    ));
+    assert!(!registry_pull_flake(""));
+    // openclaw's own pull shapes stay its own; it also takes the registry's.
+    assert!(openclaw_pull_registry_flake(
+        "pull failed: copy image: denied"
+    ));
+    assert!(openclaw_pull_registry_flake(
+        "FailoverError: all models failed"
+    ));
+    assert!(openclaw_pull_registry_flake(DOCKER_HUB_REFUSAL));
+    assert!(!openclaw_pull_registry_flake("Error: model not found"));
+    assert!(!registry_pull_flake("pull failed: copy image: denied"));
+}
+
+#[test]
+fn a_refused_pull_is_retried_with_a_growing_wait_and_a_different_failure_is_not() {
+    let none = |_attempt: u32| Duration::ZERO;
+    let waits = std::cell::RefCell::new(Vec::new());
+    let growing = |attempt: u32| {
+        let wait = registry_retry_delay(attempt);
+        waits.borrow_mut().push(wait);
+        Duration::ZERO
+    };
+    let runs = std::cell::Cell::new(0);
+
+    // Refused twice, then served: the run that succeeds is the answer.
+    let output = retry_registry_flake("test", growing, || {
+        runs.set(runs.get() + 1);
+        Ok::<_, String>(if runs.get() < 3 {
+            finished(1, DOCKER_HUB_REFUSAL)
+        } else {
+            finished(0, "")
+        })
+    })
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(runs.get(), 3);
+    assert_eq!(
+        *waits.borrow(),
+        [Duration::from_secs(30), Duration::from_secs(60)]
+    );
+
+    // Refused every time: bounded, and the last refusal is handed back as it came.
+    runs.set(0);
+    let output = retry_registry_flake("test", none, || {
+        runs.set(runs.get() + 1);
+        Ok::<_, String>(finished(1, DOCKER_HUB_REFUSAL))
+    })
+    .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(runs.get(), REGISTRY_ATTEMPTS);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("403 Forbidden"));
+
+    // Any other failure ends at once, and so does a timeout.
+    runs.set(0);
+    let output = retry_registry_flake("test", none, || {
+        runs.set(runs.get() + 1);
+        Ok::<_, String>(finished(1, "Error: model not found"))
+    })
+    .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(runs.get(), 1);
+    runs.set(0);
+    let timed_out = retry_registry_flake("test", none, || {
+        runs.set(runs.get() + 1);
+        Err("did not finish".to_string())
+    });
+    assert_eq!(timed_out.unwrap_err(), "did not finish");
+    assert_eq!(runs.get(), 1);
+}
+
+#[test]
+fn a_failed_warm_up_is_kept_for_the_tests_after_it_and_poisons_nothing() {
+    let state = Mutex::new(None);
+    let runs = std::cell::Cell::new(0);
+    let work = || {
+        runs.set(runs.get() + 1);
+        Err("registry refused".to_string())
+    };
+    // The first test to need the warm-up panics on its failure, as `warm_model` does.
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(why) = warmed(&state, work) {
+            panic!("the model warm-up failed: {why}");
+        }
+    }));
+    assert!(first.is_err());
+    // The next one reads the same error; it does not run the work again, and
+    // a panic in the first did not poison what it reads.
+    assert_eq!(
+        warmed(&state, || Ok(())),
+        Err("registry refused".to_string())
+    );
+    assert_eq!(runs.get(), 1);
+    assert!(state.lock().is_ok());
+    // A warm-up that worked is kept the same way.
+    let ok = Mutex::new(None);
+    assert_eq!(warmed(&ok, || Ok(())), Ok(()));
+    assert_eq!(warmed(&ok, || Err("not run".to_string())), Ok(()));
 }
 
 #[test]
@@ -3444,9 +3743,12 @@ fn dead_daemon_setup(label: &str) -> (PathBuf, u16, std::ffi::OsString) {
 /// and that registry lookup is itself flaky/rate-limited: "pull failed:
 /// copy image: docker.io/ai/... requested access to the resource is
 /// denied". A real external dependency outside llmman's control, so
-/// tolerated the same way a timeout or a missing "pong" already are.
+/// tolerated the same way a timeout or a missing "pong" already are. A
+/// refusal [`registry_pull_flake`] knows is that same registry's.
 fn openclaw_pull_registry_flake(stderr: &str) -> bool {
-    stderr.contains("pull failed: copy image") || stderr.contains("FailoverError")
+    stderr.contains("pull failed: copy image")
+        || stderr.contains("FailoverError")
+        || registry_pull_flake(stderr)
 }
 
 /// A tiny (135M-parameter, 8-bit-quantized) real safetensors model
@@ -3698,16 +4000,20 @@ fn serve_with_engine(
     eprintln!("[test] {engine}: daemon pid {} on {host}", daemon.id());
 
     let result = std::panic::catch_unwind(|| {
-        let mut cmd = Command::new(llmman_bin());
-        cmd.env("LLMMAN_HOST", &host)
-            .arg("run")
-            .arg(model)
-            .arg("--think")
-            .arg("false")
-            .arg("--num-predict")
-            .arg("32")
-            .arg(PROMPT);
-        let output = spawn_with_timeout(cmd, ENGINE_TIMEOUT, &format!("llmman run ({engine})"));
+        let description = format!("llmman run ({engine})");
+        let output = retry_registry_flake(&description, registry_retry_delay, || {
+            let mut cmd = Command::new(llmman_bin());
+            cmd.env("LLMMAN_HOST", &host)
+                .arg("run")
+                .arg(model)
+                .arg("--think")
+                .arg("false")
+                .arg("--num-predict")
+                .arg("32")
+                .arg(PROMPT);
+            Ok::<_, std::convert::Infallible>(spawn_with_timeout(cmd, ENGINE_TIMEOUT, &description))
+        })
+        .unwrap_or_else(|never| match never {});
         assert!(
             output.status.success(),
             "llmman run {model} {PROMPT:?} via {engine} failed (status: {:?})\n\

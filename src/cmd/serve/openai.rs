@@ -5,7 +5,7 @@
 
 use anyhow::Context;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -44,44 +44,67 @@ pub(super) async fn handle_openai_models(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
+    let data = model_rows(&state, &headers, None).await?;
+    Ok(Json(serde_json::json!({ "object": "list", "data": data })))
+}
+
+/// `GET /v1/models/{model}`: the row `/v1/models` lists for `model`.
+pub(super) async fn handle_openai_model(
+    State(state): State<AppState>,
+    Path(model): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    let not_found =
+        || AppError::status(StatusCode::NOT_FOUND, format!("model '{model}' not found"));
+    // No store holds a provider model.
+    let reference = crate::shortnames::resolve(&model)
+        .ok()
+        .filter(|r| !crate::providers::is_remote_ref(r))
+        .ok_or_else(not_found)?;
+    model_rows(&state, &headers, Some(&reference))
+        .await?
+        .into_iter()
+        .next()
+        .map(Json)
+        .ok_or_else(not_found)
+}
+
+/// The rows of `/v1/models`, or with `only` that model's alone.
+async fn model_rows(
+    state: &AppState,
+    headers: &HeaderMap,
+    only: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AppError> {
     let (store_path, cache_path) = (state.0.store_path.clone(), state.0.cache_path.clone());
     let mounted = state.0.mounted.clone();
+    let only_model = only.map(str::to_owned);
     // Off the worker: an uncached header is blocking reads.
     let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        listed_rows(&store_path, &cache_path, &mounted)
+        listed_rows(&store_path, &cache_path, &mounted, only_model.as_deref())
     })
     .await
     .context("list models task panicked")??;
-    // What serves each row, under its own name or, for a model loaded by
-    // digest, its digest: `Some(port)` for a llama-server (the one backend
-    // whose own `/v1/models` is read below).
-    let serving: Vec<Option<Option<u16>>> = {
+    // A load with no reported fields is still loaded. A tag can also
+    // refer to a model loaded by digest.
+    let serving: Vec<_> = {
         let mgr = state.0.manager.lock().await;
         rows.iter()
             .map(|(img, _)| {
                 let m = mgr.running.get(&img.reference).or_else(|| {
                     running_by_digest(&mgr.running, &img.reference, &img.digest).map(|(_, m)| m)
                 })?;
-                Some((m.process.engine() == Engine::LlamaServer).then_some(m.port))
+                Some(m.model_facts.clone())
             })
             .collect()
     };
-    // Concurrently, each bounded, so a stuck backend cannot hold up the list.
-    let live = futures::future::join_all(serving.iter().map(|port| async {
-        match port {
-            Some(Some(port)) => backend_model_facts(&state.0.client, *port).await,
-            _ => None,
-        }
-    }))
-    .await;
     // The environment counts even for a container, which does not inherit
     // it: whether llama-server runs in one is settled only at the load.
     let user_sizes_slots = llama_sets_slot_context(&extra_args_from_env(LLAMA_ARGS_VAR), true);
     let gguf_engine = gguf_engine_from_env();
     let mut data: Vec<serde_json::Value> = rows
         .into_iter()
-        .zip(serving.iter().zip(live))
-        .map(|((img, facts), (serving, live))| {
+        .zip(serving)
+        .map(|((img, facts), serving)| {
             let mut entry = serde_json::json!({
                 "id": img.reference,
                 "object": "model",
@@ -97,7 +120,7 @@ pub(super) async fn handle_openai_models(
             if let Some(trained) = facts.context_length() {
                 entry["meta"] = serde_json::json!({ "n_ctx_train": trained });
                 if serving.is_none() && !user_sizes_slots {
-                    if let Some(n_ctx) = facts.starting_context_window(&state, gguf_engine) {
+                    if let Some(n_ctx) = facts.starting_context_window(state, gguf_engine) {
                         entry["meta"]["n_ctx"] = n_ctx.into();
                     }
                 }
@@ -108,27 +131,61 @@ pub(super) async fn handle_openai_models(
                     "output_modalities": facts.output_modalities(),
                 });
             }
-            if let Some(live) = live {
-                entry.as_object_mut().unwrap().extend(live);
+            if let Some(reported) = serving {
+                entry.as_object_mut().unwrap().extend((*reported).clone());
             }
             entry
         })
         .collect();
-    // As `handle_tags`; loaded anywhere counts as loaded.
-    if aggregation::aggregates(&state, &headers) {
-        for (_, peer) in aggregation::poll::<serde_json::Value>(&state, "/v1/models").await {
-            for m in peer["data"].as_array().into_iter().flatten() {
+    // As `handle_tags`; loaded anywhere counts as loaded. A peer's row only
+    // changes one not loaded here, so peers are not asked about one that is.
+    // Only for a registry or Hugging Face name: `resolve` passes paths and
+    // other schemes through unchecked, `..` included, and an alias can map to one.
+    let ask_peers = match only {
+        Some(reference) => {
+            crate::shortnames::is_registry_or_hf_ref(reference)
+                && data
+                    .first()
+                    .is_none_or(|m| m["status"]["value"] != "loaded")
+        }
+        None => true,
+    };
+    if aggregation::aggregates(state, headers) && ask_peers {
+        let path = only.map_or_else(|| "/v1/models".to_string(), crate::daemon::model_path);
+        for (_, peer) in aggregation::poll::<serde_json::Value>(state, &path).await {
+            let peer_rows = match only {
+                // Only a row for the model asked for, under any spelling of its
+                // name: a peer may resolve the name differently, and a digest's
+                // tag row may hold another digest.
+                Some(reference)
+                    if peer["id"]
+                        .as_str()
+                        .and_then(|id| super::mounted::reference_key(id).ok())
+                        .is_some_and(|key| {
+                            super::mounted::reference_key(reference).is_ok_and(|asked| asked == key)
+                        }) =>
+                {
+                    std::slice::from_ref(&peer)
+                }
+                Some(_) => &[],
+                None => peer["data"].as_array().map_or(&[][..], Vec::as_slice),
+            };
+            for m in peer_rows {
                 match data.iter_mut().find(|have| have["id"] == m["id"]) {
                     // Loaded only there: its live facts too.
                     Some(have)
                         if m["status"]["value"] == "loaded"
                             && have["status"]["value"] != "loaded" =>
                     {
-                        // A local `n_ctx` is this daemon's prediction, not the peer's load.
+                        // A window already here, this daemon's or another peer's,
+                        // is a prediction, not this peer's load.
                         if let Some(meta) = have["meta"].as_object_mut() {
                             meta.remove("n_ctx");
                         }
-                        for key in ["status", "meta", "architecture"] {
+                        if let Some(have) = have.as_object_mut() {
+                            have.remove("context_length");
+                        }
+                        for key in ["status", "meta", "architecture", "context_length"] {
                             if let Some(value) = m.get(key) {
                                 have[key] = value.clone();
                             }
@@ -140,26 +197,44 @@ pub(super) async fn handle_openai_models(
             }
         }
     }
-    Ok(Json(serde_json::json!({ "object": "list", "data": data })))
+    // After the peer merge, so a row that took a peer's `meta` uses its `n_ctx`.
+    for entry in &mut data {
+        if entry.get("context_length").is_none() {
+            if let Some(n_ctx) = entry["meta"]["n_ctx"].as_u64() {
+                entry["context_length"] = n_ctx.into();
+            }
+        }
+    }
+    Ok(data)
 }
 
-/// The `meta` and `architecture` a running llama-server reports for its
-/// model on `/v1/models`, or `None` if it cannot be asked or reports neither.
-async fn backend_model_facts(
+/// What a backend reports for its model on `/v1/models` at load time:
+/// llama-server's `meta` and `architecture`, and the window it serves as
+/// `context_length`. `None` if it cannot be asked or reports none of them.
+pub(super) async fn backend_model_facts(
     client: &reqwest::Client,
+    engine: Engine,
     port: u16,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let body = backend_json(client, port, "/v1/models", Duration::from_millis(500))
+    let body = backend_json(client, port, "/v1/models", Duration::from_secs(1))
         .await
         .ok()?;
     let entry = body["data"].as_array()?.first()?;
-    let facts: serde_json::Map<String, serde_json::Value> = ["meta", "architecture"]
-        .into_iter()
-        .filter_map(|key| {
-            let value = entry.get(key).filter(|v| v.is_object())?;
-            Some((key.to_string(), value.clone()))
-        })
-        .collect();
+    let mut facts = serde_json::Map::new();
+    if engine == Engine::LlamaServer {
+        for key in ["meta", "architecture"] {
+            if let Some(value) = entry.get(key).filter(|v| v.is_object()) {
+                facts.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    let window = match engine {
+        Engine::Vllm | Engine::Sglang => entry["max_model_len"].as_u64().filter(|n| *n > 0),
+        _ => None,
+    };
+    if let Some(window) = window {
+        facts.insert("context_length".to_string(), window.into());
+    }
     (!facts.is_empty()).then_some(facts)
 }
 
@@ -1275,7 +1350,7 @@ pub(super) async fn handle_openai_video_get(
             .filter(|(_, m)| m.media)
             .map(|(key, m)| {
                 m.in_flight += 1;
-                (m.port, ActivityGuard::new(&state, key))
+                (m.port, ActivityGuard::for_runner(&state, key, m.runner_id))
             })
             .collect();
         (ports, claims)

@@ -26,6 +26,34 @@ const config: ExpoConfig = {
     },
     supportsTablet: true,
     bundleIdentifier: "org.llmman.mobile",
+    // Only the system's HTTPS, so no export compliance question on each upload.
+    config: { usesNonExemptEncryption: false },
+    // The required-reason APIs the libraries use, declared in the app's own
+    // manifest too: App Store Connect checks the app's, not only theirs.
+    // Nothing is collected or tracked: chats go to the user's own server.
+    privacyManifests: {
+      NSPrivacyTracking: false,
+      NSPrivacyTrackingDomains: [],
+      NSPrivacyCollectedDataTypes: [],
+      NSPrivacyAccessedAPITypes: [
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryUserDefaults",
+          NSPrivacyAccessedAPITypeReasons: ["CA92.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+          NSPrivacyAccessedAPITypeReasons: ["C617.1", "0A2A.1", "3B52.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategorySystemBootTime",
+          NSPrivacyAccessedAPITypeReasons: ["35F9.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryDiskSpace",
+          NSPrivacyAccessedAPITypeReasons: ["E174.1", "85F4.1"],
+        },
+      ],
+    },
     infoPlist: {
       // llmman serve speaks plain HTTP on the LAN: allow it for local
       // addresses only, not the internet.

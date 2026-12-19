@@ -275,7 +275,7 @@ pub fn prepare(
 
 /// Runs the integration in the prepared sandbox; returns its exit code.
 /// `env` overlays the inherited environment, later entries winning;
-/// `remove_env` is stripped from host-process sandboxes before launch.
+/// `remove_env` is stripped before launch.
 pub fn run(
     bin: &Path,
     args: &[String],
@@ -293,9 +293,10 @@ pub fn run(
     match active.sandbox {
         Sandbox::Sbx => anyhow::bail!("--sandbox sbx is not prepared"),
         Sandbox::Seatbelt => run_seatbelt(active, bin, args, env, remove_env),
-        Sandbox::Openshell => run_openshell(active, bin, args, env),
+        Sandbox::Openshell => run_openshell(active, bin, args, env, remove_env),
         sandbox => {
-            let plan = plan(active, bin, args, env)?;
+            let mut plan = plan(active, bin, args, env)?;
+            plan.command = unsetting(remove_env, plan.command);
             let linux = cfg!(target_os = "linux");
             let argv = image_args(
                 sandbox,
@@ -558,6 +559,19 @@ fn guest_command(bin: &Path, args: &[String]) -> anyhow::Result<Vec<String>> {
     let mut command = vec![utf8(program)?.to_string()];
     command.extend_from_slice(args);
     Ok(command)
+}
+
+/// `-e` and `--env` cannot unset a variable the image sets itself.
+fn unsetting(remove_env: &[&str], command: Vec<String>) -> Vec<String> {
+    if remove_env.is_empty() {
+        return command;
+    }
+    let mut unset = vec!["env".to_string()];
+    for name in remove_env {
+        unset.extend(["-u".to_string(), name.to_string()]);
+    }
+    unset.extend(command);
+    unset
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1080,7 @@ fn run_openshell(
     bin: &Path,
     args: &[String],
     env: &[(String, String)],
+    remove_env: &[&str],
 ) -> anyhow::Result<i32> {
     // Kept sandboxes outlive the PID, which gets reused.
     let now = std::time::SystemTime::now()
@@ -1131,7 +1146,7 @@ fn run_openshell(
             .status();
     })?;
 
-    let command = guest_command(bin, args)?;
+    let command = unsetting(remove_env, guest_command(bin, args)?);
     let mut exec = Command::new("openshell");
     exec.args(openshell_exec_args(
         &name,
@@ -2414,6 +2429,26 @@ mod tests {
             ("OPENAI_API_KEY".to_string(), "k".to_string()),
         ];
         assert_eq!(without_path(&env), env[1..].to_vec());
+    }
+
+    #[test]
+    fn a_guest_command_runs_under_env_only_to_unset_something() {
+        let command = strings(&["pool", "exec", "-p", "hi"]);
+        assert_eq!(unsetting(&[], command.clone()), command);
+        assert_eq!(
+            unsetting(&["POOLSIDE_API_URL", "POOLSIDE_TOKEN"], command),
+            strings(&[
+                "env",
+                "-u",
+                "POOLSIDE_API_URL",
+                "-u",
+                "POOLSIDE_TOKEN",
+                "pool",
+                "exec",
+                "-p",
+                "hi"
+            ])
+        );
     }
 
     #[test]

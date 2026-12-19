@@ -254,6 +254,9 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     if name.eq_ignore_ascii_case("pool") {
         pool::check_pool_args(&args.extra_args)?;
     }
+    if name.eq_ignore_ascii_case("dsh") {
+        dsh::check_dsh_args(&args.extra_args)?;
+    }
     if name.eq_ignore_ascii_case("kimi") && overflow.is_none() {
         kimi::check_kimi_args(args.model.as_deref(), &args.extra_args)?;
     }
@@ -1863,7 +1866,7 @@ mod tests {
         assert!(declares_context_window("pi"));
         assert!(declares_context_window("omp"));
         assert!(declares_context_window("muse"));
-        // pool is told it through POOLSIDE_STANDALONE_CONTEXT_LENGTH
+        // pool reads it from /v1/models, or POOLSIDE_STANDALONE_CONTEXT_LENGTH
         assert!(declares_context_window("pool"));
         // goose is told it through GOOSE_CONTEXT_LIMIT
         assert!(declares_context_window("goose"));
@@ -2012,6 +2015,19 @@ mod tests {
             let args = launch_args(&[name, "--model", "m", "--", "usage"]);
             let err = run(&args).unwrap_err().to_string();
             assert!(err.contains("run `muse usage` itself"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_dsh_command_or_patch_is_refused_before_anything_starts() {
+        for (extra, refusal) in [
+            (&["web"][..], "Select a profile with `--profile web`"),
+            (&["--patch", "/tmp/x.yml"][..], "manages --patch itself"),
+        ] {
+            let mut argv = vec!["dsh", "--model", "m", "--"];
+            argv.extend(extra);
+            let err = run(&launch_args(&argv)).unwrap_err().to_string();
+            assert!(err.contains(refusal), "{extra:?}: {err}");
         }
     }
 

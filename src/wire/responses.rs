@@ -1100,6 +1100,11 @@ pub struct Options {
     /// and an unknown finish reason as a failure
     /// ([`super::FailureKind::Unsupported`]), not `completed`.
     pub honest_finish: bool,
+    /// Report a provider cutoff when tool calls were emitted, leaving
+    /// text-only replies and unknown finish reasons at their defaults.
+    /// Named calls with complete JSON arguments stay completed. For raw
+    /// freeform input, the last call to receive a fragment is presumed cut short.
+    pub report_tool_truncation: bool,
     /// Return reasoning as `reasoning_text` content in an item whose id names
     /// the chat field it came in, and read it back into that field on the next
     /// request, as thinking models expect across tool calls. The default is a
@@ -1157,6 +1162,7 @@ pub struct StreamConverter {
     /// text: a reasoning item ending does not give its bytes back.
     reasoning_bytes: usize,
     tool_calls: BTreeMap<usize, ToolCall>,
+    last_tool_fragment: Option<usize>,
     completed_items: Vec<Value>,
     usage: Option<Value>,
     saw_finish: bool,
@@ -1212,6 +1218,7 @@ impl StreamConverter {
             output_bytes: 0,
             reasoning_bytes: 0,
             tool_calls: BTreeMap::new(),
+            last_tool_fragment: None,
             completed_items: Vec::new(),
             usage: None,
             saw_finish: false,
@@ -1330,29 +1337,29 @@ impl StreamConverter {
                     entry.id.get_or_insert_with(|| id.to_string());
                 }
                 if let Some(function) = call.get("function") {
-                    if let Some(name) = function.get("name").and_then(Value::as_str) {
-                        let over = self.limits.is_some_and(|limits| {
-                            entry.name.len() + name.len() > limits.tool_argument_bytes
-                        });
-                        if over {
+                    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = function
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(limits) = self.limits {
+                        if entry.name.len() + name.len() > limits.tool_argument_bytes {
                             out.push_str(&self.response_failed(Failure::limit(
                                 "a tool call's name is longer than the limit allows",
                             )));
                             return out;
                         }
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                        let over = self.limits.is_some_and(|limits| {
-                            entry.arguments.len() + args.len() > limits.tool_argument_bytes
-                        });
-                        if over {
+                        if entry.arguments.len() + args.len() > limits.tool_argument_bytes {
                             out.push_str(&self.response_failed(Failure::limit(
                                 "a tool call's arguments are longer than the limit allows",
                             )));
                             return out;
                         }
-                        entry.arguments.push_str(args);
+                    }
+                    entry.name.push_str(name);
+                    entry.arguments.push_str(args);
+                    if !name.is_empty() || !args.is_empty() {
+                        self.last_tool_fragment = Some(index);
                     }
                 }
             }
@@ -1463,6 +1470,28 @@ impl StreamConverter {
             "incomplete"
         } else {
             "completed"
+        }
+    }
+
+    // Chat gives one finish reason for the whole choice. A complete
+    // object is evidence even for the last call (including wrapped input).
+    fn tool_call_status(&self, index: usize, call: &ToolCall, custom: bool) -> &'static str {
+        if self.incomplete.is_none() || !self.options.report_tool_truncation || call.name.is_empty()
+        {
+            return self.item_status();
+        }
+        let args = call.arguments.trim_start();
+        let complete = if custom && !args.starts_with('{') {
+            // Raw input has no closing delimiter. Use arrival order, since
+            // parallel calls can interleave and resume at a lower index.
+            !args.is_empty() && self.last_tool_fragment != Some(index)
+        } else {
+            serde_json::from_str::<Map<String, Value>>(&call.arguments).is_ok()
+        };
+        if complete {
+            "completed"
+        } else {
+            self.item_status()
         }
     }
 
@@ -1801,9 +1830,10 @@ impl StreamConverter {
         let names = ToolNames::new(&tools);
         let suffix = self.response_id.trim_start_matches("resp_").to_string();
         let mut emitted = 0;
-        for (i, call) in calls.into_values().enumerate() {
+        for (i, (index, call)) in calls.into_iter().enumerate() {
             let output_index = self.output_index + i;
             let custom = names.is_custom(&call.name);
+            let status = self.tool_call_status(index, &call, custom);
             let item_id = format!("{}_{suffix}_{i}", if custom { "ctc" } else { "fc" });
             let call_id = call.id.unwrap_or_else(|| format!("call_{suffix}_{i}"));
             let (namespace, name) = names.client_name(&call.name);
@@ -1824,7 +1854,7 @@ impl StreamConverter {
                 payload_field: "",
             });
             let mut item = in_progress.clone();
-            item["status"] = json!(self.item_status());
+            item["status"] = json!(status);
             item[payload_field] = payload.clone();
             if !namespace.is_empty() {
                 in_progress["namespace"] = Value::String(namespace.clone());
@@ -1871,16 +1901,19 @@ impl StreamConverter {
         if self.done {
             return String::new();
         }
-        if self.options.honest_finish {
+        if self.options.honest_finish
+            || (self.options.report_tool_truncation && !self.tool_calls.is_empty())
+        {
             match self.finish_reason.as_deref() {
                 None | Some("stop" | "tool_calls" | "function_call") => {}
                 Some("length") => self.incomplete = Some("max_output_tokens"),
                 Some("content_filter") => self.incomplete = Some("content_filter"),
-                Some(other) => {
+                Some(other) if self.options.honest_finish => {
                     let detail =
                         format!("the upstream finished with {other:?}, which is not known");
                     return self.response_failed(Failure::unsupported(detail));
                 }
+                Some(_) => {}
             }
         }
         self.done = true;

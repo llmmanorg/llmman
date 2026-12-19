@@ -68,11 +68,19 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 codesign --force --deep --sign - "$app"
 ln -s /Applications "$work/dmg/Applications"
-rm -f "$out"
-# hdiutil fails now and then on busy runners.
-for try in 1 2 3; do
-	hdiutil create -volname llmman -srcfolder "$work/dmg" -ov -format UDZO "$out" >/dev/null && break
-	[ "$try" -lt 3 ] || die "hdiutil create failed"
-	sleep 5
-done
+
+# hdiutil's own sizing fails now and then with "No space left on device" on
+# busy runners. Give it twice the folder plus 64 MiB; UDZO compresses it
+# afterwards. A failed attempt leaves a partial image, so clear it first.
+size_kb="$(du -sk "$work/dmg" | cut -f1)"
+make_dmg() {
+	rm -f "$out"
+	hdiutil create -volname llmman -srcfolder "$work/dmg" -size "$((size_kb * 2 + 65536))k" -ov -format UDZO "$out" >/dev/null || {
+		df -h "$work" "$(dirname "$out")" >&2 || true
+		return 1
+	}
+}
+# shellcheck source=packaging/retry.sh
+. "$(dirname "$0")/retry.sh"
+retry -n 4 -d 5 -- make_dmg || die "hdiutil create failed"
 printf '%s\n' "$out"

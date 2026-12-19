@@ -7,7 +7,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | API | Endpoints |
 |-----|-----------|
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version` |
-| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
+| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
@@ -146,6 +146,21 @@ serve (media, or a GGUF that goes to ds4-server), and when `LLMMAN_LLAMA_ARGS`
 or a `LLAMA_ARG_*` variable sets llama-server's context size, slots or KV
 unification itself.
 
+Each row also carries `context_length`, the window one request may fill, for
+clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded vLLM,
+SGLang or ds4-server the window it reports itself (`max_model_len`, or ds4's
+`context_length`). A row with neither has no `context_length`.
+
+The daemon reads these fields once when a local backend is ready. Listing
+models reuses that snapshot. If the backend does not answer, the model still
+shows as loaded with the available header fields. Reloading the model takes
+a fresh snapshot.
+
+`/v1/models/{model}` is one model's row, under its reference or a short name,
+and a `404` for a model the list does not hold. Peers are asked only for a
+registry or Hugging Face name, and only when the model is not loaded on this
+node.
+
 `/props` is llama-server's router-mode endpoint: the router's own, or with
 `?model=` that model's llama-server's (context window, slots, modalities,
 chat template). A model that is not a loaded llama-server is a `404`. Unlike
@@ -209,8 +224,12 @@ carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
 which have their own). A Canary speech model, the Nemotron streaming ASR models and
 Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
-`file`, `model`, `language` and `response_format=json` only. Nemotron Transcribe takes
-more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
+`file`, `model`, `language`, `response_format=json`, `temperature`, `prompt` and `stream`:
+`temperature` and `prompt` are ignored, since Canary takes no text prompt; `stream` must be
+`false` (or empty); `language` may be omitted or `auto`, which means the model's default
+(`en` when it lists it, else its first language; Canary detects none). Its reply is
+`{"text": ..., "usage": {"type": "duration", "seconds": ...}}`, the audio length. Nemotron
+Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 
 | Field | |
 |---|---|

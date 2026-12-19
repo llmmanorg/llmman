@@ -16,6 +16,7 @@ import { access, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
+import { fetchRetry } from "./fetch-retry.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const asset = (name) => join(root, "assets", name);
@@ -45,9 +46,7 @@ if (process.argv.includes("--if-missing")) {
 
 const have = await readFile(MARK).catch(() => null);
 if (!have || sha256(have) !== MARK_SHA256) {
-  const r = await fetch(MARK_URL);
-  if (!r.ok) throw new Error(`${MARK_URL}: ${r.status}`);
-  const bytes = Buffer.from(await r.arrayBuffer());
+  const bytes = await fetchRetry(MARK_URL);
   if (sha256(bytes) !== MARK_SHA256) throw new Error(`${MARK_URL} does not match the pinned SHA-256`);
   await writeFile(MARK, bytes);
 }

@@ -45,12 +45,14 @@ fn plain(request: Value, lines: &[String]) -> (StreamConverter, Vec<Value>) {
 
 const TEXT_MODE: Options = Options {
     honest_finish: false,
+    report_tool_truncation: false,
     reasoning_text: true,
     generic_errors: false,
 };
 
 const TRUTHFUL: Options = Options {
     honest_finish: true,
+    report_tool_truncation: false,
     reasoning_text: false,
     generic_errors: false,
 };
@@ -600,6 +602,141 @@ fn a_truncated_reply_is_incomplete_when_asked() {
             .options(TRUTHFUL)
             .fold(lines.iter().map(String::as_str));
         assert_eq!(response["status"], "incomplete");
+    }
+}
+
+#[test]
+fn a_cutoff_keeps_complete_parallel_calls_when_reporting_tool_truncation() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    for (reason, detail) in [
+        ("length", "max_output_tokens"),
+        ("content_filter", "content_filter"),
+    ] {
+        // Call 1 finishes while call 0 is still receiving arguments.
+        let lines = [
+            chunk(json!({ "tool_calls": [
+                { "index": 0, "function": { "name": "a", "arguments": "{" } },
+                { "index": 1, "function": { "name": "b", "arguments": "{}" } }
+            ] })),
+            chunk(json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "\"x\":" } }] })),
+            finish(reason),
+        ];
+        let (_, events) = run(json!({}), options, None, &lines);
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.incomplete");
+        let response = &last["response"];
+        assert_eq!(response["incomplete_details"]["reason"], detail);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output[0]["status"], "incomplete");
+        assert_eq!(output[0]["arguments"], r#"{"x":"#);
+        assert_eq!(output[1]["status"], "completed");
+        let done: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| &e["item"])
+            .collect();
+        assert_eq!(done, [&output[0], &output[1]]);
+
+        let (_, default) = plain(json!({}), &lines);
+        assert_eq!(default.last().unwrap()["type"], "response.completed");
+    }
+}
+
+#[test]
+fn a_cutoff_uses_the_last_fragment_for_unwrapped_freeform_input() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    for reason in ["length", "content_filter"] {
+        let lines = [
+            chunk(json!({ "tool_calls": [
+                { "index": 3, "function": { "name": "apply_patch", "arguments": "be" } },
+                { "index": 7, "function": { "name": "files_write", "arguments": "hello" } }
+            ] })),
+            chunk(json!({ "tool_calls": [{ "index": 3, "function": { "arguments": "gi" } }] })),
+            chunk(json!({ "tool_calls": [{ "index": 7, "function": { "arguments": "" } }] })),
+            finish(reason),
+        ];
+        let (_, events) = run(freeform_request(), options, None, &lines);
+        let response = &events.last().unwrap()["response"];
+        assert_eq!(response["status"], "incomplete");
+        let items = &response["output"];
+        assert_eq!(items[0]["input"], "begi");
+        assert_eq!(items[0]["status"], "incomplete");
+        assert_eq!(items[1]["input"], "hello");
+        assert_eq!(items[1]["status"], "completed");
+        let done: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| &e["item"])
+            .collect();
+        assert_eq!(done, [&items[0], &items[1]]);
+    }
+}
+
+#[test]
+fn a_name_fragment_alone_can_be_the_last_part_of_a_freeform_call() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    let lines = [
+        chunk(json!({ "tool_calls": [
+            { "index": 0, "function": { "name": "apply_", "arguments": "begin" } },
+            { "index": 1, "function": { "name": "files_write", "arguments": "hello" } }
+        ] })),
+        chunk(json!({ "tool_calls": [{ "index": 0, "function": { "name": "patch" } }] })),
+        chunk(json!({ "tool_calls": [{ "index": 1, "function": { "name": "" } }] })),
+        finish("length"),
+    ];
+    let (_, events) = run(freeform_request(), options, None, &lines);
+    let items = &events.last().unwrap()["response"]["output"];
+    assert_eq!(items[0]["name"], "apply_patch");
+    assert_eq!(items[0]["status"], "incomplete");
+    assert_eq!(items[1]["status"], "completed");
+}
+
+#[test]
+fn a_cutoff_keeps_json_checks_for_wrapped_and_ordinary_calls() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    let lines = [
+        chunk(json!({ "tool_calls": [
+            { "index": 0, "function": { "name": "apply_patch", "arguments": "plain" } },
+            { "index": 1, "function": { "name": "files_read", "arguments": "plain" } },
+            { "index": 2, "function": { "name": "apply_patch", "arguments": "  {\"input\":\"part" } },
+            { "index": 3, "function": { "name": "apply_patch", "arguments": "" } },
+            { "index": 4, "function": { "name": "files_write", "arguments": "{\"input\":\"done\"}" } }
+        ] })),
+        finish("length"),
+    ];
+    let (_, events) = run(freeform_request(), options, None, &lines);
+    let output = &events.last().unwrap()["response"]["output"];
+    assert_eq!(output[0]["status"], "completed");
+    for i in 1..=3 {
+        assert_eq!(output[i]["status"], "incomplete");
+    }
+    assert_eq!(output[4]["input"], "done");
+    assert_eq!(output[4]["status"], "completed");
+}
+
+#[test]
+fn reporting_tool_truncation_leaves_text_and_unknown_finishes_alone() {
+    let options = Options {
+        report_tool_truncation: true,
+        ..Options::default()
+    };
+    let text = chunk(json!({ "content": "partial" }));
+    let call = chunk(json!({ "tool_calls": [{ "function": { "name": "f", "arguments": "{" } }] }));
+    for lines in [[text, finish("length")], [call, finish("mystery")]] {
+        let (_, events) = run(json!({}), options, None, &lines);
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
     }
 }
 

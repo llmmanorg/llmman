@@ -13,7 +13,7 @@ reference; this is the one-line summary of each subcommand.
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
 | `ps`      | List models currently loaded |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
-| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route |
+| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
 | `providers` | List the hosted providers `--provider` can route to |
 | `stop`    | Stop (unload) a running model |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
@@ -30,6 +30,21 @@ reference; this is the one-line summary of each subcommand.
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`) a hosted provider |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
+
+## Raw usage exports
+
+The `llmman usage` table (including `--total`) shows how many matching
+replies hit a line or body limit, even if none of their counts survived.
+The note is absent when no reply hit a limit and never appears in JSON.
+
+`llmman usage --raw` marks a reply that exceeded a line or body limit with
+`"overflowed": true`. Any counts the decoder could read still contribute to
+totals. If it could read none, the raw row has `"tokens": null` and no cost,
+and totals exclude that reply.
+
+Use a CLI that understands `overflowed` to export `usage.jsonl`. Older CLIs
+silently drop the flag and skip rows with null tokens. After a rollback,
+you can repeat the export with the newer CLI using the original ledger.
 
 ## Model references
 

@@ -1119,6 +1119,18 @@ mod tests {
         assert!(f.is_empty(), "{f:?}");
     }
 
+    fn gguf_v3_header(tensors: u64, kvs: u64, body: &[&[u8]], pad: usize) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&tensors.to_le_bytes());
+        b.extend_from_slice(&kvs.to_le_bytes());
+        for chunk in body {
+            b.extend_from_slice(chunk);
+        }
+        b.resize(b.len() + pad, 0);
+        b
+    }
+
     #[test]
     fn structural_anomalies_never_panic_and_are_reported() {
         let ok = base().bytes();
@@ -1128,16 +1140,25 @@ mod tests {
         b[0] = b'X';
         assert_eq!(ids(&scan_bytes(&b)), ["LLMMAN-GGUF-BAD-MAGIC"]);
 
-        // Unsupported version.
-        let mut b = ok.clone();
-        b[4..8].copy_from_slice(&9u32.to_le_bytes());
-        assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-BAD-VERSION"));
-        let mut b = ok.clone();
-        b[4..8].copy_from_slice(&3u32.swap_bytes().to_le_bytes());
-        let f = scan_bytes(&b);
-        assert!(f
-            .iter()
-            .any(|f| f.id == "LLMMAN-GGUF-BAD-VERSION" && f.detail.contains("big-endian")));
+        // Version boundaries: v2 and v3 scan clean; v1, v9, and byte-swapped v3 are rejected.
+        let bad_version: &[&str] = &["LLMMAN-GGUF-BAD-VERSION"];
+        for (version, expected, detail_substr) in [
+            (1, bad_version, None),
+            (2, &[], None),
+            (3, &[], None),
+            (9, bad_version, None),
+            (3u32.swap_bytes(), bad_version, Some("big-endian")),
+        ] {
+            let b = crate::gguf::test_gguf_version(ok.clone(), version);
+            let f = scan_bytes(&b);
+            assert_eq!(ids(&f), expected, "version {version}: {f:#?}");
+            if let Some(substr) = detail_substr {
+                assert!(
+                    f.iter().any(|finding| finding.detail.contains(substr)),
+                    "version {version}: expected detail containing {substr:?}, got {f:#?}"
+                );
+            }
+        }
 
         // Absurd counts.
         let mut b = ok.clone();
@@ -1154,36 +1175,26 @@ mod tests {
         );
 
         // String longer than the file.
-        let mut b = b"GGUF".to_vec();
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&0u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.extend_from_slice(&u64::MAX.to_le_bytes());
-        b.extend_from_slice(&[0u8; 64]);
+        let b = gguf_v3_header(0, 1, &[&u64::MAX.to_le_bytes()], 64);
         assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-BAD-LENGTH"));
 
         // Huge array length.
-        let mut b = b"GGUF".to_vec();
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&0u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.push(b'k');
-        b.extend_from_slice(&9u32.to_le_bytes());
-        b.extend_from_slice(&4u32.to_le_bytes());
-        b.extend_from_slice(&(1u64 << 40).to_le_bytes());
-        b.extend_from_slice(&[0u8; 64]);
+        let b = gguf_v3_header(
+            0,
+            1,
+            &[
+                &1u64.to_le_bytes(),
+                b"k",
+                &9u32.to_le_bytes(),
+                &4u32.to_le_bytes(),
+                &(1u64 << 40).to_le_bytes(),
+            ],
+            64,
+        );
         assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-BAD-LENGTH"));
 
         // Unknown value type.
-        let mut b = b"GGUF".to_vec();
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&0u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.push(b'k');
-        b.extend_from_slice(&77u32.to_le_bytes());
-        b.extend_from_slice(&[0; 32]);
+        let b = gguf_v3_header(0, 1, &[&1u64.to_le_bytes(), b"k", &77u32.to_le_bytes()], 32);
         assert!(ids(&scan_bytes(&b)).contains(&"LLMMAN-GGUF-MALFORMED"));
 
         // Cut inside the header.
