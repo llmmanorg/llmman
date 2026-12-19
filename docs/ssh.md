@@ -58,7 +58,7 @@ What counts as "a local path that merely contains a colon" is decided the way
 git decides it: if a `/` comes before the first colon, the argument is not an
 scp-like remote (`./u@h:m`, `dir/u@h:m`, `/models/some@dir:file.gguf`), and a
 Windows drive path (`C:\models\u@h:m`) is not one either. Other schemes
-(`http://u@h/m`, `hf://owner/repo`, `s3://...`, `git+ssh://...`) are not ssh
+(`http://u@h/m`, `hf://owner/repo`, `s3://...`, `magnet:?...`, `git+ssh://...`) are not ssh
 remotes. Registry references that contain `@` or `:` are never mistaken for ssh:
 `name@sha256:<hex>` and any `@` followed by a digest algorithm name,
 `docker.io/ai/m@sha256:<hex>`, `host:5000/repo:tag`, `localhost:5000/x`,

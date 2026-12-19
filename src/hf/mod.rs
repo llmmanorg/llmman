@@ -558,7 +558,7 @@ pub enum ClassifiedRef {
     /// `huggingface://` prefix already stripped, if present) whose host is
     /// HuggingFace-compatible — handled by [`pull`]/[`transfer`].
     Hf(String),
-    /// One of the `ms://`/`ngc://`/`s3://`/`gs://`/local-path sources —
+    /// One of the `ms://`/`ngc://`/`s3://`/`gs://`/BitTorrent/local-path sources —
     /// handled by [`crate::sources`], verbatim (none of those reference
     /// forms is tag-normalized).
     Source(String),
@@ -590,9 +590,10 @@ pub async fn classify(reference: &str) -> ClassifiedRef {
             });
         }
     }
-    // ms://, ngc://, s3://, gs:// and any local path (starting with
-    // "/") are now native too — see `crate::sources`, which owns
-    // exactly the set `sources::handles` names.
+    // ms://, ngc://, s3://, gs://, magnet:/torrent:// and https .torrent
+    // references, and any local path (starting with "/") are now native
+    // too — see `crate::sources`, which owns exactly the set
+    // `sources::handles` names.
     if crate::sources::handles(reference) {
         return ClassifiedRef::Source(reference.to_string());
     }

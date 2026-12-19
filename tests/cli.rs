@@ -706,6 +706,60 @@ fn pull_reuses_an_ollama_at_llmman_host() {
     assert_pull_reuses(&addr, &seen, "an Ollama");
 }
 
+/// A magnet link has `&`, `?`, `=` and `%` in it, and a `.torrent` URL a query:
+/// `pull` sends each to the daemon exactly as typed, in the JSON body.
+#[test]
+fn pull_sends_torrent_references_to_the_daemon_exactly_as_typed() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let references = [
+        format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Example+Model&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce"
+        ),
+        format!("torrent://{hash}/Example-Model"),
+        "https://models.example/example.torrent?token=a&b=c".to_string(),
+        "/srv/torrents/example model.torrent".to_string(),
+    ];
+    for reference in references {
+        let (addr, seen) = fake_ollama();
+        let home = tempfile::tempdir().unwrap();
+        let out = llmman_at(&addr, home.path())
+            .args(["pull", &reference])
+            .output()
+            .expect("spawn llmman");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{reference}: {stderr}");
+        let bodies: Vec<serde_json::Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/pull "))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 1, "{reference}");
+        assert_eq!(bodies[0]["model"].as_str(), Some(reference.as_str()));
+    }
+}
+
+/// A magnet link that cannot name a torrent is refused by the CLI, before any
+/// daemon is asked, and the error does not repeat the trackers.
+#[test]
+fn pull_refuses_a_magnet_link_without_an_info_hash_without_asking_the_daemon() {
+    let (addr, seen) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let out = llmman_at(&addr, home.path())
+        .args([
+            "pull",
+            "magnet:?dn=x&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dhunter2",
+        ])
+        .output()
+        .expect("spawn llmman");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("no info hash"), "{stderr}");
+    assert!(!stderr.contains("hunter2"), "{stderr}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 /// Stands for the daemon a fake server claims to be: dies if the CLI
 /// signals the pid it reports.
 #[cfg(unix)]

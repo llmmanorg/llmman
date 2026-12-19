@@ -14,6 +14,7 @@ import {
   formatCount,
   holds,
   holdsRef,
+  infoHashOf,
   initialVariant,
   isPulled,
   isReference,
@@ -80,12 +81,25 @@ describe("names", () => {
     expect(shortName("hf.co/unsloth/Qwen3-GGUF")).toBe("Qwen3-GGUF");
   });
 
+  it("names a magnet link by its display name, not by its trackers", () => {
+    const link =
+      "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Example+Model&tr=udp%3A%2F%2Ft.example%3A1%2Fannounce";
+    expect(shortName(link)).toBe("Example Model");
+    expect(tagOf(link)).toBe("Example Model");
+    expect(shortName("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")).toBe("magnet link");
+    expect(registryOf(link)).toBe("other");
+    expect(shortName("torrent://0123456789abcdef0123456789abcdef01234567/Qwen3")).toBe("Qwen3");
+  });
+
   it("tells a full reference from a search", () => {
     for (const ref of [
       "hf.co/unsloth/Qwen3-GGUF",
       "docker.io/ai/qwen3",
       "ms://Qwen/Qwen3",
       "registry.lan:5000/m",
+      "torrent://0123456789abcdef0123456789abcdef01234567/Qwen3",
+      "https://models.example/qwen3.torrent",
+      "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Qwen3&tr=udp%3A%2F%2Ft.example%3A1%2Fannounce",
     ]) {
       expect(isReference(ref)).toBe(true);
     }
@@ -227,6 +241,40 @@ describe("references typed in the search bar", () => {
     expect(holdsRef("hf.co/unsloth/SmolLM2-135M-Instruct-GGUF:Q8_0", local)).toBe(false);
     expect(holdsRef("docker.io/ai/qwen3.5", local)).toBe(true); // tagless: any tag
     expect(holdsRef("docker.io/ai/qwen3", local)).toBe(false);
+  });
+
+  it("knows a magnet link or torrent reference already pulled, by its info hash", () => {
+    const hash = "0123456789abcdef0123456789abcdef01234567";
+    const base32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
+    const stored = [{ id: `torrent://${hash}/example-model` }, { id: "docker.io/ai/qwen3.5:0.8b" }];
+    const magnet = (xt: string, rest = "") => `magnet:?xt=urn:btih:${xt}${rest}`;
+    for (const typed of [
+      magnet(hash),
+      magnet(hash.toUpperCase(), "&dn=Another+Name"),
+      magnet(base32, "&dn=example-model&tr=udp%3A%2F%2Ftracker.example%3A1%2Fannounce"),
+      magnet(base32.toLowerCase()),
+      `magnet:?dn=x&xt=urn%3Abtih%3A${hash}`,
+      `torrent://${hash}`,
+      `torrent://${hash}/some-other-name`,
+      `torrent://${base32}/x`,
+    ]) {
+      expect(infoHashOf(typed)).toBe(hash);
+      expect(holdsRef(typed, stored)).toBe(true);
+    }
+    // another torrent, a hash in no form we know, a v2-only link, and no torrents stored
+    for (const typed of [
+      magnet("fedcba9876543210fedcba9876543210fedcba98"),
+      magnet("0123456789abcdef"),
+      `magnet:?xt=urn:btmh:1220${hash}${hash.slice(0, 24)}`,
+      "magnet:?dn=example-model",
+      "torrent://nothex/example-model",
+    ]) {
+      expect(holdsRef(typed, stored)).toBe(false);
+    }
+    expect(holdsRef(magnet(hash), [{ id: "docker.io/ai/qwen3.5:0.8b" }])).toBe(false);
+    expect(infoHashOf("docker.io/ai/qwen3.5")).toBeNull();
+    // the same torrent stored under a bare hash
+    expect(holdsRef(magnet(hash), [{ id: `torrent://${hash}` }])).toBe(true);
   });
 
   it("shows a typed tag on the card, listed or not", () => {

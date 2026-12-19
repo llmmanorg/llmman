@@ -36,7 +36,7 @@ otherwise; a command error also exits `1`, with `Error:` on stderr.
 | GGUF | Header, metadata, tensor table, layout, padding, trailing bytes, quantized blocks. |
 | safetensors | Length, JSON header, exact tiling of the data section, header padding, metadata. |
 | Pickle (`.bin .pt .pth .pkl .pickle .ckpt .joblib`, any ZIP with a `.pkl`) | Opcode walk, never unpickled. |
-| JSON, templates, Python, `Modelfile` | Strings, chat templates, remote-code references, dangerous calls. |
+| JSON, templates, Python, `Modelfile` | Strings, chat templates, remote-code references, dangerous calls. For `tokenizer.json` and `tekken.json` (Mistral's native layout) the added or special tokens, not the vocabulary. |
 | Anything else | Executable content or name, embedded executables, IOCs. |
 
 Every file also gets the appended-ZIP check, once. Files are opened without

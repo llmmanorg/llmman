@@ -1091,7 +1091,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          denied="aws-config aws-sdk-s3 hf-xet tokenizers image portable-pty libloading axum-server multer axum"
+          denied="aws-config aws-sdk-s3 librqbit hf-xet tokenizers image portable-pty libloading axum-server multer axum"
           cargo tree -e normal --no-default-features --features gateway --prefix none --format '{p}' |
             awk '{ print $1 }' | sort -u > gateway-crates.txt
           wc -l < gateway-crates.txt

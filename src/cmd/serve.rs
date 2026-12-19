@@ -71,9 +71,9 @@ use backend::{
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
-    use_mlx_for_safetensors, vllm_family_args, vllm_max_model_len, vllm_omni_serve_args_from_env,
-    vllm_serve_args_from_env, wait_for_ready, GgufArm, GgufEngine, OutputTail, SafetensorsEngine,
-    POLL_INTERVAL,
+    use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args, vllm_max_model_len,
+    vllm_omni_serve_args_from_env, vllm_serve_args_from_env, wait_for_ready, GgufArm, GgufEngine,
+    OutputTail, SafetensorsEngine, POLL_INTERVAL,
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
@@ -2707,6 +2707,9 @@ async fn resolve_target(
     if let ModelPath::OpenVino(_) = &model_path {
         return Err(openvino_unsupported_error(model_ref).into());
     }
+    // Before anything is evicted or spawned, like the refusals above.
+    backend::check_safetensors_layout(model_ref, &model_path, safetensors_engine_from_env())
+        .map_err(|e| AppError::status(StatusCode::BAD_REQUEST, e.to_string()))?;
     let context_shift = supports_context_shift(model_ref);
     // One header read feeds initial_ctx_size, embedding_model_ctx and
     // is_decision; unreadable means "generation model, unknown trained
@@ -3087,7 +3090,7 @@ async fn resolve_target(
                 let pid = child.id();
                 ModelProcess::Local(Engine::Sglang, child, pid)
             }
-            (ModelPath::SafeTensors(_dir), None) if use_mlx_for_safetensors() => {
+            (ModelPath::SafeTensors(dir), None) if use_mlx_for_safetensors_dir(dir) => {
                 let child = spawn_mlx_server(state, port).await?;
                 let pid = child.id();
                 ModelProcess::Local(Engine::Mlx, child, pid)
@@ -5571,6 +5574,9 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
         crate::modelpack::ModelFormat::SafeTensors
             if safetensors_engine_from_env() == SafetensorsEngine::Sglang =>
         {
+            if crate::modelpack::stored_is_mistral_native(&store_path, &model_ref) {
+                return Err(backend::mistral_native_unsupported(&model_ref, "sglang"));
+            }
             crate::container::ContainerEngine::Sglang
         }
         crate::modelpack::ModelFormat::SafeTensors => crate::container::ContainerEngine::Vllm,
