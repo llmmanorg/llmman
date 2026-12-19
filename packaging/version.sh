@@ -4,6 +4,9 @@
 #   packaging/version.sh            # print it, e.g. 0.1.324
 #   packaging/version.sh --apply    # also write it into Cargo.toml + Cargo.lock
 #                                   # (and desktop/'s)
+#   packaging/version.sh --apply --set 0.1.324
+#                                   # write the given version instead, for a
+#                                   # source tarball that has no git history
 #
 # Every commit on main is a release, published to GitHub Releases,
 # crates.io, Homebrew and scoop at once, so the version is
@@ -17,7 +20,9 @@
 # new series; the count only grows, so versions stay strictly increasing.
 # desktop/ (llmman-desktop) gets the same version; its PATCH stays 0.
 #
-# Needs a full clone (fetch-depth: 0): a shallow one miscounts.
+# Needs a full clone (fetch-depth: 0): a shallow one miscounts. `--set`
+# needs no git at all: it takes the version as given (MAJOR.MINOR.PATCH, as
+# in the release tag v<version>) and does not read the commit count.
 
 set -euo pipefail
 
@@ -27,9 +32,22 @@ die() {
 }
 
 APPLY=0
+SET=""
 case "${1:-}" in
 "") ;;
---apply) APPLY=1 ;;
+--apply)
+	APPLY=1
+	if [ "${2:-}" = "--set" ]; then
+		[ $# -eq 3 ] || die "usage: $0 --apply --set <MAJOR.MINOR.PATCH>"
+		SET="$3"
+		# Strictly MAJOR.MINOR.PATCH, without leading zeros (Cargo rejects them).
+		case "$SET" in
+		'' | *[!0-9.]* | . | *..* | .* | *. | 0[0-9]* | *.0[0-9]*) die "version \"$SET\" is not MAJOR.MINOR.PATCH" ;;
+		esac
+		dots="${SET//[!.]/}"
+		[ "${#dots}" -eq 2 ] || die "version \"$SET\" is not MAJOR.MINOR.PATCH"
+	fi
+	;;
 -h | --help)
 	sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
 	exit 2
@@ -96,33 +114,41 @@ apply_version() {
 	fi
 }
 
-BASE="$(read_manifest_version)"
-[ -n "$BASE" ] || die "could not read [package] version from $MANIFEST"
-case "$BASE" in
-[0-9]*.[0-9]*.[0-9]*) ;;
-*) die "Cargo.toml version \"$BASE\" is not MAJOR.MINOR.PATCH" ;;
-esac
-MAJOR="${BASE%%.*}"
-MINOR="${BASE#*.}"
-MINOR="${MINOR%%.*}"
-case "$MAJOR$MINOR" in
-*[!0-9]*) die "Cargo.toml version \"$BASE\" has a non-numeric MAJOR or MINOR" ;;
-esac
+if [ -n "$SET" ]; then
+	VERSION="$SET"
+else
+	BASE="$(read_manifest_version)"
+	[ -n "$BASE" ] || die "could not read [package] version from $MANIFEST"
+	case "$BASE" in
+	[0-9]*.[0-9]*.[0-9]*) ;;
+	*) die "Cargo.toml version \"$BASE\" is not MAJOR.MINOR.PATCH" ;;
+	esac
+	MAJOR="${BASE%%.*}"
+	MINOR="${BASE#*.}"
+	MINOR="${MINOR%%.*}"
+	case "$MAJOR$MINOR" in
+	*[!0-9]*) die "Cargo.toml version \"$BASE\" has a non-numeric MAJOR or MINOR" ;;
+	esac
 
-if git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null | grep -qx true; then
-	die "shallow clone: the commit count would be wrong (use fetch-depth: 0)"
+	if git -C "$REPO_ROOT" rev-parse --is-shallow-repository 2>/dev/null | grep -qx true; then
+		die "shallow clone: the commit count would be wrong (use fetch-depth: 0)"
+	fi
+	COUNT="$(git -C "$REPO_ROOT" rev-list --count HEAD)" || die "git rev-list failed (not a git checkout?)"
+	case "$COUNT" in
+	'' | *[!0-9]*) die "unexpected commit count \"$COUNT\"" ;;
+	esac
+
+	VERSION="$MAJOR.$MINOR.$COUNT"
 fi
-COUNT="$(git -C "$REPO_ROOT" rev-list --count HEAD)" || die "git rev-list failed (not a git checkout?)"
-case "$COUNT" in
-'' | *[!0-9]*) die "unexpected commit count \"$COUNT\"" ;;
-esac
-
-VERSION="$MAJOR.$MINOR.$COUNT"
 
 if [ "$APPLY" -eq 1 ]; then
 	apply_version "$MANIFEST" "$LOCKFILE" llmman
-	apply_version "$DESKTOP_MANIFEST" "$DESKTOP_LOCKFILE" llmman-desktop
-	printf 'version.sh: applied %s to Cargo.toml and Cargo.lock, and to desktop/\n' "$VERSION" >&2
+	if [ -z "$SET" ] || [ -f "$DESKTOP_MANIFEST" ]; then
+		apply_version "$DESKTOP_MANIFEST" "$DESKTOP_LOCKFILE" llmman-desktop
+		printf 'version.sh: applied %s to Cargo.toml and Cargo.lock, and to desktop/\n' "$VERSION" >&2
+	else
+		printf 'version.sh: applied %s to Cargo.toml and Cargo.lock\n' "$VERSION" >&2
+	fi
 fi
 
 printf '%s\n' "$VERSION"
