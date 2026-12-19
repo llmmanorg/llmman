@@ -70,7 +70,11 @@ jest.mock("@/lib/ModelsContext", () => ({
     displayName: (ref: string) => ref,
   }),
 }));
-jest.mock("@/lib/prefs", () => ({ usePrefs: () => ({ name: "", sendWith: "enter" }) }));
+let mockName = "";
+jest.mock("@/lib/prefs", () => ({
+  ...jest.requireActual("@/lib/prefs"),
+  usePrefs: () => ({ name: mockName, sendWith: "enter" }),
+}));
 jest.mock("@/lib/useKeyboardShown", () => ({ useKeyboardShown: () => false }));
 jest.mock("@/components/shell/Header", () => ({
   ModelTitle: () => null,
@@ -92,7 +96,83 @@ beforeEach(() => {
   mockFocused = true;
   mockTaskCount = 0;
   mockMediaKinds = [];
+  mockName = "";
   mockConv = { id: "a", server: mockServer.url, model: "llama3", messages: [] };
+});
+
+const spies: jest.SpyInstance[] = [];
+const restoreSpies = () => spies.splice(0).forEach((spy) => spy.mockRestore());
+afterEach(restoreSpies);
+
+const spy = <T extends jest.SpyInstance>(s: T): T => {
+  spies.push(s);
+  return s;
+};
+const atHour = (h: number) => spy(jest.spyOn(Date.prototype, "getHours")).mockReturnValue(h);
+
+describe("empty chat", () => {
+  it("greets by the time of day, and by name", async () => {
+    mockName = "Ricky";
+    atHour(9);
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByRole("header", { name: "Good morning, Ricky" })).toBeTruthy();
+  });
+
+  it("shows the title alone: no subtitle, no prompt cards", async () => {
+    atHour(9);
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByRole("header", { name: "Good morning" })).toBeTruthy();
+    // Only the message box's own buttons: nothing in the empty chat offers a ready-made prompt.
+    expect(screen.getAllByRole("button").map((b) => b.props.accessibilityLabel)).toEqual([
+      "Add to the message",
+      "Dictate",
+      "Live",
+    ]);
+  });
+
+  it("shows no card for a picture model either", async () => {
+    mockMediaKinds = ["image"];
+    mockConv.model = "flux";
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByRole("header", { name: "What should I draw?" })).toBeTruthy();
+    expect(screen.queryByText(/lighthouse|red fox|reading nook/i)).toBeNull();
+  });
+
+  it("greets without a name", async () => {
+    atHour(14);
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByRole("header", { name: "Good afternoon" })).toBeTruthy();
+  });
+
+  it("follows the clock while open, and stops its timer on unmount", async () => {
+    jest.useFakeTimers();
+    try {
+      const hours = atHour(9);
+      const set = spy(jest.spyOn(globalThis, "setInterval"));
+      const clear = spy(jest.spyOn(globalThis, "clearInterval"));
+      const { unmount } = await render(<ChatScreen id="a" />);
+      expect(screen.getByRole("header", { name: "Good morning" })).toBeTruthy();
+      hours.mockReturnValue(19);
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+      });
+      expect(screen.getByRole("header", { name: "Good evening" })).toBeTruthy();
+      await unmount();
+      const minute = set.mock.calls.findIndex(([, ms]) => ms === 60_000);
+      expect(minute).toBeGreaterThanOrEqual(0);
+      expect(clear).toHaveBeenCalledWith(set.mock.results[minute]?.value);
+    } finally {
+      // The timer spies wrap the fake timers: put them back before the real ones return.
+      restoreSpies();
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps the other titles", async () => {
+    mockConv.model = "";
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByRole("header", { name: "Choose a model to start" })).toBeTruthy();
+  });
 });
 
 const field = () => screen.getByPlaceholderText(/Ask llmman|Describe a task/);
