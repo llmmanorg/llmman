@@ -1759,6 +1759,7 @@ fn run_via(cli: PathBuf, mut args: Vec<String>) -> Result<Container> {
         child,
         cli,
         name,
+        create_wait: CREATE_WAIT,
         unconfirmed: false,
         stop: StopState::Running,
     })
@@ -1794,6 +1795,7 @@ pub struct Container {
     child: tokio::process::Child,
     cli: PathBuf,
     name: String,
+    create_wait: Duration,
     /// A stop that could not confirm the container gone.
     unconfirmed: bool,
     stop: StopState,
@@ -1830,6 +1832,10 @@ const STOP_GRACE_SECS: &str = "10";
 /// How long a stop keeps looking for a container the CLI has not created
 /// yet.
 const CREATE_WAIT: Duration = Duration::from_secs(10);
+/// How long, after that, a container that never showed up is still watched
+/// for: a runtime may finish a slow create (an image pull) later.
+const LATE_CREATE_WAIT: Duration = Duration::from_secs(300);
+const LATE_CREATE_POLL: Duration = Duration::from_secs(2);
 /// How long a `stop` may take before it is killed: the grace period plus
 /// slack. A stalled CLI cannot hang an unload or the daemon's shutdown.
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1893,10 +1899,10 @@ impl Container {
             // whatever it already made.
             Ok(None) => {
                 let _ = self.child.start_kill();
-                Instant::now() + CREATE_WAIT
+                Instant::now() + self.create_wait
             }
             // A client killed by a signal may have left its request behind.
-            Ok(Some(status)) if status.code().is_none() => Instant::now() + CREATE_WAIT,
+            Ok(Some(status)) if status.code().is_none() => Instant::now() + self.create_wait,
             _ => Instant::now(),
         };
         let (cli, name) = (self.cli.clone(), self.name.clone());
@@ -1958,8 +1964,11 @@ impl Container {
 /// fail for a container that no longer exists, which is the goal reached,
 /// so a failure is only retried until `retry_until`, while the CLI that
 /// creates the container may not have yet. The whole cleanup stays within
-/// [`CLEANUP_BUDGET`]. Returns whether the container is confirmed gone.
+/// [`CLEANUP_BUDGET`]. Returns whether the container is confirmed gone; one
+/// that never appeared while its create may be in flight is then watched
+/// for by [`reap_late_container`].
 fn remove_container(cli: &Path, name: &str, retry_until: Instant) -> bool {
+    let creating = retry_until > Instant::now();
     let end = Instant::now() + CLEANUP_BUDGET;
     let left = || end.saturating_duration_since(Instant::now());
     loop {
@@ -1989,19 +1998,51 @@ fn remove_container(cli: &Path, name: &str, retry_until: Instant) -> bool {
     let gone = confirmed_gone(cli, name, Duration::from_secs(2).min(left()));
     if !gone {
         eprintln!("[llmman] warning: could not confirm that container {name} is gone");
+    } else if creating {
+        reap_late_container(cli, name);
     }
     gone
 }
 
-/// Whether the runtime answers and lists no container called `name`.
-fn confirmed_gone(cli: &Path, name: &str, timeout: Duration) -> bool {
+/// Removes, on a thread of its own, a container that appears within
+/// [`LATE_CREATE_WAIT`]: killing the CLI does not stop a runtime that has the
+/// create in hand. Like any stop, the daemon waits for it at exit, up to
+/// [`CLEANUP_BUDGET`].
+fn reap_late_container(cli: &Path, name: &str) {
+    let (cli, name, in_flight) = (cli.to_owned(), name.to_owned(), InFlight::new());
+    let _ = std::thread::Builder::new()
+        .name("container-late-reap".into())
+        .spawn(move || {
+            let _in_flight = in_flight;
+            let until = Instant::now() + LATE_CREATE_WAIT;
+            while Instant::now() < until {
+                std::thread::sleep(LATE_CREATE_POLL);
+                if container_listed(&cli, &name, Duration::from_secs(2)) == Some(true)
+                    && remove_container(&cli, &name, Instant::now())
+                {
+                    return;
+                }
+            }
+        });
+}
+
+/// Whether the runtime lists a container called `name`; `None` when it does
+/// not answer.
+fn container_listed(cli: &Path, name: &str, timeout: Duration) -> Option<bool> {
     let filter = format!("name=^{name}$");
-    let listing = runtime_output(
+    match runtime_output(
         cli,
         &["ps", "--all", "--quiet", "--filter", &filter],
         timeout,
-    );
-    matches!(listing, Some((true, out)) if out.trim().is_empty())
+    ) {
+        Some((true, out)) => Some(!out.trim().is_empty()),
+        _ => None,
+    }
+}
+
+/// Whether the runtime answers and lists no container called `name`.
+fn confirmed_gone(cli: &Path, name: &str, timeout: Duration) -> bool {
+    container_listed(cli, name, timeout) == Some(false)
 }
 
 /// Whether `<cli> <args>` succeeded; `None` when it could not be run, which
@@ -4183,6 +4224,29 @@ mod tests {
             let name = container.name().to_owned();
             container.kill().await.unwrap();
             container.stop().await.unwrap();
+            assert_eq!(
+                runtime.ended_containers(),
+                [name],
+                "{:?}",
+                runtime.commands()
+            );
+        }
+
+        /// A create that outlasts the cleanup's own wait still ends up
+        /// stopped, instead of running with no owner.
+        #[tokio::test]
+        async fn a_container_created_after_the_cleanup_gave_up_is_still_stopped() {
+            let runtime = FakeRuntime::new("late-create");
+            runtime.create_delay(2);
+            let mut container = runtime.run();
+            container.create_wait = Duration::from_millis(200);
+            runtime.requested(&container);
+            let name = container.name().to_owned();
+            container.stop().await.unwrap();
+            assert!(runtime.ended_containers().is_empty());
+            tokio::task::spawn_blocking(|| wait_for_stops(Duration::from_secs(30)))
+                .await
+                .unwrap();
             assert_eq!(
                 runtime.ended_containers(),
                 [name],
