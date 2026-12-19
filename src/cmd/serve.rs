@@ -692,6 +692,12 @@ impl ModelProcess {
         matches!(self.child_mut().try_wait(), Ok(None))
     }
 
+    /// A container whose stop could not be confirmed: its client has
+    /// ended, but it is not a crashed backend, and still needs stopping.
+    fn cleanup_unconfirmed(&self) -> bool {
+        matches!(self, ModelProcess::Container(_, _, c) if c.cleanup_unconfirmed())
+    }
+
     /// How the child exited, if it has. tokio caches the status, so this
     /// still works after [`Self::is_alive`] has reaped it.
     fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
@@ -1422,6 +1428,12 @@ async fn check_running_for(
                 ActivityGuard::for_runner(state, model_ref, m.runner_id),
             ));
         }
+        if m.process.cleanup_unconfirmed() {
+            return None;
+        }
+        if m.process.cleanup_unconfirmed() {
+            return None;
+        }
         eprintln!(
             "[llmman] {model_ref} was marked running on port {} but its process has exited — reloading",
             m.port
@@ -1472,6 +1484,9 @@ async fn check_running_by_digest(
         .clone();
     let m = mgr.running.get_mut(&key)?;
     if !m.process.is_alive() {
+        if m.process.cleanup_unconfirmed() {
+            return None;
+        }
         eprintln!(
             "[llmman] {key} was marked running on port {} but its process has exited — reloading",
             m.port
@@ -1531,7 +1546,8 @@ async fn stop_or_restore(
 /// when its unloader returns. Fails if any could not be stopped.
 async fn stop_all(state: &AppState, models: Vec<Unloaded>) -> Result<(), AppError> {
     let results =
-        futures::future::join_all(models.into_iter().map(|(key, running, _slot)| async move {
+        futures::future::join_all(models.into_iter().map(|(key, running, slot)| async move {
+            let _slot = slot;
             let stopped = stop_or_restore(state, key.clone(), running).await;
             stopped.map_err(|e| anyhow!("{key}: {e:#}"))
         }))

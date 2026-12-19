@@ -3590,6 +3590,60 @@ async fn an_unloaded_models_slot_is_reserved_until_its_container_is_gone() {
     panic!("the slot was never released");
 }
 
+/// A container whose stop failed is not a crashed backend: it stays listed
+/// so a later stop retries it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_container_is_not_dropped_as_a_crashed_backend() {
+    use crate::container::fake_runtime::FakeRuntime;
+    let runtime = FakeRuntime::new("unconfirmed-kept");
+    let state = test_state();
+    let (mut model, pid) = running_container_fixture(&runtime, Duration::ZERO);
+    let ModelProcess::Container(_, _, container) = &mut model.process else {
+        unreachable!()
+    };
+    FakeRuntime::lose_cli(container);
+    let digest = model.digest.clone();
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert("m".into(), model);
+        take_reserved(&state, &mut mgr, "m").unwrap()
+    };
+    assert!(stop_all(&state, vec![unloaded]).await.is_err());
+
+    assert!(check_running(&state, "m").await.is_none());
+    assert!(check_running_by_digest(&state, "m", &digest, None)
+        .await
+        .is_none());
+    assert!(state.0.manager.lock().await.running.contains_key("m"));
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+/// The slot stays taken while the container is still stopping.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slot_stays_taken_while_the_container_is_stopping() {
+    use crate::container::fake_runtime::FakeRuntime;
+    let runtime = FakeRuntime::new("slot-held");
+    runtime.stop_delay(2);
+    let state = test_state();
+    let (model, _) = running_container_fixture(&runtime, Duration::ZERO);
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert("m".into(), model);
+        take_reserved(&state, &mut mgr, "m").unwrap()
+    };
+    let stop = tokio::spawn({
+        let state = state.clone();
+        async move { stop_all(&state, vec![unloaded]).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!stop.is_finished());
+    assert_eq!(state.0.manager.lock().await.pending_loads, 1);
+    stop.await.unwrap().unwrap();
+}
+
 /// A stop the runtime cannot confirm is reported, and the model stays in
 /// `running` so its slot is not handed to another load.
 #[cfg(unix)]
@@ -3612,6 +3666,8 @@ async fn an_unconfirmed_stop_fails_the_unload_and_keeps_the_model() {
     let err = stop_all(&state, vec![unloaded]).await.unwrap_err();
 
     assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.0.manager.lock().await.running.contains_key("m"));
+    assert!(check_running(&state, "m").await.is_none());
     assert!(state.0.manager.lock().await.running.contains_key("m"));
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }

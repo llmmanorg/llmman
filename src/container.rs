@@ -1759,7 +1759,7 @@ fn run_via(cli: PathBuf, mut args: Vec<String>) -> Result<Container> {
         child,
         cli,
         name,
-        started: Instant::now(),
+        unconfirmed: false,
         stop: StopState::Running,
     })
 }
@@ -1794,7 +1794,8 @@ pub struct Container {
     child: tokio::process::Child,
     cli: PathBuf,
     name: String,
-    started: Instant,
+    /// A stop that could not confirm the container gone.
+    unconfirmed: bool,
     stop: StopState,
 }
 
@@ -1873,6 +1874,12 @@ impl Container {
         &self.name
     }
 
+    /// Whether a stop failed to confirm the container gone: its client is
+    /// dead, but the container may still run.
+    pub(crate) fn cleanup_unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+
     /// Starts stopping and removing the container on a thread of its own,
     /// once; returns at once.
     fn begin_stop(&mut self) {
@@ -1889,7 +1896,7 @@ impl Container {
                 Instant::now() + CREATE_WAIT
             }
             // A client killed by a signal may have left its request behind.
-            Ok(Some(status)) if status.code().is_none() => self.started + CREATE_WAIT,
+            Ok(Some(status)) if status.code().is_none() => Instant::now() + CREATE_WAIT,
             _ => Instant::now(),
         };
         let (cli, name) = (self.cli.clone(), self.name.clone());
@@ -1934,8 +1941,9 @@ impl Container {
         // The CLI exits with its container; this reaps it, and ends one
         // whose container never came up.
         let _ = self.child.kill().await;
+        self.unconfirmed = !matches!(self.stop, StopState::Gone);
         anyhow::ensure!(
-            matches!(self.stop, StopState::Gone),
+            !self.unconfirmed,
             "could not confirm that container {} is gone",
             self.name
         );
@@ -2215,6 +2223,7 @@ case "$1" in
       echo "Error: No such container: $name" >&2
       exit 1
     fi
+    [ "$1" = stop ] && sleep "$(cat "$dir/stop-delay" 2>/dev/null || echo 0)"
     kill "$(cat "$dir/$name.pid")"
     rm -f "$dir/$name.pid"
     echo "$name" >> "$dir/killed.log"
@@ -2264,6 +2273,11 @@ esac
         /// Makes every `ps` fail, as with a daemon that is down.
         pub(crate) fn make_unreachable(&self) {
             std::fs::write(self.dir.join("unreachable"), "").unwrap();
+        }
+
+        /// How long `stop` takes to end its container.
+        pub(crate) fn stop_delay(&self, secs: u32) {
+            std::fs::write(self.dir.join("stop-delay"), secs.to_string()).unwrap();
         }
 
         /// How long `run` takes to create its container.
