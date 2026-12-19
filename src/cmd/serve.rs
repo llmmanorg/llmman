@@ -4945,7 +4945,7 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
 /// How long the daemon waits at exit for its containers to be stopped:
 /// the runtime's own grace period plus its removal, inside what a parent
 /// gives a stopping daemon ([`crate::childproc::STOP_BUDGET`]).
-const CONTAINER_STOP_WAIT: Duration = Duration::from_secs(15);
+const CONTAINER_STOP_WAIT: Duration = crate::container::CLEANUP_BUDGET;
 
 impl ServeArgs {
     /// The child is an ordinary foreground `serve`, never another `--detach`.

@@ -1759,6 +1759,7 @@ fn run_via(cli: PathBuf, mut args: Vec<String>) -> Result<Container> {
         child,
         cli,
         name,
+        started: Instant::now(),
         stop: StopState::Running,
     })
 }
@@ -1793,6 +1794,7 @@ pub struct Container {
     child: tokio::process::Child,
     cli: PathBuf,
     name: String,
+    started: Instant,
     stop: StopState,
 }
 
@@ -1829,9 +1831,12 @@ const CREATE_WAIT: Duration = Duration::from_secs(10);
 /// How long a `stop` may take before it is killed: the grace period plus
 /// slack. A stalled CLI cannot hang an unload or the daemon's shutdown.
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
-/// How long the forced removal may take. With [`STOP_TIMEOUT`] it fits the
-/// daemon's exit wait, so a stalled `stop` still leaves time for it.
+/// How long the forced removal may take.
 const RM_TIMEOUT: Duration = Duration::from_secs(3);
+/// The most one container's cleanup takes, retries included. The daemon
+/// waits this long at exit, so a stalled `stop` still leaves time for the
+/// removal.
+pub(crate) const CLEANUP_BUDGET: Duration = Duration::from_secs(15);
 /// Stops under way, for [`wait_for_stops`].
 static STOPS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1873,13 +1878,19 @@ impl Container {
         if matches!(self.stop, StopState::Stopping(_)) {
             return;
         }
-        // Whether the CLI may still be creating the container.
-        let creating = matches!(self.child.try_wait(), Ok(None));
-        // Ends a create that is still in flight; the loop below finds
-        // whatever it already made.
-        if creating {
-            let _ = self.child.start_kill();
-        }
+        // Until when the container may still appear: the runtime can finish
+        // a create after its client is gone.
+        let retry_until = match self.child.try_wait() {
+            // Ends a create that is still in flight; the loop below finds
+            // whatever it already made.
+            Ok(None) => {
+                let _ = self.child.start_kill();
+                Instant::now() + CREATE_WAIT
+            }
+            // A client killed by a signal may have left its request behind.
+            Ok(Some(status)) if status.code().is_none() => self.started + CREATE_WAIT,
+            _ => Instant::now(),
+        };
         let (cli, name) = (self.cli.clone(), self.name.clone());
         let in_flight = InFlight::new();
         let (thread_cli, thread_name) = (cli.clone(), name.clone());
@@ -1887,12 +1898,12 @@ impl Container {
             .name("container-stop".into())
             .spawn(move || {
                 let _in_flight = in_flight;
-                remove_container(&thread_cli, &thread_name, creating);
+                remove_container(&thread_cli, &thread_name, retry_until);
             })
             .ok();
         // A thread that cannot be had is no reason to leave the container.
         if handle.is_none() {
-            remove_container(&cli, &name, creating);
+            remove_container(&cli, &name, retry_until);
         }
         self.stop = StopState::Stopping(handle);
     }
@@ -1917,26 +1928,50 @@ impl Container {
 /// runtime removes it by itself once it exits; the forced removal is for
 /// one that was created and never started, or whose removal hung. Both
 /// fail for a container that no longer exists, which is the goal reached,
-/// so a failure is only retried while the CLI that creates the container
-/// (`creating`) may not have yet.
-fn remove_container(cli: &Path, name: &str, creating: bool) {
-    let deadline = Instant::now() + CREATE_WAIT;
+/// so a failure is only retried until `retry_until`, while the CLI that
+/// creates the container may not have yet. The whole cleanup stays within
+/// [`CLEANUP_BUDGET`].
+fn remove_container(cli: &Path, name: &str, retry_until: Instant) {
+    let end = Instant::now() + CLEANUP_BUDGET;
+    let left = || end.saturating_duration_since(Instant::now());
     loop {
+        // Whatever `stop` takes, the removal keeps its time.
+        let stop_timeout = STOP_TIMEOUT.min(left().saturating_sub(RM_TIMEOUT));
         let stopped = runtime_ok(
             cli,
             &["stop", "--time", STOP_GRACE_SECS, name],
-            STOP_TIMEOUT,
+            stop_timeout,
         );
-        let removed = runtime_ok(cli, &["rm", "--force", name], RM_TIMEOUT);
+        let removed = runtime_ok(cli, &["rm", "--force", name], RM_TIMEOUT.min(left()));
         if stopped == Some(true) || removed == Some(true) {
             return;
         }
-        // The CLI itself will not run.
-        if stopped.is_none() || !creating || Instant::now() >= deadline {
+        // The CLI itself will not run, and said so.
+        if stopped.is_none() {
             return;
+        }
+        if Instant::now() >= retry_until {
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Both commands fail for a container that is gone and for a runtime
+    // that cannot be reached; only a listing that comes back empty tells
+    // them apart.
+    if !confirmed_gone(cli, name, Duration::from_secs(2).min(left())) {
+        eprintln!("[llmman] warning: could not confirm that container {name} is gone");
+    }
+}
+
+/// Whether the runtime answers and lists no container called `name`.
+fn confirmed_gone(cli: &Path, name: &str, timeout: Duration) -> bool {
+    let filter = format!("name=^{name}$");
+    let listing = runtime_output(
+        cli,
+        &["ps", "--all", "--quiet", "--filter", &filter],
+        timeout,
+    );
+    matches!(listing, Some((true, out)) if out.trim().is_empty())
 }
 
 /// Whether `<cli> <args>` succeeded; `None` when it could not be run, which
@@ -1945,10 +1980,15 @@ fn remove_container(cli: &Path, name: &str, creating: bool) {
 /// stopping, which is when this matters most. Its own process group, so a
 /// Ctrl-C in the daemon's terminal does not cut it short.
 fn runtime_ok(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
+    runtime_output(cli, args, timeout).map(|(ok, _)| ok)
+}
+
+/// [`runtime_ok`], with what the command printed on stdout.
+fn runtime_output(cli: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
     let mut cmd = std::process::Command::new(cli);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -1969,7 +2009,13 @@ fn runtime_ok(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                return Some((status.success(), out));
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1977,7 +2023,7 @@ fn runtime_ok(cli: &Path, args: &[&str], timeout: Duration) -> Option<bool> {
                 warn(&"timed out");
                 let _ = child.kill();
                 let _ = child.wait();
-                return Some(false);
+                return Some((false, String::new()));
             }
             Err(e) => {
                 warn(&format_args!("failed: {e}"));
@@ -2123,6 +2169,19 @@ case "$1" in
     ) &
     touch "$dir/$name.client"
     wait
+    # The attached client lives as long as its container.
+    while [ -f "$dir/$name.pid" ]; do sleep 0.05; done
+    ;;
+  ps)
+    for name; do :; done
+    name=${name#name=^}
+    name=${name%\$}
+    if [ -f "$dir/unreachable" ]; then
+      echo "Cannot connect to the daemon" >&2
+      exit 1
+    fi
+    [ -f "$dir/$name.pid" ] && echo abc123
+    exit 0
     ;;
   stop|rm)
     for name; do :; done
@@ -2164,6 +2223,15 @@ esac
             }
             let _ = std::fs::remove_file(dir.join("commands.log"));
             Self { dir }
+        }
+
+        pub(crate) fn cli(&self) -> PathBuf {
+            self.dir.join("docker")
+        }
+
+        /// Makes every `ps` fail, as with a daemon that is down.
+        pub(crate) fn make_unreachable(&self) {
+            std::fs::write(self.dir.join("unreachable"), "").unwrap();
         }
 
         /// How long `run` takes to create its container.
@@ -4058,6 +4126,43 @@ mod tests {
             );
         }
 
+        /// A client killed by a signal, as when a load is abandoned, does
+        /// not prove that the runtime has not got its request.
+        #[tokio::test]
+        async fn a_container_created_after_its_client_was_killed_is_stopped() {
+            let runtime = FakeRuntime::new("killed-client");
+            runtime.create_delay(1);
+            let mut container = runtime.run();
+            runtime.requested(&container);
+            let name = container.name().to_owned();
+            container.kill().await.unwrap();
+            container.stop().await;
+            assert_eq!(
+                runtime.ended_containers(),
+                [name],
+                "{:?}",
+                runtime.commands()
+            );
+        }
+
+        #[tokio::test]
+        async fn gone_is_told_from_unreachable_and_present() {
+            let runtime = FakeRuntime::new("confirm");
+            let container = runtime.run();
+            let name = container.name().to_owned();
+            runtime.started(&container);
+            let wait = Duration::from_secs(10);
+            assert!(!confirmed_gone(&runtime.cli(), &name, wait));
+            assert!(confirmed_gone(&runtime.cli(), "other", wait));
+            runtime.make_unreachable();
+            assert!(!confirmed_gone(&runtime.cli(), "other", wait));
+            assert!(!confirmed_gone(
+                Path::new("/nonexistent/cli"),
+                "other",
+                wait
+            ));
+        }
+
         #[test]
         fn a_stalled_runtime_command_is_killed() {
             let started = Instant::now();
@@ -4069,7 +4174,11 @@ mod tests {
         #[test]
         fn a_missing_runtime_is_not_retried_forever() {
             let started = Instant::now();
-            remove_container(Path::new("/nonexistent/llmman-fake-runtime"), "x", true);
+            remove_container(
+                Path::new("/nonexistent/llmman-fake-runtime"),
+                "x",
+                Instant::now() + CREATE_WAIT,
+            );
             assert!(started.elapsed() < Duration::from_secs(5));
         }
     }
