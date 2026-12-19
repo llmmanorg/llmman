@@ -190,20 +190,40 @@ fn staged_path(data: &Path, rel: &str) -> PathBuf {
 }
 
 /// The bytes a file of `len` still needs on disk: what `path` already holds
-/// on disk is not needed again. Counts blocks, not length, because the client
-/// may preallocate a sparse file. Only Unix reports blocks; elsewhere the
-/// whole length counts.
+/// on disk is not needed again. Counts allocated space, not length, because
+/// the client may preallocate a sparse file.
 fn bytes_needed(path: &Path, len: u64) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if let Ok(found) = std::fs::symlink_metadata(path) {
-            return len.saturating_sub(found.blocks().saturating_mul(512));
-        }
+    len.saturating_sub(allocated(path).unwrap_or(0))
+}
+
+#[cfg(unix)]
+fn allocated(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = std::fs::symlink_metadata(path).ok()?;
+    Some(found.blocks().saturating_mul(512))
+}
+
+#[cfg(windows)]
+fn allocated(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
     }
-    #[cfg(not(unix))]
-    let _ = path;
-    len
+    const INVALID: u32 = u32::MAX;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    // SAFETY: `name` is NUL-terminated and `high` is a plain u32.
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    if low == INVALID && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+        return None;
+    }
+    Some(u64::from(high) << 32 | u64::from(low))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated(_: &Path) -> Option<u64> {
+    None
 }
 
 fn progress_status(target: &Target<'_>, status: &str) {

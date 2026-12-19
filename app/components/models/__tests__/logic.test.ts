@@ -266,6 +266,7 @@ describe("references typed in the search bar", () => {
       magnet(base32, "&dn=example-model&tr=udp%3A%2F%2Ftracker.example%3A1%2Fannounce"),
       magnet(base32.toLowerCase()),
       `magnet:?dn=x&xt=urn%3Abtih%3A${hash}`,
+      `MAGNET:?XT=URN:BTIH:${hash}`,
       `torrent://${hash}`,
       `torrent://${hash}/some-other-name`,
       `torrent://${base32}/x`,

@@ -238,7 +238,8 @@ function hexHash(text: string): string | null {
 export function infoHashOf(ref: string): string | null {
   if (isMagnet(ref)) {
     const query = new URLSearchParams(ref.slice(ref.indexOf("?") + 1));
-    for (const xt of query.getAll("xt")) {
+    for (const [name, xt] of query) {
+      if (name.toLowerCase() !== "xt") continue;
       const hash = /^urn:btih:(.+)$/i.exec(xt)?.[1];
       if (hash) return hexHash(hash);
     }

@@ -1561,19 +1561,22 @@ fn staging_from_an_earlier_pull_survives_a_pull_that_fails_early() {
     assert!(!created.exists(), "an empty directory is cleaned up");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn only_the_blocks_not_yet_on_disk_count_as_needed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.bin");
     assert_eq!(bytes_needed(&path, 1 << 20), 1 << 20);
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(1 << 20).unwrap();
-    assert_eq!(
-        bytes_needed(&path, 1 << 20),
-        1 << 20,
-        "a sparse file is empty"
-    );
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 20).unwrap();
+        assert_eq!(
+            bytes_needed(&path, 1 << 20),
+            1 << 20,
+            "a sparse file is empty"
+        );
+    }
     std::fs::write(&path, vec![1u8; 1 << 20]).unwrap();
     assert_eq!(bytes_needed(&path, 1 << 20), 0);
 }
