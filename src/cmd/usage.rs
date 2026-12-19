@@ -10,7 +10,7 @@ use clap::{Args, ValueEnum};
 use serde_json::{json, Value};
 
 use super::log::{clean, patterns, window};
-use crate::usage::{LedgerEntry, LedgerLine, Tokens};
+use crate::usage::{LedgerLine, Tokens};
 
 const AFTER_HELP: &str = "\
 COST is US dollars at the catalog price when each request was made. `-`
@@ -84,7 +84,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
     let path = crate::usage::path()?;
     let mut entries: Vec<LedgerLine> = crate::promptlog::read_lines(&path)
         .with_context(|| format!("read usage ledger {}", path.display()))?;
-    let limited = filter(&mut entries, args, Utc::now())?;
+    filter(&mut entries, args, Utc::now())?;
 
     let out = if args.raw {
         let mut out = String::new();
@@ -101,7 +101,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&row_json(&total, None))?
             )
         } else {
-            table(&[total], None, limited)
+            table(&[total], None)
         }
     } else {
         let rows = group(&entries, args.by);
@@ -109,24 +109,22 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
             let rows: Vec<Value> = rows.iter().map(|r| row_json(r, Some(args.by))).collect();
             format!("{}\n", serde_json::to_string_pretty(&rows)?)
         } else {
-            table(&rows, Some(args.by), limited)
+            table(&rows, Some(args.by))
         }
     };
     crate::pager::emit("usage", &out, false)
 }
 
-/// Count matching replies that hit a limit before dropping those with
-/// no tokens from the summaries.
+/// Keep replies that hit a limit even if no token counts survived.
 fn filter(
     entries: &mut Vec<LedgerLine>,
     args: &UsageArgs,
     now: DateTime<Utc>,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<()> {
     let in_window = window(args.since.as_deref(), args.until.as_deref(), now)?;
     let model = patterns(&args.model, args.ignore_case)?;
     let client = patterns(&args.client, args.ignore_case)?;
     let route = patterns(&args.route, args.ignore_case)?;
-    let mut limited = 0;
     entries.retain(|line| {
         let e = &line.entry;
         let matches = in_window(&e.time)
@@ -140,12 +138,9 @@ fn filter(
                     .provider
                     .iter()
                     .any(|p| p == e.provider.as_deref().unwrap_or("-")));
-        if matches && line.overflowed {
-            limited += 1;
-        }
-        matches && (e.tokens.is_some() || (args.raw && line.overflowed))
+        matches && (e.tokens.is_some() || line.overflowed)
     });
-    Ok(limited)
+    Ok(())
 }
 
 /// A group's sums.
@@ -155,6 +150,7 @@ struct Row {
     /// A per-model row's provider column.
     provider: Option<String>,
     requests: u64,
+    limited_replies: u64,
     tokens: Tokens,
     /// US dollars, over the `priced` requests.
     cost: f64,
@@ -162,7 +158,9 @@ struct Row {
 }
 
 impl Row {
-    fn add(&mut self, e: &LedgerEntry<Option<Tokens>>) {
+    fn add(&mut self, line: &LedgerLine) {
+        self.limited_replies += u64::from(line.overflowed);
+        let e = &line.entry;
         let Some(tokens) = &e.tokens else {
             return;
         };
@@ -177,7 +175,7 @@ impl Row {
 
 fn total(entries: &[LedgerLine]) -> Row {
     let mut row = Row::default();
-    entries.iter().for_each(|line| row.add(&line.entry));
+    entries.iter().for_each(|line| row.add(line));
     row
 }
 
@@ -199,7 +197,7 @@ fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
                 provider: key.1,
                 ..Row::default()
             })
-            .add(e);
+            .add(line);
     }
     let mut rows: Vec<Row> = rows.into_values().collect();
     if by == By::Day {
@@ -226,7 +224,7 @@ fn day(time: &str) -> String {
 
 /// Aligned columns as `llmman providers` prints; `by` is `None` for the
 /// `--total` row, which has no group column.
-fn table(rows: &[Row], by: Option<By>, limited: usize) -> String {
+fn table(rows: &[Row], by: Option<By>) -> String {
     let mut lines: Vec<Vec<String>> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     if let Some(by) = by {
@@ -237,7 +235,13 @@ fn table(rows: &[Row], by: Option<By>, limited: usize) -> String {
     }
     header.extend(["REQUESTS", "INPUT", "CACHED", "OUTPUT", "COST"].map(String::from));
     lines.push(header);
+    let mut limited = 0;
     for row in rows {
+        limited += row.limited_replies;
+        // A group with no counts contributes only to the note in text mode.
+        if by.is_some() && row.requests == 0 {
+            continue;
+        }
         let mut line = Vec::new();
         if let Some(by) = by {
             line.push(clean(&row.key));
@@ -285,6 +289,7 @@ fn money(value: f64) -> String {
 fn row_json(row: &Row, by: Option<By>) -> Value {
     let mut value = json!({
         "requests": row.requests,
+        "limitedReplies": row.limited_replies,
         "inputTokens": row.tokens.input,
         "cacheReadTokens": row.tokens.cache_read,
         "cacheWriteTokens": row.tokens.cache_write,
@@ -305,6 +310,7 @@ fn row_json(row: &Row, by: Option<By>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::LedgerEntry;
     use clap::Parser;
 
     fn entry(time: &str, model: &str, provider: Option<&str>, cost: Option<f64>) -> LedgerLine {
@@ -378,7 +384,7 @@ mod tests {
         assert!((rows[0].cost - 4.0).abs() < 1e-9);
         assert_eq!(rows[2].provider, None);
 
-        let text = table(&rows, Some(By::Model), 0);
+        let text = table(&rows, Some(By::Model));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
@@ -480,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn only_raw_output_includes_an_overflow_without_a_report() {
+    fn an_overflow_without_a_report_counts_towards_limits_but_not_requests() {
         let mut entries = ledger();
         entries[0].entry.tokens = None;
         entries[0].overflowed = true;
@@ -494,9 +500,13 @@ mod tests {
         assert_eq!(raw[1]["overflowed"], true);
         assert!(raw[2].get("overflowed").is_none());
         filter(&mut entries, &args(&[]), now).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(total(&entries).requests, 3);
-        assert_eq!(group(&entries, By::Model).len(), 2);
+        let summary = total(&entries);
+        assert_eq!(summary.requests, 3);
+        assert_eq!(summary.limited_replies, 2);
+        let rows = group(&entries, By::Model);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].requests, 0);
+        assert_eq!(rows[2].limited_replies, 1);
     }
 
     #[test]
@@ -511,6 +521,7 @@ mod tests {
         let total = row_json(&total(&ledger()), None);
         assert!(total.get("model").is_none());
         assert_eq!(total["requests"], 4);
+        assert_eq!(total["limitedReplies"], 0);
         let day = row_json(&group(&ledger(), By::Day)[0], Some(By::Day));
         assert!(day["day"].is_string() && day.get("provider").is_none());
     }
