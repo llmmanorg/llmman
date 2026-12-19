@@ -102,7 +102,20 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     let filtered: serde_json::Value =
         serde_json::from_str(&usage(&["--total", "--json", "--model", "other"])).unwrap();
     assert_eq!(filtered["limitedReplies"], 0);
-    assert_eq!(usage(&["--raw"]).lines().count(), 2);
+    let limited = usage(&["--raw"]);
+    assert_eq!(limited.lines().count(), 2);
+
+    // An ordinary reply for the same model must not leak into the filtered export.
+    let ordinary = serde_json::json!({
+        "id": "ordinary", "model": "kept", "route": "/api/chat",
+        "time": "2026-10-06T12:01:00Z", "tokens": llmman::usage::Tokens::new(5, 0, 0, 2),
+    });
+    llmman::promptlog::append_line(&path, &ordinary).unwrap();
+    assert_eq!(usage(&["--raw"]).lines().count(), 3);
+    assert_eq!(usage(&["--raw", "--limited"]), limited);
+    let limited_total: serde_json::Value =
+        serde_json::from_str(&usage(&["--total", "--json", "--limited"])).unwrap();
+    assert_eq!(limited_total, total);
 }
 
 #[cfg(unix)]

@@ -42,6 +42,9 @@ pub struct UsageArgs {
     /// Limit to routes matching the pattern. Repeatable
     #[arg(long, value_name = "PATTERN")]
     pub route: Vec<String>,
+    /// Only show replies that hit a line or body limit
+    #[arg(long)]
+    pub limited: bool,
     /// Match the limiting patterns without regard to letter case
     #[arg(short = 'i', long = "regexp-ignore-case")]
     pub ignore_case: bool,
@@ -126,6 +129,9 @@ fn filter(
     let client = patterns(&args.client, args.ignore_case)?;
     let route = patterns(&args.route, args.ignore_case)?;
     entries.retain(|line| {
+        if args.limited && !line.overflowed {
+            return false;
+        }
         let e = &line.entry;
         let matches = in_window(&e.time)
             && model.as_ref().is_none_or(|m| m.is_match(&e.model))
