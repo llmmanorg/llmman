@@ -3615,6 +3615,8 @@ async fn an_unconfirmed_container_is_not_dropped_as_a_crashed_backend() {
     assert!(check_running_by_digest(&state, "m", &digest, None)
         .await
         .is_none());
+    let err = refuse_unconfirmed(&state, "m", &digest).await.unwrap_err();
+    assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
     assert!(state.0.manager.lock().await.running.contains_key("m"));
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }

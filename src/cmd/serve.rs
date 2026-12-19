@@ -1431,9 +1431,6 @@ async fn check_running_for(
         if m.process.cleanup_unconfirmed() {
             return None;
         }
-        if m.process.cleanup_unconfirmed() {
-            return None;
-        }
         eprintln!(
             "[llmman] {model_ref} was marked running on port {} but its process has exited — reloading",
             m.port
@@ -1457,6 +1454,28 @@ fn running_by_digest<'a>(
             && crate::storage::repo_name(key) == repo
             && m.digest.eq_ignore_ascii_case(digest)
     })
+}
+
+/// Refuses a load while `model_ref`'s earlier container could not be
+/// confirmed gone: replacing its entry would orphan it.
+async fn refuse_unconfirmed(
+    state: &AppState,
+    model_ref: &str,
+    digest: &str,
+) -> Result<(), AppError> {
+    let mgr = state.0.manager.lock().await;
+    let stuck = mgr
+        .running
+        .get(model_ref)
+        .or_else(|| running_by_digest(&mgr.running, model_ref, digest).map(|(_, m)| m))
+        .is_some_and(|m| m.process.cleanup_unconfirmed());
+    if stuck {
+        return Err(AppError::status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the previous {model_ref} container could not be stopped yet"),
+        ));
+    }
+    Ok(())
 }
 
 /// `check_running` by content rather than by key: the entry in
@@ -2715,6 +2734,7 @@ async fn resolve_target(
     {
         return Ok((key, Target::Local(port), guard));
     }
+    refuse_unconfirmed(state, model_ref, &desc.digest).await?;
     // Layer digests, once per cold load: after every running-process
     // reuse check above (a tag for content already loaded by digest
     // must not re-hash the model) and ahead of every format arm below,
