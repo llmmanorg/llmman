@@ -49,7 +49,7 @@ pub(super) async fn evict_idle_media_models(
         take_idle(state, model_ref, |m| m.media, UnloadReason::Switched, true).await;
     for (name, mut running) in taken {
         stash_videos(state, &running).await;
-        running.process.stop_and_wait().await;
+        let _ = running.process.stop_and_wait().await;
         eprintln!("[llmman] unloaded {name}: image and video models load one at a time");
     }
     slot

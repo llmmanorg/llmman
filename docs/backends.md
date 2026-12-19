@@ -298,6 +298,17 @@ wins. A per-request Ollama `options.num_thread` is forwarded as `--threads`
 unchanged and logs a daemon warning when it exceeds the daemon's CPU limit.
 vLLM containers get the same `--cpus`.
 
+Every backend container (llama.cpp, vLLM, SGLang, the media and speech
+workers) is started under a name of the form `llmman-<pid>-<n>-<id>`, and
+llmman stops and removes it by that name whenever its model is unloaded:
+evicted by `LLMMAN_MAX_LOADED_MODELS`, expired by `keep_alive`, `llmman
+stop`, or a failed start, and when the daemon exits on SIGINT or SIGTERM.
+An eviction, `llmman stop` and an expired `keep_alive` wait for the
+container to be gone before they finish, so the next model loads into
+free memory. Stopping sends SIGTERM to the engine and kills it after 10
+seconds. A daemon that is killed with SIGKILL cannot do this; remove its
+containers with `docker rm -f`.
+
 Each of those images is also published with llmman in it, as
 `docker.io/ai/llmman:<tag>` (`latest` is `server`) and `<tag>-<llmman
 version>`, built from [`packaging/Dockerfile`](../packaging/Dockerfile) on
@@ -357,6 +368,19 @@ forwarded into the container, which runs with `--ipc=host`; the CPU image
 also gets `--cap-add SYS_NICE` and `--security-opt seccomp=unconfined`
 for its NUMA thread binding. Both survive the default
 [hardening](#--no-hardened).
+
+#### vLLM fails with "Free memory on device ... is less than desired GPU memory utilization"
+
+On a machine whose GPU shares memory with system RAM (an NVIDIA DGX
+Spark, for example), vLLM's default `--gpu-memory-utilization` can ask for
+more than is free, and every load then fails with:
+
+```
+ValueError: Free memory on device cuda:0 (111.64/121.89 GiB) on startup is less than desired GPU memory utilization (0.92, 112.14 GiB)
+```
+
+Lower it by starting the daemon with
+`LLMMAN_VLLM_ARGS='--gpu-memory-utilization 0.5'`.
 
 ### vLLM-Omni (Diffusers pipelines)
 

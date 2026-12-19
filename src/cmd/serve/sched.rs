@@ -360,6 +360,7 @@ pub(super) async fn reap_idle_models_once(state: &AppState) {
             (m.last_active.elapsed() >= deadline).then(|| name.clone())
         })
         .collect();
+    let mut unloaded = Vec::new();
     for name in expired {
         // Report what actually happened, not what woke the reaper.
         // `check_running` only notices a dead backend when a request
@@ -368,16 +369,19 @@ pub(super) async fn reap_idle_models_once(state: &AppState) {
         // healthy idle model. Calling that idle would leave `Crashed` at
         // zero on the daemon whose backends are dying, and would put this
         // log line and its metric at odds about the same unload.
-        if let Some(mut running) = mgr.running.remove(&name) {
-            if running.process.is_alive() {
+        if let Some(mut unload) = super::take_reserved(state, &mut mgr, &name) {
+            if unload.1.process.is_alive() {
                 eprintln!("[llmman] unloading {name}: idle past its keep_alive deadline");
                 metrics::record_model_unload(&name, UnloadReason::Idle);
             } else {
                 eprintln!("[llmman] unloading {name}: its backend had already exited");
                 metrics::record_model_unload(&name, UnloadReason::Crashed);
             }
+            unloaded.push(unload);
         }
     }
+    drop(mgr);
+    let _ = super::stop_all(state, unloaded).await;
 }
 
 #[cfg(test)]

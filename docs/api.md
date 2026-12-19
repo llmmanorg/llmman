@@ -39,6 +39,12 @@ Ollama; per-request, or daemon-wide via `LLMMAN_KEEP_ALIVE`);
 least-recently-used idle one. `llmman stop <model>` (or `keep_alive: 0`
 on `/api/generate`) unloads immediately.
 
+Whichever way a model is unloaded, and when the daemon exits on SIGINT or
+SIGTERM, its backend is stopped with it; a container backend is stopped
+and removed by name, so none keeps running (or holding GPU memory) once
+`llmman ps` no longer lists its model. If the runtime cannot confirm a container is gone, the
+unload fails with 503 and the model stays listed.
+
 ## Ollama API notes
 
 `/api/chat` supports Ollama's `tools` (function calling, streamed back as

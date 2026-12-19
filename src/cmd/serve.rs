@@ -599,11 +599,10 @@ impl Engine {
 
 /// A running inference backend: either a local `llama-server`/`vllm`/
 /// `sglang`/`mlx_lm.server` process (killed via `Child::kill_on_drop`,
-/// except `Engine::Vllm`-like engines — see this Drop impl) or an
-/// attached `docker run`/`podman run` process running
-/// `Engine::LlamaServer`, `Engine::Vllm` or `Engine::Sglang`, gracefully
-/// stopped via SIGTERM on drop since `kill_on_drop`'s SIGKILL can't be
-/// forwarded to (and so doesn't stop) the container.
+/// except `Engine::Vllm`-like engines — see this Drop impl) or a
+/// `crate::container::Container` running any containerised engine, which
+/// stops and removes its container by name on drop, since killing the
+/// attached `docker run` client leaves the container running.
 enum ModelProcess {
     // `Option<u32>` is the pid captured right after spawn, not
     // `child.id()` at drop time: `is_alive`'s `try_wait` reaps the child
@@ -620,20 +619,16 @@ enum ModelProcess {
     Container(
         crate::container::ContainerManager,
         Engine,
-        tokio::process::Child,
+        crate::container::Container,
     ),
 }
 
 impl Drop for ModelProcess {
     fn drop(&mut self) {
         match self {
-            // Either engine: `--init` forwards the SIGTERM, and a vllm
-            // worker tree dies with its container.
-            ModelProcess::Container(_, _, child) => {
-                if let Some(pid) = child.id() {
-                    crate::container::stop(pid);
-                }
-            }
+            // The container stops itself, by name, as it drops; its
+            // engine's whole process tree dies with it.
+            ModelProcess::Container(..) => {}
             // vllm forks API-server/engine-core workers (sglang a
             // scheduler and detokenizer) that `kill_on_drop`'s single-pid
             // kill can't reach — SIGKILLing just the top pid orphans
@@ -697,6 +692,12 @@ impl ModelProcess {
         matches!(self.child_mut().try_wait(), Ok(None))
     }
 
+    /// A container whose stop could not be confirmed: its client has
+    /// ended, but it is not a crashed backend, and still needs stopping.
+    fn cleanup_unconfirmed(&self) -> bool {
+        matches!(self, ModelProcess::Container(_, _, c) if c.cleanup_unconfirmed())
+    }
+
     /// How the child exited, if it has. tokio caches the status, so this
     /// still works after [`Self::is_alive`] has reaped it.
     fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
@@ -705,23 +706,25 @@ impl ModelProcess {
 
     fn child_mut(&mut self) -> &mut tokio::process::Child {
         match self {
-            ModelProcess::Local(_, child, _) | ModelProcess::Container(_, _, child) => child,
+            ModelProcess::Local(_, child, _) => child,
+            ModelProcess::Container(_, _, container) => container,
         }
     }
 
     /// Stops this process and waits for it to actually exit, unlike this
     /// same cleanup on `Drop` above: `kill_on_drop`/a bare SIGTERM signal
     /// is fire-and-forget and doesn't wait for the OS to reap the
-    /// process. Used by `ensure_model`'s OOM retry loop before spawning a
+    /// process (a container is waited for until it is gone, so its memory
+    /// is free when this returns). Used by `ensure_model`'s OOM retry loop before spawning a
     /// replacement, so a still-exiting old server can't linger and race
     /// the new one (each retry also gets its own fresh port as a second
     /// safety net — see that loop's own comment).
-    async fn stop_and_wait(&mut self) {
+    ///
+    /// Fails when a container cannot be confirmed gone.
+    async fn stop_and_wait(&mut self) -> anyhow::Result<()> {
         match self {
-            ModelProcess::Container(_, _, child) => {
-                if let Some(pid) = child.id() {
-                    crate::container::stop(pid);
-                }
+            ModelProcess::Container(_, _, container) => {
+                return container.stop().await;
             }
             #[cfg(unix)]
             ModelProcess::Local(Engine::Vllm | Engine::VllmOmni | Engine::Sglang, _, pid) => {
@@ -735,6 +738,7 @@ impl ModelProcess {
         // an already-successful graceful stop above, this is a no-op
         // beyond confirming the process is actually gone.
         let _ = self.child_mut().kill().await;
+        Ok(())
     }
 }
 
@@ -1297,16 +1301,13 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
         let resolved = crate::shortnames::resolve(model).map_err(AppError::bad_request)?;
         canonical_ref(&state.0.store_path, &crate::storage::default_tag(&resolved))
     };
-    if state
-        .0
-        .manager
-        .lock()
-        .await
-        .running
-        .remove(&canonical)
-        .is_some()
-    {
+    let unloaded = {
+        let mut mgr = state.0.manager.lock().await;
+        take_reserved(state, &mut mgr, &canonical)
+    };
+    if let Some(unloaded) = unloaded {
         metrics::record_model_unload(&canonical, UnloadReason::Requested);
+        stop_all(state, vec![unloaded]).await?;
         return Ok(());
     }
     // Nothing was loaded under that key. A provider-routed model never is,
@@ -1342,8 +1343,9 @@ async fn unload_model(state: &AppState, model: &str) -> Result<(), AppError> {
             })
             .map(|(key, _)| key.clone())
             .min_by_key(|key| *key != spelled);
-        if let Some(key) = key {
-            mgr.running.remove(&key);
+        if let Some(unloaded) = key.and_then(|key| take_reserved(state, &mut mgr, &key)) {
+            drop(mgr);
+            stop_all(state, vec![unloaded]).await?;
             return Ok(());
         }
     }
@@ -1426,6 +1428,9 @@ async fn check_running_for(
                 ActivityGuard::for_runner(state, model_ref, m.runner_id),
             ));
         }
+        if m.process.cleanup_unconfirmed() {
+            return None;
+        }
         eprintln!(
             "[llmman] {model_ref} was marked running on port {} but its process has exited — reloading",
             m.port
@@ -1449,6 +1454,28 @@ fn running_by_digest<'a>(
             && crate::storage::repo_name(key) == repo
             && m.digest.eq_ignore_ascii_case(digest)
     })
+}
+
+/// Refuses a load while `model_ref`'s earlier container could not be
+/// confirmed gone: replacing its entry would orphan it.
+async fn refuse_unconfirmed(
+    state: &AppState,
+    model_ref: &str,
+    digest: &str,
+) -> Result<(), AppError> {
+    let mgr = state.0.manager.lock().await;
+    let stuck = mgr
+        .running
+        .get(model_ref)
+        .or_else(|| running_by_digest(&mgr.running, model_ref, digest).map(|(_, m)| m))
+        .is_some_and(|m| m.process.cleanup_unconfirmed());
+    if stuck {
+        return Err(AppError::status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the previous {model_ref} container could not be stopped yet"),
+        ));
+    }
+    Ok(())
 }
 
 /// `check_running` by content rather than by key: the entry in
@@ -1476,6 +1503,9 @@ async fn check_running_by_digest(
         .clone();
     let m = mgr.running.get_mut(&key)?;
     if !m.process.is_alive() {
+        if m.process.cleanup_unconfirmed() {
+            return None;
+        }
         eprintln!(
             "[llmman] {key} was marked running on port {} but its process has exited — reloading",
             m.port
@@ -1494,6 +1524,62 @@ async fn check_running_by_digest(
     Some((key, port, guard))
 }
 
+/// A model taken out of `running`, with its slot reserved until its
+/// backend has stopped.
+type Unloaded = (String, RunningModel, PendingLoadGuard);
+
+/// Removes `key` from `running` and reserves its slot under the same lock,
+/// so a concurrent load cannot count the slot as free while the backend
+/// still holds its memory.
+fn take_reserved(state: &AppState, mgr: &mut ModelManager, key: &str) -> Option<Unloaded> {
+    let running = mgr.running.remove(key)?;
+    let slot = PendingLoadGuard::reserve(state, mgr);
+    Some((key.to_owned(), running, slot))
+}
+
+/// Stops `running`'s backend. If it cannot be confirmed gone, the model
+/// goes back into `running`, so its slot stays taken and a later unload,
+/// eviction or the daemon's exit stops it again.
+async fn stop_or_restore(
+    state: &AppState,
+    key: String,
+    mut running: RunningModel,
+) -> anyhow::Result<()> {
+    let stopped = running.process.stop_and_wait().await;
+    if let Err(e) = &stopped {
+        eprintln!("[llmman] {key}: {e:#}");
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .entry(key)
+            .or_insert(running);
+    }
+    stopped
+}
+
+/// Stops each of `models`' backends at once and waits until every one is
+/// gone, so a model that has left `running` is not still holding memory
+/// when its unloader returns. Fails if any could not be stopped.
+async fn stop_all(state: &AppState, models: Vec<Unloaded>) -> Result<(), AppError> {
+    let results =
+        futures::future::join_all(models.into_iter().map(|(key, running, slot)| async move {
+            let _slot = slot;
+            let stopped = stop_or_restore(state, key.clone(), running).await;
+            stopped.map_err(|e| anyhow!("{key}: {e:#}"))
+        }))
+        .await;
+    match results.into_iter().find_map(Result::err) {
+        Some(e) => Err(AppError::status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not stop {e:#}"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Evicts every currently-running model other than `model_ref` that
 /// isn't actively serving a request, waiting for each to fully exit (see
 /// `ModelProcess::stop_and_wait`'s own doc comment) so its VRAM is
@@ -1506,10 +1592,10 @@ async fn check_running_by_digest(
 /// this knows whether retrying is actually worth it.
 async fn evict_other_models(state: &AppState, model_ref: &str) -> bool {
     let (evicted, _) = take_idle(state, model_ref, |_| true, UnloadReason::Oom, false).await;
-    let any = !evicted.is_empty();
-    for (name, mut running) in evicted {
+    let mut any = false;
+    for (name, running) in evicted {
         eprintln!("[llmman] evicting {name} to free memory before retrying {model_ref}");
-        running.process.stop_and_wait().await;
+        any |= stop_or_restore(state, name, running).await.is_ok();
     }
     any
 }
@@ -1540,13 +1626,7 @@ async fn take_idle(
             taken.push((key, running));
         }
     }
-    let slot = (reserve && !taken.is_empty()).then(|| {
-        mgr.pending_loads += 1;
-        PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        }
-    });
+    let slot = (reserve && !taken.is_empty()).then(|| PendingLoadGuard::reserve(state, &mut mgr));
     (taken, slot)
 }
 
@@ -1600,11 +1680,7 @@ async fn retire_for_context(
             continue;
         }
         let mut retired = mgr.running.remove(model_ref)?;
-        mgr.pending_loads += 1;
-        let reserved = PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        };
+        let reserved = PendingLoadGuard::reserve(state, &mut mgr);
         metrics::record_model_unload(model_ref, UnloadReason::Reloaded);
         drop(mgr);
         eprintln!(
@@ -1614,7 +1690,7 @@ async fn retire_for_context(
                 .map_or_else(|| "an unknown size".to_string(), |n| n.to_string()),
             effective_ctx(want, retired.trained_ctx),
         );
-        retired.process.stop_and_wait().await;
+        let _ = retired.process.stop_and_wait().await;
         return Some(reserved);
     }
 }
@@ -1636,6 +1712,15 @@ struct PendingLoadGuard {
 }
 
 impl PendingLoadGuard {
+    /// Takes a slot under the manager lock the caller holds.
+    fn reserve(state: &AppState, mgr: &mut ModelManager) -> Self {
+        mgr.pending_loads += 1;
+        Self {
+            state: state.clone(),
+            armed: true,
+        }
+    }
+
     /// Releases the reservation immediately, under a lock the caller
     /// already holds, and disarms so `Drop` doesn't release it twice.
     fn release_into(&mut self, mgr: &mut ModelManager) {
@@ -1692,20 +1777,13 @@ async fn enforce_max_loaded_models(
         // what `llmman_models_loading` counts, and unbounded is the
         // default, so an unarmed guard here would leave that gauge
         // reading zero on almost every daemon.
-        state.0.manager.lock().await.pending_loads += 1;
-        return Ok(PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        });
+        let mut mgr = state.0.manager.lock().await;
+        return Ok(PendingLoadGuard::reserve(state, &mut mgr));
     }
     loop {
         let mut mgr = state.0.manager.lock().await;
         if mgr.running.len() + mgr.pending_loads < max_loaded {
-            mgr.pending_loads += 1;
-            return Ok(PendingLoadGuard {
-                state: state.clone(),
-                armed: true,
-            });
+            return Ok(PendingLoadGuard::reserve(state, &mut mgr));
         }
         if mgr.running.len() < max_loaded {
             // Capacity is only used up by other loads' reservations,
@@ -1734,8 +1812,8 @@ async fn enforce_max_loaded_models(
         // could see the room this eviction is about to free and steal
         // it while `stop_and_wait` below is still in flight, briefly
         // running one backend over the configured cap.
-        mgr.pending_loads += 1;
-        let mut running = mgr
+        let reserved = PendingLoadGuard::reserve(state, &mut mgr);
+        let running = mgr
             .running
             .remove(&victim)
             .expect("victim key was just looked up under this same lock");
@@ -1744,11 +1822,16 @@ async fn enforce_max_loaded_models(
         eprintln!(
             "[llmman] evicting {victim} to free a loaded-model slot (LLMMAN_MAX_LOADED_MODELS={max_loaded})"
         );
-        running.process.stop_and_wait().await;
-        return Ok(PendingLoadGuard {
-            state: state.clone(),
-            armed: true,
-        });
+        if stop_or_restore(state, victim.clone(), running)
+            .await
+            .is_err()
+        {
+            return Err(AppError::status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("could not stop {victim} to free a loaded-model slot — try again"),
+            ));
+        }
+        return Ok(reserved);
     }
 }
 
@@ -2651,6 +2734,7 @@ async fn resolve_target(
     {
         return Ok((key, Target::Local(port), guard));
     }
+    refuse_unconfirmed(state, model_ref, &desc.digest).await?;
     // Layer digests, once per cold load: after every running-process
     // reuse check above (a tag for content already loaded by digest
     // must not re-hash the model) and ahead of every format arm below,
@@ -3140,7 +3224,7 @@ async fn resolve_target(
                     return Err(e.into());
                 }
                 // See ModelProcess::stop_and_wait's own doc comment.
-                process.stop_and_wait().await;
+                let _ = process.stop_and_wait().await;
 
                 // Cheapest fallback first: free memory without changing
                 // anything about how this model itself gets loaded, by
@@ -4930,8 +5014,20 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     if let (Some(port), Some(model)) = (args.port, &args.model) {
         return tokio::runtime::Runtime::new()?.block_on(model_backend(model, port, args));
     }
-    tokio::runtime::Runtime::new()?.block_on(serve_async(args))
+    let runtime = tokio::runtime::Runtime::new()?;
+    let served = runtime.block_on(serve_async(args));
+    // Dropping the runtime drops what its tasks still hold, a loaded model
+    // among it. Container stops run on threads of their own: wait for them
+    // here, so none is cut off by the process exiting.
+    drop(runtime);
+    crate::container::wait_for_stops(CONTAINER_STOP_WAIT);
+    served
 }
+
+/// How long the daemon waits at exit for its containers to be stopped:
+/// the runtime's own grace period plus its removal, inside what a parent
+/// gives a stopping daemon ([`crate::childproc::STOP_BUDGET`]).
+const CONTAINER_STOP_WAIT: Duration = crate::container::CLEANUP_BUDGET;
 
 impl ServeArgs {
     /// The child is an ordinary foreground `serve`, never another `--detach`.
@@ -6153,8 +6249,10 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // explicit unload `ollama serve` does when it traps SIGINT/SIGTERM
     // (server/routes.go's signal handler calling sched.unloadAllRunners).
     // Dropping each RunningModel kills local llama-server/vllm children
-    // (kill_on_drop) and SIGTERMs container ones (ModelProcess::drop), so
-    // nothing is left orphaned with a model still loaded in memory.
+    // (kill_on_drop) and stops and removes container ones by name
+    // (`container::Container`'s drop, which `run` waits for before the
+    // process exits), so nothing is left orphaned with a model still
+    // loaded in memory.
     state.0.manager.lock().await.running.clear();
     Ok(())
 }
