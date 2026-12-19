@@ -22,7 +22,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { hostLabel } from "@/api/serverUrl";
 import { AttachSheet } from "@/components/chat/AttachSheet";
 import { Composer } from "@/components/chat/Composer";
-import { HomeEmpty, hello, SUGGESTIONS } from "@/components/chat/HomeEmpty";
+import { HomeEmpty } from "@/components/chat/HomeEmpty";
 import { KindToggle } from "@/components/chat/KindToggle";
 import type { PromptMode } from "@/components/chat/ModeToggle";
 import { MessageView } from "@/components/chat/MessageView";
@@ -48,7 +48,7 @@ import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
 import type { Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
-import { usePrefs } from "@/lib/prefs";
+import { greeting, usePrefs } from "@/lib/prefs";
 import { useServers } from "@/lib/ServersContext";
 import { shareText } from "@/lib/shareText";
 import { suggestTitle } from "@/lib/tasks/form";
@@ -57,25 +57,6 @@ import { setTemporary } from "@/lib/temporaryChat";
 import { font, radius, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
 import { useKeyboardShown } from "@/lib/useKeyboardShown";
 import { useReadAloud } from "@/lib/voice/useReadAloud";
-
-/** With a media generation model: prompts that show what it does. */
-const MEDIA_SUGGESTIONS: Record<MediaKind, string[]> = {
-  image: [
-    "A lighthouse on a cliff at dusk, oil painting",
-    "A red fox in fresh snow, soft morning light",
-    "An isometric cozy reading nook, pastel colors",
-  ],
-  video: [
-    "Waves rolling onto a sandy beach at sunset",
-    "A paper boat drifting down a rainy street",
-    "Time-lapse of clouds over a mountain lake",
-  ],
-  audio: [
-    "Rain on a tin roof with distant thunder",
-    "A crackling campfire at night",
-    "Birdsong in a quiet forest",
-  ],
-};
 
 const MEDIA_GREETING: Record<MediaKind, string> = {
   image: "What should I draw?",
@@ -144,6 +125,12 @@ export function ChatScreen({
   }, [id]);
 
   const busy = phase !== "idle";
+  // The greeting follows the time of day while the page stays open.
+  const [hour, setHour] = useState(() => new Date().getHours());
+  useEffect(() => {
+    const timer = setInterval(() => setHour(new Date().getHours()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
   const model = conv?.model || "";
   // A media generation model turns the composer into a prompt for it.
   const mediaKinds = models.mediaKinds(model);
@@ -382,20 +369,8 @@ export function ChatScreen({
                   ? "Choose a model to start"
                   : generating
                     ? MEDIA_GREETING[media.kind]
-                    : hello(prefs.name)
+                    : greeting(prefs.name, hour)
               }
-              subtitle={!model ? "" : generating ? "" : "Where should we start?"}
-              cards={
-                !model
-                  ? []
-                  : generating
-                    ? MEDIA_SUGGESTIONS[media.kind].map((label) => ({ label, prompt: label }))
-                    : SUGGESTIONS
-              }
-              onCard={(prompt) => {
-                setDraft(prompt);
-                composer.current?.focus();
-              }}
               onAddProvider={!model ? () => router.push("/setup") : undefined}
             />
           </View>
