@@ -212,6 +212,13 @@ pub(super) fn use_mlx_for_safetensors() -> bool {
     cfg!(target_os = "macos") && safetensors_engine_from_env() == SafetensorsEngine::Auto
 }
 
+/// [`use_mlx_for_safetensors`] for the safetensors directory `dir`: not for one
+/// in Mistral's native checkpoint layout, which `mlx_lm.server` cannot load
+/// and so goes to vllm, as `LLMMAN_SAFETENSORS_ENGINE=vllm` would send it.
+pub(super) fn use_mlx_for_safetensors_dir(dir: &Path) -> bool {
+    use_mlx_for_safetensors() && !crate::modelpack::mistral::dir_is_native_layout(dir)
+}
+
 /// A free port, never one of the last [`RECENT_PORTS`] handed out: the
 /// listener is dropped before the backend binds, so concurrent loads could
 /// otherwise share one.
@@ -643,11 +650,17 @@ pub(super) fn vllm_serve_args(
     args
 }
 
-/// The parsers vllm needs to serve a model family to an agent, by the
-/// `model_type` in `model_dir`'s `config.json` (a host path). Agents send
-/// `tool_choice: "auto"`, which vllm rejects with a 400 without them.
-/// They come before `LLMMAN_VLLM_ARGS`, so a flag set there wins.
+/// The arguments vllm needs to serve a model family, by what the model
+/// directory `model_dir` (a host path) says of itself: the parsers an agent
+/// needs, by the `model_type` in its `config.json` (agents send
+/// `tool_choice: "auto"`, which vllm rejects with a 400 without them), or,
+/// for a directory in Mistral's native checkpoint layout, the format
+/// arguments (see [`mistral_native_args`]). They come before
+/// `LLMMAN_VLLM_ARGS`, so a flag set there wins.
 pub(super) fn vllm_family_args(model_dir: &Path) -> Vec<String> {
+    if crate::modelpack::mistral::dir_is_native_layout(model_dir) {
+        return mistral_native_args(model_dir);
+    }
     let model_type = std::fs::read_to_string(model_dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -663,6 +676,75 @@ pub(super) fn vllm_family_args(model_dir: &Path) -> Vec<String> {
         .map(String::from)
         .to_vec(),
         _ => Vec::new(),
+    }
+}
+
+/// What vllm needs to load a model directory in Mistral's native checkpoint
+/// layout (`params.json`, consolidated weights, no `config.json`):
+/// `--tokenizer-mode`, `--config-format` and `--load-format` all `mistral`.
+/// The directory's own files then decide the rest, as they do for a
+/// transformers checkout:
+///
+/// - `--speculative-config` with `"method": "mtp"` and `params.json`'s
+///   `mtp.depth` as the token count, when it has a multi-token-prediction head.
+///
+/// The tool-call and reasoning parsers (`--enable-auto-tool-choice
+/// --tool-call-parser mistral`, `--reasoning-parser mistral`) are not passed:
+/// on vllm 0.33.0 with `mistral_common` 1.13.0, which the default image can
+/// be, any of them makes every chat request fail with a 400
+/// (`GrammarFactory.get_lark_from_jinja() missing ... 'force_tool_names'`),
+/// and llmman cannot tell the versions in an image before it starts it.
+/// `LLMMAN_VLLM_ARGS` turns them on for a build where they work.
+///
+/// Not derived, so not passed: the context length (the same rule as every
+/// model, an explicit `LLMMAN_CONTEXT_LENGTH` becomes `--max-model-len`),
+/// the quantization (vllm reads it from `params.json`) and sampling defaults
+/// (the files carry none).
+fn mistral_native_args(model_dir: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--tokenizer-mode",
+        "mistral",
+        "--config-format",
+        "mistral",
+        "--load-format",
+        "mistral",
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(depth) = crate::modelpack::mistral::dir_mtp_depth(model_dir) {
+        args.push("--speculative-config".into());
+        args.push(
+            serde_json::json!({"method": "mtp", "num_speculative_tokens": depth}).to_string(),
+        );
+    }
+    args
+}
+
+/// The refusal for a model in Mistral's native checkpoint layout that
+/// `engine` (a backend that cannot load it) was asked to serve, before
+/// anything is started.
+pub(super) fn mistral_native_unsupported(model_ref: &str, engine: &str) -> anyhow::Error {
+    anyhow!(
+        "{model_ref} is in Mistral's native checkpoint layout (params.json and consolidated \
+         safetensors weights, no config.json), which {engine} cannot load; only vllm runs it, \
+         so unset {SAFETENSORS_ENGINE_VAR} or set it to vllm"
+    )
+}
+
+/// Fails with [`mistral_native_unsupported`] when `model` is a safetensors
+/// directory in Mistral's native checkpoint layout and `engine` asks for
+/// SGLang. `Auto` is not refused: [`use_mlx_for_safetensors_dir`] keeps such a
+/// directory off `mlx_lm.server`, which cannot load it either.
+pub(super) fn check_safetensors_layout(
+    model_ref: &str,
+    model: &ModelPath,
+    engine: SafetensorsEngine,
+) -> anyhow::Result<()> {
+    match engine {
+        SafetensorsEngine::Sglang if model.is_mistral_native() => {
+            Err(mistral_native_unsupported(model_ref, "sglang"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1334,7 +1416,7 @@ pub(super) async fn would_use_mlx(state: &AppState, model_ref: &str) -> Option<S
             Some(dir) => crate::modelpack::resolve_model_dir(&dir),
             None => resolve_model(&store_path, &cache_path, &lookup_ref),
         }
-        .map(|p| matches!(p, ModelPath::SafeTensors(_)))
+        .map(|p| matches!(&p, ModelPath::SafeTensors(dir) if use_mlx_for_safetensors_dir(dir)))
         .unwrap_or(false)
     })
     .await
@@ -1593,6 +1675,221 @@ mod tests {
         assert_eq!(
             &args[args.len() - 4..],
             ["--port", "8000", "--host", "0.0.0.0"]
+        );
+    }
+
+    fn argv(dir: &Path, host: &str, max_model_len: Option<u32>) -> Vec<String> {
+        vllm_serve_args_from_env(
+            "/models",
+            host,
+            8000,
+            "example-model",
+            max_model_len,
+            &vllm_family_args(dir),
+        )
+    }
+
+    fn strs(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn a_pack_in_the_mistral_native_layout_gets_the_whole_argument_list() {
+        use crate::modelpack::mistral::testing::Imported;
+        let _env = EXTRA_ARGS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _vars = EnvVar::set(VLLM_ARGS_VAR, "");
+        let pack = Imported::new(&crate::modelpack::mistral::testing::files());
+        let dir = pack.dir();
+        let speculative = r#"{"method":"mtp","num_speculative_tokens":3}"#;
+        assert_eq!(
+            argv(&dir, "0.0.0.0", None),
+            strs(&[
+                "serve",
+                "/models",
+                "--served-model-name",
+                "example-model",
+                "--tokenizer-mode",
+                "mistral",
+                "--config-format",
+                "mistral",
+                "--load-format",
+                "mistral",
+                "--speculative-config",
+                speculative,
+                "--port",
+                "8000",
+                "--host",
+                "0.0.0.0",
+            ])
+        );
+        // An explicit context length is the one thing a user adds, as for any model.
+        let with_context = argv(&dir, "0.0.0.0", Some(65536));
+        assert_eq!(
+            &with_context[4..6],
+            ["--max-model-len", "65536"],
+            "{with_context:?}"
+        );
+        // A container and a local process differ in the model directory and host only.
+        let local = argv(&dir, "127.0.0.1", None);
+        let container = argv(&dir, "0.0.0.0", None);
+        assert_eq!(local[..local.len() - 1], container[..container.len() - 1]);
+        // Whatever the user passes comes last and so wins.
+        let _user = EnvVar::set(
+            VLLM_ARGS_VAR,
+            "--speculative-config '{\"method\":\"ngram\"}'",
+        );
+        let args = argv(&dir, "0.0.0.0", None);
+        let first = args
+            .iter()
+            .position(|a| a == "--speculative-config")
+            .unwrap();
+        let last = args
+            .iter()
+            .rposition(|a| a == "--speculative-config")
+            .unwrap();
+        assert!(
+            first < last && args[last + 1] == r#"{"method":"ngram"}"#,
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_speculative_depth_is_derived_from_the_files_of_the_mistral_native_layout() {
+        use crate::modelpack::mistral::testing::{self, Imported};
+        let _env = EXTRA_ARGS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let format = strs(&[
+            "--tokenizer-mode",
+            "mistral",
+            "--config-format",
+            "mistral",
+            "--load-format",
+            "mistral",
+        ]);
+        let family_of = |params: &str, tokenizer: Option<&str>| {
+            let mut files: Vec<(&str, Vec<u8>)> = testing::files()
+                .into_iter()
+                .filter(|(n, _)| *n != "params.json" && *n != "tekken.json")
+                .collect();
+            files.push(("params.json", params.as_bytes().to_vec()));
+            if let Some(tokenizer) = tokenizer {
+                files.push(("tekken.json", tokenizer.as_bytes().to_vec()));
+            }
+            vllm_family_args(&Imported::new(&files).dir())
+        };
+        // no tokenizer file, no multi-token-prediction head: the format arguments alone
+        assert_eq!(family_of("{}", None), format);
+        // The tool-call and reasoning parsers are not passed even when the
+        // tokenizer defines their tokens: on vllm 0.33.0 with mistral_common
+        // 1.13.0 either one fails every chat request with a 400 (see
+        // `mistral_native_args`).
+        let tokens = r#"{"special_tokens": [{"token_str": "[TOOL_CALLS]"},
+            {"token_str": "[THINK]"}, {"token_str": "[/THINK]"}]}"#;
+        assert_eq!(family_of("{}", Some(tokens)), format);
+        // the speculative depth is the file's, not a constant
+        let mut mtp = format.clone();
+        mtp.extend(strs(&[
+            "--speculative-config",
+            r#"{"method":"mtp","num_speculative_tokens":5}"#,
+        ]));
+        assert_eq!(family_of(r#"{"mtp": {"depth": 5}}"#, None), mtp);
+        assert_eq!(family_of(r#"{"mtp": {"n_layers": 1}}"#, None), format);
+    }
+
+    #[test]
+    fn an_ordinary_safetensors_model_keeps_its_argument_list_byte_for_byte() {
+        use crate::modelpack::mistral::testing;
+        let _env = EXTRA_ARGS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _vars = EnvVar::set(VLLM_ARGS_VAR, "");
+        let plain = |max_len: Option<&str>| {
+            let mut args = strs(&["serve", "/models", "--served-model-name", "example-model"]);
+            if let Some(n) = max_len {
+                args.extend(strs(&["--max-model-len", n]));
+            }
+            args.extend(strs(&["--port", "8000", "--host", "0.0.0.0"]));
+            args
+        };
+        let llama = testing::dir(&[
+            ("config.json", br#"{"model_type": "llama"}"#.to_vec()),
+            ("model.safetensors", b"w".to_vec()),
+        ]);
+        assert_eq!(argv(llama.path(), "0.0.0.0", None), plain(None));
+        assert_eq!(
+            argv(llama.path(), "0.0.0.0", Some(4096)),
+            plain(Some("4096"))
+        );
+        // no config.json at all, no consolidated weights: nothing added
+        let bare = testing::dir(&[("model.safetensors", b"w".to_vec())]);
+        assert_eq!(argv(bare.path(), "0.0.0.0", None), plain(None));
+        // a model that ships both layouts' files is the transformers one
+        let both = {
+            let mut files = testing::files();
+            files.push(("config.json", br#"{"model_type": "llama"}"#.to_vec()));
+            testing::dir(&files)
+        };
+        assert_eq!(argv(both.path(), "0.0.0.0", None), plain(None));
+        let both_qwen = {
+            let mut files = testing::files();
+            files.push(("config.json", br#"{"model_type": "qwen3_5"}"#.to_vec()));
+            testing::dir(&files)
+        };
+        let mut qwen = plain(None);
+        let at = qwen.len() - 4;
+        qwen.splice(
+            at..at,
+            strs(&[
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "qwen3_coder",
+                "--reasoning-parser",
+                "qwen3",
+            ]),
+        );
+        assert_eq!(argv(both_qwen.path(), "0.0.0.0", None), qwen);
+        // params.json beside ordinary weights is no reason to change anything
+        let params_only = testing::dir(&[
+            ("params.json", testing::PARAMS.as_bytes().to_vec()),
+            ("model.safetensors", b"w".to_vec()),
+        ]);
+        assert_eq!(argv(params_only.path(), "0.0.0.0", None), plain(None));
+    }
+
+    #[test]
+    fn backends_that_cannot_load_the_mistral_native_layout_refuse_it_in_one_sentence() {
+        use crate::modelpack::mistral::testing::{self, Imported};
+        let pack = Imported::new(&testing::files());
+        let native = pack.resolve();
+        let ordinary = ModelPath::SafeTensors(PathBuf::from("/m/ordinary"));
+        let err = check_safetensors_layout("example-model", &native, SafetensorsEngine::Sglang)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "example-model is in Mistral's native checkpoint layout (params.json and consolidated \
+             safetensors weights, no config.json), which sglang cannot load; only vllm runs it, \
+             so unset LLMMAN_SAFETENSORS_ENGINE or set it to vllm"
+        );
+        assert_eq!(err.matches(". ").count(), 0, "one sentence: {err}");
+        for ok in [SafetensorsEngine::Auto, SafetensorsEngine::Vllm] {
+            check_safetensors_layout("example-model", &native, ok).unwrap();
+        }
+        for engine in [
+            SafetensorsEngine::Auto,
+            SafetensorsEngine::Vllm,
+            SafetensorsEngine::Sglang,
+        ] {
+            check_safetensors_layout("example-model", &ordinary, engine).unwrap();
+        }
+        // mlx_lm.server cannot load it either, so it is never picked for it
+        assert!(!use_mlx_for_safetensors_dir(native.path()));
+        assert_eq!(
+            use_mlx_for_safetensors_dir(Path::new("/m/ordinary")),
+            use_mlx_for_safetensors()
         );
     }
 

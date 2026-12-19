@@ -75,7 +75,7 @@ base_url = "http://inferencebox:8000/v1"
 [verify]
 default      = "off"
 layers       = "off"               # hash stored layers on a cold load
-sources      = "allow"             # "deny": refuse Hugging Face, s3://, ... under "enforce"
+sources      = "allow"             # "deny": refuse Hugging Face, s3://, magnet:, ... under "enforce"
 trusted_root = "sigstore/trusted_root.json"   # for keyless rules, relative to this file
 
 [[verify.trust]]
@@ -97,6 +97,11 @@ mode    = "enforce"
 
 [pull]
 pickle = "allow"                   # "deny": no .bin/.pt/.pth weights from Hugging Face
+
+[torrent]
+listen = "off"                     # "on" or a port: accept peers; default accepts none
+seed   = "0"                       # seconds to keep sharing after a download; needs listen
+dht    = "on"                      # look peers up in the DHT
 
 [aggregation]
 peers = "asahi, spark:17434"
@@ -459,7 +464,7 @@ hash of every blob. Later config files override earlier ones, and
 `LLMMAN_VERIFY_LAYERS` overrides them all.
 
 `verify.sources` is `allow` (the default) or `deny`. Hugging Face, `ms://`,
-`ngc://`, `s3://`, `gs://` and paths publish no signature, so a pull from one
+`ngc://`, `s3://`, `gs://`, BitTorrent and paths publish no signature, so a pull from one
 is not verified. `deny` refuses it where the mode for it is `enforce`, and
 prints a notice under `warn`. Later files override earlier ones, and
 `LLMMAN_VERIFY_SOURCES` overrides them all.
@@ -475,6 +480,21 @@ refuse a repository that has no other weights; an OpenVINO `.bin` beside its
 `.xml` is kept. Later files override earlier ones, and `LLMMAN_PULL_PICKLE`
 overrides them all. An unparsable value is an error, not `allow`. See
 [verification.md](verification.md#refuse-pickle-weights).
+
+### Torrent settings
+
+`[torrent]` sets how a pull from a magnet link or a `.torrent` file uses the
+network ([torrent.md](torrent.md)). Peers and trackers see your IP address.
+
+- `listen` is `off` (the default), `on` or a port from 1 to 65535. `off`
+  accepts no inbound connection. `on` accepts peers on a free TCP port.
+- `seed` is the number of seconds to keep sharing the files after a download.
+  The default is `0`: stop at once. It needs `listen`.
+- `dht` is `on` (the default) or `off`: look peers up in the BitTorrent DHT.
+
+Later files override earlier ones per key. `LLMMAN_TORRENT_LISTEN`,
+`LLMMAN_TORRENT_SEED` and `LLMMAN_TORRENT_DHT` override them all. A value that
+does not parse, or `seed` with `listen` off, is an error, not the default.
 
 ### Aggregation peers
 
@@ -644,11 +664,14 @@ setting may not behave identically.
 | `LLMMAN_MAX_QUEUE` | Caps how many requests `llmman serve` admits into scheduling at once; anything beyond that gets an immediate `503` (`server busy, please try again.  maximum pending requests exceeded`, two spaces included). Defaults to `512`. |
 | `LLMMAN_MAX_TRANSFER_STREAMS` | Maximum files or blobs moved at once: the files of a `pull` (Hugging Face, `ms://`, `ngc://`, `s3://`, `gs://`) and the blobs, all platforms together, of a registry `push` or `transfer`. A Podman-build registry `pull` keeps its own limit of 6. Unset or unparseable means `4` for files and `8` for registry blobs; `0` means one at a time. |
 | `LLMMAN_RANGE_STREAMS` | Connections used to read one large file (64 MiB or more) over plain HTTP, each asking for its own byte range, all hashed as they arrive: a Hugging Face file that is not on Xet, and ModelScope files with a listed sha256. A host that does not serve ranges is read with one connection. Unset or unparseable means `4`; `0` and `1` mean one connection; values above `16` are `16`. |
+| `LLMMAN_TORRENT_LISTEN` | Overrides `[torrent] listen` (`off`, `on` or a port). The default accepts no inbound connection. See [torrent.md](torrent.md#sharing-and-inbound-connections). |
+| `LLMMAN_TORRENT_SEED` | Overrides `[torrent] seed`: seconds to keep sharing after a torrent download. Needs `LLMMAN_TORRENT_LISTEN` or `[torrent] listen`. Default `0`. |
+| `LLMMAN_TORRENT_DHT` | Overrides `[torrent] dht` (`on` or `off`). Default `on`. |
 | `LLMMAN_METRICS` | Serves the Prometheus scrape endpoint at `/metrics`. Accepts `1`/`true`/`yes`/`on`. Off by default: a daemon without keys has no authentication, so an upgrade should not start publishing this daemon's version, route mix, model names and model churn to whoever can reach the port. With keys, the scrape route requires one like every other. Unset, the route is absent and answers `404`. |
 | `LLMMAN_MODELS` | Local store directory, overriding the default above. `pull`/`push`/`run`/etc. go through the daemon and always use whichever store it was started with. |
-| `LLMMAN_MODEL_DIRS` | Model directories `llmman serve` serves where they are, as comma-separated `NAME=/absolute/directory` (`qwen3.8:27b-nvfp4=/models/qwen`; `C:\models\qwen` on Windows), for a directory something else filled, such as a read-only [`llmman-csi`](kubernetes.md#serving-a-mounted-model-with-llmman-serve) volume. Nothing is imported or copied, and the directory is only read. The name is listed on `/api/tags` and `/v1/models`, loads and unloads like a stored model, and matches in any spelling the store accepts; it wins over a stored model of the same name. A root `config.json` is served as safetensors by the engine `LLMMAN_SAFETENSORS_ENGINE` picks, a root `.gguf` file as GGUF. A Diffusers pipeline or a speech model is refused: those run from the store. Not pulled, pushed, copied or removed, not shown by `llmman list`, and not checked against `verify`. Under a container runtime, a symlink out of the directory is refused (the container sees only the directory). Every directory must exist at start, and a malformed value stops `llmman serve`. |
+| `LLMMAN_MODEL_DIRS` | Model directories `llmman serve` serves where they are, as comma-separated `NAME=/absolute/directory` (`qwen3.8:27b-nvfp4=/models/qwen`; `C:\models\qwen` on Windows), for a directory something else filled, such as a read-only [`llmman-csi`](kubernetes.md#serving-a-mounted-model-with-llmman-serve) volume. Nothing is imported or copied, and the directory is only read. The name is listed on `/api/tags` and `/v1/models`, loads and unloads like a stored model, and matches in any spelling the store accepts; it wins over a stored model of the same name. A root `config.json` (or [Mistral's native layout](backends.md#mistrals-native-layout): `params.json` and consolidated weights) is served as safetensors by the engine `LLMMAN_SAFETENSORS_ENGINE` picks, a root `.gguf` file as GGUF. A Diffusers pipeline or a speech model is refused: those run from the store. Not pulled, pushed, copied or removed, not shown by `llmman list`, and not checked against `verify`. Under a container runtime, a symlink out of the directory is refused (the container sees only the directory). Every directory must exist at start, and a malformed value stops `llmman serve`. |
 | `LLMMAN_NUM_PARALLEL` | Number of parallel request slots (`--parallel`) for GGUF models (llama-server only; no vllm/mlx equivalent). `--ctx-size` is scaled up by this value first, so each slot still gets the full configured/default context rather than an even split of it; ignored (with a warning) for a load with no explicit context size to scale. Unset leaves llama-server's own default (`auto`: four slots sharing one KV cache), except for an embedding model, which gets one slot because four cost it several times the memory (llmmanorg/llmman#686); set this to opt back in. |
-| `LLMMAN_SAFETENSORS_ENGINE` | Which engine serves safetensors models: `vllm` or `sglang` (case-insensitive). Unset (or empty) leaves the choice to llmman: `mlx_lm.server` on macOS (llmman's own copy, installed when the daemon starts; see [backends.md](backends.md#mlx-macos)), `vllm` otherwise; `vllm` forces vLLM even there. With a container runtime, `sglang` selects the `lmsysorg/sglang` image (pinned by `--sglang-version`). Any other value is reported once and ignored. See [backends.md](backends.md#sglang). |
+| `LLMMAN_SAFETENSORS_ENGINE` | Which engine serves safetensors models: `vllm` or `sglang` (case-insensitive). Unset (or empty) leaves the choice to llmman: `mlx_lm.server` on macOS (llmman's own copy, installed when the daemon starts; see [backends.md](backends.md#mlx-macos)), `vllm` otherwise; `vllm` forces vLLM even there. With a container runtime, `sglang` selects the `lmsysorg/sglang` image (pinned by `--sglang-version`). Any other value is reported once and ignored. `sglang` refuses a model in [Mistral's native layout](backends.md#mistrals-native-layout), which only `vllm` loads. See [backends.md](backends.md#sglang). |
 | `LLMMAN_VLLM_IMAGE` | Container image for `vllm serve` with `--runtime docker`/`podman`, in place of the host's `vllm/vllm-openai`, `rocm/vllm` or `vllm/vllm-openai-cpu` (e.g. `dhi.io/vllm-openai:0.32`). Used as written; same as `--vllm-image`; conflicts with `--vllm-version`. Not used for Diffusers models. See [backends](backends.md#in-a-container). |
 | `LLMMAN_VLLM_ARGS` | Extra arguments appended to every `vllm serve` llmman starts (plain and `--omni`, local or in a container), split on whitespace. An argument that starts with `'` or `"` runs to the matching quote, so it can hold a space (`--chat-template 'a b'`, not `--chat-template='a b'`), and loses the quotes; any other quote or backslash passes as-is. An unclosed quote stops `llmman serve` at startup. For the engine's own knobs llmman has no flag for: `--dtype bfloat16 --enforce-eager`, `--tp 2`, `--quantization awq`. They come after llmman's own `--served-model-name`/`--max-model-len`, so on vLLM's argparse a repeated flag here wins, except `--port` and `--host`: llmman's own always come last (`--host` is `127.0.0.1` locally, `0.0.0.0` inside a container). |
 | `LLMMAN_MLX_LM_VERSION` | Exact [`mlx-lm`](https://pypi.org/project/mlx-lm/) release llmman installs into its own environment on macOS (`0.31.3`), overriding the repo-root `MLX_LM_RELEASE` pin. |

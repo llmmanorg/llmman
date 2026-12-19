@@ -1846,7 +1846,8 @@ pub fn ensure_model_pulled(
     if let Some(info) = show(reference)? {
         return Ok(info);
     }
-    stream_progress("/api/pull", reference, hf_token()?.as_ref())?;
+    let pull = crate::sources::torrent::reference::pull_reference(reference);
+    stream_progress("/api/pull", &pull, hf_token()?.as_ref())?;
     show(reference)?.ok_or_else(|| anyhow::anyhow!("{reference}: not found after pull"))
 }
 

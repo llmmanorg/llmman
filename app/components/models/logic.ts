@@ -19,6 +19,7 @@ export function repoOf(ref: string): string {
 
 /** `docker.io/ai/qwen3.5:0.8b` → `0.8b`; a ref without a tag is itself. */
 export function tagOf(ref: string): string {
+  if (isMagnet(ref)) return magnetName(ref);
   const colon = ref.lastIndexOf(":");
   return colon > ref.lastIndexOf("/") ? ref.slice(colon + 1) : ref;
 }
@@ -34,14 +35,31 @@ export function ownerOf(name: string): string {
   return name.split("/").at(-2) ?? "";
 }
 
-/** `hf.co/unsloth/Qwen3-GGUF` → `Qwen3-GGUF`. */
+/** `hf.co/unsloth/Qwen3-GGUF` → `Qwen3-GGUF`; a magnet link → its `dn` name. */
 export function shortName(name: string): string {
+  if (isMagnet(name)) return magnetName(name);
   return name.split("/").at(-1) ?? name;
 }
 
-/** A full reference (registry host or scheme) to pull as typed, rather than a search. */
+/** A BitTorrent magnet link, which holds `:`, `/`, `&` and `=` but no registry or tag. */
+function isMagnet(text: string): boolean {
+  return /^magnet:\?/i.test(text);
+}
+
+/** The `dn` of a magnet link, which is its display name, else "magnet link". */
+function magnetName(link: string): string {
+  const query = link.slice(link.indexOf("?") + 1);
+  return new URLSearchParams(query).get("dn") || "magnet link";
+}
+
+/** A full reference (registry host, scheme or magnet link) to pull as typed, rather than a search. */
 export function isReference(text: string): boolean {
-  return text.includes("://") || /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text);
+  return (
+    isMagnet(text) ||
+    text.includes("://") ||
+    /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text) ||
+    /^(\/|[a-z]:[\\/]).*\.torrent$/i.test(text)
+  );
 }
 
 /** Whether any tag of repository `name` is already in the local store. */
@@ -195,10 +213,58 @@ export function referenceOpensCard(ref: string): boolean {
   return registryOf(ref) !== "other";
 }
 
-/** Whether a typed reference is already here: that tag, or any tag of a tagless one. */
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/** An info hash as 40 hex digits (kept) or 32 base32 characters (decoded), as lower-case hex; else null. */
+function hexHash(text: string): string | null {
+  if (/^[0-9a-f]{40}$/i.test(text)) return text.toLowerCase();
+  if (!/^[a-z2-7]{32}$/i.test(text)) return null;
+  let bits = 0;
+  let value = 0;
+  let hex = "";
+  for (const c of text.toUpperCase()) {
+    value = (value << 5) | BASE32.indexOf(c);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((value >> bits) & 0xff).toString(16).padStart(2, "0");
+      value &= (1 << bits) - 1;
+    }
+  }
+  return hex;
+}
+
+/** The BitTorrent info hash (lower-case hex) of a magnet link or `torrent://` reference, whatever its `dn`; else null. */
+export function infoHashOf(ref: string): string | null {
+  if (isMagnet(ref)) {
+    const query = new URLSearchParams(ref.slice(ref.indexOf("?") + 1));
+    for (const [name, xt] of query) {
+      if (name.toLowerCase() !== "xt") continue;
+      const hash = /^urn:btih:(.+)$/i.exec(xt)?.[1];
+      if (hash) return hexHash(hash);
+    }
+    return null;
+  }
+  const hash = /^torrent:\/\/([^/?#]+)/i.exec(ref)?.[1];
+  return hash ? hexHash(hash) : null;
+}
+
+/**
+ * Whether a typed reference is already here: that tag, or any tag of a tagless one.
+ * A magnet link or `torrent://` reference is stored as `torrent://<hash>/<name>`, so it is
+ * here when a stored model has its info hash, whatever name either carries.
+ */
 export function holdsRef(ref: string, local: readonly LocalModel[]): boolean {
+  const hash = infoHashOf(ref);
+  if (hash) return local.some((m) => infoHashOf(m.id) === hash);
   if (tagOf(ref) === ref) return isPulled(ref, local);
   return local.some((m) => sameRef(m.id, ref));
+}
+
+/** The stored model a magnet link or `torrent://` reference names, whatever its `dn`; else null. */
+export function storedTorrent<M extends LocalModel>(ref: string, local: readonly M[]): M | null {
+  const hash = infoHashOf(ref);
+  return (hash && local.find((m) => infoHashOf(m.id) === hash)) || null;
 }
 
 /** What a screen reader says for a version: `Q4_K_M, default, 17 GB, Fits this computer, on this computer`. */

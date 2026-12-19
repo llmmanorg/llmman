@@ -11544,3 +11544,157 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
 
     let _ = std::fs::remove_dir_all(&store_dir);
 }
+
+// -- BitTorrent pulls through /api/pull -------------------------------------------------
+
+/// A magnet link in the JSON body of `/api/pull` reaches a seeder on loopback
+/// and ends as an ordinary model in the daemon's store, listed under the name
+/// `resolve` gave it. The `&`, `?`, `=` and `%` of the link survive JSON,
+/// the route and `shortnames::resolve`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_pull_accepts_a_magnet_link_and_a_second_pull_is_a_cache_hit() {
+    use crate::sources::torrent::tests::{magnet, make_torrent, model_dir, standard_files, Seeder};
+
+    std::env::set_var("LLMMAN_TORRENT_DHT", "off");
+    let (_keep, root) = model_dir("api-pull", &standard_files());
+    let (torrent, hash) = make_torrent(&root).await;
+    let seeder = Seeder::start(&root, &torrent, None).await;
+    let store = tempfile::tempdir().unwrap();
+    let base = serve_router(test_state_at(store.path().to_path_buf())).await;
+    let link = format!(
+        "{}&tr=udp%3A%2F%2Ftracker.invalid%3A1%2Fannounce%3Fa%3D1%26b%3D2",
+        magnet(&hash, "API+Pull", seeder.addr)
+    );
+    let canonical = format!("torrent://{}/API-Pull", hash.hex());
+
+    let pull = |model: String| {
+        let url = format!("{base}/api/pull");
+        async move {
+            let client = reqwest::Client::new();
+            let body = client
+                .post(url)
+                .json(&serde_json::json!({ "model": model }))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            body.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    let lines = tokio::time::timeout(Duration::from_secs(90), pull(link.clone()))
+        .await
+        .expect("the pull ends");
+    assert_eq!(lines.last().unwrap()["status"], "success", "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l["total"].as_i64().unwrap_or(0) > 0),
+        "byte progress reached the client: {lines:#?}"
+    );
+    let store_handle = OciStore::open(store.path()).unwrap();
+    let names: Vec<String> = store_handle
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.reference)
+        .collect();
+    assert_eq!(names, std::slice::from_ref(&canonical));
+
+    // Again, as the web UI or `run` would: the same link, then its stored name.
+    drop(seeder);
+    for model in [link, canonical.clone()] {
+        let lines = tokio::time::timeout(Duration::from_secs(20), pull(model.clone()))
+            .await
+            .expect("a cached pull ends at once");
+        assert_eq!(
+            lines.last().unwrap()["status"],
+            "success",
+            "{model}: {lines:#?}"
+        );
+    }
+    std::env::remove_var("LLMMAN_TORRENT_DHT");
+}
+
+// -- Mistral's native checkpoint layout, whatever the source -------------------------------
+
+/// A pack in the layout, pulled through `/api/pull` from a torrent and imported
+/// from a directory, is the same pack to vLLM: one detection, one argument list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrent_pulled_and_an_imported_native_layout_pack_get_the_same_vllm_arguments() {
+    use crate::modelpack::mistral::testing::{self, Imported};
+    use crate::sources::torrent::tests::{magnet, make_torrent, model_dir, Seeder};
+
+    std::env::set_var("LLMMAN_TORRENT_DHT", "off");
+    let files = testing::files();
+    let (_keep, root) = model_dir("example-model", &files);
+    let (torrent, hash) = make_torrent(&root).await;
+    let seeder = Seeder::start(&root, &torrent, None).await;
+    let store = tempfile::tempdir().unwrap();
+    let base = serve_router(test_state_at(store.path().to_path_buf())).await;
+    let canonical = format!("torrent://{}/example-model", hash.hex());
+    let body = tokio::time::timeout(
+        Duration::from_secs(90),
+        reqwest::Client::new()
+            .post(format!("{base}/api/pull"))
+            .json(&serde_json::json!({ "model": magnet(&hash, "example-model", seeder.addr) }))
+            .send(),
+    )
+    .await
+    .expect("the pull ends")
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(body.contains(r#""status":"success""#), "{body}");
+    std::env::remove_var("LLMMAN_TORRENT_DHT");
+
+    let cache = tempfile::tempdir().unwrap();
+    let pulled = resolve_model(store.path(), cache.path(), &canonical).unwrap();
+    let imported = Imported::new(&files);
+    assert!(pulled.is_mistral_native());
+    assert!(imported.resolve().is_mistral_native());
+    let from_torrent = vllm_family_args(pulled.path());
+    assert_eq!(from_torrent, vllm_family_args(&imported.dir()));
+    assert_eq!(
+        &from_torrent[..6],
+        [
+            "--tokenizer-mode",
+            "mistral",
+            "--config-format",
+            "mistral",
+            "--load-format",
+            "mistral"
+        ]
+    );
+    assert!(from_torrent.contains(&"--speculative-config".to_string()));
+    assert!(!from_torrent.contains(&"--tool-call-parser".to_string()));
+}
+
+/// A directory in the layout mounted with `LLMMAN_MODEL_DIRS` is accepted as a
+/// safetensors model and goes to the engine (here: not on this host's `PATH`),
+/// where a directory with no `config.json` and no consolidated weights is not a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mounted_native_layout_directory_goes_to_vllm() {
+    use crate::modelpack::mistral::testing;
+
+    let engine = safetensors_engine_from_env();
+    if engine == SafetensorsEngine::Sglang || crate::find_on_path("vllm").is_some() {
+        return;
+    }
+    let dir = testing::dir(&testing::files());
+    let state = with_mounted(
+        test_inner(fresh_store_dir("native-mount")),
+        "native",
+        dir.path(),
+    );
+    let err = ensure_model(&state, "native", None, None)
+        .await
+        .err()
+        .expect("no vllm to start");
+    let msg = format!("{:#}", err.0);
+    assert!(msg.contains("vllm not found on PATH"), "{msg}");
+    assert!(!msg.contains("holds no model"), "{msg}");
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}

@@ -149,8 +149,13 @@ impl InstallLock {
     /// Takes the lock, printing `waiting` first if another process holds it.
     pub(crate) fn acquire_noting(root: &Path, waiting: &str) -> Result<InstallLock> {
         std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
-        let path = root.join(".lock");
-        let file = open_lock_file(&path).with_context(|| format!("open {}", path.display()))?;
+        Self::acquire_file(&root.join(".lock"), waiting)
+    }
+
+    /// [`Self::acquire_noting`] on the lock file `path`, in a directory that
+    /// exists.
+    pub(crate) fn acquire_file(path: &Path, waiting: &str) -> Result<InstallLock> {
+        let file = open_lock_file(path).with_context(|| format!("open {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {

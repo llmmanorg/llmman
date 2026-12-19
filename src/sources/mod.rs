@@ -13,9 +13,15 @@
 //! | `s3://bucket/prefix` | AWS S3 / S3-compatible | the AWS credential chain |
 //! | `gs://bucket/prefix` | Google Cloud Storage | `GOOGLE_ACCESS_TOKEN` / ADC |
 //! | `/absolute/path` | a local directory | none |
+//! | `magnet:?xt=urn:btih:…`, `torrent://<hash>` | BitTorrent swarm | none |
+//! | `https://host/x.torrent`, `/absolute/x.torrent` | BitTorrent metainfo file | none |
 //!
 //! `hf://` is deliberately absent: [`crate::hf::classify`] routes it to
 //! [`crate::hf`] before this module is reached.
+//!
+//! A magnet link is rewritten to `torrent://<hash>/<name>` by
+//! [`crate::shortnames::resolve`], the name it is stored and listed under
+//! (see [`torrent`]). Peers and trackers see this machine's IP address.
 //!
 //! Every source writes what the rest of llmman already reads: a CNCF
 //! ModelPack manifest in the local OCI layout, one raw blob per file
@@ -27,6 +33,7 @@ pub mod local;
 pub mod modelscope;
 pub mod ngc;
 pub mod s3;
+pub mod torrent;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -46,11 +53,15 @@ const SCHEMES: &[&str] = &["ms://", "modelscope://", "ngc://", "s3://", "gs://"]
 /// Whether `reference` names one of this module's sources.
 ///
 /// A leading `/` is a local directory to import. Deliberately not
-/// widened to Windows drive-letter paths: the Go dispatcher this
+/// widened to Windows drive-letter directories: the Go dispatcher this
 /// replaces only matched `/`, and widening it would newly capture
-/// references that used to reach the registry client.
+/// references that used to reach the registry client. A Windows
+/// drive-letter path to a `.torrent` file is new, so it is taken.
 pub fn handles(reference: &str) -> bool {
-    reference.starts_with('/') || SCHEMES.iter().any(|s| reference.starts_with(s))
+    reference.starts_with('/')
+        || SCHEMES.iter().any(|s| reference.starts_with(s))
+        || torrent::is_ref(reference)
+        || torrent::is_metainfo_path(reference)
 }
 
 /// Pulls `reference` into `layout_dir`. `progress_key` is the exact,
@@ -154,6 +165,12 @@ async fn pull_into(reference: &str, target: &Target<'_>) -> Result<()> {
     }
     if let Some(rest) = reference.strip_prefix("gs://") {
         return gcs::pull(reference, rest, target).await;
+    }
+    if torrent::is_ref(reference)
+        || (torrent::is_metainfo_path(reference)
+            && (!reference.starts_with('/') || Path::new(reference).is_file()))
+    {
+        return torrent::pull(reference, target).await;
     }
     if reference.starts_with('/') {
         return local::pull(reference, target);
