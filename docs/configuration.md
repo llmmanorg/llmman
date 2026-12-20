@@ -9,8 +9,11 @@ Default locations:
 | Linux, macOS | `~/.local/share/llmman/store` |
 | Windows | `%LOCALAPPDATA%\llmman\store` |
 
-On Unix an absolute `$XDG_DATA_HOME` replaces `~/.local/share`. On Windows
-without a Local AppData folder, `%LOCALAPPDATA%` then
+On every system an absolute `XDG_DATA_HOME` replaces `~/.local/share` (on
+Windows, the Local AppData folder), so llmman's whole data root, which holds
+the store, the downloaded llama.cpp, the logs and the token files, is
+`$XDG_DATA_HOME/llmman` (`%XDG_DATA_HOME%\llmman` on Windows). A relative value
+is ignored. On Windows without a Local AppData folder, `%LOCALAPPDATA%` then
 `%USERPROFILE%\AppData\Local` are used. If none resolves, llmman says which
 to set.
 
@@ -672,9 +675,9 @@ setting may not behave identically.
 | `LLMMAN_IGPU_ENABLE` | Counts integrated GPUs (Vulkan only) when probing for an accelerator. Defaults to disabled, since an integrated GPU is usually a worse choice than the discrete/CPU fallback it would otherwise be skipped in favor of. |
 | `LLMMAN_LOAD_TIMEOUT` | How long to allow a model load to stall before giving up. Zero or negative means wait forever. Defaults to 20 minutes (`vllm` and `sglang` can take many minutes to load a large safetensors model: a cold start of a 27B NVFP4 model on a DGX Spark takes about ten). Also passed to vLLM-Omni as `--init-timeout` (a day when unbounded). |
 | `LLMMAN_VLLM_OMNI_GUARDRAILS` | When set (`1`/`true`/`yes`/`on`), a Diffusers-layout model served by vLLM-Omni keeps its safety guardrails on; llmman otherwise passes `--no-guardrails`. See [backends.md](backends.md#vllm-omni-diffusers-pipelines). |
-| `LLMMAN_LLAMA_CPP_REPO` | `<owner>/<repo>` GitHub repo `--runtime bin` downloads the llama.cpp release assets from (default `ggml-org/llama.cpp`). A mirror's release for build `b12359` is tagged `llama.cpp-b12359`; `latest` is not available from a mirror. See [backends.md](backends.md#mirroring-the-llamacpp-release). |
+| `LLMMAN_LLAMA_CPP_REPO` | `<owner>/<repo>` GitHub repo `--runtime bin` downloads the llama.cpp release assets from (default `ggml-org/llama.cpp`). A mirror's release for build `b12359` is tagged `llama.cpp-b12359`; `latest` is not available from a mirror. A mirror in a private repository works with a `GITHUB_TOKEN` or `GH_TOKEN` that can read it: llmman then downloads each asset through `api.github.com`, the only host the token is sent to. See [backends.md](backends.md#mirroring-the-llamacpp-release). |
 | `LLMMAN_TMPDIR` | Staging directory for `llama-server` release downloads, overriding the default `tmp` subdirectory of the install root. |
-| `GITHUB_TOKEN`, `GH_TOKEN` | A GitHub token (the first non-blank of the two) that `--runtime bin` sends to `api.github.com` only, when looking up a llama.cpp release. Raises the limit from 60 to 5000 requests per hour; any token works, no scopes. A rate limit that lifts within 30 seconds is waited out, a longer one fails with the reset time, and only an unpinned `latest` lookup falls back to a previously downloaded build. See [backends.md](backends.md). |
+| `GITHUB_TOKEN`, `GH_TOKEN` | A GitHub token (the first non-blank of the two) that `--runtime bin` sends to `api.github.com` only, when looking up a llama.cpp release (and, for a mirror, when downloading its assets). Raises the limit from 60 to 5000 requests per hour; any token works, no scopes. A rate limit that lifts within 30 seconds is waited out, a longer one fails with the reset time, and only an unpinned `latest` lookup falls back to a previously downloaded build. See [backends.md](backends.md). |
 | `LLMMAN_VERIFY` | Overrides the signature-verification mode (`off`, `warn`, or `enforce`) for every reference, ignoring what `[verify]` selected. Does *not* supply trusted keys — those still come from `llmman.conf`, so `enforce` with no configured keys fails every check rather than passing them. Intended for CI, which can demand `enforce` without editing config files. See [verification.md](verification.md). |
 | `LLMMAN_VERIFY_SOURCES` | Overrides `[verify] sources` (`allow` or `deny`). An unparsable value is an error, not `allow`. See [verification.md](verification.md#refuse-sources-that-cannot-be-checked). |
 | `LLMMAN_PULL_PICKLE` | Overrides `[pull] pickle` (`allow` or `deny`). An unparsable value is an error, not `allow`. See [verification.md](verification.md#refuse-pickle-weights). |

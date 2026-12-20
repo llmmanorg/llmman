@@ -218,6 +218,183 @@ pub fn cleanup() -> Cleanup {
     GLOBAL.cleanup()
 }
 
+/// Ties the life of every process this one starts from now on to its own:
+/// when the daemon ends, however it ends (a forced kill, a crash), Windows
+/// ends them too. A no-op on every other system, where a child is ended
+/// through its process group ([`terminate_all`]).
+pub fn end_children_with_daemon() {
+    #[cfg(windows)]
+    if let Err(e) = job::end_children_with_this_process() {
+        eprintln!(
+            "[llmman] warning: could not tie the backends' lifetime to the daemon's ({e}); \
+             a backend would outlive a daemon that is killed"
+        );
+    }
+}
+
+/// A Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: the
+/// processes in it end when its last handle closes, which includes the
+/// handle of a process that dies. A process that starts inside a job
+/// belongs to it too, so a daemon that joins one before it starts its
+/// backends carries them along. Declared by hand like the other kernel32
+/// calls here (`daemon::win_handles`), so no crate is added.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::io;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimits {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[allow(non_snake_case)]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    /// Owns the job's only handle: dropping it ends what is in the job.
+    pub(super) struct KillOnClose(Handle);
+
+    impl KillOnClose {
+        pub(super) fn new() -> io::Result<Self> {
+            // SAFETY: no attributes (so the handle is not inheritable) and
+            // no name; the result is checked before use.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Self(handle);
+            let mut limits = ExtendedLimits::default();
+            limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limits` is the structure this class reads, and the
+            // length passed is its size.
+            let set = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    std::ptr::from_mut(&mut limits).cast(),
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                )
+            };
+            if set == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        /// Puts the process `process` is a handle of into the job. Fails
+        /// when the process is in a job that does not allow another.
+        pub(super) fn assign(&self, process: Handle) -> io::Result<()> {
+            // SAFETY: both handles are valid for the call.
+            if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for KillOnClose {
+        fn drop(&mut self) {
+            // SAFETY: the handle is this value's own, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Puts this process in a job of its own that ends with it. The handle
+    /// is never closed here: the system closes it when the process ends.
+    pub(super) fn end_children_with_this_process() -> io::Result<()> {
+        let job = KillOnClose::new()?;
+        // SAFETY: the pseudo handle of the current process is always valid.
+        job.assign(unsafe { GetCurrentProcess() })?;
+        std::mem::forget(job);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::windows::io::AsRawHandle;
+        use std::time::{Duration, Instant};
+
+        fn sleeper() -> std::process::Child {
+            std::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        fn ended_within(child: &mut std::process::Child, wait: Duration) -> bool {
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                if child.try_wait().unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+
+        #[test]
+        fn the_limits_structure_has_the_size_windows_reads() {
+            let expected = if cfg!(target_pointer_width = "64") {
+                144
+            } else {
+                112
+            };
+            assert_eq!(std::mem::size_of::<ExtendedLimits>(), expected);
+        }
+
+        #[test]
+        fn a_process_in_the_job_ends_when_the_job_handle_closes() {
+            let mut child = sleeper();
+            let job = KillOnClose::new().unwrap();
+            job.assign(child.as_raw_handle()).unwrap();
+            assert!(!ended_within(&mut child, Duration::from_millis(300)));
+            drop(job);
+            assert!(ended_within(&mut child, Duration::from_secs(10)));
+        }
+
+        #[test]
+        fn a_process_outside_the_job_is_left_alone() {
+            let mut child = sleeper();
+            drop(KillOnClose::new().unwrap());
+            assert!(!ended_within(&mut child, Duration::from_millis(500)));
+            child.kill().unwrap();
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

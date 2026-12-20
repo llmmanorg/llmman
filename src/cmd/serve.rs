@@ -5014,6 +5014,7 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     if let (Some(port), Some(model)) = (args.port, &args.model) {
         return tokio::runtime::Runtime::new()?.block_on(model_backend(model, port, args));
     }
+    crate::childproc::end_children_with_daemon();
     let runtime = tokio::runtime::Runtime::new()?;
     let served = runtime.block_on(serve_async(args));
     // Dropping the runtime drops what its tasks still hold, a loaded model

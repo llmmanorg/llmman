@@ -209,7 +209,8 @@ pub fn default_store() -> anyhow::Result<PathBuf> {
     Ok(data_root()?.join("store"))
 }
 
-/// `$XDG_DATA_HOME/llmman` or `~/.local/share/llmman` (`%LOCALAPPDATA%\llmman` on Windows): the
+/// `$XDG_DATA_HOME/llmman` on every system when that is an absolute path,
+/// else `~/.local/share/llmman` (`%LOCALAPPDATA%\llmman` on Windows): the
 /// parent of the default store and of everything else llmman keeps on
 /// disk for itself — the `llama.cpp` release (`llama_release`), the
 /// `uv` binary and `mlx-lm` environment (`mlx_release`), each in the
@@ -225,9 +226,10 @@ pub fn data_root() -> anyhow::Result<PathBuf> {
 }
 
 /// [`data_root`] with the platform and environment injected. `known` is the
-/// OS-reported home (Unix) or Local AppData folder (Windows). Windows tries
-/// `LOCALAPPDATA`, then `USERPROFILE\AppData\Local`; Unix tries an absolute
-/// `XDG_DATA_HOME` first, then `<known>/.local/share`.
+/// OS-reported home (Unix) or Local AppData folder (Windows). An absolute
+/// `XDG_DATA_HOME` comes first on both. Without it Windows tries `known`,
+/// then `LOCALAPPDATA`, then `USERPROFILE\AppData\Local`; Unix tries
+/// `<known>/.local/share`.
 #[cfg(feature = "daemon")]
 fn data_root_from(
     windows: bool,
@@ -235,16 +237,18 @@ fn data_root_from(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> anyhow::Result<PathBuf> {
     let absolute = |name: &str| env_dir_from(&env, name).filter(|p| p.is_absolute());
-    let base = if windows {
-        known
-            .or_else(|| absolute("LOCALAPPDATA"))
-            .or_else(|| absolute("USERPROFILE").map(|home| home.join("AppData").join("Local")))
-    } else {
-        absolute("XDG_DATA_HOME").or_else(|| known.map(|home| home.join(".local").join("share")))
-    };
+    let base = absolute("XDG_DATA_HOME").or_else(|| {
+        if windows {
+            known
+                .or_else(|| absolute("LOCALAPPDATA"))
+                .or_else(|| absolute("USERPROFILE").map(|home| home.join("AppData").join("Local")))
+        } else {
+            known.map(|home| home.join(".local").join("share"))
+        }
+    });
     let base = base.ok_or_else(|| {
         let names = if windows {
-            "LOCALAPPDATA or USERPROFILE"
+            "XDG_DATA_HOME, LOCALAPPDATA or USERPROFILE"
         } else {
             "HOME or XDG_DATA_HOME"
         };
@@ -440,6 +444,40 @@ mod tests {
             root(true, Some("/local"), &[("LOCALAPPDATA", "/env")]).unwrap(),
             llmman("/local")
         );
+        assert_eq!(root(true, Some("/local"), &[]).unwrap(), llmman("/local"));
+        assert_eq!(
+            root(false, Some("/h"), &[("LOCALAPPDATA", "/la")]).unwrap(),
+            from_home
+        );
+
+        // One setting moves the data root on every system.
+        for windows in [false, true] {
+            let xdg = |known: Option<&str>, vars: &[(&str, &str)]| {
+                let mut all = vec![("XDG_DATA_HOME", "/x")];
+                all.extend_from_slice(vars);
+                root(windows, known, &all).unwrap()
+            };
+            assert_eq!(xdg(Some("/known"), &[]), llmman("/x"), "windows={windows}");
+            assert_eq!(xdg(None, &[]), llmman("/x"), "windows={windows}");
+            assert_eq!(
+                xdg(
+                    Some("/known"),
+                    &[("LOCALAPPDATA", "/la"), ("USERPROFILE", "/up")]
+                ),
+                llmman("/x"),
+                "windows={windows}"
+            );
+        }
+        let ignored = [("XDG_DATA_HOME", "rel"), ("LOCALAPPDATA", "/la")];
+        assert_eq!(
+            root(true, Some("/local"), &ignored).unwrap(),
+            llmman("/local")
+        );
+        assert_eq!(root(true, None, &ignored).unwrap(), llmman("/la"));
+        assert_eq!(
+            root(true, Some("/local"), &[("XDG_DATA_HOME", "")]).unwrap(),
+            llmman("/local")
+        );
         let both = [("LOCALAPPDATA", "/la"), ("USERPROFILE", "/up")];
         assert_eq!(root(true, None, &both).unwrap(), llmman("/la"));
         assert_eq!(
@@ -449,7 +487,9 @@ mod tests {
 
         let win = root(true, None, &[]).unwrap_err().to_string();
         assert!(
-            win.contains("LOCALAPPDATA") && win.contains("USERPROFILE"),
+            win.contains("XDG_DATA_HOME")
+                && win.contains("LOCALAPPDATA")
+                && win.contains("USERPROFILE"),
             "{win}"
         );
         let unix = root(false, None, &[]).unwrap_err().to_string();

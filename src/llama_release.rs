@@ -217,6 +217,10 @@ struct Asset {
     size: u64,
     /// `sha256:<hex>`. `None` on assets uploaded before GitHub recorded digests.
     digest: Option<String>,
+    /// The id of the asset's API URL (`/repos/<repo>/releases/assets/<id>`),
+    /// the only way to download an asset of a private repository.
+    #[serde(default)]
+    id: Option<u64>,
 }
 
 pub(crate) fn http_client() -> Result<reqwest::blocking::Client> {
@@ -265,14 +269,28 @@ fn github_token() -> Option<String> {
 }
 
 fn is_github_api_url(url: &str) -> bool {
-    url.strip_prefix(API_BASE)
+    is_under(API_BASE, url)
+}
+
+fn is_under(api_base: &str, url: &str) -> bool {
+    url.strip_prefix(api_base)
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The `authorization` value for `url`: the token goes to the GitHub API
 /// only, never to asset downloads or other hosts.
 fn authorization_for(url: &str, token: Option<&str>) -> Option<reqwest::header::HeaderValue> {
-    let token = token.filter(|_| is_github_api_url(url))?;
+    authorization_for_api(API_BASE, url, token)
+}
+
+/// [`authorization_for`] with the API's base URL injected, so a test can
+/// stand in for it; the code that fetches always passes [`API_BASE`].
+fn authorization_for_api(
+    api_base: &str,
+    url: &str,
+    token: Option<&str>,
+) -> Option<reqwest::header::HeaderValue> {
+    let token = token.filter(|_| is_under(api_base, url))?;
     let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
     value.set_sensitive(true);
     Some(value)
@@ -1221,10 +1239,62 @@ pub(crate) fn download_to_file(
     label: &str,
     marker: Option<&DownloadMarker>,
 ) -> Result<()> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .with_context(|| format!("download {url}"))?;
+    download_request_to_file(client.get(url), url, dest, label, marker)
+}
+
+/// The API URL that serves `asset` of a mirror's release, when the token
+/// makes that the way to fetch it: a private repository answers 404 to its
+/// `browser_download_url`, and serves the file only from here, to a request
+/// that carries the token and asks for the bytes. `None` upstream, with no
+/// token, or for an asset the listing gave no id for: those are fetched
+/// from `browser_download_url` as before.
+fn asset_api_url(api_base: &str, repo: &str, asset: &Asset, token: Option<&str>) -> Option<String> {
+    token?;
+    let id = asset.id.filter(|_| is_mirror(repo))?;
+    Some(format!("{api_base}/repos/{repo}/releases/assets/{id}"))
+}
+
+/// Downloads `asset` of `repo`'s release to `dest`, by [`asset_api_url`]
+/// when there is one, else from its `browser_download_url`. The token goes
+/// to `api_base` only ([`authorization_for_api`]); the API answers with a
+/// redirect to a storage host, and the HTTP client drops `authorization`
+/// from a request that follows a redirect to another host or port.
+fn download_asset(
+    client: &reqwest::blocking::Client,
+    api_base: &str,
+    repo: &str,
+    asset: &Asset,
+    token: Option<&str>,
+    dest: &Path,
+    marker: Option<&DownloadMarker>,
+) -> Result<()> {
+    let Some(url) = asset_api_url(api_base, repo, asset, token) else {
+        return download_to_file(
+            client,
+            &asset.browser_download_url,
+            dest,
+            &asset.name,
+            marker,
+        );
+    };
+    let mut request = client
+        .get(&url)
+        .header("user-agent", "llmman")
+        .header(reqwest::header::ACCEPT, "application/octet-stream");
+    if let Some(value) = authorization_for_api(api_base, &url, token) {
+        request = request.header(reqwest::header::AUTHORIZATION, value);
+    }
+    download_request_to_file(request, &url, dest, &asset.name, marker)
+}
+
+fn download_request_to_file(
+    request: reqwest::blocking::RequestBuilder,
+    url: &str,
+    dest: &Path,
+    label: &str,
+    marker: Option<&DownloadMarker>,
+) -> Result<()> {
+    let mut resp = request.send().with_context(|| format!("download {url}"))?;
     if !resp.status().is_success() {
         anyhow::bail!("download {url} returned {}", resp.status());
     }
@@ -1524,6 +1594,7 @@ fn try_ensure_from_network(
     let tag = release.tag_name.clone();
     let dest = install_dir(&cache_key(repo, &tag), &query.label)?;
 
+    let token = github_token();
     let cached = |dest: &Path| crate::managed::completed_binary(dest, bin_name);
     let bin = crate::managed::ensure(&install_root()?, &dest, "llama.cpp", cached, |dest| {
         let asset = find_primary_asset(&release, query)
@@ -1545,11 +1616,13 @@ fn try_ensure_from_network(
         let fetch = |asset: &Asset, unpack: &dyn Fn(&Path) -> Result<()>| -> Result<()> {
             let tmp = tmp_path(&asset.name)?;
             let _cleanup = RemoveOnDrop(&tmp);
-            download_to_file(
+            download_asset(
                 &client,
-                &asset.browser_download_url,
+                API_BASE,
+                repo,
+                asset,
+                token.as_deref(),
                 &tmp,
-                &asset.name,
                 Some(&marker),
             )?;
             check_download(&tmp, asset)?;
@@ -1789,10 +1862,11 @@ mod tests {
     }
 
     #[test]
-    fn release_assets_parse_size_and_digest() {
+    fn release_assets_parse_size_digest_and_id() {
         let release: Release = serde_json::from_str(
             r#"{"tag_name": "b1", "assets": [
-                {"name": "a.zip", "browser_download_url": "", "size": 3, "digest": "sha256:ab"},
+                {"id": 42, "name": "a.zip", "browser_download_url": "", "size": 3,
+                 "digest": "sha256:ab"},
                 {"name": "b.zip", "browser_download_url": "", "size": 4, "digest": null}
             ]}"#,
         )
@@ -1801,6 +1875,8 @@ mod tests {
         assert_eq!(release.assets[0].digest.as_deref(), Some("sha256:ab"));
         assert_eq!(release.assets[1].size, 4);
         assert_eq!(release.assets[1].digest, None);
+        assert_eq!(release.assets[0].id, Some(42));
+        assert_eq!(release.assets[1].id, None);
     }
 
     #[test]
@@ -1864,6 +1940,7 @@ mod tests {
             browser_download_url: String::new(),
             size,
             digest: digest.map(String::from),
+            id: None,
         }
     }
 
@@ -1932,6 +2009,7 @@ mod tests {
                     browser_download_url: String::new(),
                     size: 0,
                     digest: None,
+                    id: None,
                 })
                 .collect(),
         }
@@ -2273,6 +2351,7 @@ mod tests {
                 browser_download_url: String::new(),
                 size: 0,
                 digest: None,
+                id: None,
             }],
         };
         assert_eq!(
@@ -2287,6 +2366,7 @@ mod tests {
                 browser_download_url: String::new(),
                 size: 0,
                 digest: None,
+                id: None,
             }],
         };
         assert_eq!(
@@ -2304,12 +2384,14 @@ mod tests {
                     browser_download_url: String::new(),
                     size: 0,
                     digest: None,
+                    id: None,
                 },
                 Asset {
                     name: "llama-b10621-bin-ubuntu-vulkan-x64.tar.gz".into(),
                     browser_download_url: String::new(),
                     size: 0,
                     digest: None,
+                    id: None,
                 },
             ],
         };
@@ -2332,6 +2414,7 @@ mod tests {
                 browser_download_url: format!("https://example.invalid/{tag}/{NIGHTLY_POINTER}"),
                 size: 0,
                 digest: None,
+                id: None,
             }],
         }
     }
@@ -2344,6 +2427,7 @@ mod tests {
                 browser_download_url: String::new(),
                 size: 0,
                 digest: None,
+                id: None,
             }],
         }
     }
@@ -3066,6 +3150,182 @@ mod tests {
         assert!(!request.contains("s3cret-token"), "{request}");
     }
 
+    /// Stands in for GitHub with a private repository: the asset's
+    /// `browser_download_url` answers 404 to everyone, its API URL serves
+    /// the file to a request that carries the token and asks for the bytes.
+    fn private_repo(request: &str) -> Reply {
+        let line = request.lines().next().unwrap_or("");
+        let lower = request.to_ascii_lowercase();
+        let authorized = lower.contains("authorization: bearer tok-1\r\n")
+            && lower.contains("accept: application/octet-stream\r\n");
+        if line.contains("/releases/assets/42 ") && authorized {
+            reply("200 OK", &[], "llama-bytes")
+        } else {
+            reply("404 Not Found", &[], r#"{"message": "Not Found"}"#)
+        }
+    }
+
+    /// Serves `count` connections, each answered by `route` from the raw
+    /// request; the handle yields the raw requests in order.
+    fn serve_routes(
+        count: usize,
+        route: impl Fn(&str) -> Reply + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    conn.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let (status, headers, body) = route(&request);
+                let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{extra}content-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(response.as_bytes()).unwrap();
+                seen.push(request);
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    const PRIVATE_MIRROR: &str = "example-owner/example-mirror";
+
+    fn mirror_asset(base: &str, id: Option<u64>) -> Asset {
+        Asset {
+            name: "llama.zip".into(),
+            browser_download_url: format!(
+                "{base}/{PRIVATE_MIRROR}/releases/download/llama.cpp-b1/llama.zip"
+            ),
+            size: 11,
+            digest: None,
+            id,
+        }
+    }
+
+    /// Downloads `asset` of `repo` with `token`, from an API at `api_base`;
+    /// the file's content, or the error.
+    fn download_asset_text(
+        api_base: &str,
+        repo: &str,
+        asset: &Asset,
+        token: Option<&str>,
+    ) -> Result<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("llama.zip");
+        download_asset(&local_client(), api_base, repo, asset, token, &dest, None)?;
+        Ok(std::fs::read_to_string(dest).unwrap())
+    }
+
+    fn request_line(request: &str) -> &str {
+        request.lines().next().unwrap()
+    }
+
+    #[test]
+    fn a_private_mirror_asset_is_downloaded_through_the_api_with_the_token() {
+        let (base, seen) = serve_routes(1, private_repo);
+        let asset = mirror_asset(&base, Some(42));
+        let text = download_asset_text(&base, PRIVATE_MIRROR, &asset, Some("tok-1")).unwrap();
+        assert_eq!(text, "llama-bytes");
+        let seen = seen.join().unwrap();
+        assert_eq!(
+            request_line(&seen[0]),
+            "GET /repos/example-owner/example-mirror/releases/assets/42 HTTP/1.1"
+        );
+        assert!(seen[0].to_ascii_lowercase().contains("user-agent: llmman"));
+    }
+
+    #[test]
+    fn a_mirror_asset_without_a_token_comes_from_its_browser_url() {
+        let (base, seen) = serve_routes(1, |_| reply("200 OK", &[], "llama-bytes"));
+        let asset = mirror_asset(&base, Some(42));
+        let text = download_asset_text(&base, PRIVATE_MIRROR, &asset, None).unwrap();
+        assert_eq!(text, "llama-bytes");
+        let seen = seen.join().unwrap();
+        assert_eq!(
+            request_line(&seen[0]),
+            "GET /example-owner/example-mirror/releases/download/llama.cpp-b1/llama.zip HTTP/1.1"
+        );
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+    }
+
+    #[test]
+    fn an_upstream_asset_comes_from_its_browser_url_whatever_the_token() {
+        let (base, seen) = serve_routes(1, |_| reply("200 OK", &[], "llama-bytes"));
+        let asset = mirror_asset(&base, Some(42));
+        download_asset_text(&base, DEFAULT_REPO, &asset, Some("tok-1")).unwrap();
+        let seen = seen.join().unwrap();
+        assert!(request_line(&seen[0]).contains("/releases/download/"));
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+    }
+
+    #[test]
+    fn a_mirror_asset_with_no_id_comes_from_its_browser_url() {
+        let (base, seen) = serve_routes(1, |_| reply("200 OK", &[], "llama-bytes"));
+        let asset = mirror_asset(&base, None);
+        download_asset_text(&base, PRIVATE_MIRROR, &asset, Some("tok-1")).unwrap();
+        let seen = seen.join().unwrap();
+        assert!(request_line(&seen[0]).contains("/releases/download/"));
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+    }
+
+    #[test]
+    fn a_token_that_cannot_read_the_mirror_is_a_plain_http_error() {
+        let (base, _seen) = serve_routes(1, private_repo);
+        let asset = mirror_asset(&base, Some(42));
+        let err = download_asset_text(&base, PRIVATE_MIRROR, &asset, Some("other-token"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("returned 404"), "{err}");
+        assert!(!err.contains("other-token"), "{err}");
+    }
+
+    #[test]
+    fn the_token_does_not_follow_the_api_to_the_storage_host() {
+        let (storage, stored) = serve_routes(1, |_| reply("200 OK", &[], "llama-bytes"));
+        let location = format!("location: {storage}/blob");
+        let (api, api_seen) = serve_routes(1, move |_| reply("302 Found", &[&location], ""));
+        let asset = mirror_asset(&api, Some(42));
+        let text = download_asset_text(&api, PRIVATE_MIRROR, &asset, Some("tok-1")).unwrap();
+        assert_eq!(text, "llama-bytes");
+        let api_seen = api_seen.join().unwrap().remove(0).to_ascii_lowercase();
+        assert!(
+            api_seen.contains("authorization: bearer tok-1"),
+            "{api_seen}"
+        );
+        let stored = stored.join().unwrap().remove(0).to_ascii_lowercase();
+        assert!(stored.starts_with("get /blob "), "{stored}");
+        assert!(!stored.contains("authorization"), "{stored}");
+        assert!(!stored.contains("tok-1"), "{stored}");
+    }
+
+    #[test]
+    fn the_token_goes_only_below_the_api_base_it_is_given() {
+        let value = authorization_for_api("http://127.0.0.1:9", "http://127.0.0.1:9/x", Some("t"));
+        assert_eq!(value.unwrap().to_str().unwrap(), "Bearer t");
+        for url in [
+            "http://127.0.0.1:99/x",
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9.evil.example/x",
+            "https://api.github.com/repos/a/b",
+        ] {
+            assert!(
+                authorization_for_api("http://127.0.0.1:9", url, Some("t")).is_none(),
+                "{url}"
+            );
+        }
+    }
+
     fn local_client() -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .no_proxy()
@@ -3220,6 +3480,7 @@ mod tests {
                     browser_download_url: String::new(),
                     size: 0,
                     digest: None,
+                    id: None,
                 })
                 .collect(),
         }
