@@ -600,6 +600,7 @@ llmman list --provider openrouter                   # its models, and $/Mtok in 
 llmman run --provider openrouter qwen/qwen3-coder   # chat with one directly
 llmman launch opencode --provider openrouter --model qwen/qwen3-coder
 llmman usage --since yesterday                      # what that session cost, per model
+llmman usage --raw --limited                        # replies that hit a line or body limit
 ```
 
 The provider list comes from [models.dev](https://models.dev), the same

@@ -492,6 +492,23 @@ mod tests {
     }
 
     #[test]
+    fn limited_respects_the_provider_and_keeps_replies_without_usage() {
+        let mut entries = ledger();
+        entries[0].overflowed = true; // local
+        entries[1].overflowed = true;
+        entries[1].entry.tokens = None;
+        entries[2].overflowed = true;
+
+        let args = args(&["--limited", "--provider", "openrouter"]);
+        filter(&mut entries, &args, Utc::now()).unwrap();
+
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|line| line.overflowed));
+        assert!(entries[0].entry.tokens.is_none());
+        assert!(entries[1].entry.tokens.is_some());
+    }
+
+    #[test]
     fn an_overflow_without_a_report_counts_towards_limits_but_not_requests() {
         let mut entries = ledger();
         entries[0].entry.tokens = None;
