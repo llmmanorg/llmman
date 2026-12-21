@@ -509,6 +509,29 @@ mod tests {
     }
 
     #[test]
+    fn limited_respects_both_client_and_route() {
+        let mut entries = ledger();
+        entries[0].overflowed = true;
+        entries[0].entry.client = Some("other/1.0".into());
+        entries[1].overflowed = true;
+        entries[1].entry.route = "/v1/chat/completions".into();
+        entries[2].overflowed = true;
+        entries[2].entry.tokens = None;
+
+        let args = args(&[
+            "--limited",
+            "--client",
+            "^claude-cli/",
+            "--route",
+            "^/v1/messages$",
+        ]);
+        filter(&mut entries, &args, Utc::now()).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].entry.tokens.is_none());
+    }
+
+    #[test]
     fn an_overflow_without_a_report_counts_towards_limits_but_not_requests() {
         let mut entries = ledger();
         entries[0].entry.tokens = None;

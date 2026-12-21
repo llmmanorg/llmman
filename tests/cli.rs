@@ -116,6 +116,9 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     let limited_total: serde_json::Value =
         serde_json::from_str(&usage(&["--total", "--json", "--limited"])).unwrap();
     assert_eq!(limited_total, total);
+    let limited_rows: Vec<serde_json::Value> =
+        serde_json::from_str(&usage(&["--limited", "--json"])).unwrap();
+    assert_eq!(limited_rows, rows);
 }
 
 #[cfg(unix)]
