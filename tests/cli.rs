@@ -56,6 +56,13 @@ fn serve_detach_conflicts_with_non_daemon_modes() {
 
 #[test]
 fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
+    use chrono::TimeZone;
+
+    // The day column follows local time, even where noon UTC is already tomorrow.
+    let time = chrono::Local
+        .with_ymd_and_hms(2026, 10, 6, 12, 0, 0)
+        .unwrap()
+        .to_utc();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("usage.jsonl");
     for (model, tokens) in [
@@ -64,7 +71,7 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     ] {
         let line = serde_json::json!({
             "id": model, "model": model, "route": "/api/chat",
-            "time": "2026-10-06T12:00:00Z", "tokens": tokens, "overflowed": true,
+            "time": time, "client": "cli/1.0", "tokens": tokens, "overflowed": true,
         });
         llmman::promptlog::append_line(&path, &line).unwrap();
     }
@@ -108,7 +115,7 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     // An ordinary reply for the same model must not leak into the filtered export.
     let ordinary = serde_json::json!({
         "id": "ordinary", "model": "kept", "route": "/api/chat",
-        "time": "2026-10-06T12:01:00Z", "tokens": llmman::usage::Tokens::new(5, 0, 0, 2),
+        "time": time, "client": "cli/1.0", "tokens": llmman::usage::Tokens::new(5, 0, 0, 2),
     });
     llmman::promptlog::append_line(&path, &ordinary).unwrap();
     assert_eq!(usage(&["--raw"]).lines().count(), 3);
@@ -120,15 +127,23 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
         serde_json::from_str(&usage(&["--limited", "--json"])).unwrap();
     assert_eq!(limited_rows, rows);
 
-    let routes = usage(&["--limited", "--by", "route"]);
-    let lines: Vec<_> = routes.lines().collect();
-    assert_eq!(lines.len(), 3, "{routes}");
-    assert!(lines[0].starts_with("ROUTE"), "{routes}");
-    assert_eq!(
-        lines[1].split_whitespace().collect::<Vec<_>>(),
-        ["/api/chat", "1", "10", "0", "3", "-"]
-    );
-    assert_eq!(lines[2], "2 replies hit a limit");
+    for (by, key) in [
+        ("route", "/api/chat"),
+        ("day", "2026-10-06"),
+        ("client", "cli/1.0"),
+        ("provider", "-"),
+    ] {
+        let table = usage(&["--limited", "--by", by]);
+        let lines: Vec<_> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        assert!(lines[0].starts_with(&by.to_ascii_uppercase()), "{table}");
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            [key, "1", "10", "0", "3", "-"],
+            "{table}"
+        );
+        assert_eq!(lines[2], "2 replies hit a limit", "{table}");
+    }
 }
 
 #[cfg(unix)]
