@@ -119,6 +119,16 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     let limited_rows: Vec<serde_json::Value> =
         serde_json::from_str(&usage(&["--limited", "--json"])).unwrap();
     assert_eq!(limited_rows, rows);
+
+    let routes = usage(&["--limited", "--by", "route"]);
+    let lines: Vec<_> = routes.lines().collect();
+    assert_eq!(lines.len(), 3, "{routes}");
+    assert!(lines[0].starts_with("ROUTE"), "{routes}");
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        ["/api/chat", "1", "10", "0", "3", "-"]
+    );
+    assert_eq!(lines[2], "2 replies hit a limit");
 }
 
 #[cfg(unix)]

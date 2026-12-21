@@ -509,6 +509,27 @@ mod tests {
     }
 
     #[test]
+    fn limited_respects_both_ends_of_the_time_window() {
+        let mut entries = ledger();
+        for line in &mut entries {
+            line.overflowed = true;
+        }
+        entries[1].entry.tokens = None;
+        entries.insert(2, entry("2026-09-01T12:00:00Z", "ordinary", None, None));
+
+        let since = "2026-09-01T11:00:00Z";
+        let before = "2026-09-02T10:00:00Z";
+        let args = args(&["--limited", "--since", since, "--before", before]);
+        filter(&mut entries, &args, Utc::now()).unwrap();
+
+        let times: Vec<_> = entries
+            .iter()
+            .map(|line| line.entry.time.as_str())
+            .collect();
+        assert_eq!(times, [since, before]);
+    }
+
+    #[test]
     fn limited_respects_both_client_and_route() {
         let mut entries = ledger();
         entries[0].overflowed = true;
