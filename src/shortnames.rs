@@ -523,7 +523,11 @@ pub fn fuzz_check_parse_registry_ref(reference: &str) {
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_check_validate_reference(reference: &str) {
-    if reference.starts_with('/') || PASSTHROUGH_SCHEMES.iter().any(|s| reference.starts_with(s)) {
+    if reference.starts_with('/')
+        || PASSTHROUGH_SCHEMES.iter().any(|s| reference.starts_with(s))
+        || crate::sources::torrent::is_ref(reference)
+        || crate::sources::torrent::is_metainfo_path(reference)
+    {
         let _ = validate_reference(reference);
         return;
     }
@@ -564,6 +568,8 @@ pub fn fuzz_check_resolve(reference: &str) {
 ///   (b) passthrough object-store URI ([`PASSTHROUGH_SCHEMES`]): the
 ///       remainder is an opaque object key, so only a non-empty remainder
 ///       and no control chars are required.
+///   (b2) BitTorrent (`magnet:`, `torrent://`, an https `.torrent` URL):
+///       checked by [`crate::sources::torrent::reference`].
 ///   (c) everything else (bare names, owner/repo, host/owner/repo, and the
 ///       hf/huggingface/ms/modelscope schemes): parsed into host /
 ///       namespace / model / tag / digest by [`parse_registry_ref`], each
@@ -590,7 +596,8 @@ fn validate_reference_parsed(reference: &str) -> Result<Option<ParsedRef<'_>>, I
 
     // (a) Absolute paths go to the local-directory importer. A space is not a
     // control character, so a path like /models/My Model/x.gguf stays valid.
-    if reference.starts_with('/') {
+    // Also a Windows path to a `.torrent` file, which the BitTorrent source takes.
+    if reference.starts_with('/') || crate::sources::torrent::is_metainfo_path(reference) {
         if reference.chars().any(|c| c.is_ascii_control()) {
             return reject("contains a control character");
         }
@@ -611,6 +618,24 @@ fn validate_reference_parsed(reference: &str) -> Result<Option<ParsedRef<'_>>, I
         }
     }
 
+    // (b2) BitTorrent. Never echoed whole: a magnet link may carry a tracker
+    // URL with a passkey.
+    if crate::sources::torrent::is_ref(reference) {
+        return match crate::sources::torrent::reference::validate(reference) {
+            Ok(()) => Ok(None),
+            Err(e) => Err(InvalidReference(format!(
+                "invalid model reference {:?}: {e}",
+                crate::sources::torrent::reference::display(reference)
+            ))),
+        };
+    }
+    if crate::sources::torrent::reference::is_http_torrent(reference) {
+        return Err(InvalidReference(format!(
+            "invalid model reference {:?}: a .torrent file is fetched over https only, not http",
+            crate::sources::torrent::reference::display(reference)
+        )));
+    }
+
     // (c) Registry/HF references: parse-by-construction.
     parse_registry_ref(reference).map(Some)
 }
@@ -618,7 +643,8 @@ fn validate_reference_parsed(reference: &str) -> Result<Option<ParsedRef<'_>>, I
 /// The one place a user-typed model reference becomes the reference that is
 /// stored, pulled and served. Every command and API handler uses it.
 ///
-/// Passed through as is: `ngc://`, `s3://`, `gs://`, absolute paths.
+/// Passed through as is: `ngc://`, `s3://`, `gs://`, absolute paths, and an
+/// https `.torrent` URL. A `magnet:` link becomes `torrent://<hash>/<name>`.
 /// `hf://` is Hugging Face, `ms://` ModelScope. Everything else, in order:
 ///   1. `[aliases]` entry (or an [`OLLAMA_NAMES`] entry for a bare name)
 ///   2. explicit registry host: as is
@@ -697,13 +723,21 @@ fn resolve_inner(
     parsed: Option<ParsedRef<'_>>,
     aliases: &HashMap<String, String>,
 ) -> String {
+    // The daemon looks a pulled model up under the string this returns, so
+    // it is the canonical form stored (no credentials).
+    if let Ok(Some(canonical)) = crate::sources::torrent::reference::normalize(reference) {
+        return canonical;
+    }
+    if crate::sources::torrent::is_ref(reference) {
+        return reference.to_owned();
+    }
     // URI schemes that bypass alias lookup and the namespace defaults.
     for passthrough in PASSTHROUGH_SCHEMES {
         if reference.starts_with(passthrough) {
             return reference.to_owned();
         }
     }
-    if reference.starts_with('/') {
+    if reference.starts_with('/') || crate::sources::torrent::is_metainfo_path(reference) {
         return reference.to_owned();
     }
 
@@ -1026,7 +1060,11 @@ mod tests {
             let Ok(s) = std::str::from_utf8(&data) else {
                 continue;
             };
-            if s.starts_with('/') || PASSTHROUGH_SCHEMES.iter().any(|p| s.starts_with(p)) {
+            if s.starts_with('/')
+                || PASSTHROUGH_SCHEMES.iter().any(|p| s.starts_with(p))
+                || crate::sources::torrent::is_ref(s)
+                || crate::sources::torrent::is_metainfo_path(s)
+            {
                 // Same no-panic check the fuzz wrapper applies to these
                 // early-return seeds; the grammar oracle below does not apply.
                 let _ = validate_reference(s);

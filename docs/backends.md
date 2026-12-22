@@ -10,6 +10,7 @@ already exists for the model format it finds, and runs it unmodified.
 | GGUF (ds4's own) | [`ds4-server`](https://github.com/antirez/ds4) | Your `PATH`: DeepSeek V4.1 GGUFs when it is there, every GGUF with `LLMMAN_GGUF_ENGINE=ds4` |
 | safetensors | `vllm` in a container | `--runtime docker` / `podman` (Linux only): the `vllm/vllm-openai`, `rocm/vllm` or `vllm/vllm-openai-cpu` image for your GPU and architecture |
 | safetensors | [`vllm`](https://github.com/vllm-project/vllm) | Your `PATH` (every non-container runtime) |
+| safetensors in Mistral's native layout | `vllm` only | As above; see [below](#mistrals-native-layout) |
 | safetensors | `sglang` in a container | `--runtime docker` / `podman` (Linux only) with `LLMMAN_SAFETENSORS_ENGINE=sglang`: the `lmsysorg/sglang` image for your GPU |
 | safetensors | [`sglang`](https://github.com/sgl-project/sglang) | Your `PATH`, with `LLMMAN_SAFETENSORS_ENGINE=sglang` |
 | safetensors | [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | macOS: llmman's own `uv`-installed copy, installed when the daemon starts, or the one on your `PATH` — per `--runtime`, as for `llama-server`; preferred over `vllm` |
@@ -384,6 +385,44 @@ ValueError: Free memory on device cuda:0 (111.64/121.89 GiB) on startup is less 
 
 Lower it by starting the daemon with
 `LLMMAN_VLLM_ARGS='--gpu-memory-utilization 0.5'`.
+
+### Mistral's native layout
+
+Some publishers release a model in Mistral's own checkpoint layout, not the
+Hugging Face one. llmman knows it by its files: a root `params.json`,
+consolidated weights (`consolidated.safetensors`, or `consolidated-00001-of-00004.safetensors`
+and its siblings) and no `config.json`. Only the files matter, not the model,
+publisher or source (torrent, Hugging Face, registry or local directory). A model
+with a `config.json` is an ordinary safetensors model, whatever else it ships.
+
+Only vLLM loads this layout. llmman starts it with
+`--tokenizer-mode mistral --config-format mistral --load-format mistral`.
+When `params.json` has an `mtp` block with a `depth` N, it also adds
+`--speculative-config '{"method":"mtp","num_speculative_tokens":N}'`.
+
+llmman does not pass vLLM's tool-call or reasoning parsers for this layout. On
+vLLM 0.33.0 with `mistral_common` 1.13.0, `--enable-auto-tool-choice --tool-call-parser mistral`
+and `--reasoning-parser mistral` each make every chat request fail with a 400. To
+turn tool calling on for a vLLM build where it works, set
+`LLMMAN_VLLM_ARGS='--enable-auto-tool-choice --tool-call-parser mistral'`
+(and `--reasoning-parser mistral` for a model that thinks).
+
+llmman passes no `--max-model-len` unless you set `LLMMAN_CONTEXT_LENGTH`, as
+for every model. It passes no `--quantization`: vLLM reads it from
+`params.json`. It sets no sampling defaults: the files carry none, so
+send them with the request. `llmman show` reads `params.json` the way it reads a
+`config.json`.
+
+```sh
+llmman pull 'magnet:?xt=urn:btih:<info hash>&dn=example-model'
+llmman run torrent://<info hash>/example-model "hello"
+```
+
+SGLang cannot load this layout: with `LLMMAN_SAFETENSORS_ENGINE=sglang`, llmman
+refuses the model before it starts anything. On macOS the model goes to `vllm`,
+not to `mlx_lm.server`, which cannot load it either. `--vllm-image`,
+`--vllm-version` and `LLMMAN_VLLM_ARGS` (which comes last, so it wins) apply as
+usual.
 
 ### vLLM-Omni (Diffusers pipelines)
 

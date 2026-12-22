@@ -34,7 +34,9 @@ pub mod verify;
 /// the one stored tag an ID names (see [`crate::storage::OciStore::find_by_id`]),
 /// else `raw` resolved as a name. Looking never creates the store.
 pub fn local_model(raw: &str) -> anyhow::Result<String> {
-    local_model_with(raw, &crate::default_store)
+    let name = local_model_with(raw, &crate::default_store)?;
+    crate::sources::torrent::reference::remember_typed(raw, &name);
+    Ok(name)
 }
 
 /// [`local_model`] against the store `store_path` names, which is only asked

@@ -387,7 +387,7 @@ fn load_uncached() -> anyhow::Result<Policy> {
 }
 
 /// Applies `[verify]` to a pull or transfer from `source` (Hugging Face,
-/// `ms://`, `ngc://`, `s3://`, `gs://` or a path): the one check every entry
+/// `ms://`, `ngc://`, `s3://`, `gs://`, BitTorrent or a path): the one check every entry
 /// point goes through. Returns the notices to show. An unloadable policy is
 /// an error, as for a registry reference.
 pub fn check_source(source: &str) -> anyhow::Result<Vec<String>> {
@@ -612,6 +612,10 @@ fn source_kind(source: &str) -> &'static str {
         "S3"
     } else if scheme("gs://") {
         "Google Cloud Storage"
+    } else if crate::sources::torrent::is_ref(source)
+        || crate::sources::torrent::is_metainfo_path(source)
+    {
+        "BitTorrent"
     } else if source.starts_with('/') {
         "a local path"
     } else {
@@ -1379,6 +1383,9 @@ mod tests {
             "gs://bucket/m",
             "ngc://org/team/m",
             "/models/m.gguf",
+            "torrent://0123456789abcdef0123456789abcdef01234567/m",
+            "https://models.example/m.torrent",
+            "/models/m.torrent",
         ] {
             let err = deny("enforce")
                 .check_source(source)
@@ -1389,6 +1396,18 @@ mod tests {
             assert!(notices.len() == 1 && notices[0].contains("not checked"));
             assert!(deny("off").check_source(source).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_torrent_is_named_as_bittorrent_when_sources_deny_refuses_it() {
+        let err = policy("default = \"enforce\"\nsources = \"deny\"\n")
+            .check_source("torrent://0123456789abcdef0123456789abcdef01234567/m")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BitTorrent"), "{err}");
+        assert!(!is_registry_reference(
+            "torrent://0123456789abcdef0123456789abcdef01234567/m"
+        ));
     }
 
     #[test]

@@ -27,6 +27,7 @@ use anyhow::{anyhow, Context};
 use crate::storage::OciStore;
 
 mod layers;
+pub mod mistral;
 use layers::{Compression, Encoding};
 
 const HF_GGUF_MEDIA_TYPE: &str = "application/vnd.docker.ai.gguf.v3";
@@ -103,6 +104,12 @@ impl ModelPath {
             | ModelPath::Omni(_)
             | ModelPath::OpenVino(_) => None,
         }
+    }
+
+    /// Whether this is a safetensors directory in Mistral's native layout (see
+    /// [`mistral`]), which only vLLM loads.
+    pub fn is_mistral_native(&self) -> bool {
+        matches!(self, ModelPath::SafeTensors(dir) if mistral::dir_is_native_layout(dir))
     }
 
     /// A short, stable string identifying which variant this is — used by
@@ -1261,10 +1268,26 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
 
     let config_says_image = config_types("inputTypes").iter().any(|t| t == "image");
 
-    if has_projector_layer(manifest) || config_says_image {
+    if has_projector_layer(manifest)
+        || config_says_image
+        || native_layout_has_vision(store, manifest)
+    {
         caps.push(CAPABILITY_VISION.to_string());
     }
     caps
+}
+
+/// Whether `manifest` is in Mistral's native layout and its `params.json`
+/// declares a vision encoder.
+fn native_layout_has_vision(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> bool {
+    mistral::manifest_is_native_layout(manifest)
+        && manifest
+            .layers
+            .iter()
+            .find(|l| layer_filepath(l) == Some(mistral::PARAMS_FILE))
+            .and_then(|l| read_layer_text(store, l).ok())
+            .and_then(|text| mistral::parse_params(text.as_bytes()))
+            .is_some_and(|params| mistral::has_vision(&params))
 }
 
 /// `caps` (from [`capabilities`]) plus what only the GGUF header and chat
@@ -1991,6 +2014,17 @@ pub fn stored_manifest_format(
     }
 }
 
+/// Whether the stored `model_ref` is in Mistral's native layout (see
+/// [`mistral`]); `false` when its manifest cannot be read.
+pub fn stored_is_mistral_native(store_path: &Path, model_ref: &str) -> bool {
+    OciStore::open(store_path)
+        .and_then(|store| {
+            let desc = store.find(model_ref)?;
+            store.read_manifest(&desc.digest)
+        })
+        .is_ok_and(|manifest| mistral::manifest_is_native_layout(&manifest))
+}
+
 /// The "nothing servable" error, naming the file extensions that were there.
 fn no_servable_layer(model_ref: &str, manifest: &crate::storage::oci::Manifest) -> anyhow::Error {
     let exts: std::collections::HashSet<String> = manifest
@@ -2225,7 +2259,8 @@ fn dir_gguf_info_with_reader(
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
 /// stored one: a root `.gguf` (first non-`mmproj` is the model, first `mmproj`
-/// its projector), else a root `config.json` as safetensors. A Diffusers
+/// its projector), else a root `config.json` (or the Mistral native layout,
+/// see [`mistral`]) as safetensors. A Diffusers
 /// pipeline is refused: the media backend loads it from the store.
 pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
     let ggufs = root_ggufs(dir)?;
@@ -2240,7 +2275,7 @@ pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
             dir.display()
         );
     }
-    if dir.join("config.json").is_file() {
+    if dir.join("config.json").is_file() || mistral::dir_is_native_layout(dir) {
         return Ok(ModelPath::SafeTensors(dir.to_path_buf()));
     }
     anyhow::bail!(

@@ -68,9 +68,17 @@ Every command and API that takes a model reads it by one rule:
 | `hf://owner/repo` | Hugging Face, even without a slash |
 | `owner/repo:Q4_K_M@7ae5576…`, `hf.co/owner/repo@main` | Hugging Face at that commit, branch or tag ([details](verification.md#pin-a-hugging-face-commit)) |
 | `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written |
+| `magnet:?xt=urn:btih:…`, `torrent://<hash>` | BitTorrent ([details](torrent.md)) |
+| `https://host/model.torrent`, `/path/model.torrent` | BitTorrent, from that `.torrent` file, as written |
 | an `[aliases]` name | Its target ([configuration.md](configuration.md#short-name-aliases)) |
 
 So `ai/qwen3.5:0.8b` is the Hugging Face owner `ai`; write `qwen3.5:0.8b`.
+
+```
+llmman pull 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=my-model'
+```
+
+Quote a magnet link. Peers and trackers see your IP address; see [torrent.md](torrent.md).
 A miss names what the reference resolved to.
 
 A client command talks to whatever answers at `LLMMAN_HOST`, a llmman daemon

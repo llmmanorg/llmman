@@ -1526,21 +1526,24 @@ pub fn stream_progress_with(
     if let Some(token) = hf_token {
         body["hf_token"] = token.as_str().into();
     }
+    // `reference` may carry a tracker passkey or URL credentials: the request
+    // needs them, nothing printed may show them.
+    let shown = crate::sources::torrent::reference::redact(reference);
 
-    let client = progress_client(hf_token.is_some())?;
+    let client = progress_client(hf_token.is_some() || shown != reference)?;
     let resp = client
         .post(format!("{}{path}", server()))
         .json(&body)
         .send()
-        .with_context(|| format!("request {path} for {reference}"))?;
+        .with_context(|| format!("request {path} for {shown}"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
-        anyhow::bail!("{path} {reference}: server returned {status}: {body}");
+        anyhow::bail!("{path} {shown}: server returned {status}: {body}");
     }
 
-    let mut progress = PullProgress::new(reference, ProgressDrawTarget::stderr);
+    let mut progress = PullProgress::new(&shown, ProgressDrawTarget::stderr);
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     for line in std::io::BufReader::new(resp).lines() {
         let line = line.context("read response stream")?;
@@ -1549,7 +1552,7 @@ pub fn stream_progress_with(
     progress.finish(&mut out)
 }
 
-/// The client for a pull/push stream. A request carrying a token must not
+/// The client for a pull/push stream. A request carrying a credential must not
 /// follow a 307/308 to another origin, which would resend the body there.
 fn progress_client(carries_token: bool) -> anyhow::Result<reqwest::blocking::Client> {
     let mut builder = client_builder()?.timeout(None); // transfers outlast any fixed timeout
@@ -1851,7 +1854,8 @@ pub fn ensure_model_pulled(
     if let Some(info) = show(reference)? {
         return Ok(info);
     }
-    stream_progress("/api/pull", reference, hf_token()?.as_ref())?;
+    let pull = crate::sources::torrent::reference::pull_reference(reference);
+    stream_progress("/api/pull", &pull, hf_token()?.as_ref())?;
     show(reference)?.ok_or_else(|| anyhow::anyhow!("{reference}: not found after pull"))
 }
 

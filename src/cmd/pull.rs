@@ -5,7 +5,9 @@ pub struct PullArgs {
     /// Registry reference to pull (e.g. registry.example.com/mymodel:latest);
     /// for Hugging Face, owner/repo[:quant][@commit-or-branch] pins a revision;
     /// or a model on another machine that runs llmman, over ssh
-    /// (user@host:gemma4 or ssh://user@host:2222/gemma4)
+    /// (user@host:gemma4 or ssh://user@host:2222/gemma4); or a BitTorrent
+    /// source (a magnet link, an https .torrent URL or the absolute path of a
+    /// .torrent file): peers and trackers see your IP address
     #[arg(value_name = "REFERENCE")]
     pub reference: String,
 
@@ -40,6 +42,9 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     crate::shortnames::validate_reference(&args.reference)?;
     crate::daemon::ensure_data_server()?;
     args.hf_token.pull(&args.reference)?;
-    println!("Pulled {}", args.reference);
+    println!(
+        "Pulled {}",
+        crate::sources::torrent::reference::redact(&args.reference)
+    );
     Ok(())
 }

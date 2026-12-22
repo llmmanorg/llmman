@@ -12,7 +12,8 @@
 //! ```json
 //! {"reference":"ghcr.io/org/model:tag","path":"/abs/path","format":"safetensors"}
 //! ```
-//! `format` is `"safetensors"` (a directory containing `config.json`),
+//! `format` is `"safetensors"` (a directory containing `config.json`, or
+//! `params.json` and consolidated weights: Mistral's native layout),
 //! `"gguf"` (a single `.gguf` file), `"diffusion"`, `"omni"`, or
 //! `"openvino"` (a directory containing matching `.xml` and `.bin` OpenVINO
 //! IR files); a `"gguf"` result

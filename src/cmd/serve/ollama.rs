@@ -903,12 +903,14 @@ pub(super) async fn handle_pull(
     // existed, or under `warn`. With no policy configured this is an
     // in-memory lookup and a store hit, as before.
     let model_for_task = model.clone();
+    let fetch = crate::sources::torrent::reference::Fetch::of(model_ref);
     let hf_token = req.hf_token;
     let pull_task = tokio::task::spawn_blocking(move || {
         pull_serialized(
             &store_path,
             &model_for_task,
             hf_token.as_ref().map(|t| t.as_str()),
+            fetch,
         )
     });
 
