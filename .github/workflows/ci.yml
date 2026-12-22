@@ -157,8 +157,8 @@ jobs:
   # target's `#[cfg]` arms.
   #
   # PRs (#827, aim: 5 minutes) use the dev profile without debug info and
-  # clippy on x86_64 Linux only; main uses --release on every target, then
-  # warms the dev cache for PRs.
+  # clippy on x86_64 Linux and x86_64 Windows; main uses --release on every
+  # target, then warms the dev cache for PRs.
   # --------------------------------------------------------------------------
   build:
     name: Build + test (${{ matrix.target }})
@@ -425,7 +425,7 @@ jobs:
       # feature only: `podman` gates a handful of `ffi` items, and its Go
       # archive would roughly double this step.
       - name: cargo clippy
-        if: github.event_name != 'pull_request' || matrix.target == 'x86_64-unknown-linux-gnu'
+        if: github.event_name != 'pull_request' || matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo clippy ${{ env.PROFILE_FLAG }} --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: cargo test --lib --bins

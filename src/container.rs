@@ -1875,7 +1875,7 @@ pub fn wait_for_stops(timeout: Duration) {
 
 impl Container {
     /// The container's name, for the runtime's own commands.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

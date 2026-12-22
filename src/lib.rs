@@ -218,11 +218,64 @@ pub fn default_store() -> anyhow::Result<PathBuf> {
 /// relocates only the store.
 #[cfg(feature = "daemon")]
 pub fn data_root() -> anyhow::Result<PathBuf> {
+    data_root_from(cfg!(windows), known_dir(), |name| std::env::var_os(name))
+}
+
+/// The OS-reported home (Unix) or Local AppData folder (Windows).
+#[cfg(feature = "daemon")]
+fn known_dir() -> Option<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     let known = dirs::home_dir();
     #[cfg(target_os = "windows")]
     let known = dirs::data_local_dir();
-    data_root_from(cfg!(windows), known, |name| std::env::var_os(name))
+    known
+}
+
+/// [`moved_data_root_note_from`] for this system and environment.
+#[cfg(feature = "daemon")]
+pub fn moved_data_root_note() -> Option<String> {
+    moved_data_root_note_from(
+        cfg!(windows),
+        known_dir(),
+        |name| std::env::var_os(name),
+        |dir| dir.exists(),
+    )
+}
+
+/// The note for a Windows user whose absolute `XDG_DATA_HOME` moved the
+/// data root to a `llmman` folder that does not exist, while the folder it
+/// would be without it does. `exists` tells whether a folder does. Ask
+/// before anything creates the new folder.
+#[cfg(feature = "daemon")]
+fn moved_data_root_note_from(
+    windows: bool,
+    known: Option<PathBuf>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    if !windows {
+        return None;
+    }
+    let new = data_root_from(true, known.clone(), &env).ok()?;
+    let old = data_root_from(true, known, |name| {
+        if name == "XDG_DATA_HOME" {
+            None
+        } else {
+            env(name)
+        }
+    })
+    .ok()?;
+    // Without a usable `XDG_DATA_HOME`, `new` is `old`: one of these holds.
+    if exists(&new) || !exists(&old) {
+        return None;
+    }
+    Some(format!(
+        "XDG_DATA_HOME is set, so llmman keeps its data in {new} and finds nothing there yet. \
+         The data in {old} (models, logins, llama.cpp) is no longer read. To keep using it, \
+         move {old} to {new}, or unset XDG_DATA_HOME.",
+        new = new.display(),
+        old = old.display(),
+    ))
 }
 
 /// [`data_root`] with the platform and environment injected. `known` is the
@@ -397,29 +450,9 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[test]
     fn data_root_follows_the_environment_in_order() {
-        // A path without a drive is not absolute on Windows.
-        let abs = |p: &str| {
-            PathBuf::from(if cfg!(windows) {
-                format!("C:{p}")
-            } else {
-                p.into()
-            })
-        };
+        let abs = host_abs;
         let root = |windows, known: Option<&str>, vars: &[(&str, &str)]| {
-            let vars: Vec<(String, std::ffi::OsString)> = vars
-                .iter()
-                .map(|(k, v)| {
-                    let v = if v.starts_with('/') {
-                        abs(v).into()
-                    } else {
-                        (*v).into()
-                    };
-                    (k.to_string(), v)
-                })
-                .collect();
-            data_root_from(windows, known.map(abs), move |key| {
-                vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
-            })
+            data_root_from(windows, known.map(abs), test_env(vars))
         };
         let llmman = |p: &str| abs(p).join("llmman");
         let from_home = abs("/h").join(".local").join("share").join("llmman");
@@ -497,6 +530,93 @@ mod tests {
             unix.contains("HOME") && unix.contains("XDG_DATA_HOME"),
             "{unix}"
         );
+    }
+
+    /// A path without a drive is not absolute on Windows.
+    #[cfg(feature = "daemon")]
+    fn host_abs(p: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) && p.starts_with('/') {
+            format!("C:{p}")
+        } else {
+            p.into()
+        })
+    }
+
+    /// An environment of `vars`, their `/` paths made [`host_abs`].
+    #[cfg(feature = "daemon")]
+    fn test_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let vars: Vec<(String, std::ffi::OsString)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), host_abs(v).into()))
+            .collect();
+        move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// The note for `vars` on a system with `windows` and `known` as its
+    /// Local AppData folder, where only the folders in `existing` exist.
+    #[cfg(feature = "daemon")]
+    fn moved_note(
+        windows: bool,
+        known: Option<&str>,
+        vars: &[(&str, &str)],
+        existing: &[&str],
+    ) -> Option<String> {
+        let existing: Vec<PathBuf> = existing.iter().map(|p| host_abs(p)).collect();
+        moved_data_root_note_from(windows, known.map(host_abs), test_env(vars), |dir| {
+            existing.iter().any(|p| p == dir)
+        })
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_moved_data_root_is_noted_on_windows_when_the_old_one_holds_data() {
+        let xdg = [("XDG_DATA_HOME", "/x")];
+        let note = moved_note(true, Some("/local"), &xdg, &["/local/llmman"]).expect("a note");
+        let new = host_abs("/x").join("llmman");
+        let old = host_abs("/local").join("llmman");
+        assert!(note.contains(&new.display().to_string()), "{note}");
+        assert!(note.contains(&old.display().to_string()), "{note}");
+        assert!(note.contains("no longer read"), "{note}");
+        assert!(note.contains("move "), "{note}");
+        assert!(note.contains("unset XDG_DATA_HOME"), "{note}");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn the_old_folder_is_found_the_way_the_data_root_finds_it_without_xdg_data_home() {
+        let with = |vars: &[(&str, &str)], existing: &str| {
+            let mut all = vec![("XDG_DATA_HOME", "/x")];
+            all.extend_from_slice(vars);
+            moved_note(true, None, &all, &[existing])
+        };
+        assert!(with(&[("LOCALAPPDATA", "/la")], "/la/llmman").is_some());
+        assert!(with(&[("USERPROFILE", "/up")], "/up/AppData/Local/llmman").is_some());
+        assert!(with(&[("LOCALAPPDATA", "/la")], "/up/AppData/Local/llmman").is_none());
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_moved_data_root_is_not_noted_when_it_is_not_a_surprise() {
+        let old = ["/local/llmman"];
+        let note = |windows, vars: &[(&str, &str)], existing: &[&str]| {
+            moved_note(windows, Some("/local"), vars, existing)
+        };
+        let xdg = [("XDG_DATA_HOME", "/x")];
+        // The case of the note, for the cases below to differ from.
+        assert!(note(true, &xdg, &old).is_some());
+        // Not Windows.
+        assert_eq!(note(false, &xdg, &old), None);
+        // No XDG_DATA_HOME, an empty one, a relative one.
+        assert_eq!(note(true, &[], &old), None);
+        assert_eq!(note(true, &[("XDG_DATA_HOME", "")], &old), None);
+        assert_eq!(note(true, &[("XDG_DATA_HOME", "rel")], &old), None);
+        // The new folder exists already.
+        assert_eq!(note(true, &xdg, &["/local/llmman", "/x/llmman"]), None);
+        // The old folder does not.
+        assert_eq!(note(true, &xdg, &[]), None);
+        assert_eq!(note(true, &xdg, &["/x"]), None);
+        // XDG_DATA_HOME names the folder the data root is without it.
+        assert_eq!(note(true, &[("XDG_DATA_HOME", "/local")], &old), None);
     }
 
     #[cfg(feature = "daemon")]

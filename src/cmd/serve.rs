@@ -5014,7 +5014,6 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     if let (Some(port), Some(model)) = (args.port, &args.model) {
         return tokio::runtime::Runtime::new()?.block_on(model_backend(model, port, args));
     }
-    crate::childproc::end_children_with_daemon();
     let runtime = tokio::runtime::Runtime::new()?;
     let served = runtime.block_on(serve_async(args));
     // Dropping the runtime drops what its tasks still hold, a loaded model
@@ -5399,9 +5398,8 @@ async fn spawn_mediagen_backend(
     crate::debug_log!("spawning {}: {:?}", exe.display(), cmd);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .kill_on_drop(true)
-        .spawn()
+    cmd.kill_on_drop(true);
+    let mut child = crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn media generation backend from {}", exe.display()))?;
     let tail = tail_child_output(&mut child);
     Ok((child, tail))
