@@ -15,7 +15,10 @@ the store, the downloaded llama.cpp, the logs and the token files, is
 `$XDG_DATA_HOME/llmman` (`%XDG_DATA_HOME%\llmman` on Windows). A relative value
 is ignored. On Windows without a Local AppData folder, `%LOCALAPPDATA%` then
 `%USERPROFILE%\AppData\Local` are used. If none resolves, llmman says which
-to set.
+to set. Existing data is not moved: on Windows, data in
+`%LOCALAPPDATA%\llmman` is no longer read once `XDG_DATA_HOME` is set (llmman
+says so on stderr while the new folder does not exist). Move that folder to
+`%XDG_DATA_HOME%\llmman`, or unset `XDG_DATA_HOME`, to keep using it.
 
 Set `LLMMAN_MODELS` to change this (matching Ollama's `OLLAMA_MODELS`).
 Commands that read or write the local store directly (`list`, `rm`, `cp`,

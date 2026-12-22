@@ -218,30 +218,32 @@ pub fn cleanup() -> Cleanup {
     GLOBAL.cleanup()
 }
 
-/// Ties the life of every process this one starts from now on to its own:
-/// when the daemon ends, however it ends (a forced kill, a crash), Windows
-/// ends them too. A no-op on every other system, where a child is ended
-/// through its process group ([`terminate_all`]).
-pub fn end_children_with_daemon() {
+/// Starts a backend of the daemon (`llama-server`, a media worker). On
+/// Windows it joins a job that ends it with the daemon, however the daemon
+/// ends, so a killed daemon leaves no backend holding its port. Nothing
+/// else the daemon starts is in the job. Elsewhere this is `cmd.spawn()`:
+/// a backend is ended through its process group ([`terminate_all`]).
+pub fn spawn_backend(cmd: &mut tokio::process::Command) -> io::Result<tokio::process::Child> {
     #[cfg(windows)]
-    if let Err(e) = job::end_children_with_this_process() {
-        eprintln!(
-            "[llmman] warning: could not tie the backends' lifetime to the daemon's ({e}); \
-             a backend would outlive a daemon that is killed"
-        );
+    {
+        job::spawn_backend(cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
     }
 }
 
-/// A Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: the
-/// processes in it end when its last handle closes, which includes the
-/// handle of a process that dies. A process that starts inside a job
-/// belongs to it too, so a daemon that joins one before it starts its
-/// backends carries them along. Declared by hand like the other kernel32
-/// calls here (`daemon::win_handles`), so no crate is added.
+/// A Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: its
+/// processes end when its last handle closes, as it does when its owner
+/// dies. Declared by hand like the other kernel32 calls here
+/// (`daemon::win_handles`), so no crate is added.
 #[cfg(windows)]
 mod job {
     use std::ffi::c_void;
     use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
 
     type Handle = *mut c_void;
 
@@ -270,20 +272,32 @@ mod job {
         peak_job_memory_used: usize,
     }
 
-    #[allow(non_snake_case)]
     extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn GetCurrentProcess() -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        /// Undoes `CREATE_SUSPENDED`; a negative `NTSTATUS` is a failure.
+        /// Undocumented but stable since Windows XP; tokio gives no thread
+        /// handle for `ResumeThread`.
+        fn NtResumeProcess(process: Handle) -> i32;
     }
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
     /// Owns the job's only handle: dropping it ends what is in the job.
     pub(super) struct KillOnClose(Handle);
+
+    // SAFETY: a job handle names a kernel object and may be used from any
+    // thread; the only mutation, closing it, takes `&mut self` (drop).
+    unsafe impl Send for KillOnClose {}
+    unsafe impl Sync for KillOnClose {}
 
     impl KillOnClose {
         pub(super) fn new() -> io::Result<Self> {
@@ -314,7 +328,7 @@ mod job {
 
         /// Puts the process `process` is a handle of into the job. Fails
         /// when the process is in a job that does not allow another.
-        pub(super) fn assign(&self, process: Handle) -> io::Result<()> {
+        fn assign(&self, process: Handle) -> io::Result<()> {
             // SAFETY: both handles are valid for the call.
             if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -330,37 +344,96 @@ mod job {
         }
     }
 
-    /// Puts this process in a job of its own that ends with it. The handle
-    /// is never closed here: the system closes it when the process ends.
-    pub(super) fn end_children_with_this_process() -> io::Result<()> {
-        let job = KillOnClose::new()?;
-        // SAFETY: the pseudo handle of the current process is always valid.
-        job.assign(unsafe { GetCurrentProcess() })?;
-        std::mem::forget(job);
-        Ok(())
+    /// Starts `cmd` suspended, puts it in `job`, then resumes it, so it
+    /// starts no child before it is in the job. A daemon killed in between
+    /// leaves it suspended. If the system refuses the job (the daemon is in
+    /// one that forbids another), it runs outside and the daemon warns once.
+    fn spawn_into(
+        job: &KillOnClose,
+        cmd: &mut tokio::process::Command,
+    ) -> io::Result<tokio::process::Child> {
+        cmd.creation_flags(CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let Some(process) = child.raw_handle() else {
+            let _ = child.start_kill();
+            return Err(io::Error::other("the process has no handle"));
+        };
+        if let Err(e) = job.assign(process) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "[llmman] warning: could not tie a backend's lifetime to the daemon's ({e}); \
+                     it would outlive a daemon that is killed"
+                );
+            }
+        }
+        // SAFETY: `process` is a handle of the child, which `child` keeps open.
+        if unsafe { NtResumeProcess(process) } < 0 {
+            let _ = child.start_kill();
+            return Err(io::Error::other("could not resume the process"));
+        }
+        Ok(child)
+    }
+
+    /// The daemon's job for its backends, made on first use.
+    fn backend_job() -> Option<&'static KillOnClose> {
+        static JOB: OnceLock<Option<KillOnClose>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            KillOnClose::new()
+                .map_err(|e| {
+                    eprintln!(
+                        "[llmman] warning: could not make the job that ends the backends with \
+                         the daemon ({e}); a backend would outlive a daemon that is killed"
+                    );
+                })
+                .ok()
+        })
+        .as_ref()
+    }
+
+    pub(super) fn spawn_backend(
+        cmd: &mut tokio::process::Command,
+    ) -> io::Result<tokio::process::Child> {
+        match backend_job() {
+            Some(job) => spawn_into(job, cmd),
+            None => cmd.spawn(),
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::os::windows::io::AsRawHandle;
         use std::time::{Duration, Instant};
+        use tokio::process::{Child, Command};
 
-        fn sleeper() -> std::process::Child {
-            std::process::Command::new("ping")
-                .args(["-n", "120", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap()
+        extern "system" {
+            fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+            fn GetCurrentProcess() -> Handle;
         }
 
-        fn ended_within(child: &mut std::process::Child, wait: Duration) -> bool {
-            let deadline = Instant::now() + wait;
+        fn in_job(process: Handle, job: &KillOnClose) -> bool {
+            let mut result = 0;
+            // SAFETY: both handles are valid, `result` is a BOOL to write.
+            assert_ne!(unsafe { IsProcessInJob(process, job.0, &mut result) }, 0);
+            result != 0
+        }
+
+        fn sleeper() -> Command {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .kill_on_drop(true);
+            cmd
+        }
+
+        /// Waits for `child` to end; only a broken job reaches the bound.
+        async fn ends(child: &mut Child) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if child.try_wait().unwrap().is_some() {
                     return true;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             false
         }
@@ -375,22 +448,47 @@ mod job {
             assert_eq!(std::mem::size_of::<ExtendedLimits>(), expected);
         }
 
-        #[test]
-        fn a_process_in_the_job_ends_when_the_job_handle_closes() {
-            let mut child = sleeper();
+        #[tokio::test]
+        async fn a_process_started_in_the_job_runs() {
             let job = KillOnClose::new().unwrap();
-            job.assign(child.as_raw_handle()).unwrap();
-            assert!(!ended_within(&mut child, Duration::from_millis(300)));
-            drop(job);
-            assert!(ended_within(&mut child, Duration::from_secs(10)));
+            let mut cmd = Command::new("cmd");
+            let mut child = spawn_into(&job, cmd.args(["/C", "exit 7"])).unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(7));
         }
 
-        #[test]
-        fn a_process_outside_the_job_is_left_alone() {
-            let mut child = sleeper();
-            drop(KillOnClose::new().unwrap());
-            assert!(!ended_within(&mut child, Duration::from_millis(500)));
-            child.kill().unwrap();
+        #[tokio::test]
+        async fn a_process_in_the_job_ends_when_the_job_handle_closes() {
+            let job = KillOnClose::new().unwrap();
+            let mut child = spawn_into(&job, &mut sleeper()).unwrap();
+            assert!(in_job(child.raw_handle().unwrap(), &job));
+            drop(job);
+            assert!(ends(&mut child).await);
+        }
+
+        #[tokio::test]
+        async fn a_process_outside_the_job_is_left_alone() {
+            let job = KillOnClose::new().unwrap();
+            let mut inside = spawn_into(&job, &mut sleeper()).unwrap();
+            let mut outside = sleeper().spawn().unwrap();
+            assert!(in_job(inside.raw_handle().unwrap(), &job));
+            assert!(!in_job(outside.raw_handle().unwrap(), &job));
+            drop(job);
+            assert!(ends(&mut inside).await);
+            assert!(outside.try_wait().unwrap().is_none());
+            outside.kill().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_backend_is_in_the_daemons_job_and_the_daemon_and_other_children_are_not() {
+            let mut backend = spawn_backend(&mut sleeper()).unwrap();
+            let mut other = sleeper().spawn().unwrap();
+            let job = backend_job().expect("the job is made");
+            assert!(in_job(backend.raw_handle().unwrap(), job));
+            assert!(!in_job(other.raw_handle().unwrap(), job));
+            // SAFETY: the pseudo handle of the current process is always valid.
+            assert!(!in_job(unsafe { GetCurrentProcess() }, job));
+            backend.kill().await.unwrap();
+            other.kill().await.unwrap();
         }
     }
 }

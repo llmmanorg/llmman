@@ -224,6 +224,9 @@ keep the upstream names, and llmman checks each download against the digest
 GitHub lists for it, as for upstream. Mirrors are pinned: `latest` is an
 error, and a missing release fails with the repo, the tag and the variable
 named. A mirror's builds are installed apart from upstream's and from other mirrors'.
+A mirror in a private repository works with a `GITHUB_TOKEN` or `GH_TOKEN` that
+can read it: llmman then fetches each asset, and a pointer release's
+`nightly-tag.txt`, through `api.github.com`, the only host the token is sent to.
 
 `llmman llama-cpp-assets [--llama-cpp-version V] [--json]` resolves the pin
 as `serve` does and prints the build tag, then every asset name (the builds

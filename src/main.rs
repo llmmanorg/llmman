@@ -193,6 +193,10 @@ fn main() {
             .expect("failed to write help to stdout");
         return;
     };
+    // Before any command can create the data root; see `moved_data_root_note`.
+    if let Some(note) = llmman::moved_data_root_note() {
+        eprintln!("[llmman] {note}");
+    }
     let result = match command {
         Commands::Launch(a) => cmd::launch::run(a),
         Commands::Run(a) => cmd::run::run(a),

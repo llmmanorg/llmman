@@ -438,9 +438,8 @@ pub(super) async fn spawn_llama_server(
     // in that log too.
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .kill_on_drop(true)
-        .spawn()
+    cmd.kill_on_drop(true);
+    let mut child = crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn llama-server from {}", bin.display()))?;
     let tail = tail_child_output(&mut child);
     Ok((child, tail))
@@ -712,7 +711,7 @@ pub(super) async fn spawn_vllm_server(
     );
     let mut cmd = grouped_command(&vllm, args);
     crate::debug_log!("spawning {}: {:?}", vllm.display(), cmd);
-    cmd.spawn()
+    crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn vllm from {}", vllm.display()))
 }
 
@@ -796,8 +795,7 @@ fn spawn_piped(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     crate::debug_log!("spawning {}: {:?}", bin.display(), cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn {what} from {}", bin.display()))?;
     let tail = tail_child_output(&mut child);
     Ok((child, tail))
@@ -1087,8 +1085,8 @@ pub(super) async fn spawn_mlx_server(
         };
     let mut cmd = tokio::process::Command::new(&mlx);
     cmd.args(["--port", &port.to_string(), "--host", "127.0.0.1"]);
-    cmd.kill_on_drop(true)
-        .spawn()
+    cmd.kill_on_drop(true);
+    crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn mlx_lm.server from {}", mlx.display()))
 }
 

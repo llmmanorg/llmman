@@ -791,6 +791,11 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     if let Some(p) = log_path.as_ref().and_then(|p| p.parent()) {
         let _ = std::fs::create_dir_all(p);
     }
+    // So the daemon's `main` does not repeat the moved-data-root note into
+    // its log, which LLMMAN_MODELS may put outside the data root.
+    if let Ok(root) = crate::data_root() {
+        let _ = std::fs::create_dir_all(root);
+    }
 
     // Rotate the previous daemon's log out of the way (serve.log ->
     // serve-1.log -> ... -> serve-5.log) instead of appending forever,
