@@ -59,6 +59,7 @@ pub struct TransferArgs {
 /// "deny"` refuses them as in a pull.
 pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
     let source = crate::shortnames::resolve(&args.source)?;
+    crate::sources::torrent::reference::remember_typed(&args.source, &source);
     let destination = crate::shortnames::resolve(&args.destination)?;
     // Before anything moves: an unreadable key is worth catching now
     // rather than after a multi-gigabyte transfer.

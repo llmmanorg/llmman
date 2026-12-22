@@ -1091,7 +1091,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          denied="aws-config aws-sdk-s3 hf-xet tokenizers image portable-pty libloading axum-server multer axum"
+          denied="aws-config aws-sdk-s3 librqbit hf-xet tokenizers image portable-pty libloading axum-server multer axum"
           cargo tree -e normal --no-default-features --features gateway --prefix none --format '{p}' |
             awk '{ print $1 }' | sort -u > gateway-crates.txt
           wc -l < gateway-crates.txt
@@ -1194,7 +1194,8 @@ jobs:
           # a compile error included, ends the step at once.
           transient='could not resolve plugin artifact|Could not resolve |Could not (GET|HEAD|download)|Connection (reset|refused)|(Read|Connect) timed out|UnknownHostException|SSLHandshakeException|Remote host terminated|Premature end of Content-Length|Received status code 5[0-9][0-9]'
           log="$RUNNER_TEMP/assemble-release.log"
-          max_attempts=4
+          # 6 attempts sleep 15 s doubling to 240 s, under 8 minutes in all.
+          max_attempts=6
           # Gradle caches a dependency it could not find for 24 h; refresh on
           # retries or they fail again from the cache.
           refresh=()

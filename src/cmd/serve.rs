@@ -32,6 +32,7 @@ use crate::mediagen::server::GENERATION_BODY_LIMIT_BYTES;
 use crate::metrics::{self, UnloadReason};
 use crate::modelpack::{resolve_model, ModelPath};
 use crate::providers::Wire;
+use crate::sources::torrent::reference::Fetch;
 use crate::storage::OciStore;
 use crate::wire::anthropic as upstream_anthropic;
 
@@ -71,9 +72,9 @@ use backend::{
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
-    use_mlx_for_safetensors, vllm_family_args, vllm_max_model_len, vllm_omni_serve_args_from_env,
-    vllm_serve_args_from_env, wait_for_ready, GgufArm, GgufEngine, OutputTail, SafetensorsEngine,
-    POLL_INTERVAL,
+    use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args, vllm_max_model_len,
+    vllm_omni_serve_args_from_env, vllm_serve_args_from_env, wait_for_ready, GgufArm, GgufEngine,
+    OutputTail, SafetensorsEngine, POLL_INTERVAL,
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
@@ -934,6 +935,7 @@ fn pull_serialized(
     store_path: &std::path::Path,
     model: &str,
     hf_token: Option<&str>,
+    fetch: Option<Fetch>,
 ) -> anyhow::Result<Vec<String>> {
     let lock = model_lock(model);
     let result = {
@@ -941,7 +943,10 @@ fn pull_serialized(
         // Safe from a spawn_blocking'd OS thread: this reuses the
         // current (already-running) tokio runtime rather than trying to
         // start a second, nested one.
-        tokio::runtime::Handle::current().block_on(pull_checked(store_path, model, hf_token))
+        tokio::runtime::Handle::current().block_on(Fetch::scope(
+            fetch,
+            pull_checked(store_path, model, hf_token),
+        ))
     };
     drop(lock);
     release_model_lock(model);
@@ -2686,8 +2691,9 @@ async fn resolve_target(
         }
         let store_path = state.0.store_path.clone();
         let model_ref_owned = model_ref.to_owned();
+        let fetch = Fetch::of(requested).or_else(|| Fetch::carried(requested));
         let notices = tokio::task::spawn_blocking(move || {
-            pull_serialized(&store_path, &model_ref_owned, None)
+            pull_serialized(&store_path, &model_ref_owned, None, fetch)
         })
         .await
         .context("pull task panicked")?
@@ -2791,6 +2797,9 @@ async fn resolve_target(
     if let ModelPath::OpenVino(_) = &model_path {
         return Err(openvino_unsupported_error(model_ref).into());
     }
+    // Before anything is evicted or spawned.
+    backend::check_safetensors_layout(model_ref, &model_path, safetensors_engine_from_env())
+        .map_err(|e| AppError::status(StatusCode::BAD_REQUEST, e.to_string()))?;
     let context_shift = supports_context_shift(model_ref);
     // One header read feeds initial_ctx_size, embedding_model_ctx and
     // is_decision; unreadable means "generation model, unknown trained
@@ -3171,7 +3180,7 @@ async fn resolve_target(
                 let pid = child.id();
                 ModelProcess::Local(Engine::Sglang, child, pid)
             }
-            (ModelPath::SafeTensors(_dir), None) if use_mlx_for_safetensors() => {
+            (ModelPath::SafeTensors(dir), None) if use_mlx_for_safetensors_dir(dir) => {
                 let child = spawn_mlx_server(state, port).await?;
                 let pid = child.id();
                 ModelProcess::Local(Engine::Mlx, child, pid)
@@ -5666,6 +5675,9 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
         crate::modelpack::ModelFormat::SafeTensors
             if safetensors_engine_from_env() == SafetensorsEngine::Sglang =>
         {
+            if crate::modelpack::stored_is_mistral_native(&store_path, &model_ref) {
+                return Err(backend::mistral_native_unsupported(&model_ref, "sglang"));
+            }
             crate::container::ContainerEngine::Sglang
         }
         crate::modelpack::ModelFormat::SafeTensors => crate::container::ContainerEngine::Vllm,
@@ -6175,10 +6187,12 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         .filter(|m| !crate::providers::is_remote_ref(m))
     {
         match crate::shortnames::resolve(model) {
-            Ok(model) => {
+            Ok(resolved) => {
                 let state_clone = state.clone();
-                tokio::spawn(async move {
-                    match ensure_model(&state_clone, &model, None, None).await {
+                // `resolved` drops a metainfo URL's credentials; the pull needs them.
+                let fetch = Fetch::of(model);
+                tokio::spawn(Fetch::scope(fetch, async move {
+                    match ensure_model(&state_clone, &resolved, None, None).await {
                         // ensure_model's own keep_alive (the daemon default, 5
                         // minutes) would otherwise start counting down the
                         // moment this finishes loading, with no request traffic
@@ -6192,7 +6206,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
                         Ok((_, _, guard)) => refresh_activity(guard, None).await,
                         Err(e) => eprintln!("[llmman] pre-load failed: {:#}", e.0),
                     }
-                });
+                }));
             }
             Err(e) => eprintln!("[llmman] pre-load failed: {e}"),
         }

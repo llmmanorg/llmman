@@ -8,7 +8,8 @@
 //! read directly (see `crate::gguf`) rather than relying on a stored
 //! Modelfile — llmman has no such document, model config lives in the
 //! model file itself (GGUF metadata) or its `config.json`/
-//! `tokenizer_config.json` (safetensors).
+//! `tokenizer_config.json` (safetensors; `params.json` for Mistral's native
+//! checkpoint layout, see `crate::modelpack::mistral`).
 
 use std::path::Path;
 
@@ -76,12 +77,7 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
         | ModelPath::Omni(_)
         | ModelPath::OpenVino(_) => None,
     };
-    let safetensors_config = match &resolved {
-        ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) | ModelPath::OpenVino(dir) => {
-            read_json_file(&dir.join("config.json"))
-        }
-        ModelPath::Gguf(..) | ModelPath::Diffusion(_) => None,
-    };
+    let safetensors_config = safetensors_config(&resolved);
     // Any single-focus flag suppresses the full summary and prints just
     // that one thing, matching `ollama show --license`/`--template`/
     // `--parameters`'s own behavior.
@@ -116,7 +112,7 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
                 println!("{key} = {}", format_value(&info.metadata[key]));
             }
         } else if let Some(cfg) = &safetensors_config {
-            println!("{}", serde_json::to_string_pretty(cfg)?);
+            println!("{}", serde_json::to_string_pretty(cfg.json())?);
         } else {
             println!("(no metadata found)");
         }
@@ -180,7 +176,7 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
 
 fn print_parameters_block(
     gguf_info: Option<&crate::gguf::Info>,
-    safetensors_config: Option<&serde_json::Value>,
+    safetensors_config: Option<&SafetensorsConfig>,
     format: &str,
 ) {
     println!("    format               {format}");
@@ -206,7 +202,11 @@ fn print_parameters_block(
         if let Some(q) = &info.quantization {
             println!("    quantization         {q}");
         }
-    } else if let Some(cfg) = safetensors_config {
+    } else if let Some(SafetensorsConfig::MistralParams(params)) = safetensors_config {
+        for line in mistral_params_lines(params) {
+            println!("{line}");
+        }
+    } else if let Some(SafetensorsConfig::Transformers(cfg)) = safetensors_config {
         if let Some(arch) = cfg
             .get("model_type")
             .or_else(|| cfg.get("architectures").and_then(|a| a.get(0)))
@@ -229,6 +229,68 @@ fn print_parameters_block(
             println!("    quantization         {dtype}");
         }
     }
+}
+
+/// The `config.json` of a resolved safetensors model, or `params.json` for
+/// Mistral's native layout (which has no `config.json`).
+fn safetensors_config(resolved: &ModelPath) -> Option<SafetensorsConfig> {
+    let config = match resolved {
+        ModelPath::SafeTensors(dir) | ModelPath::Omni(dir) | ModelPath::OpenVino(dir) => {
+            read_json_file(&dir.join("config.json")).map(SafetensorsConfig::Transformers)
+        }
+        ModelPath::Gguf(..) | ModelPath::Diffusion(_) => None,
+    };
+    match (resolved, config) {
+        (ModelPath::SafeTensors(dir), None) if resolved.is_mistral_native() => {
+            crate::modelpack::mistral::read_params(dir).map(SafetensorsConfig::MistralParams)
+        }
+        (_, config) => config,
+    }
+}
+
+enum SafetensorsConfig {
+    Transformers(serde_json::Value),
+    MistralParams(serde_json::Value),
+}
+
+impl SafetensorsConfig {
+    fn json(&self) -> &serde_json::Value {
+        match self {
+            SafetensorsConfig::Transformers(v) | SafetensorsConfig::MistralParams(v) => v,
+        }
+    }
+}
+
+/// The [`print_parameters_block`] rows for a `config.json`, read from `params.json`.
+fn mistral_params_lines(params: &serde_json::Value) -> Vec<String> {
+    use crate::modelpack::mistral;
+    let mut lines = Vec::new();
+    let mut row = |label: &str, value: String| lines.push(format!("    {label:<20} {value}"));
+    if let Some(arch) = params.get("model_type").and_then(|v| v.as_str()) {
+        row("architecture", arch.to_string());
+    }
+    for (label, key) in [
+        ("hidden size", "dim"),
+        ("layers", "n_layers"),
+        ("attention heads", "n_heads"),
+    ] {
+        if let Some(v) = params.get(key).and_then(|v| v.as_u64()) {
+            row(label, v.to_string());
+        }
+    }
+    if let Some(v) = mistral::context_length(params) {
+        row("context length", v.to_string());
+    }
+    if let Some(v) = params.get("vocab_size").and_then(|v| v.as_u64()) {
+        row("vocab size", v.to_string());
+    }
+    if mistral::has_vision(params) {
+        row("vision input", "yes".to_string());
+    }
+    if let Some(q) = mistral::quantization(params) {
+        row("quantization", q);
+    }
+    lines
 }
 
 fn format_value(v: &crate::gguf::Value) -> String {
@@ -301,4 +363,66 @@ fn find_license(
 fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     let data = std::fs::read(path).ok()?;
     serde_json::from_slice(&data).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_layout_shows_what_params_json_holds() {
+        let params = serde_json::json!({
+            "dim": 6144, "n_layers": 88, "n_heads": 48, "vocab_size": 131072,
+            "max_seq_len": 262144, "vision_encoder": {"image_size": 1540},
+            "quantization": {"qformat_weight": "fp8_e4m3"},
+        });
+        assert_eq!(
+            mistral_params_lines(&params),
+            [
+                "    hidden size          6144",
+                "    layers               88",
+                "    attention heads      48",
+                "    context length       262144",
+                "    vocab size           131072",
+                "    vision input         yes",
+                "    quantization         fp8_e4m3",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stored_pack_shows_its_params_json_or_its_config_json() {
+        use crate::modelpack::mistral::testing::{self, Imported};
+
+        let native = Imported::new(&testing::files());
+        match safetensors_config(&native.resolve()) {
+            Some(SafetensorsConfig::MistralParams(params)) => assert_eq!(params["dim"], 64),
+            _ => panic!("a native pack is described by its params.json"),
+        }
+        // both files: config.json wins
+        let mut files = testing::files();
+        files.push((
+            "config.json",
+            br#"{"model_type": "llama", "hidden_size": 8}"#.to_vec(),
+        ));
+        let both = Imported::new(&files);
+        match safetensors_config(&both.resolve()) {
+            Some(SafetensorsConfig::Transformers(config)) => {
+                assert_eq!(config["model_type"], "llama")
+            }
+            _ => panic!("config.json wins when there is one"),
+        }
+        // neither file: nothing to show
+        let bare = Imported::new(&[("model.safetensors", b"w".to_vec())]);
+        assert!(safetensors_config(&bare.resolve()).is_none());
+    }
+
+    #[test]
+    fn a_params_file_without_a_field_leaves_its_row_out() {
+        assert!(mistral_params_lines(&serde_json::json!({})).is_empty());
+        assert_eq!(
+            mistral_params_lines(&serde_json::json!({"n_layers": 2, "vision_encoder": null})),
+            ["    layers               2"]
+        );
+    }
 }

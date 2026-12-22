@@ -162,6 +162,8 @@ pub fn name_class(name: &str) -> String {
         "modelfile"
     } else if base == "tokenizer.json" {
         "tokenizer"
+    } else if base == crate::modelpack::mistral::TOKENIZER_FILE {
+        "tekken"
     } else if base.ends_with("config.json") {
         "config"
     } else {
@@ -377,6 +379,7 @@ fn class_name(class: &str) -> String {
         "chat_template" => "chat_template.jinja".into(),
         "modelfile" => "Modelfile".into(),
         "tokenizer" => "tokenizer.json".into(),
+        "tekken" => crate::modelpack::mistral::TOKENIZER_FILE.into(),
         "config" => "config.json".into(),
         _ if ext.is_empty() || ext.len() > 16 => "file".into(),
         _ => format!("file.{ext}"),
@@ -404,6 +407,9 @@ mod tests {
         assert_eq!(name_class("Modelfile"), "|modelfile");
         assert_ne!(name_class("config.json"), name_class("ordinary.json"));
         assert_ne!(name_class("tokenizer.json"), name_class("config.json"));
+        assert_ne!(name_class("tekken.json"), name_class("tokenizer.json"));
+        assert_ne!(name_class("tekken.json"), name_class("params.json"));
+        assert_eq!(class_name(&name_class("a/Tekken.json")), "tekken.json");
         assert_eq!(scan_file_name("../../etc/passwd"), "passwd");
         assert_eq!(scan_file_name(".."), "file");
         assert_eq!(scan_file_name("a b?.json"), "a_b_.json");

@@ -423,6 +423,7 @@ fn check_item(item: &Value) -> Result<bool, String> {
             required("call_id")?;
             required("name")?;
         }
+        "function_call_output" if uncalled_output(item).is_some() => {}
         "function_call_output" | "custom_tool_call_output" => {
             required("call_id")?;
             check_content(item.get("output"))?;
@@ -529,6 +530,11 @@ fn push_input_item(
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .unwrap_or(if role.is_some() { "message" } else { "" });
+    if let Some(text) = uncalled_output(item) {
+        replay.pending = None;
+        messages.push(json!({ "role": "user", "content": text }));
+        return Ok(());
+    }
     match kind {
         "message" => {
             let role = match role.unwrap_or("user") {
@@ -675,6 +681,23 @@ impl Replay {
             }
         }
     }
+}
+
+/// The text of an output that answers no call, named and without a `call_id`:
+/// codex 0.170.0 adds one after `create_goal`. It is sent as a user message,
+/// there being no tool call for a tool message to follow.
+fn uncalled_output(item: &Value) -> Option<String> {
+    if item["type"] != "function_call_output" || !item["call_id"].is_null() {
+        return None;
+    }
+    let name = item["name"].as_str().filter(|name| !name.is_empty())?;
+    let output = item["output"].as_str()?;
+    Some(
+        match item["namespace"].as_str().filter(|ns| !ns.is_empty()) {
+            Some(namespace) => format!("{namespace}.{name}: {output}"),
+            None => format!("{name}: {output}"),
+        },
+    )
 }
 
 /// A call item's `call_id`, which a tool result is matched to its call by.
@@ -2190,6 +2213,41 @@ mod tests {
         assert_eq!(messages[1]["content"], "Working on it.");
         assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
         assert_eq!(messages[3]["content"], "All done.");
+    }
+
+    /// The item codex 0.170.0 sent after `create_goal`, as captured.
+    #[test]
+    fn an_output_that_answers_no_call_is_a_user_message() {
+        let injected = json!({
+            "type": "function_call_output",
+            "id": "fco_01a29f0f-5445-7212-974d-226da49adc40",
+            "name": "goal_objective",
+            "namespace": "agent",
+            "output": "read from the agents directory and print some content"
+        });
+        let req = json!({ "model": "m", "input": [
+            { "role": "user", "content": "go" },
+            { "type": "function_call", "call_id": "call_1", "name": "create_goal", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+            injected,
+        ]});
+        assert_eq!(unsupported(&req), None);
+        let messages = from_responses_request(&req).unwrap()["messages"].clone();
+        assert_eq!(
+            roles(messages.as_array().unwrap()),
+            ["user", "assistant", "tool", "user"],
+            "{messages:#?}"
+        );
+        assert_eq!(
+            messages[3]["content"],
+            "agent.goal_objective: read from the agents directory and print some content"
+        );
+
+        // Without a name it is a result whose call cannot be told.
+        let mut nameless = req;
+        nameless["input"][3].as_object_mut().unwrap().remove("name");
+        assert!(from_responses_request(&nameless).is_err());
+        assert!(unsupported(&nameless).unwrap().contains("call_id"));
     }
 
     /// A function call with no assistant text before it still needs an

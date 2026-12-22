@@ -215,7 +215,7 @@ to your local store, e.g. HuggingFace straight to an OCI registry:
 llmman transfer hf.co/unsloth/Qwen3.5-0.8B-GGUF docker.io/owner/model:latest
 ```
 
-Any source `llmman pull` understands (an OCI registry, `hf://`, `ms://`, ...) can be paired with any OCI registry destination.
+Any source `llmman pull` understands (an OCI registry, `hf://`, `ms://`, a `magnet:` link, ...) can be paired with any OCI registry destination.
 
 On Docker-backed builds, transfers from `hf://` or an OCI registry skip
 blobs the destination already has, so re-running an unchanged transfer does
@@ -696,6 +696,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
 | [docs/optimizers.md](docs/optimizers.md) | `launch --optimizer`: what `none`, `tk`, `cvmn` and `hdrm` do, what `tk` filters, and their limits |
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
+| [docs/torrent.md](docs/torrent.md) | Pulling from a magnet link or `.torrent` file: the name it is stored under, resume, safety, and the sharing and privacy settings |
 | [docs/ssh.md](docs/ssh.md) | `push`, `pull` and `list` over ssh: the command shape, the protocol, trust, resume and troubleshooting |
 | [docs/hub.md](docs/hub.md) | llmman-hub: the OCI and Hugging Face compatible registry, its on-disk format, protocol coverage, de-duplication, scanning, signing, operations and benchmarks |
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |

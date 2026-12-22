@@ -818,6 +818,85 @@ fn pull_reuses_an_ollama_at_llmman_host() {
     assert_pull_reuses(&addr, &seen, "an Ollama");
 }
 
+const TORRENT_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// `llmman pull reference` against a fake daemon: the output, stdout and
+/// stderr joined, and what the daemon saw.
+fn pull_against_fake_daemon(reference: &str) -> (std::process::Output, String, Seen) {
+    let (addr, seen) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let out = llmman_at(&addr, home.path())
+        .args(["pull", reference])
+        .output()
+        .expect("spawn llmman");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out, shown, seen)
+}
+
+/// Magnet links and `.torrent` URLs carry `&`, `?`, `=` and `%`: `pull` must
+/// send them to the daemon exactly as typed.
+#[test]
+fn pull_sends_torrent_references_to_the_daemon_exactly_as_typed() {
+    let hash = TORRENT_HASH;
+    let references = [
+        format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Example+Model&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce"
+        ),
+        format!("torrent://{hash}/Example-Model"),
+        "https://models.example/example.torrent?token=a&b=c".to_string(),
+        "/srv/torrents/example model.torrent".to_string(),
+    ];
+    for reference in references {
+        let (out, shown, seen) = pull_against_fake_daemon(&reference);
+        assert!(out.status.success(), "{reference}: {shown}");
+        let bodies: Vec<serde_json::Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/pull "))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 1, "{reference}");
+        assert_eq!(bodies[0]["model"].as_str(), Some(reference.as_str()));
+    }
+}
+
+/// The daemon needs a tracker passkey and a URL's credentials, but nothing the
+/// CLI prints may repeat them.
+#[test]
+fn pull_prints_no_torrent_credentials() {
+    let hash = TORRENT_HASH;
+    for reference in [
+        "https://alice:hunter2@models.example/example.torrent?token=hunter3".to_string(),
+        format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Example&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dhunter2"
+        ),
+    ] {
+        let (out, shown, seen) = pull_against_fake_daemon(&reference);
+        assert!(out.status.success(), "{reference}: {shown}");
+        assert!(!shown.contains("hunter") && !shown.contains("alice"), "{shown}");
+        let sent = seen.lock().unwrap().join("\n");
+        assert!(sent.contains("hunter2"), "the daemon is sent {reference}: {sent}");
+    }
+}
+
+/// A magnet link without an info hash is refused before any daemon is asked,
+/// and the error must not echo the trackers.
+#[test]
+fn pull_refuses_a_magnet_link_without_an_info_hash_without_asking_the_daemon() {
+    let (out, shown, seen) = pull_against_fake_daemon(
+        "magnet:?dn=x&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dhunter2",
+    );
+    assert!(!out.status.success());
+    assert!(shown.contains("no info hash"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 /// Stands for the daemon a fake server claims to be: dies if the CLI
 /// signals the pid it reports.
 #[cfg(unix)]

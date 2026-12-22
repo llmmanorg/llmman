@@ -10,8 +10,9 @@ export type LocalModel = { id: string; loaded?: boolean };
 
 export type Registry = "hf" | "docker" | "other";
 
-/** `docker.io/ai/qwen3.5:0.8b` → `docker.io/ai/qwen3.5`. */
+/** `docker.io/ai/qwen3.5:0.8b` → `docker.io/ai/qwen3.5`; a `.torrent` file path is itself. */
 export function repoOf(ref: string): string {
+  if (isTorrentFile(ref)) return ref;
   const slash = ref.lastIndexOf("/");
   const colon = ref.lastIndexOf(":");
   return colon > slash ? ref.slice(0, colon) : ref;
@@ -19,6 +20,8 @@ export function repoOf(ref: string): string {
 
 /** `docker.io/ai/qwen3.5:0.8b` → `0.8b`; a ref without a tag is itself. */
 export function tagOf(ref: string): string {
+  if (isMagnet(ref)) return magnetName(ref);
+  if (isTorrentFile(ref)) return ref;
   const colon = ref.lastIndexOf(":");
   return colon > ref.lastIndexOf("/") ? ref.slice(colon + 1) : ref;
 }
@@ -31,17 +34,38 @@ export function registryOf(name: string): Registry {
 
 /** `hf.co/unsloth/Qwen3-GGUF` → `unsloth`. */
 export function ownerOf(name: string): string {
+  if (isTorrentFile(name)) return "";
   return name.split("/").at(-2) ?? "";
 }
 
-/** `hf.co/unsloth/Qwen3-GGUF` → `Qwen3-GGUF`. */
+/** `hf.co/unsloth/Qwen3-GGUF` → `Qwen3-GGUF`; a magnet link → its `dn`; a `.torrent` path → its file name. */
 export function shortName(name: string): string {
+  if (isMagnet(name)) return magnetName(name);
+  if (isTorrentFile(name)) return name.split(/[\\/]/).at(-1) ?? name;
   return name.split("/").at(-1) ?? name;
 }
 
-/** A full reference (registry host or scheme) to pull as typed, rather than a search. */
+/** A magnet link: its `:`, `/`, `&` and `=` are not a registry or tag. */
+function isMagnet(text: string): boolean {
+  return /^magnet:\?/i.test(text);
+}
+
+/** An absolute `.torrent` path (`/m/x.torrent`, `C:\m\x.torrent`); its `:` is a drive, not a tag. */
+function isTorrentFile(text: string): boolean {
+  return /^(\/|[a-z]:[\\/]).*\.torrent$/i.test(text);
+}
+
+/** A magnet link's `dn` (display name), else "magnet link". */
+function magnetName(link: string): string {
+  const query = link.slice(link.indexOf("?") + 1);
+  return new URLSearchParams(query).get("dn") || "magnet link";
+}
+
+/** A full reference (registry host, scheme or magnet link) to pull as typed, rather than a search. */
 export function isReference(text: string): boolean {
-  return text.includes("://") || /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text);
+  return (
+    isMagnet(text) || text.includes("://") || /^[\w-]+(\.[\w-]+)+(:\d+)?\//.test(text) || isTorrentFile(text)
+  );
 }
 
 /** Whether any tag of repository `name` is already in the local store. */
@@ -195,10 +219,66 @@ export function referenceOpensCard(ref: string): boolean {
   return registryOf(ref) !== "other";
 }
 
-/** Whether a typed reference is already here: that tag, or any tag of a tagless one. */
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/** An info hash (40 hex or 32 base32 characters) as lower-case hex; else null. */
+function hexHash(text: string): string | null {
+  if (/^[0-9a-f]{40}$/i.test(text)) return text.toLowerCase();
+  if (!/^[a-z2-7]{32}$/i.test(text)) return null;
+  let bits = 0;
+  let value = 0;
+  let hex = "";
+  for (const c of text.toUpperCase()) {
+    value = (value << 5) | BASE32.indexOf(c);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((value >> bits) & 0xff).toString(16).padStart(2, "0");
+      value &= (1 << bits) - 1;
+    }
+  }
+  return hex;
+}
+
+/** The info hash (lower-case hex) of a magnet link or `torrent://` reference; else null. */
+export function infoHashOf(ref: string): string | null {
+  if (isMagnet(ref)) {
+    const query = new URLSearchParams(ref.slice(ref.indexOf("?") + 1));
+    for (const [name, xt] of query) {
+      if (name.toLowerCase() !== "xt") continue;
+      const hash = /^urn:btih:(.+)$/i.exec(xt)?.[1];
+      if (hash) return hexHash(hash);
+    }
+    return null;
+  }
+  const hash = /^torrent:\/\/([^/?#]+)/i.exec(ref)?.[1];
+  return hash ? hexHash(hash) : null;
+}
+
+/**
+ * Whether a typed reference is already here: that tag, or any tag of a tagless one.
+ * A magnet link or `torrent://` reference is stored as `torrent://<hash>/<name>`, so it
+ * matches by info hash, whatever name either carries.
+ */
 export function holdsRef(ref: string, local: readonly LocalModel[]): boolean {
+  if (storedTorrent(ref, local)) return true;
+  if (infoHashOf(ref)) return false;
   if (tagOf(ref) === ref) return isPulled(ref, local);
   return local.some((m) => sameRef(m.id, ref));
+}
+
+/** A `.torrent` URL as the daemon names it: without its userinfo, query and fragment. */
+function redactedTorrentUrl(ref: string): string | null {
+  const shown = ref.replace(/^(https?:\/\/)[^/?#]*@/i, "$1").replace(/[?#].*$/, "");
+  return /^https?:\/\/.*\.torrent$/i.test(shown) ? shown : null;
+}
+
+/** The stored model a magnet link, `torrent://` reference or `.torrent` URL names, ignoring `dn` and credentials; else null. */
+export function storedTorrent<M extends LocalModel>(ref: string, local: readonly M[]): M | null {
+  const hash = infoHashOf(ref);
+  if (hash) return local.find((m) => infoHashOf(m.id) === hash) ?? null;
+  const shown = redactedTorrentUrl(ref);
+  return (shown && local.find((m) => m.id === shown)) || null;
 }
 
 /** What a screen reader says for a version: `Q4_K_M, default, 17 GB, Fits this computer, on this computer`. */
