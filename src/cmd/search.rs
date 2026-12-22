@@ -404,6 +404,10 @@ pub struct Variant {
     pub tag: String,
     /// Bytes `pull` downloads for it, when the registry says.
     pub size: Option<u64>,
+    /// [`FitInfo::fit`] of `size`, only when looked up
+    /// (`/llmman/search/model?fit=1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<u64>,
     /// What `pull` takes when no tag is given.
     pub default: bool,
     /// This computer cannot run it (an MLX build off Apple silicon).
@@ -529,6 +533,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             name: format!("{name}:latest"),
             tag: "latest".into(),
             size,
+            fit: None,
             default: true,
             unsupported: false,
         }]
@@ -562,6 +567,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
                 name: format!("{name}:{label}"),
                 default: picked.first().map(|f| &f.path) == default.first().map(|f| &f.path),
                 size: Some(size(&picked) + projector),
+                fit: None,
                 tag: label,
                 unsupported: false,
             })
@@ -672,6 +678,7 @@ async fn docker_hub_card(client: &reqwest::Client, name: &str, repo: &str) -> Re
                 unsupported: is_mlx_tag(&t.name)
                     && !cfg!(all(target_os = "macos", target_arch = "aarch64")),
                 size: t.full_size,
+                fit: None,
                 tag: t.name,
             })
             .collect(),
@@ -739,24 +746,39 @@ pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
         token.as_deref(),
         hits,
         FIT_BUDGET,
-        async {
-            *FIT_MEMORY
-                .get_or_init(|| async {
-                    let vram = match tokio::time::timeout(
-                        FIT_BUDGET,
-                        tokio::task::spawn_blocking(hostgpu::detect_with_vram),
-                    )
-                    .await
-                    {
-                        Ok(Ok((_, vram))) => vram,
-                        _ => 0,
-                    };
-                    hostgpu::memory_bytes(vram)
-                })
-                .await
-        },
+        fit_memory(),
     )
     .await
+}
+
+/// The model memory FIT percentages are of, from [`FIT_MEMORY`].
+async fn fit_memory() -> u64 {
+    *FIT_MEMORY
+        .get_or_init(|| async {
+            let vram = match tokio::time::timeout(
+                FIT_BUDGET,
+                tokio::task::spawn_blocking(hostgpu::detect_with_vram),
+            )
+            .await
+            {
+                Ok(Ok((_, vram))) => vram,
+                _ => 0,
+            };
+            hostgpu::memory_bytes(vram)
+        })
+        .await
+}
+
+/// Sets each of a card's variants' `fit`, against the same memory as a
+/// search row's.
+pub async fn fit_variants(variants: &mut [Variant]) {
+    attach_variant_fits(variants, fit_memory().await);
+}
+
+fn attach_variant_fits(variants: &mut [Variant], memory: u64) {
+    for variant in variants {
+        variant.fit = variant.size.and_then(|s| fit_percent(s, memory));
+    }
 }
 
 async fn lookup_fits(
@@ -1142,6 +1164,28 @@ mod tests {
              docker.io/ai/qwen3             614.3K    210      -          42%\n\
              hf.co/unsloth/Qwen3-8B-GGUF    12.9M     989      -          -\n"
         );
+    }
+
+    /// A card's variants are measured like search rows, and say nothing
+    /// unless looked up.
+    #[test]
+    fn variant_fits_are_percents_of_memory_and_left_out_until_looked_up() {
+        let variant = |size| Variant {
+            name: "hf.co/o/r:Q4".into(),
+            tag: "Q4".into(),
+            size,
+            fit: None,
+            default: true,
+            unsupported: false,
+        };
+        let mut variants = [variant(Some(61)), variant(None)];
+        assert!(serde_json::to_value(&variants[0])
+            .unwrap()
+            .get("fit")
+            .is_none());
+        attach_variant_fits(&mut variants, 100);
+        assert_eq!(variants[0].fit, Some(61));
+        assert_eq!(variants[1].fit, None);
     }
 
     /// The web UI's tiers: 60% exactly is still green, 90% still yellow.
