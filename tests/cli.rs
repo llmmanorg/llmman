@@ -143,7 +143,65 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
             "{table}"
         );
         assert_eq!(lines[2], "2 replies hit a limit", "{table}");
+
+        let grouped: Vec<serde_json::Value> =
+            serde_json::from_str(&usage(&["--limited", "--json", "--by", by])).unwrap();
+        let mut expected = total.clone();
+        expected[by] = key.into();
+        assert_eq!(grouped, [expected], "{by}");
     }
+}
+
+#[test]
+fn usage_limited_by_model_filters_by_provider_and_both_date_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    let since = "2026-10-06T10:00:00Z";
+    let before = "2026-10-06T11:00:00Z";
+    // Only the two endpoints match. Each other reply fails just one filter.
+    for (id, time, provider, overflowed, input) in [
+        ("early", "2026-10-06T09:59:59Z", "hosted", true, 100),
+        ("start", since, "hosted", true, 4),
+        ("ordinary", since, "hosted", false, 100),
+        ("other", before, "peer", true, 100),
+        ("end", before, "hosted", true, 8),
+        ("late", "2026-10-06T11:00:01Z", "hosted", true, 100),
+    ] {
+        let line = serde_json::json!({
+            "id": id, "model": "shared", "route": "/api/chat", "time": time,
+            "provider": provider, "overflowed": overflowed,
+            "tokens": llmman::usage::Tokens::new(input, 0, 0, 1),
+        });
+        llmman::promptlog::append_line(&path, &line).unwrap();
+    }
+    let out = llmman()
+        .args([
+            "usage",
+            "--limited",
+            "--by",
+            "model",
+            "--provider",
+            "hosted",
+        ])
+        .args(["--since", since, "--before", before])
+        .env("LLMMAN_MODELS", dir.path().join("store"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let table = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<_> = table.lines().collect();
+    assert_eq!(lines.len(), 3, "{table}");
+    assert_eq!(
+        lines[0].split_whitespace().take(2).collect::<Vec<_>>(),
+        ["MODEL", "PROVIDER"],
+        "{table}"
+    );
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        ["shared", "hosted", "2", "12", "0", "2", "-"],
+        "{table}"
+    );
+    assert_eq!(lines[2], "2 replies hit a limit", "{table}");
 }
 
 #[cfg(unix)]
