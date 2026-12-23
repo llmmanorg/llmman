@@ -335,6 +335,10 @@ is: the provider's environment variable, a stored login, `api_key`, then
 Unlike `wire`, `api_key_env` and `name`, these may be set without a
 `base_url`: they adjust the catalog provider, they do not define one.
 
+The catalog's `perplexity` and `perplexity-agent` send
+`X-Pplx-Integration: llmman` by default, where `headers` may go; setting
+that header replaces it.
+
 ### Cloud credential chains
 
 A provider with no key can stand behind a chain: one of the tables below,
