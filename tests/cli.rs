@@ -54,6 +54,20 @@ fn serve_detach_conflicts_with_non_daemon_modes() {
     }
 }
 
+fn usage_in(home: &std::path::Path) -> impl Fn(&[&str]) -> String {
+    let store = home.join("store");
+    move |args| {
+        let out = llmman()
+            .arg("usage")
+            .args(args)
+            .env("LLMMAN_MODELS", &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
 #[test]
 fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     use chrono::TimeZone;
@@ -75,16 +89,7 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
         });
         llmman::promptlog::append_line(&path, &line).unwrap();
     }
-    let usage = |args: &[&str]| {
-        let out = llmman()
-            .arg("usage")
-            .args(args)
-            .env("LLMMAN_MODELS", dir.path().join("store"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let usage = usage_in(dir.path());
     let table = usage(&[]);
     assert!(table.ends_with("2 replies hit a limit\n"), "{table}");
     assert!(table.contains("kept") && !table.contains("lost"));
@@ -174,21 +179,18 @@ fn usage_limited_by_model_filters_by_provider_and_both_date_bounds() {
         });
         llmman::promptlog::append_line(&path, &line).unwrap();
     }
-    let out = llmman()
-        .args([
-            "usage",
-            "--limited",
-            "--by",
-            "model",
-            "--provider",
-            "hosted",
-        ])
-        .args(["--since", since, "--before", before])
-        .env("LLMMAN_MODELS", dir.path().join("store"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let table = String::from_utf8(out.stdout).unwrap();
+    let usage = usage_in(dir.path());
+    let table = usage(&[
+        "--limited",
+        "--by",
+        "model",
+        "--provider",
+        "hosted",
+        "--since",
+        since,
+        "--before",
+        before,
+    ]);
     let lines: Vec<_> = table.lines().collect();
     assert_eq!(lines.len(), 3, "{table}");
     assert_eq!(
