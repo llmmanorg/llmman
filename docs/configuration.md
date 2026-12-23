@@ -573,6 +573,26 @@ its own: `llmman login mirror.corp:5000` (the `host[:port]`, no scheme or
 path), and the registry's are never sent to it. Hugging Face has no
 mirrors in this sense; `HF_ENDPOINT` moves the whole host instead.
 
+### Hugging Face endpoint
+
+`HF_ENDPOINT` points llmman's Hugging Face API requests at another host;
+`MODEL_ENDPOINT` does the same and wins when both are set. Either one
+replaces the host of every reference llmman fetches as a Hugging Face
+repository: `hf://owner/repo`, and any reference whose host llmman does
+not recognise as an OCI registry, such as `hf.co/...`,
+`huggingface.co/...` or a bare `modelscope.cn/...`. It applies to
+`pull`, `transfer` and `search`; for `pull` the daemon's environment is
+the one that counts, so set it before `llmman serve` starts, or restart
+the daemon. A trailing `/` is ignored. An empty value, or one that is
+not valid Unicode, counts as unset, so the next one applies, and with
+neither set the reference's own host is used (`hf.co` meaning
+`https://huggingface.co`).
+The [Hugging Face token](#hugging-face-token), if any, is sent to that
+host.
+
+`llmman login hf.co` checks the token against `HF_ENDPOINT` only
+(default `https://huggingface.co`); `MODEL_ENDPOINT` does not move it.
+
 ### Hugging Face token
 
 Gated and private Hugging Face repositories need an access token. llmman
