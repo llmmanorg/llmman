@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 mod common;
 
-use common::{safetensors, text};
+use common::{llmman_with_store, safetensors, text};
 use llmman::hub::sign;
 use llmman::storage::OciStore;
 
@@ -63,10 +63,8 @@ impl Env {
 
     /// `llmman` run as the local user, with the fake ssh.
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_llmman"));
+        let mut c = llmman_with_store(&self.path("home-local"), &self.path("local"));
         c.args(args)
-            .env("LLMMAN_MODELS", self.path("local"))
-            .env("HOME", self.path("home-local"))
             .env("LLMMAN_SSH", self.path("bin/ssh"))
             .env("FAKE_SSH_LOG", self.path("ssh.log"))
             .env("FAKE_SSH_STORE", self.path("remote"))
@@ -521,10 +519,8 @@ fn a_running_daemon_lists_a_model_that_just_arrived_over_ssh() {
         .local_addr()
         .unwrap()
         .port();
-    let daemon = Command::new(env!("CARGO_BIN_EXE_llmman"))
+    let daemon = llmman_with_store(&e.path("home-remote"), &e.path("remote"))
         .args(["serve", "--runtime", "path"])
-        .env("LLMMAN_MODELS", e.path("remote"))
-        .env("HOME", e.path("home-remote"))
         .env("LLMMAN_HOST", format!("127.0.0.1:{port}"))
         .env("LLMMAN_NO_AUTOSTART", "1")
         .stdout(std::process::Stdio::null())
