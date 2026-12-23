@@ -152,6 +152,24 @@ fn add_launch_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
     err.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
 }
 
+fn command_exit_code(command: &Commands, error: &anyhow::Error) -> i32 {
+    // A registry request can also fail with a connection reset. Only an ssh
+    // transfer should report that as a lost link (exit 6).
+    let remote = |reference: &str| matches!(cmd::sshxfer::remote_of(reference), Ok(Some(_)));
+    let over_ssh = match command {
+        Commands::Push(a) => remote(&a.reference),
+        Commands::Pull(a) => remote(&a.reference),
+        Commands::List(a) => a.reference.as_deref().is_some_and(remote),
+        Commands::StoreServe(_) => true,
+        _ => false,
+    };
+    if over_ssh {
+        cmd::sshxfer::exit_code(error)
+    } else {
+        1
+    }
+}
+
 fn main() {
     // Deliberately checked before anything else in this function — not a
     // documented subcommand (absent from `Commands`/`--help` on purpose)
@@ -231,13 +249,33 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("Error: {:#}", e);
-        std::process::exit(cmd::sshxfer::exit_code(&e));
+        std::process::exit(command_exit_code(command, &e));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ssh_transfers_report_a_reset_as_a_lost_connection() {
+        let reset = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            .context("read response");
+        for (argv, expected) in [
+            (&["llmman", "scan", "127.0.0.1:5000/ai/foo:latest"][..], 1),
+            (&["llmman", "push", "registry.example/ai/foo:latest"], 1),
+            (&["llmman", "pull", "127.0.0.1:5000/ai/foo:latest"], 1),
+            (&["llmman", "list"], 1),
+            (&["llmman", "list", "foo:latest"], 1),
+            (&["llmman", "push", "alice@host:foo"], 6),
+            (&["llmman", "pull", "ssh://host/foo"], 6),
+            (&["llmman", "list", "alice@host:"], 6),
+            (&["llmman", "store-serve", "--stdio"], 6),
+        ] {
+            let command = Cli::try_parse_from(argv).unwrap().command.unwrap();
+            assert_eq!(command_exit_code(&command, &reset), expected, "{argv:?}");
+        }
+    }
 
     #[test]
     fn a_stray_launch_argument_is_told_where_the_model_and_agent_arguments_go() {
