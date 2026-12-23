@@ -1,18 +1,10 @@
 //! Cheap CLI checks that spawn the built binary; no model or network.
 
+mod common;
+
 use std::process::Command;
 
-fn llmman() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_llmman"))
-}
-
-fn llmman_with_store(home: &std::path::Path, store: &std::path::Path) -> Command {
-    let mut cmd = llmman();
-    cmd.env("LLMMAN_MODELS", store)
-        .env("HOME", home)
-        .env("USERPROFILE", home);
-    cmd
-}
+use common::{llmman, llmman_with_store};
 
 /// A bare `llmman` prints help and exits 0 (clap's default for a missing
 /// subcommand is 2, which package validators flag as a broken install).
@@ -62,13 +54,12 @@ fn serve_detach_conflicts_with_non_daemon_modes() {
     }
 }
 
-fn usage_in(home: &std::path::Path) -> impl Fn(&[&str]) -> String {
+fn usage_in(home: &std::path::Path) -> impl Fn(&[&str]) -> String + '_ {
     let store = home.join("store");
     move |args| {
-        let out = llmman()
+        let out = llmman_with_store(home, &store)
             .arg("usage")
             .args(args)
-            .env("LLMMAN_MODELS", &store)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -247,7 +238,7 @@ fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
     ] {
         llmman::promptlog::append(&path, &value).unwrap();
     }
-    let child = llmman()
+    let child = llmman_with_store(dir.path(), &dir.path().join("store"))
         .args([
             "log",
             "-f",
@@ -259,7 +250,6 @@ fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
             "--grep",
             "keep",
         ])
-        .env("LLMMAN_MODELS", dir.path().join("store"))
         .env("LLMMAN_PAGER", "exit 1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

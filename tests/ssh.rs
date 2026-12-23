@@ -976,6 +976,7 @@ fn failures_have_stable_exit_codes_and_say_what_ssh_said() {
     for args in [
         &["push", &digest, "--force"][..],
         &["pull", "docker.io/ai/m:v1", "--as", "x"],
+        &["list", "docker.io/ai/m:v1", "-6"],
     ] {
         let out = e.run(args);
         assert_eq!(code(&out), 1, "{args:?}: {}", text(&out));
