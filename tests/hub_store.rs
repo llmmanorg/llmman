@@ -12,7 +12,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{gguf, prng, safetensors, sha, text};
+use common::{gguf, llmman_with_store, prng, safetensors, sha, text};
 use llmman::hf::oci;
 use llmman::storage::OciStore;
 use serde_json::{json, Value};
@@ -109,11 +109,8 @@ impl Rig {
     }
 
     fn llmman(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_llmman"));
+        let mut c = llmman_with_store(&self.dir.path().join("home"), &self.store);
         c.args(args)
-            .env("LLMMAN_MODELS", &self.store)
-            .env("HOME", self.dir.path().join("home"))
-            .env("USERPROFILE", self.dir.path().join("home"))
             .env("LLMMAN_NO_AUTOSTART", "1")
             .env_remove("LLMMAN_HUB_DATA")
             .env_remove("LLMMAN_VERIFY")

@@ -1,8 +1,23 @@
-//! Fixtures the hub and ssh integration tests share.
+//! Fixtures the CLI, hub and ssh integration tests share.
 
 #![allow(dead_code)]
 
+use std::path::Path;
+use std::process::Command;
+
 use sha2::{Digest, Sha256};
+
+pub fn llmman() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_llmman"))
+}
+
+pub fn llmman_with_store(home: &Path, store: &Path) -> Command {
+    let mut cmd = llmman();
+    cmd.env("LLMMAN_MODELS", store)
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    cmd
+}
 
 /// Everything a finished process wrote, stdout then stderr.
 pub fn text(o: &std::process::Output) -> String {
