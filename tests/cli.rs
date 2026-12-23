@@ -6,6 +6,14 @@ fn llmman() -> Command {
     Command::new(env!("CARGO_BIN_EXE_llmman"))
 }
 
+fn llmman_with_store(home: &std::path::Path, store: &std::path::Path) -> Command {
+    let mut cmd = llmman();
+    cmd.env("LLMMAN_MODELS", store)
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    cmd
+}
+
 /// A bare `llmman` prints help and exits 0 (clap's default for a missing
 /// subcommand is 2, which package validators flag as a broken install).
 #[test]
@@ -776,11 +784,8 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
 /// `llmman` against the server at `addr`, keeping everything it would write
 /// under `home`: a daemon it started would put `serve.log` there.
 fn llmman_at(addr: &str, home: &std::path::Path) -> Command {
-    let mut cmd = llmman();
-    cmd.env("LLMMAN_HOST", addr)
-        .env("LLMMAN_MODELS", home.join("store"))
-        .env("HOME", home)
-        .env("USERPROFILE", home);
+    let mut cmd = llmman_with_store(home, &home.join("store"));
+    cmd.env("LLMMAN_HOST", addr);
     cmd
 }
 
@@ -1413,12 +1418,9 @@ fn cp_refuses_a_model_directory_served_in_place() {
     let model = tempfile::tempdir().unwrap();
     let dirs = format!("qwen={}", model.path().display());
     for args in [["cp", "qwen", "other"], ["cp", "other", "qwen:latest"]] {
-        let out = llmman()
+        let out = llmman_with_store(home.path(), &home.path().join("store"))
             .args(args)
             .env("LLMMAN_MODEL_DIRS", &dirs)
-            .env("LLMMAN_MODELS", home.path().join("store"))
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman");
         assert!(!out.status.success(), "{args:?}");
@@ -1436,15 +1438,12 @@ fn cp_refuses_a_model_directory_served_in_place() {
 fn rm_refuses_a_model_directory_served_in_place() {
     let home = tempfile::tempdir().unwrap();
     let model = tempfile::tempdir().unwrap();
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &home.path().join("store"))
         .args(["rm", "qwen:latest"])
         .env(
             "LLMMAN_MODEL_DIRS",
             format!("not-an-entry,qwen={}", model.path().display()),
         )
-        .env("LLMMAN_MODELS", home.path().join("store"))
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman");
     assert!(!out.status.success());
@@ -1482,12 +1481,9 @@ fn tiny_gguf(strings: &[(&str, &str)]) -> Vec<u8> {
 
 fn scan(args: &[&str]) -> std::process::Output {
     let home = tempfile::tempdir().unwrap();
-    llmman()
+    llmman_with_store(home.path(), &home.path().join("store"))
         .arg("scan")
         .args(args)
-        .env("LLMMAN_MODELS", home.path().join("store"))
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman")
 }
@@ -1664,11 +1660,8 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
             true,
         )
         .unwrap();
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["scan", "docker.io/test/scan-me:latest", "--json"])
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1716,11 +1709,8 @@ fn stored_models_are_named_by_the_id_ls_shows() {
         )
         .unwrap();
     let run = |args: &[&str]| {
-        let out = llmman()
+        let out = llmman_with_store(home.path(), &store_path)
             .args(args)
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1734,10 +1724,8 @@ fn stored_models_are_named_by_the_id_ls_shows() {
 
     run(&["show", &id]);
     run(&["cp", &id, "docker.io/test/copy:v1"]);
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["rm", &id])
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
         .output()
         .expect("spawn llmman");
     assert!(!out.status.success());
@@ -1758,7 +1746,7 @@ fn build_honors_source_date_epoch_for_reproducible_manifest() {
 
     let run_build = |store_name: &str, epoch: &str| {
         let store_path = home.path().join(store_name);
-        llmman()
+        llmman_with_store(home.path(), &store_path)
             .args([
                 "build",
                 "--raw",
@@ -1770,9 +1758,6 @@ fn build_honors_source_date_epoch_for_reproducible_manifest() {
                 "org.example.a=2",
             ])
             .arg(src.path())
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("SOURCE_DATE_EPOCH", epoch)
             .output()
             .expect("spawn llmman build")
@@ -1825,12 +1810,9 @@ fn resolve_supports_openvino_ir_only_modelpack() {
         .build(src.path(), reference, &Default::default(), true)
         .unwrap();
 
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["resolve", reference, "--no-pull", "--cache"])
         .arg(&cache_path)
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman resolve");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1850,12 +1832,9 @@ fn resolve_supports_openvino_ir_only_modelpack() {
         b"ov-weights"
     );
 
-    let dir_out = llmman()
+    let dir_out = llmman_with_store(home.path(), &store_path)
         .args(["resolve", "--dir", reference, "--no-pull", "--cache"])
         .arg(&cache_path)
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman resolve --dir");
     let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
@@ -1870,11 +1849,8 @@ fn resolve_supports_openvino_ir_only_modelpack() {
 
     // `serve <stored-openvino-ref> --pull-only` must also reject on native runtimes.
     for runtime in ["bin", "auto"] {
-        let serve_out = llmman()
+        let serve_out = llmman_with_store(home.path(), &store_path)
             .args(["serve", reference, "--pull-only", "--runtime", runtime])
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman serve --pull-only");
         assert!(
