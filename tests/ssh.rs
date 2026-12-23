@@ -218,7 +218,7 @@ fn push_then_pull_through_a_fake_ssh_with_a_login_banner() {
 }
 
 #[test]
-fn unsafe_remotes_never_start_ssh_and_registry_references_keep_their_meaning() {
+fn unsafe_remotes_never_start_ssh() {
     let e = Env::new();
     for bad in [
         "alice@-oProxyCommand=touch:m",
@@ -231,14 +231,6 @@ fn unsafe_remotes_never_start_ssh_and_registry_references_keep_their_meaning() {
         assert!(text(&out).contains("Error:"), "{bad}: {}", text(&out));
     }
     assert_eq!(e.ssh_invocations(), 0, "ssh must not have been started");
-
-    // A digest reference is a registry reference: the ssh-only flags are refused as for any registry reference.
-    let digest = format!("name@sha256:{}", "ab".repeat(32));
-    let out = e.run(&["push", &digest, "--force"]);
-    assert!(text(&out).contains("registry reference"), "{}", text(&out));
-    let out = e.run(&["pull", "docker.io/ai/m:v1", "--as", "x"]);
-    assert!(text(&out).contains("registry reference"), "{}", text(&out));
-    assert_eq!(e.ssh_invocations(), 0);
 }
 
 #[test]
@@ -978,6 +970,19 @@ fn the_summary_progress_and_quiet_flags() {
 #[test]
 fn failures_have_stable_exit_codes_and_say_what_ssh_said() {
     let e = Env::new();
+
+    // Registry references, including digests, reject ssh-only flags with status 1.
+    let digest = format!("name@sha256:{}", "ab".repeat(32));
+    for args in [
+        &["push", &digest, "--force"][..],
+        &["pull", "docker.io/ai/m:v1", "--as", "x"],
+    ] {
+        let out = e.run(args);
+        assert_eq!(code(&out), 1, "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("registry reference"), "{}", text(&out));
+    }
+    assert_eq!(e.ssh_invocations(), 0);
+
     demo(&e);
     // ssh itself fails (exit 255), as for a refused login: reason, hint, exit 4.
     let failing = e.path("bin/failing-ssh");
