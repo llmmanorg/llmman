@@ -470,6 +470,18 @@ fn parse_gguf_shard(path: &str) -> Option<(String, u32, u32)> {
     ))
 }
 
+// A leading '+' parses as u32 but isn't valid in a shard number. Recognize
+// that shape without treating it as a standalone file or rejecting a valid
+// split just because the model name itself contains "-+".
+fn has_signed_shard_number(path: &str) -> bool {
+    let Some(stem) = crate::modelpack::strip_gguf_ext(basename(path)) else {
+        return false;
+    };
+    stem.contains("-+")
+        && crate::modelpack::split_gguf_stem(stem).is_none()
+        && crate::modelpack::split_gguf_stem(&stem.replace("-+", "-")).is_some()
+}
+
 fn dirname(path: &str) -> &str {
     path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
@@ -544,6 +556,10 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
+    }
+    models.retain(|f| !has_signed_shard_number(&f.path));
+    if models.is_empty() {
+        anyhow::bail!("incomplete GGUF split: shard numbers must contain only digits");
     }
 
     if !tag.is_empty() && tag != "latest" {
@@ -771,7 +787,10 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
         let models: Vec<&HfFile> = files
             .iter()
             .filter(|f| {
-                f.kind == "file" && is_model_gguf(&f.path) && parse_gguf_shard(&f.path).is_none()
+                f.kind == "file"
+                    && is_model_gguf(&f.path)
+                    && !has_signed_shard_number(&f.path)
+                    && parse_gguf_shard(&f.path).is_none()
             })
             .collect();
         for pref in QUANT_PREFERENCE {
@@ -1410,12 +1429,43 @@ mod tests {
     }
 
     #[test]
-    fn select_gguf_requires_digit_only_shard_numbers() {
-        for bad in ["model-Q4_K_M-+2-of-2.gguf", "model-Q4_K_M-2-of-+2.gguf"] {
-            let files = [file("model-Q4_K_M-1-of-2.gguf", 10), file(bad, 10)];
-            let err = select_gguf(&files, "Q4_K_M").unwrap_err();
-            assert!(err.to_string().contains("found 1 of 2 shards"), "{err}");
+    fn signed_shards_are_neither_split_members_nor_standalone_models() {
+        let first = file("model-Q4_K_M-1-of-2.gguf", 10);
+        for bad in ["model-Q4_K_M-+2-of-2.gguf", "model-Q4_K_M-2-OF-+2.GGUF"] {
+            let bad = file(bad, 10);
+            for files in [
+                vec![first.clone(), bad.clone()],
+                vec![bad.clone(), first.clone()],
+                vec![bad.clone()],
+            ] {
+                for tag in ["Q4_K_M", ""] {
+                    let err = select_gguf(&files, tag).unwrap_err();
+                    assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+                    if files.len() == 2 {
+                        assert!(err.to_string().contains("found 1 of 2 shards"), "{err}");
+                    }
+                    assert!(!can_fall_back_to_weights(tag, &err));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn diffusion_does_not_pick_a_signed_shard_as_a_single_model() {
+        let bad = file("model-Q4_K_M-+1-of-2.gguf", 10);
+        assert!(select_diffusion_gguf(std::slice::from_ref(&bad), "").is_err());
+        let good = file("model-Q4_K_M.gguf", 20);
+        let picked = select_diffusion_gguf(&[bad, good.clone()], "").unwrap();
+        assert_eq!(picked[0].path, good.path);
+    }
+
+    #[test]
+    fn a_plus_in_the_model_name_does_not_disqualify_a_split() {
+        let files = [
+            file("model-+v2-Q4_K_M-2-of-2.gguf", 10),
+            file("model-+v2-Q4_K_M-1-of-2.gguf", 10),
+        ];
+        assert_eq!(select_gguf(&files, "").unwrap().len(), 2);
     }
 
     #[test]
