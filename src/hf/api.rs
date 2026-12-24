@@ -503,7 +503,7 @@ fn dirname(path: &str) -> &str {
 /// Groups by directory as well as name/total: some repos put the same
 /// split basenames under multiple per-quantization subdirectories, and
 /// grouping by basename alone could merge or miscount across them.
-fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
+fn gguf_shards(models: &[&HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
     let (prefix, total) = match parse_gguf_shard(&chosen.path) {
         GgufName::Standalone => return Ok(vec![chosen.clone()]),
         GgufName::Shard(prefix, _, total) => (prefix.to_lowercase(), total),
@@ -514,6 +514,7 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
     let chosen_dir = dirname(&chosen.path);
     let mut shards: Vec<(u32, HfFile)> = models
         .iter()
+        .copied()
         .filter_map(|f| {
             let GgufName::Shard(p, idx, t) = parse_gguf_shard(&f.path) else {
                 return None;
@@ -557,18 +558,23 @@ pub(crate) fn can_fall_back_to_weights(tag: &str, err: &anyhow::Error) -> bool {
     (tag.is_empty() || tag == "latest") && err.is::<NoGgufFiles>()
 }
 
+// Check for paired audio encoders before discarding shards. Even a split
+// decoder that cannot be selected still identifies its encoder as a sidecar.
+fn primary_ggufs(files: &[HfFile]) -> Vec<&HfFile> {
+    let mut models: Vec<_> = files
+        .iter()
+        .filter(|f| f.kind == "file" && is_model_gguf(&f.path))
+        .collect();
+    let all = models.clone();
+    models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
+    models
+}
+
 /// Picks the best GGUF quant from the file listing, returning every
 /// shard of a multi-part split together. `tag` is the user-supplied
 /// quantization hint (e.g. "Q4_K_M") or empty for auto.
 pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
-    let mut models: Vec<HfFile> = files
-        .iter()
-        .filter(|f| f.kind == "file" && is_model_gguf(&f.path))
-        .cloned()
-        .collect();
-    // a paired audio encoder is a sidecar, not a model
-    let all = models.clone();
-    models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
+    let mut models = primary_ggufs(files);
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
     }
@@ -799,14 +805,8 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
         .collect();
     if tag.is_empty() || tag == "latest" {
         // one file per transformer: a split cannot be served
-        let models: Vec<&HfFile> = files
-            .iter()
-            .filter(|f| {
-                f.kind == "file"
-                    && is_model_gguf(&f.path)
-                    && matches!(parse_gguf_shard(&f.path), GgufName::Standalone)
-            })
-            .collect();
+        let mut models = primary_ggufs(&files);
+        models.retain(|f| matches!(parse_gguf_shard(&f.path), GgufName::Standalone));
         for pref in QUANT_PREFERENCE {
             let matching: Vec<&&HfFile> = models
                 .iter()
@@ -1502,6 +1502,35 @@ mod tests {
         let other = file("elsewhere/m-+v2-Q4_K_M-+1-of-2.gguf", 10);
         let picked = select_gguf(&[encoder.clone(), other], "").unwrap();
         assert_eq!(picked[0].path, encoder.path);
+    }
+
+    #[test]
+    fn diffusion_fallback_skips_a_smaller_paired_audio_encoder() {
+        let model = file("ltx-2-BF16.gguf", 20);
+        let encoder = file("ltx-2-Encoder-F16.gguf", 5);
+        let files = [encoder.clone(), model.clone()];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked[0].path, model.path);
+        }
+        // An encoder in a different directory can be a standalone model.
+        let other = file("other/ltx-2-BF16.gguf", 20);
+        let picked = select_diffusion_gguf(&[encoder.clone(), other], "").unwrap();
+        assert_eq!(picked[0].path, encoder.path);
+    }
+
+    #[test]
+    fn diffusion_checks_for_a_decoder_before_excluding_shards() {
+        let files = [
+            file("ltx-2-Encoder-F16.gguf", 5),
+            file("ltx-2-BF16-1-of-2.gguf", 10),
+            file("ltx-2-BF16-2-of-2.gguf", 10),
+        ];
+        for tag in ["", "latest"] {
+            let err = select_diffusion_gguf(&files[..2], tag).unwrap_err();
+            assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+            assert_eq!(select_diffusion_gguf(&files, tag).unwrap().len(), 2);
+        }
     }
 
     #[test]
