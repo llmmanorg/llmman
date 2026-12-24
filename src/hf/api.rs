@@ -394,9 +394,9 @@ fn basename(path: &str) -> &str {
 /// (and `.gguf_v2` equivalents).
 fn gguf_stem(path: &str) -> Option<String> {
     let unsplit = match parse_gguf_shard(path) {
-        GgufName::Shard(prefix, _, _) => prefix.to_lowercase(),
+        // Even an unusable decoder identifies its matching encoder as a sidecar.
+        GgufName::Shard(prefix, _, _) | GgufName::Malformed(prefix) => prefix.to_lowercase(),
         GgufName::Standalone => crate::modelpack::strip_gguf_ext(basename(path))?.to_lowercase(),
-        GgufName::Malformed => return None,
     };
     unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
 }
@@ -460,7 +460,7 @@ enum GgufName<'a> {
     Standalone,
     /// Prefix, index and total from `<prefix>-NNNNN-of-MMMMM.gguf` or `.gguf_v2`.
     Shard(&'a str, u32, u32),
-    Malformed,
+    Malformed(&'a str),
 }
 
 /// A malformed shard must never be selected as a standalone model.
@@ -471,14 +471,21 @@ fn parse_gguf_shard(path: &str) -> GgufName<'_> {
     if let Some((prefix, index, total)) = crate::modelpack::split_gguf_stem(stem) {
         return match (index.parse(), total.parse()) {
             (Ok(i), Ok(n)) => GgufName::Shard(prefix, i, n),
-            _ => GgufName::Malformed,
+            _ => GgufName::Malformed(prefix),
         };
     }
-    // Rust accepts a leading '+' in a u32, but shard numbers must be digits.
-    // Check only after parsing so a "-+" in a valid prefix is harmless.
-    if stem.contains("-+") && crate::modelpack::split_gguf_stem(&stem.replace("-+", "-")).is_some()
-    {
-        return GgufName::Malformed;
+    // Mask a sign before digits only to recognize malformed splits. Keep the
+    // byte offsets so a sign in the model name survives encoder matching.
+    if stem.contains("-+") || stem.contains("--") {
+        let mut masked = stem.to_owned();
+        for (i, bytes) in stem.as_bytes().windows(3).enumerate() {
+            if matches!(bytes, [b'-', b'+' | b'-', b'0'..=b'9']) {
+                masked.replace_range(i + 1..i + 2, "0");
+            }
+        }
+        if let Some((prefix, _, _)) = crate::modelpack::split_gguf_stem(&masked) {
+            return GgufName::Malformed(&stem[..prefix.len()]);
+        }
     }
     GgufName::Standalone
 }
@@ -500,7 +507,7 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
     let (prefix, total) = match parse_gguf_shard(&chosen.path) {
         GgufName::Standalone => return Ok(vec![chosen.clone()]),
         GgufName::Shard(prefix, _, total) => (prefix.to_lowercase(), total),
-        GgufName::Malformed => {
+        GgufName::Malformed(_) => {
             anyhow::bail!("incomplete GGUF split: invalid shard {:?}", chosen.path)
         }
     };
@@ -565,7 +572,7 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
     }
-    models.retain(|f| !matches!(parse_gguf_shard(&f.path), GgufName::Malformed));
+    models.retain(|f| !matches!(parse_gguf_shard(&f.path), GgufName::Malformed(_)));
     if models.is_empty() {
         anyhow::bail!("incomplete GGUF split: invalid shard index or total");
     }
@@ -812,6 +819,10 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
             {
                 return Ok(vec![(**f).clone()]);
             }
+        }
+        // An unrecognized quant may still have a usable single-file transformer.
+        if let Some(f) = models.into_iter().min_by_key(|f| f.size) {
+            return Ok(vec![f.clone()]);
         }
     }
     select_gguf(&files, tag)
@@ -1441,6 +1452,7 @@ mod tests {
         for bad in [
             "model-Q4_K_M-+2-of-2.gguf",
             "model-Q4_K_M-2-OF-+2.GGUF",
+            "model-Q4_K_M-1-of--2.gguf",
             "model-Q4_K_M-00001-of-4294967296.gguf",
             "model-Q4_K_M-4294967296-OF-2.GGUF_V2",
         ] {
@@ -1474,6 +1486,38 @@ mod tests {
             let picked = select_diffusion_gguf(&[bad, good.clone()], "").unwrap();
             assert_eq!(picked[0].path, good.path);
         }
+    }
+
+    #[test]
+    fn a_malformed_decoder_still_marks_its_audio_encoder_as_a_sidecar() {
+        let encoder = file("audio/m-+v2-Encoder-F16.gguf", 5);
+        for suffix in ["+1-of-2", "1-of-+2", "1-OF--2", "1-of-4294967296"] {
+            let decoder = file(&format!("audio/M-+v2-Q4_K_M-{suffix}.gguf"), 10);
+            let pair = [encoder.clone(), decoder];
+            for tag in ["", "F16", "Q4_K_M"] {
+                let err = select_gguf(&pair, tag).unwrap_err();
+                assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+            }
+        }
+        let other = file("elsewhere/m-+v2-Q4_K_M-+1-of-2.gguf", 10);
+        let picked = select_gguf(&[encoder.clone(), other], "").unwrap();
+        assert_eq!(picked[0].path, encoder.path);
+    }
+
+    #[test]
+    fn default_diffusion_fallback_prefers_a_standalone_transformer() {
+        let files = [
+            file("model-BF16-1-of-2.gguf", 1),
+            file("model-BF16-2-of-2.gguf", 2),
+            file("model-custom.gguf", 10),
+        ];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked.len(), 1);
+            assert_eq!(picked[0].path, files[2].path);
+            assert_eq!(select_diffusion_gguf(&files[..2], tag).unwrap().len(), 2);
+        }
+        assert_eq!(select_diffusion_gguf(&files, "BF16").unwrap().len(), 2);
     }
 
     #[test]
