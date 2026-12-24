@@ -461,13 +461,13 @@ pub fn select_speculative_draft(
 /// `is_model_gguf`'s own lowercasing), so a split isn't silently missed
 /// over a `.GGUF`/`-OF-` casing difference.
 fn parse_gguf_shard(path: &str) -> Option<(String, u32, u32)> {
-    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let base = crate::modelpack::strip_gguf_ext(&base)?;
-    let (rest, total_str) = base.rsplit_once("-of-")?;
-    let total: u32 = total_str.parse().ok()?;
-    let (prefix, index_str) = rest.rsplit_once('-')?;
-    let index: u32 = index_str.parse().ok()?;
-    Some((prefix.to_string(), index, total))
+    let stem = crate::modelpack::strip_gguf_ext(basename(path))?;
+    let (prefix, index, total) = crate::modelpack::split_gguf_stem(stem)?;
+    Some((
+        prefix.to_lowercase(),
+        index.parse().ok()?,
+        total.parse().ok()?,
+    ))
 }
 
 fn dirname(path: &str) -> &str {
@@ -1407,6 +1407,15 @@ mod tests {
         let files = vec![file("model-Q4_K_M.gguf", 50), file("model-Q8_0.gguf", 100)];
         let got = select_gguf(&files, "Q8_0").unwrap();
         assert_eq!(got[0].path, "model-Q8_0.gguf");
+    }
+
+    #[test]
+    fn select_gguf_requires_digit_only_shard_numbers() {
+        for bad in ["model-Q4_K_M-+2-of-2.gguf", "model-Q4_K_M-2-of-+2.gguf"] {
+            let files = [file("model-Q4_K_M-1-of-2.gguf", 10), file(bad, 10)];
+            let err = select_gguf(&files, "Q4_K_M").unwrap_err();
+            assert!(err.to_string().contains("found 1 of 2 shards"), "{err}");
+        }
     }
 
     #[test]
