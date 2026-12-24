@@ -394,8 +394,9 @@ fn basename(path: &str) -> &str {
 /// (and `.gguf_v2` equivalents).
 fn gguf_stem(path: &str) -> Option<String> {
     let unsplit = match parse_gguf_shard(path) {
-        Some((prefix, _, _)) => prefix,
-        None => crate::modelpack::strip_gguf_ext(&basename(path).to_lowercase())?.to_owned(),
+        GgufName::Shard(prefix, _, _) => prefix.to_lowercase(),
+        GgufName::Standalone => crate::modelpack::strip_gguf_ext(basename(path))?.to_lowercase(),
+        GgufName::Malformed => return None,
     };
     unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
 }
@@ -455,31 +456,31 @@ pub fn select_speculative_draft(
         .cloned()
 }
 
-/// Parses llama.cpp's gguf-split naming convention —
-/// "&lt;name&gt;-NNNNN-of-MMMMM.gguf" (or `.gguf_v2`) — without a regex dependency.
-/// Returns `(prefix, index, total)`. Case-insensitive (matches
-/// `is_model_gguf`'s own lowercasing), so a split isn't silently missed
-/// over a `.GGUF`/`-OF-` casing difference.
-fn parse_gguf_shard(path: &str) -> Option<(String, u32, u32)> {
-    let stem = crate::modelpack::strip_gguf_ext(basename(path))?;
-    let (prefix, index, total) = crate::modelpack::split_gguf_stem(stem)?;
-    Some((
-        prefix.to_lowercase(),
-        index.parse().ok()?,
-        total.parse().ok()?,
-    ))
+enum GgufName<'a> {
+    Standalone,
+    /// Prefix, index and total from `<prefix>-NNNNN-of-MMMMM.gguf` or `.gguf_v2`.
+    Shard(&'a str, u32, u32),
+    Malformed,
 }
 
-// A leading '+' parses as u32 but isn't valid in a shard number. Recognize
-// that shape without treating it as a standalone file or rejecting a valid
-// split just because the model name itself contains "-+".
-fn has_signed_shard_number(path: &str) -> bool {
+/// A malformed shard must never be selected as a standalone model.
+fn parse_gguf_shard(path: &str) -> GgufName<'_> {
     let Some(stem) = crate::modelpack::strip_gguf_ext(basename(path)) else {
-        return false;
+        return GgufName::Standalone;
     };
-    stem.contains("-+")
-        && crate::modelpack::split_gguf_stem(stem).is_none()
-        && crate::modelpack::split_gguf_stem(&stem.replace("-+", "-")).is_some()
+    if let Some((prefix, index, total)) = crate::modelpack::split_gguf_stem(stem) {
+        return match (index.parse(), total.parse()) {
+            (Ok(i), Ok(n)) => GgufName::Shard(prefix, i, n),
+            _ => GgufName::Malformed,
+        };
+    }
+    // Rust accepts a leading '+' in a u32, but shard numbers must be digits.
+    // Check only after parsing so a "-+" in a valid prefix is harmless.
+    if stem.contains("-+") && crate::modelpack::split_gguf_stem(&stem.replace("-+", "-")).is_some()
+    {
+        return GgufName::Malformed;
+    }
+    GgufName::Standalone
 }
 
 fn dirname(path: &str) -> &str {
@@ -496,15 +497,22 @@ fn dirname(path: &str) -> &str {
 /// split basenames under multiple per-quantization subdirectories, and
 /// grouping by basename alone could merge or miscount across them.
 fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
-    let Some((prefix, _, total)) = parse_gguf_shard(&chosen.path) else {
-        return Ok(vec![chosen.clone()]);
+    let (prefix, total) = match parse_gguf_shard(&chosen.path) {
+        GgufName::Standalone => return Ok(vec![chosen.clone()]),
+        GgufName::Shard(prefix, _, total) => (prefix.to_lowercase(), total),
+        GgufName::Malformed => {
+            anyhow::bail!("incomplete GGUF split: invalid shard {:?}", chosen.path)
+        }
     };
     let chosen_dir = dirname(&chosen.path);
     let mut shards: Vec<(u32, HfFile)> = models
         .iter()
         .filter_map(|f| {
-            let (p, idx, t) = parse_gguf_shard(&f.path)?;
-            (p == prefix && t == total && dirname(&f.path) == chosen_dir).then(|| (idx, f.clone()))
+            let GgufName::Shard(p, idx, t) = parse_gguf_shard(&f.path) else {
+                return None;
+            };
+            (t == total && dirname(&f.path) == chosen_dir && p.to_lowercase() == prefix)
+                .then(|| (idx, f.clone()))
         })
         .collect();
     shards.sort_by_key(|(idx, _)| *idx);
@@ -557,9 +565,9 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
     }
-    models.retain(|f| !has_signed_shard_number(&f.path));
+    models.retain(|f| !matches!(parse_gguf_shard(&f.path), GgufName::Malformed));
     if models.is_empty() {
-        anyhow::bail!("incomplete GGUF split: shard numbers must contain only digits");
+        anyhow::bail!("incomplete GGUF split: invalid shard index or total");
     }
 
     if !tag.is_empty() && tag != "latest" {
@@ -789,8 +797,7 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
             .filter(|f| {
                 f.kind == "file"
                     && is_model_gguf(&f.path)
-                    && !has_signed_shard_number(&f.path)
-                    && parse_gguf_shard(&f.path).is_none()
+                    && matches!(parse_gguf_shard(&f.path), GgufName::Standalone)
             })
             .collect();
         for pref in QUANT_PREFERENCE {
@@ -1429,9 +1436,14 @@ mod tests {
     }
 
     #[test]
-    fn signed_shards_are_neither_split_members_nor_standalone_models() {
+    fn malformed_shards_are_neither_split_members_nor_standalone_models() {
         let first = file("model-Q4_K_M-1-of-2.gguf", 10);
-        for bad in ["model-Q4_K_M-+2-of-2.gguf", "model-Q4_K_M-2-OF-+2.GGUF"] {
+        for bad in [
+            "model-Q4_K_M-+2-of-2.gguf",
+            "model-Q4_K_M-2-OF-+2.GGUF",
+            "model-Q4_K_M-00001-of-4294967296.gguf",
+            "model-Q4_K_M-4294967296-OF-2.GGUF_V2",
+        ] {
             let bad = file(bad, 10);
             for files in [
                 vec![first.clone(), bad.clone()],
@@ -1451,12 +1463,17 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_does_not_pick_a_signed_shard_as_a_single_model() {
-        let bad = file("model-Q4_K_M-+1-of-2.gguf", 10);
-        assert!(select_diffusion_gguf(std::slice::from_ref(&bad), "").is_err());
+    fn diffusion_does_not_pick_a_malformed_shard_as_a_single_model() {
         let good = file("model-Q4_K_M.gguf", 20);
-        let picked = select_diffusion_gguf(&[bad, good.clone()], "").unwrap();
-        assert_eq!(picked[0].path, good.path);
+        for path in [
+            "model-Q4_K_M-+1-of-2.gguf",
+            "model-distilled-Q4_K_M-00001-of-4294967296.gguf",
+        ] {
+            let bad = file(path, 10);
+            assert!(select_diffusion_gguf(std::slice::from_ref(&bad), "").is_err());
+            let picked = select_diffusion_gguf(&[bad, good.clone()], "").unwrap();
+            assert_eq!(picked[0].path, good.path);
+        }
     }
 
     #[test]
