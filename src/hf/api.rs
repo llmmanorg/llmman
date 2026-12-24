@@ -394,8 +394,12 @@ fn basename(path: &str) -> &str {
 /// (and `.gguf_v2` equivalents).
 fn gguf_stem(path: &str) -> Option<String> {
     let unsplit = match parse_gguf_shard(path) {
-        Some((prefix, _, _)) => prefix,
-        None => crate::modelpack::strip_gguf_ext(&basename(path).to_lowercase())?.to_owned(),
+        // Even an unusable decoder identifies its matching encoder as a sidecar.
+        GgufName::Shard(prefix, _, _) | GgufName::Malformed(prefix) => {
+            // An extra separator before the shard index is not a quant.
+            prefix.trim_end_matches('-').to_lowercase()
+        }
+        GgufName::Standalone => crate::modelpack::strip_gguf_ext(basename(path))?.to_lowercase(),
     };
     unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
 }
@@ -455,19 +459,38 @@ pub fn select_speculative_draft(
         .cloned()
 }
 
-/// Parses llama.cpp's gguf-split naming convention —
-/// "&lt;name&gt;-NNNNN-of-MMMMM.gguf" (or `.gguf_v2`) — without a regex dependency.
-/// Returns `(prefix, index, total)`. Case-insensitive (matches
-/// `is_model_gguf`'s own lowercasing), so a split isn't silently missed
-/// over a `.GGUF`/`-OF-` casing difference.
-fn parse_gguf_shard(path: &str) -> Option<(String, u32, u32)> {
-    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let base = crate::modelpack::strip_gguf_ext(&base)?;
-    let (rest, total_str) = base.rsplit_once("-of-")?;
-    let total: u32 = total_str.parse().ok()?;
-    let (prefix, index_str) = rest.rsplit_once('-')?;
-    let index: u32 = index_str.parse().ok()?;
-    Some((prefix.to_string(), index, total))
+enum GgufName<'a> {
+    Standalone,
+    /// Prefix, index and total from `<prefix>-NNNNN-of-MMMMM.gguf` or `.gguf_v2`.
+    Shard(&'a str, u32, u32),
+    Malformed(&'a str),
+}
+
+/// A malformed shard must never be selected as a standalone model.
+fn parse_gguf_shard(path: &str) -> GgufName<'_> {
+    let Some(stem) = crate::modelpack::strip_gguf_ext(basename(path)) else {
+        return GgufName::Standalone;
+    };
+    if let Some((prefix, index, total)) = crate::modelpack::split_gguf_stem(stem) {
+        return match (index.parse(), total.parse()) {
+            (Ok(i), Ok(n)) => GgufName::Shard(prefix, i, n),
+            _ => GgufName::Malformed(prefix),
+        };
+    }
+    // Mask a sign before digits only to recognize malformed splits. Keep the
+    // byte offsets so a sign in the model name survives encoder matching.
+    if stem.contains("-+") || stem.contains("--") {
+        let mut masked = stem.to_owned();
+        for (i, bytes) in stem.as_bytes().windows(3).enumerate() {
+            if matches!(bytes, [b'-', b'+' | b'-', b'0'..=b'9']) {
+                masked.replace_range(i + 1..i + 2, "0");
+            }
+        }
+        if let Some((prefix, _, _)) = crate::modelpack::split_gguf_stem(&masked) {
+            return GgufName::Malformed(&stem[..prefix.len()]);
+        }
+    }
+    GgufName::Standalone
 }
 
 fn dirname(path: &str) -> &str {
@@ -483,16 +506,24 @@ fn dirname(path: &str) -> &str {
 /// Groups by directory as well as name/total: some repos put the same
 /// split basenames under multiple per-quantization subdirectories, and
 /// grouping by basename alone could merge or miscount across them.
-fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
-    let Some((prefix, _, total)) = parse_gguf_shard(&chosen.path) else {
-        return Ok(vec![chosen.clone()]);
+fn gguf_shards(models: &[&HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
+    let (prefix, total) = match parse_gguf_shard(&chosen.path) {
+        GgufName::Standalone => return Ok(vec![chosen.clone()]),
+        GgufName::Shard(prefix, _, total) => (prefix.to_lowercase(), total),
+        GgufName::Malformed(_) => {
+            anyhow::bail!("incomplete GGUF split: invalid shard {:?}", chosen.path)
+        }
     };
     let chosen_dir = dirname(&chosen.path);
     let mut shards: Vec<(u32, HfFile)> = models
         .iter()
+        .copied()
         .filter_map(|f| {
-            let (p, idx, t) = parse_gguf_shard(&f.path)?;
-            (p == prefix && t == total && dirname(&f.path) == chosen_dir).then(|| (idx, f.clone()))
+            let GgufName::Shard(p, idx, t) = parse_gguf_shard(&f.path) else {
+                return None;
+            };
+            (t == total && dirname(&f.path) == chosen_dir && p.to_lowercase() == prefix)
+                .then(|| (idx, f.clone()))
         })
         .collect();
     shards.sort_by_key(|(idx, _)| *idx);
@@ -530,20 +561,29 @@ pub(crate) fn can_fall_back_to_weights(tag: &str, err: &anyhow::Error) -> bool {
     (tag.is_empty() || tag == "latest") && err.is::<NoGgufFiles>()
 }
 
+// Check for paired audio encoders before discarding shards. Even a split
+// decoder that cannot be selected still identifies its encoder as a sidecar.
+fn primary_ggufs(files: &[HfFile]) -> Vec<&HfFile> {
+    let mut models: Vec<_> = files
+        .iter()
+        .filter(|f| f.kind == "file" && is_model_gguf(&f.path))
+        .collect();
+    let all = models.clone();
+    models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
+    models
+}
+
 /// Picks the best GGUF quant from the file listing, returning every
 /// shard of a multi-part split together. `tag` is the user-supplied
 /// quantization hint (e.g. "Q4_K_M") or empty for auto.
 pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
-    let mut models: Vec<HfFile> = files
-        .iter()
-        .filter(|f| f.kind == "file" && is_model_gguf(&f.path))
-        .cloned()
-        .collect();
-    // a paired audio encoder is a sidecar, not a model
-    let all = models.clone();
-    models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
+    let mut models = primary_ggufs(files);
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
+    }
+    models.retain(|f| !matches!(parse_gguf_shard(&f.path), GgufName::Malformed(_)));
+    if models.is_empty() {
+        anyhow::bail!("incomplete GGUF split: invalid shard index or total");
     }
 
     if !tag.is_empty() && tag != "latest" {
@@ -768,12 +808,8 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
         .collect();
     if tag.is_empty() || tag == "latest" {
         // one file per transformer: a split cannot be served
-        let models: Vec<&HfFile> = files
-            .iter()
-            .filter(|f| {
-                f.kind == "file" && is_model_gguf(&f.path) && parse_gguf_shard(&f.path).is_none()
-            })
-            .collect();
+        let mut models = primary_ggufs(&files);
+        models.retain(|f| matches!(parse_gguf_shard(&f.path), GgufName::Standalone));
         for pref in QUANT_PREFERENCE {
             let matching: Vec<&&HfFile> = models
                 .iter()
@@ -786,6 +822,10 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
             {
                 return Ok(vec![(**f).clone()]);
             }
+        }
+        // An unrecognized quant may still have a usable single-file transformer.
+        if let Some(f) = models.into_iter().min_by_key(|f| f.size) {
+            return Ok(vec![f.clone()]);
         }
     }
     select_gguf(&files, tag)
@@ -1407,6 +1447,136 @@ mod tests {
         let files = vec![file("model-Q4_K_M.gguf", 50), file("model-Q8_0.gguf", 100)];
         let got = select_gguf(&files, "Q8_0").unwrap();
         assert_eq!(got[0].path, "model-Q8_0.gguf");
+    }
+
+    #[test]
+    fn malformed_shards_are_neither_split_members_nor_standalone_models() {
+        let first = file("model-Q4_K_M-1-of-2.gguf", 10);
+        for bad in [
+            "model-Q4_K_M-+2-of-2.gguf",
+            "model-Q4_K_M-2-OF-+2.GGUF",
+            "model-Q4_K_M-1-of--2.gguf",
+            "model-Q4_K_M-00001-of-4294967296.gguf",
+            "model-Q4_K_M-4294967296-OF-2.GGUF_V2",
+        ] {
+            let bad = file(bad, 10);
+            for files in [
+                vec![first.clone(), bad.clone()],
+                vec![bad.clone(), first.clone()],
+                vec![bad.clone()],
+            ] {
+                for tag in ["Q4_K_M", ""] {
+                    let err = select_gguf(&files, tag).unwrap_err();
+                    assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+                    if files.len() == 2 {
+                        assert!(err.to_string().contains("found 1 of 2 shards"), "{err}");
+                    }
+                    assert!(!can_fall_back_to_weights(tag, &err));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diffusion_does_not_pick_a_malformed_shard_as_a_single_model() {
+        let good = file("model-Q4_K_M.gguf", 20);
+        for path in [
+            "model-Q4_K_M-+1-of-2.gguf",
+            "model-distilled-Q4_K_M-00001-of-4294967296.gguf",
+        ] {
+            let bad = file(path, 10);
+            assert!(select_diffusion_gguf(std::slice::from_ref(&bad), "").is_err());
+            let picked = select_diffusion_gguf(&[bad, good.clone()], "").unwrap();
+            assert_eq!(picked[0].path, good.path);
+        }
+    }
+
+    #[test]
+    fn a_malformed_decoder_still_marks_its_audio_encoder_as_a_sidecar() {
+        let encoder = file("audio/m-+v2-Encoder-F16.gguf", 5);
+        for suffix in ["+1-of-2", "1-of-+2", "1-OF--2", "1-of-4294967296"] {
+            let decoder = file(&format!("audio/M-+v2-Q4_K_M-{suffix}.gguf"), 10);
+            let pair = [encoder.clone(), decoder];
+            for tag in ["", "F16", "Q4_K_M"] {
+                let err = select_gguf(&pair, tag).unwrap_err();
+                assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+            }
+        }
+        let other = file("elsewhere/m-+v2-Q4_K_M-+1-of-2.gguf", 10);
+        let picked = select_gguf(&[encoder.clone(), other], "").unwrap();
+        assert_eq!(picked[0].path, encoder.path);
+    }
+
+    #[test]
+    fn diffusion_fallback_skips_a_smaller_paired_audio_encoder() {
+        let model = file("ltx-2-BF16.gguf", 20);
+        let encoder = file("ltx-2-Encoder-F16.gguf", 5);
+        let files = [encoder.clone(), model.clone()];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked[0].path, model.path);
+        }
+        // An encoder in a different directory can be a standalone model.
+        let other = file("other/ltx-2-BF16.gguf", 20);
+        let picked = select_diffusion_gguf(&[encoder.clone(), other], "").unwrap();
+        assert_eq!(picked[0].path, encoder.path);
+    }
+
+    #[test]
+    fn diffusion_checks_for_a_decoder_before_excluding_shards() {
+        let files = [
+            file("ltx-2-Encoder-F16.gguf", 5),
+            file("ltx-2-BF16-1-of-2.gguf", 10),
+            file("ltx-2-BF16-2-of-2.gguf", 10),
+        ];
+        for tag in ["", "latest"] {
+            let err = select_diffusion_gguf(&files[..2], tag).unwrap_err();
+            assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
+            assert_eq!(select_diffusion_gguf(&files, tag).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn paired_encoder_with_a_trailing_separator_on_the_split_prefix() {
+        let files = [
+            file("m-Q4_K_M--1-of-2.gguf", 10),
+            file("m-Q4_K_M--2-of-2.gguf", 10),
+            file("m-Encoder-F16.gguf", 5),
+        ];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked[0].path, files[0].path);
+            assert_eq!(picked.len(), 2);
+            assert_eq!(
+                select_audio_encoder(&files, &picked[0]).unwrap().path,
+                files[2].path
+            );
+        }
+    }
+
+    #[test]
+    fn default_diffusion_fallback_prefers_a_standalone_transformer() {
+        let files = [
+            file("model-BF16-1-of-2.gguf", 1),
+            file("model-BF16-2-of-2.gguf", 2),
+            file("model-custom.gguf", 10),
+        ];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked.len(), 1);
+            assert_eq!(picked[0].path, files[2].path);
+            assert_eq!(select_diffusion_gguf(&files[..2], tag).unwrap().len(), 2);
+        }
+        assert_eq!(select_diffusion_gguf(&files, "BF16").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_plus_in_the_model_name_does_not_disqualify_a_split() {
+        let files = [
+            file("model-+v2-Q4_K_M-2-of-2.gguf", 10),
+            file("model-+v2-Q4_K_M-1-of-2.gguf", 10),
+        ];
+        assert_eq!(select_gguf(&files, "").unwrap().len(), 2);
     }
 
     #[test]
