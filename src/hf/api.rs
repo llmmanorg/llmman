@@ -395,7 +395,10 @@ fn basename(path: &str) -> &str {
 fn gguf_stem(path: &str) -> Option<String> {
     let unsplit = match parse_gguf_shard(path) {
         // Even an unusable decoder identifies its matching encoder as a sidecar.
-        GgufName::Shard(prefix, _, _) | GgufName::Malformed(prefix) => prefix.to_lowercase(),
+        GgufName::Shard(prefix, _, _) | GgufName::Malformed(prefix) => {
+            // An extra separator before the shard index is not a quant.
+            prefix.trim_end_matches('-').to_lowercase()
+        }
         GgufName::Standalone => crate::modelpack::strip_gguf_ext(basename(path))?.to_lowercase(),
     };
     unsplit.rsplit_once('-').map(|(stem, _)| stem.to_owned())
@@ -1530,6 +1533,24 @@ mod tests {
             let err = select_diffusion_gguf(&files[..2], tag).unwrap_err();
             assert!(err.to_string().contains("incomplete GGUF split"), "{err}");
             assert_eq!(select_diffusion_gguf(&files, tag).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn paired_encoder_with_a_trailing_separator_on_the_split_prefix() {
+        let files = [
+            file("m-Q4_K_M--1-of-2.gguf", 10),
+            file("m-Q4_K_M--2-of-2.gguf", 10),
+            file("m-Encoder-F16.gguf", 5),
+        ];
+        for tag in ["", "latest"] {
+            let picked = select_diffusion_gguf(&files, tag).unwrap();
+            assert_eq!(picked[0].path, files[0].path);
+            assert_eq!(picked.len(), 2);
+            assert_eq!(
+                select_audio_encoder(&files, &picked[0]).unwrap().path,
+                files[2].path
+            );
         }
     }
 
