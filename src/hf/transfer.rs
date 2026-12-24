@@ -316,10 +316,7 @@ mod docker {
                 }
                 (layers, filepath_annotation)
             }
-            // Only fall back to safetensors when the repo has no GGUF
-            // files at all — a user-requested tag/quant that doesn't
-            // exist should be a hard error, not a silent format switch.
-            Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
+            Err(e) if !api::can_fall_back_to_weights(&tag, &e) => return Err(e),
             Err(_) => {
                 // refused as in `pull`
                 if api::may_be_nemo_asr_checkpoint(&files) {
