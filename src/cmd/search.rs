@@ -607,12 +607,17 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             _ => Vec::new(),
         };
     }
-    let Ok(default) = hf::api::select_gguf(files, "") else {
-        let weights = hf::api::select_downloadable_hf_files(files);
-        if weights.is_empty() {
-            return Vec::new();
+    let default = match hf::api::select_gguf(files, "") {
+        Ok(picked) => picked,
+        Err(e) if hf::api::can_fall_back_to_weights("", &e) => {
+            let weights = hf::api::select_downloadable_hf_files(files);
+            if weights.is_empty() {
+                return Vec::new();
+            }
+            return only(Some(size(&weights)).filter(|&s| s > 0));
         }
-        return only(Some(size(&weights)).filter(|&s| s > 0));
+        // A broken default split need not prevent pulling other quants by tag.
+        Err(_) => Vec::new(),
     };
     let projector = hf::api::select_mmproj(files).map_or(0, |f| f.size.max(0) as u64);
     let mut seen = std::collections::HashSet::new();
@@ -1204,6 +1209,20 @@ mod tests {
             lfs: None,
             xet_hash: None,
         }
+    }
+
+    #[test]
+    fn an_invalid_default_split_keeps_other_quantizations_visible() {
+        let files = [
+            file_of("m-Q4_K_M-00001-of-00002.gguf", 10),
+            file_of("m-Q4_K_M-00003-of-00002.gguf", 10),
+            file_of("m-Q8_0.gguf", 40),
+            file_of("model.safetensors", 80),
+        ];
+        let variants = hugging_face_variants("hf.co/o/M", &files);
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].tag, "Q8_0");
+        assert!(!variants[0].default);
     }
 
     #[test]

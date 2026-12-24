@@ -497,12 +497,6 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
         .collect();
     shards.sort_by_key(|(idx, _)| *idx);
     shards.dedup_by_key(|(idx, _)| *idx);
-    if shards.len() as u32 != total {
-        anyhow::bail!(
-            "incomplete GGUF split {prefix:?}: found {} of {total} shards",
-            shards.len()
-        );
-    }
     // An out-of-range index can mask a missing shard even after deduplication.
     if let Some((index, file)) = shards.iter().find(|(i, _)| !(1..=total).contains(i)) {
         anyhow::bail!(
@@ -510,7 +504,30 @@ fn gguf_shards(models: &[HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
             file.path
         );
     }
+    if shards.len() as u32 != total {
+        anyhow::bail!(
+            "incomplete GGUF split {prefix:?}: found {} of {total} shards",
+            shards.len()
+        );
+    }
     Ok(shards.into_iter().map(|(_, f)| f).collect())
+}
+
+#[derive(Debug)]
+struct NoGgufFiles;
+
+impl std::fmt::Display for NoGgufFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no GGUF model files found in repository")
+    }
+}
+
+impl std::error::Error for NoGgufFiles {}
+
+/// A default pull can use other weights only when no GGUF model was found.
+/// An incomplete split or an explicitly requested quant must surface its error.
+pub(crate) fn can_fall_back_to_weights(tag: &str, err: &anyhow::Error) -> bool {
+    (tag.is_empty() || tag == "latest") && err.is::<NoGgufFiles>()
 }
 
 /// Picks the best GGUF quant from the file listing, returning every
@@ -526,7 +543,7 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     let all = models.clone();
     models.retain(|f| !all.iter().any(|d| is_decoder_of_encoder(f, d)));
     if models.is_empty() {
-        anyhow::bail!("no GGUF model files found in repository");
+        anyhow::bail!(NoGgufFiles);
     }
 
     if !tag.is_empty() && tag != "latest" {
@@ -1408,13 +1425,17 @@ mod tests {
     }
 
     #[test]
-    fn select_gguf_rejects_out_of_range_shards_even_when_the_count_matches() {
+    fn select_gguf_names_the_out_of_range_shard_even_when_the_count_matches() {
         for bad in [
             "m-Q4_K_M-00000-of-00002.gguf",
             "m-Q4_K_M-00003-of-00002.gguf",
         ] {
-            let files = [file("m-Q4_K_M-00001-of-00002.gguf", 10), file(bad, 10)];
+            let mut files = vec![file("m-Q4_K_M-00001-of-00002.gguf", 10), file(bad, 10)];
             let err = select_gguf(&files, "Q4_K_M").unwrap_err();
+            assert!(err.to_string().contains(bad), "{err}");
+
+            files.push(file("m-Q4_K_M-00002-of-00002.gguf", 10));
+            let err = select_gguf(&files, "").unwrap_err();
             assert!(err.to_string().contains(bad), "{err}");
         }
     }
