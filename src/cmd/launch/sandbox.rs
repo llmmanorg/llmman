@@ -124,7 +124,12 @@ const NVX_LAYER_ENV: &str = "LLMMAN_NVX_LAYER";
 const NVX_SCRATCH_ENV: &str = "LLMMAN_NVX_SCRATCH";
 const NVX_GATEWAY: &str = "192.0.2.1";
 const NVX_NET: &str = "192.0.2.2/24";
+const NVX_WORKLOAD_USER_ENV: &str = "LLMMAN_NVX_WORKLOAD_USER";
 const NVX_WORKLOAD_USER: &str = "65534:65534";
+const NVX_MEMORY_ENV: &str = "LLMMAN_NVX_MEMORY_MIB";
+const NVX_TIMEOUT_ENV: &str = "LLMMAN_NVX_TIMEOUT";
+const NVX_DEFAULT_TIMEOUT: &str = "86400";
+const NVX_MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 const NVX_GUEST_HOME: &str = "/home/llmman";
 const NVX_ENV_FILE_MAX_BYTES: usize = 1024 * 1024;
 
@@ -186,6 +191,9 @@ struct NvxConfig {
     layer_path: PathBuf,
     layer_uuid: String,
     scratch: Option<PathBuf>,
+    workload_user: String,
+    memory_mib: Option<u32>,
+    timeout: String,
 }
 
 struct Active {
@@ -1331,11 +1339,75 @@ fn nvx_config_from_env() -> anyhow::Result<NvxConfig> {
         }
         _ => None,
     };
+    let workload_user = match std::env::var(NVX_WORKLOAD_USER_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_workload_user(&val)?,
+        _ => NVX_WORKLOAD_USER.to_string(),
+    };
+    let memory_mib = match std::env::var(NVX_MEMORY_ENV) {
+        Ok(val) if !val.trim().is_empty() => Some(parse_nvx_memory_mib(&val)?),
+        _ => None,
+    };
+    let timeout = match std::env::var(NVX_TIMEOUT_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_timeout(&val)?,
+        _ => NVX_DEFAULT_TIMEOUT.to_string(),
+    };
     Ok(NvxConfig {
         layer_path,
         layer_uuid,
         scratch,
+        workload_user,
+        memory_mib,
+        timeout,
     })
+}
+
+fn parse_nvx_memory_mib(raw: &str) -> anyhow::Result<u32> {
+    let mib: u32 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("{NVX_MEMORY_ENV} {raw:?} must be a positive integer (MiB)"))?;
+    anyhow::ensure!(mib >= 1, "{NVX_MEMORY_ENV} must be at least 1 MiB");
+    Ok(mib)
+}
+
+fn parse_nvx_timeout(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let secs: f64 = trimmed
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite() && *s > 0.0 && *s <= NVX_MAX_TIMEOUT_SECS)
+        .with_context(|| {
+            format!(
+                "{NVX_TIMEOUT_ENV} {trimmed:?} must be finite seconds in (0, {NVX_MAX_TIMEOUT_SECS}]"
+            )
+        })?;
+    let _ = secs;
+    Ok(trimmed.to_string())
+}
+
+fn parse_nvx_workload_user(raw: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    let (uid_s, gid_s) = raw
+        .split_once(':')
+        .with_context(|| format!("{NVX_WORKLOAD_USER_ENV} must be <uid>:<gid>"))?;
+    let parse_id = |label: &str, part: &str| -> anyhow::Result<u32> {
+        anyhow::ensure!(
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            "{NVX_WORKLOAD_USER_ENV} {label} {part:?} must be decimal digits"
+        );
+        let id: u32 = part
+            .parse()
+            .with_context(|| format!("{NVX_WORKLOAD_USER_ENV} {label} {part:?} out of range"))?;
+        anyhow::ensure!(
+            id != 0 && id != u32::MAX,
+            "{NVX_WORKLOAD_USER_ENV} {label} must be between 1 and {}",
+            u32::MAX - 1
+        );
+        Ok(id)
+    };
+    let uid = parse_id("UID", uid_s)?;
+    let gid = parse_id("GID", gid_s)?;
+    Ok(format!("{uid}:{gid}"))
 }
 
 fn parse_nvx_layer(raw: &str) -> anyhow::Result<(PathBuf, String)> {
@@ -1469,6 +1541,8 @@ fn nvx_args(
         "run".into(),
         "--hypervisor".into(),
         "auto".into(),
+        "--timeout".into(),
+        config.timeout.clone(),
         "--layer".into(),
         format!("distro,{},{}", utf8(&config.layer_path)?, config.layer_uuid),
     ];
@@ -1481,9 +1555,11 @@ fn nvx_args(
         ]),
         None => args.extend(["--upper".into(), "ram".into()]),
     }
+    args.extend(["--workload-user".into(), config.workload_user.clone()]);
+    if let Some(mib) = config.memory_mib {
+        args.extend(["--memory-mib".into(), mib.to_string()]);
+    }
     args.extend([
-        "--workload-user".into(),
-        NVX_WORKLOAD_USER.into(),
         "--mount-owner".into(),
         "vmm".into(),
         "--net".into(),
@@ -1533,11 +1609,37 @@ fn run_nvx(
     env: &[(String, String)],
     remove_env: &[&str],
 ) -> anyhow::Result<i32> {
-    let config = active.nvx.as_ref().context("no nvx config prepared")?;
     let sandbox_home = crate::data_root()?
         .join("sandbox")
         .join(&active.integration);
-    std::fs::create_dir_all(&sandbox_home)
+    let workdir = std::env::current_dir()?;
+    run_nvx_with(
+        active,
+        Path::new(Sandbox::Nvx.cli()),
+        &sandbox_home,
+        &workdir,
+        bin,
+        args,
+        env,
+        remove_env,
+        |cmd| status_code(cmd, "nvx"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_nvx_with(
+    active: &Active,
+    nvx_bin: &Path,
+    sandbox_home: &Path,
+    workdir: &Path,
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    remove_env: &[&str],
+    runner: impl FnOnce(Command) -> anyhow::Result<i32>,
+) -> anyhow::Result<i32> {
+    let config = active.nvx.as_ref().context("no nvx config prepared")?;
+    std::fs::create_dir_all(sandbox_home)
         .with_context(|| format!("create {}", sandbox_home.display()))?;
     let sandbox_home = sandbox_home
         .canonicalize()
@@ -1584,9 +1686,9 @@ fn run_nvx(
     })?;
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
-    let workdir = std::env::current_dir()?
+    let workdir = workdir
         .canonicalize()
-        .context("resolve current directory")?;
+        .with_context(|| format!("resolve {}", workdir.display()))?;
     let command = guest_command(bin, args)?;
     let argv = nvx_args(
         config,
@@ -1597,9 +1699,9 @@ fn run_nvx(
         &command,
     )?;
 
-    let mut cmd = Command::new(Sandbox::Nvx.cli());
+    let mut cmd = Command::new(nvx_bin);
     cmd.args(argv);
-    status_code(cmd, "nvx")
+    runner(cmd)
 }
 
 fn status_code(mut cmd: Command, what: &str) -> anyhow::Result<i32> {
@@ -2910,6 +3012,9 @@ mod tests {
                 layer_path: PathBuf::from("/opt/ubuntu.erofs"),
                 layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
                 scratch: None,
+                workload_user: NVX_WORKLOAD_USER.into(),
+                memory_mib: None,
+                timeout: NVX_DEFAULT_TIMEOUT.into(),
             },
             &mounts,
             Path::new("/tmp/env.json"),
@@ -2926,6 +3031,8 @@ mod tests {
                 "run",
                 "--hypervisor",
                 "auto",
+                "--timeout",
+                "86400",
                 "--layer",
                 "distro,/opt/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59",
                 "--upper",
@@ -2970,6 +3077,9 @@ mod tests {
                 layer_path: PathBuf::from("/opt/ubuntu.erofs"),
                 layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
                 scratch: Some(PathBuf::from("/opt/scratch.ext4")),
+                workload_user: "1000:1000".into(),
+                memory_mib: Some(1024),
+                timeout: "180".into(),
             },
             &mounts,
             Path::new("/tmp/env.json"),
@@ -2981,6 +3091,152 @@ mod tests {
         assert!(scratch_args
             .windows(4)
             .any(|w| { w == ["--upper", "scratch", "--scratch", "/opt/scratch.ext4"] }));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--workload-user", "1000:1000"]));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--memory-mib", "1024"]));
+        assert!(scratch_args.windows(2).any(|w| w == ["--timeout", "180"]));
+    }
+
+    #[test]
+    fn nvx_parses_memory_mib_and_timeout_and_rejects_invalid() {
+        assert_eq!(parse_nvx_memory_mib("1024").unwrap(), 1024);
+        assert_eq!(parse_nvx_memory_mib(" 512 ").unwrap(), 512);
+        for bad in ["", "0", "-1", "1024m", "999999999999"] {
+            assert!(parse_nvx_memory_mib(bad).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(parse_nvx_timeout("300").unwrap(), "300");
+        assert_eq!(parse_nvx_timeout(" 0.5 ").unwrap(), "0.5");
+        for bad in ["", "0", "-5", "nan", "inf", "1e400", "99999999", "abc"] {
+            assert!(parse_nvx_timeout(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nvx_parses_workload_user_and_rejects_root_or_invalid() {
+        assert_eq!(parse_nvx_workload_user("1000:1000").unwrap(), "1000:1000");
+        assert_eq!(
+            parse_nvx_workload_user(" 65534:65534 ").unwrap(),
+            "65534:65534"
+        );
+        for bad in [
+            "",
+            "1000",
+            "0:1000",
+            "1000:0",
+            "4294967295:1000",
+            "1000:4294967295",
+            "4294967296:1000",
+            "+1000:1000",
+            "root:root",
+            "1000:1000:1000",
+        ] {
+            assert!(
+                parse_nvx_workload_user(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_nvx_passes_private_env_file_rejects_symlink_git_and_returns_exit_code() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let sbx_home = tmp.path().join("sbx-home");
+        let state_dir = tmp.path().join("state");
+        let trace_args = tmp.path().join("args.txt");
+        let trace_env = tmp.path().join("env.json");
+        let trace_mode = tmp.path().join("mode.txt");
+        let trace_err = tmp.path().join("err.txt");
+        let fake_nvx = tmp.path().join("fake-nvx");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let script = format!(
+            "#!/bin/sh\nexec 2>\"{err}\"\nset -eu\nprintf '%s\\n' \"$@\" > \"{args}\"\nenv_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--environment-file\" ]; then shift; env_file=\"$1\"; fi\n  shift || true\ndone\nls -la \"$env_file\" >&2\ncp \"$env_file\" \"{env}\"\nstat -c '%a' \"$env_file\" > \"{mode}\"\nexit 42\n",
+            err = trace_err.display(),
+            args = trace_args.display(),
+            env = trace_env.display(),
+            mode = trace_mode.display(),
+        );
+        std::fs::write(&fake_nvx, script).unwrap();
+        std::fs::set_permissions(&fake_nvx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let active = Active {
+            sandbox: Sandbox::Nvx,
+            integration: "claude".into(),
+            workspace: ws.clone(),
+            home: tmp.path().join("host-home"),
+            image: None,
+            nvx: Some(NvxConfig {
+                layer_path: tmp.path().join("ubuntu.erofs"),
+                layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                scratch: None,
+                workload_user: "1000:1000".into(),
+                memory_mib: Some(1024),
+                timeout: "180".into(),
+            }),
+            state: vec![State::Dir(state_dir)],
+        };
+
+        let run_direct = |mut cmd: Command| Ok(cmd.status()?.code().unwrap_or(1));
+        let code = run_nvx_with(
+            &active,
+            &fake_nvx,
+            &sbx_home,
+            &ws,
+            Path::new("/usr/local/bin/claude"),
+            &strings(&["-p", "hi"]),
+            &[("OPENAI_API_KEY".into(), "sk-run-nvx-secret".into())],
+            &["CLEAR_ME"],
+            run_direct,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            42,
+            "fake-nvx stderr: {}",
+            std::fs::read_to_string(&trace_err).unwrap_or_default()
+        );
+
+        let args_text = std::fs::read_to_string(&trace_args).unwrap();
+        assert!(args_text.contains("--entrypoint\n/usr/bin/env\n"));
+        assert!(args_text.contains("--arg=-u\n--arg=CLEAR_ME\n--arg=--\n--arg=claude\n"));
+        assert!(args_text.contains("--workload-user\n1000:1000\n"));
+        assert!(args_text.contains("--memory-mib\n1024\n"));
+        assert!(args_text.contains("--timeout\n180\n"));
+        assert!(args_text.contains("--mount-deny\n"));
+        assert!(!args_text.contains("sk-run-nvx-secret"));
+
+        let env_json = std::fs::read_to_string(&trace_env).unwrap();
+        assert!(env_json.contains("OPENAI_API_KEY=sk-run-nvx-secret"));
+        assert!(env_json.contains("HOME=/home/llmman"));
+        assert_eq!(std::fs::read_to_string(&trace_mode).unwrap().trim(), "600");
+
+        // Replace .git with a symlink and confirm fail-closed refusal
+        let target = tmp.path().join("outside");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::remove_dir_all(ws.join(".git")).unwrap();
+        symlink(&target, ws.join(".git")).unwrap();
+        let err = run_nvx_with(
+            &active,
+            &fake_nvx,
+            &sbx_home,
+            &ws,
+            Path::new("/usr/local/bin/claude"),
+            &[],
+            &[],
+            &[],
+            run_direct,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must not be a symlink"), "{err}");
     }
 
     #[test]

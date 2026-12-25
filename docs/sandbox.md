@@ -159,12 +159,25 @@ Mac restarts. Run the command again after a restart.
   integration creates get their real permissions on the host.
 - **nvx** boots an EROFS or GPT Linux layer rather than an OCI container
   image. Set `LLMMAN_NVX_LAYER=<path>,<uuid>` to a layer that has `/usr/bin/env` and the
-  integration CLI installed on `PATH` (for example built via `nvx`'s layer
-  scripts with the agent binary added), and optionally `LLMMAN_NVX_SCRATCH`
-  to an ext4 scratch image (defaults to `--upper ram`). `nvx` runs the
-  workload as `65534:65534` with `--mount-owner vmm`: host workspace and
-  state directories must allow writes by that UID (or match a custom layer's
-  user). Environment variables are passed through a private `0600` JSON file
+  integration CLI installed on `nvx`'s default `PATH`
+  (`/usr/sbin:/usr/bin:/sbin:/bin`, so `/usr/bin` rather than
+  `/usr/local/bin`), optionally `LLMMAN_NVX_SCRATCH` to an ext4 scratch image
+  (defaults to `--upper ram`), optionally `LLMMAN_NVX_MEMORY_MIB` (for
+  example `1024` for Bun/Node agents, as `nvx` defaults to `256`), and
+  optionally `LLMMAN_NVX_TIMEOUT` in seconds (defaults to `86400` so `nvx`'s
+  `60`s default does not end interactive sessions). By default `nvx` runs
+  the workload as `65534:65534` with `--mount-owner vmm`: host workspace,
+  `sandbox_home`, and state directories must allow writes by that UID, or set
+  `LLMMAN_NVX_WORKLOAD_USER=<uid>:<gid>` to match an account present in the
+  custom layer. Integrations that ignore config-dir env vars and hardcode
+  `$HOME/.<tool>` (for example `aider`, `gemini`, `openclaw`, and `claude`
+  without `CLAUDE_CONFIG_DIR`) use `/home/llmman` rather than the mounted host
+  state directory. Agents that keep SQLite WAL databases in their data or
+  state directories (such as `opencode`'s `opencode.db`) currently hang after
+  schema bootstrap on `nvx`'s `virtio-fs` mounts unless the guest layer itself
+  redirects `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME` to guest `/tmp`
+  (setting those variables on the host also moves `llmman`'s mounted
+  `State::Dir` targets). Environment variables are passed through a private `0600` JSON file
   (`--environment-file`) rather than on the command line.
 - **openshell** creates the sandbox with OpenShell's default filesystem
   policy plus a writable `/home/agent`, since the default hides the
