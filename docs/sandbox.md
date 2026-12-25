@@ -70,7 +70,10 @@ as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
   workspace at its host path, and mounts state directories that do not
   overlap them. Because `nvx` rejects nested mounts, `.git` is hidden with
   `--mount-deny .git` rather than mounted read-only (so `git` commands inside
-  the guest will not see repository history).
+  the guest will not see repository history). Only the workspace's top-level
+  `.git` is hidden, and as with the image-based sandboxes nothing stops the
+  integration from creating one, so check a repository it created before you
+  run `git` in it.
 - **openshell** has no bind mounts by default. The workspace is uploaded
   (skipping `.gitignore`d files), and llmman prints the `openshell sandbox
   download` command that copies the changes back when the integration

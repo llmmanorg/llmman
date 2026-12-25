@@ -1372,7 +1372,7 @@ fn parse_nvx_memory_mib(raw: &str) -> anyhow::Result<u32> {
 
 fn parse_nvx_timeout(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
-    let secs: f64 = trimmed
+    trimmed
         .parse()
         .ok()
         .filter(|s: &f64| s.is_finite() && *s > 0.0 && *s <= NVX_MAX_TIMEOUT_SECS)
@@ -1381,7 +1381,6 @@ fn parse_nvx_timeout(raw: &str) -> anyhow::Result<String> {
                 "{NVX_TIMEOUT_ENV} {trimmed:?} must be finite seconds in (0, {NVX_MAX_TIMEOUT_SECS}]"
             )
         })?;
-    let _ = secs;
     Ok(trimmed.to_string())
 }
 
@@ -1431,6 +1430,40 @@ fn is_hyphenated_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
         })
+}
+
+/// Whether the Unix mode bits let `user` (`<uid>:<gid>`) write a directory
+/// owned by `uid`:`gid`. ACLs are not considered.
+#[cfg(unix)]
+fn nvx_can_write(user: &str, uid: u32, gid: u32, mode: u32) -> bool {
+    let Some((user_uid, user_gid)) = user.split_once(':') else {
+        return false;
+    };
+    let needed = if user_uid.parse() == Ok(uid) {
+        0o300
+    } else if user_gid.parse() == Ok(gid) {
+        0o030
+    } else {
+        0o003
+    };
+    mode & needed == needed
+}
+
+/// Warns, rather than leaving the integration to fail with `Permission
+/// denied` inside the guest.
+#[cfg(unix)]
+fn nvx_warn_unwritable(user: &str, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !nvx_can_write(user, meta.uid(), meta.gid(), meta.mode()) {
+        eprintln!(
+            "[llmman] nvx workload user {user} may not be able to write {}; \
+             see {NVX_WORKLOAD_USER_ENV}",
+            dir.display()
+        );
+    }
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -1681,6 +1714,10 @@ fn run_nvx_with(
     }
 
     let mounts = nvx_mounts(&workspace, &sandbox_home, &canonical_state, deny_dot_git)?;
+    #[cfg(unix)]
+    for mount in &mounts.mounts {
+        nvx_warn_unwritable(&config.workload_user, Path::new(&mount.host));
+    }
     let env_map = guest_env(Path::new(NVX_GUEST_HOME), env, |name| {
         std::env::var(name).ok()
     })?;
@@ -2911,6 +2948,17 @@ mod tests {
                 "hi"
             ])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvx_can_write_follows_owner_group_and_other_bits() {
+        assert!(nvx_can_write("1000:1000", 1000, 1000, 0o755));
+        assert!(!nvx_can_write("65534:65534", 1000, 1000, 0o755));
+        assert!(nvx_can_write("65534:1000", 1000, 1000, 0o775));
+        assert!(nvx_can_write("65534:65534", 1000, 1000, 0o757));
+        // The owner's bits apply even when others have more.
+        assert!(!nvx_can_write("1000:1000", 1000, 1000, 0o577));
     }
 
     #[test]
