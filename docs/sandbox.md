@@ -22,8 +22,9 @@ llmman launch codex --model qwen3.8 --sandbox microsandbox -- exec "Explain this
 | `apple-container` | The same, in an Apple `container` VM | macOS on Apple silicon |
 | `microsandbox` | The same, in a microsandbox (`msb`) microVM | Linux with KVM, macOS on Apple silicon |
 | `openshell` | The same, in an NVIDIA OpenShell sandbox, with the workspace uploaded | Wherever the OpenShell gateway runs |
+| `nvx` | The integration from an EROFS/GPT layer, in a Microsoft NVX (`nvx`) OpenVMM microVM | Linux with KVM or MSHV |
 
-Windows is not supported except through `sbx`.
+Windows is not supported except through `sbx`. `nvx` is Linux-only for now.
 
 `--optimizer tk` is refused with every sandbox: its hook runs this
 machine's `llmman`, which a sandbox does not have. See
@@ -65,6 +66,14 @@ as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
   `~/.claude.json` is not shared, because a bind-mounted file cannot be
   replaced by renaming another over it. The integration keeps its own copy
   in the sandbox's home.
+- **nvx** mounts `sandbox_home` separately at `/home/llmman`, mounts the
+  workspace at its host path, and mounts state directories that do not
+  overlap them. Because `nvx` rejects nested mounts, `.git` is hidden with
+  `--mount-deny .git` rather than mounted read-only (so `git` commands inside
+  the guest will not see repository history). Only the workspace's top-level
+  `.git` is hidden, and as with the image-based sandboxes nothing stops the
+  integration from creating one, so check a repository it created before you
+  run `git` in it.
 - **openshell** has no bind mounts by default. The workspace is uploaded
   (skipping `.gitignore`d files), and llmman prints the `openshell sandbox
   download` command that copies the changes back when the integration
@@ -118,6 +127,7 @@ the address the sandbox reaches it at:
 | `apple-container` | `host.container.internal` |
 | `microsandbox` | `host.microsandbox.internal` (with `--net public,host`) |
 | `openshell` | `host.openshell.internal`, which llmman opens in the sandbox's network policy |
+| `nvx` | `192.0.2.1` (with `--net 192.0.2.2/24 --network-profile portable`, guest-to-host only) |
 
 A daemon that `LLMMAN_HOST` points at another machine is reached at that
 address. A loopback daemon with TLS (`https://`) is refused whenever the
@@ -150,6 +160,28 @@ Mac restarts. Run the command again after a restart.
   change the labels of your own files.
 - **microsandbox** mounts with `host-perms=mirror`, so files the
   integration creates get their real permissions on the host.
+- **nvx** boots an EROFS or GPT Linux layer rather than an OCI container
+  image. Set `LLMMAN_NVX_LAYER=<path>,<uuid>` to a layer that has `/usr/bin/env` and the
+  integration CLI installed on `nvx`'s default `PATH`
+  (`/usr/sbin:/usr/bin:/sbin:/bin`, so `/usr/bin` rather than
+  `/usr/local/bin`), optionally `LLMMAN_NVX_SCRATCH` to an ext4 scratch image
+  (defaults to `--upper ram`), optionally `LLMMAN_NVX_MEMORY_MIB` (for
+  example `1024` for Bun/Node agents, as `nvx` defaults to `256`), and
+  optionally `LLMMAN_NVX_TIMEOUT` in seconds (defaults to `86400` so `nvx`'s
+  `60`s default does not end interactive sessions). By default `nvx` runs
+  the workload as `65534:65534` with `--mount-owner vmm`: host workspace,
+  `sandbox_home`, and state directories must allow writes by that UID, or set
+  `LLMMAN_NVX_WORKLOAD_USER=<uid>:<gid>` to match an account present in the
+  custom layer. Integrations that ignore config-dir env vars and hardcode
+  `$HOME/.<tool>` (for example `aider`, `gemini`, `openclaw`, and `claude`
+  without `CLAUDE_CONFIG_DIR`) use `/home/llmman` rather than the mounted host
+  state directory. Agents that keep SQLite WAL databases in their data or
+  state directories (such as `opencode`'s `opencode.db`) currently hang after
+  schema bootstrap on `nvx`'s `virtio-fs` mounts unless the guest layer itself
+  redirects `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME` to guest `/tmp`
+  (setting those variables on the host also moves `llmman`'s mounted
+  `State::Dir` targets). Environment variables are passed through a private `0600` JSON file
+  (`--environment-file`) rather than on the command line.
 - **openshell** creates the sandbox with OpenShell's default filesystem
   policy plus a writable `/home/agent`, since the default hides the
   integration in the image's home. Names are `llm-<time>-<pid>`: the Docker
