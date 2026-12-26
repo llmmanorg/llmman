@@ -122,15 +122,118 @@ fn clip_len(samples: &[i16]) -> usize {
     super::salm_realtime::quietest_cut(prefix, window).max(earliest)
 }
 
+/// Whisper's English names beyond the speech-LM hint vocabulary, including
+/// the aliases in openai/whisper's tokenizer. Resolve Norwegian to `no`
+/// before the speech-LM table, which also uses that name for `nn`.
+fn language_code(input: &str) -> Option<&str> {
+    const NAMES: &[(&str, &str)] = &[
+        ("af", "Afrikaans"),
+        ("sq", "Albanian"),
+        ("am", "Amharic"),
+        ("as", "Assamese"),
+        ("az", "Azerbaijani"),
+        ("ba", "Bashkir"),
+        ("eu", "Basque"),
+        ("be", "Belarusian"),
+        ("bs", "Bosnian"),
+        ("br", "Breton"),
+        ("my", "Burmese"),
+        ("yue", "Cantonese"),
+        ("es", "Castilian"),
+        ("ca", "Catalan"),
+        ("fo", "Faroese"),
+        ("nl", "Flemish"),
+        ("gl", "Galician"),
+        ("ka", "Georgian"),
+        ("gu", "Gujarati"),
+        ("ht", "Haitian"),
+        ("ht", "Haitian Creole"),
+        ("ha", "Hausa"),
+        ("haw", "Hawaiian"),
+        ("is", "Icelandic"),
+        ("jw", "Javanese"),
+        ("kn", "Kannada"),
+        ("kk", "Kazakh"),
+        ("km", "Khmer"),
+        ("lo", "Lao"),
+        ("la", "Latin"),
+        ("lb", "Letzeburgesch"),
+        ("ln", "Lingala"),
+        ("lb", "Luxembourgish"),
+        ("mk", "Macedonian"),
+        ("mg", "Malagasy"),
+        ("ms", "Malay"),
+        ("ml", "Malayalam"),
+        ("zh", "Mandarin"),
+        ("mi", "Maori"),
+        ("mr", "Marathi"),
+        ("ro", "Moldavian"),
+        ("ro", "Moldovan"),
+        ("mn", "Mongolian"),
+        ("my", "Myanmar"),
+        ("ne", "Nepali"),
+        ("no", "Norwegian"),
+        ("nn", "Nynorsk"),
+        ("oc", "Occitan"),
+        ("pa", "Panjabi"),
+        ("ps", "Pashto"),
+        ("fa", "Persian"),
+        ("pa", "Punjabi"),
+        ("ps", "Pushto"),
+        ("sa", "Sanskrit"),
+        ("sr", "Serbian"),
+        ("sn", "Shona"),
+        ("sd", "Sindhi"),
+        ("si", "Sinhala"),
+        ("si", "Sinhalese"),
+        ("so", "Somali"),
+        ("su", "Sundanese"),
+        ("sw", "Swahili"),
+        ("tl", "Tagalog"),
+        ("tg", "Tajik"),
+        ("tt", "Tatar"),
+        ("te", "Telugu"),
+        ("bo", "Tibetan"),
+        ("tk", "Turkmen"),
+        ("ur", "Urdu"),
+        ("uz", "Uzbek"),
+        ("ca", "Valencian"),
+        ("cy", "Welsh"),
+        ("yi", "Yiddish"),
+        ("yo", "Yoruba"),
+    ];
+    if let Some((code, _)) = NAMES
+        .iter()
+        .chain(super::salm::LANGUAGES)
+        .find(|(_, name)| name.eq_ignore_ascii_case(input))
+    {
+        return Some(code);
+    }
+    let mut parts = input.split(['-', '_']);
+    let primary = parts.next()?;
+    // Use only the primary subtag, retaining the model as the authority
+    // on which codes it can decode.
+    if primary.is_empty()
+        || parts
+            .any(|p| p.is_empty() || p.len() > 8 || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(primary)
+}
+
 impl Config {
     fn language(&self, language: Option<&str>) -> Result<Option<usize>, Error> {
         let code = language.unwrap_or_default().trim();
         if code.is_empty() || code.eq_ignore_ascii_case("auto") {
             return Ok(None);
         }
-        self.languages
-            .iter()
-            .find(|(lang, _)| lang.eq_ignore_ascii_case(code))
+        language_code(code)
+            .and_then(|primary| {
+                self.languages
+                    .iter()
+                    .find(|(lang, _)| lang.eq_ignore_ascii_case(primary))
+            })
             .map(|(_, id)| Some(*id))
             .ok_or_else(|| Error::Invalid(format!("unsupported Whisper language: {code}")))
     }
@@ -209,10 +312,13 @@ async fn transcriptions(
     body: Body,
 ) -> Result<Json<serde_json::Value>, Error> {
     let (permit, body, content_type) =
-        server::read_transcription(&s.inflight, &headers, body, &s.limits).await?;
+        server::read_transcription_with(&s.inflight, &headers, body, &s.limits, true).await?;
     let form = server::parse_form(&body, &content_type, &s.limits, server::Dialect::Canary).await?;
-    let samples = server::decode_wav(&form.file, &s.limits)?;
+    drop(body);
     let language = s.cfg.language(form.language.as_deref())?;
+    let samples = server::decode_wav(&form.file, &s.limits)?;
+    drop(form.file);
+    super::salm_server::check_max_length(samples.len())?;
     server::transcription_task(permit, samples.len(), move |gone| {
         let mut worker = s.worker.lock().unwrap_or_else(|e| e.into_inner());
         worker.transcribe(&samples, language, gone)
@@ -222,7 +328,7 @@ async fn transcriptions(
 
 /// Batch transcription and discovery, with no realtime route.
 pub fn router(worker: Worker, model_name: String, model_path: String) -> Router {
-    let limits = server::Limits::default();
+    let limits = super::salm_server::limits();
     let s = Arc::new(Server {
         cfg: worker.cfg.clone(),
         worker: Mutex::new(worker),

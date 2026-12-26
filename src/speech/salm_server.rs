@@ -64,6 +64,11 @@ pub fn check_length(samples: usize) -> Result<(), Error> {
             salm::MIN_SAMPLES
         )));
     }
+    check_max_length(samples)
+}
+
+/// Whisper shares the one-hour limit, but has no 20 ms minimum.
+pub(super) fn check_max_length(samples: usize) -> Result<(), Error> {
     if samples > salm::MAX_SECONDS * SAMPLE_RATE {
         return Err(Error::Invalid(format!(
             "the audio is {:.1} s, the limit is {} s",

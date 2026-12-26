@@ -92,6 +92,26 @@ fn header() -> Info {
 }
 
 #[test]
+fn language_hints_must_resolve_to_a_token_in_the_model() {
+    let cfg = Config::from_info(&header()).unwrap();
+    for hint in ["zh-TW", " ZH_hant_tw ", "Chinese", "mandarin"] {
+        assert_eq!(cfg.language(Some(hint)).unwrap(), Some(11), "{hint}");
+    }
+    for hint in ["en_US", "english"] {
+        assert_eq!(cfg.language(Some(hint)).unwrap(), Some(10), "{hint}");
+    }
+    for hint in ["French", "fr-CA", "zh-", "zh--TW", "-en", "Chinese-TW"] {
+        assert!(
+            matches!(cfg.language(Some(hint)), Err(Error::Invalid(_))),
+            "{hint}"
+        );
+    }
+    assert_eq!(language_code("Norwegian"), Some("no"));
+    assert_eq!(language_code("Nynorsk"), Some("nn"));
+    assert_eq!(language_code("Cantonese"), Some("yue"));
+}
+
+#[test]
 fn greedy_transcription_suppresses_tokens_and_joins_utf8_bytes_before_decoding() {
     let cfg = Config::from_info(&header()).unwrap();
     let zh = cfg.language(Some("ZH")).unwrap();
@@ -223,7 +243,8 @@ fn transcribes_a_wav_on_a_real_model() -> Result<()> {
     };
     let api = Box::leak(Box::new(Api::load(Path::new(&dir))?));
     let mut worker = Worker::load(Path::new(&gguf), api, 4)?;
-    let pcm = server::decode_wav(&std::fs::read(wav)?, &server::Limits::default()).unwrap();
+    let pcm =
+        server::decode_wav(&std::fs::read(wav)?, &crate::speech::salm_server::limits()).unwrap();
     let language = worker
         .cfg
         .language(var("LLMMAN_WHISPER_LANG").as_deref())

@@ -238,12 +238,15 @@ Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary take
 
 Multilingual Whisper GGUFs in the transcribe.cpp layout, such as
 `hf.co/levirve/Breeze-ASR-26-gguf:Q8_0`, use the same fields and JSON reply as Canary.
-Send a mono 16 kHz PCM16 WAV up to 4 MiB. A language code such as `zh` selects the
-language token. An omitted, empty or `auto` language asks the model to detect it per
-clip. The worker transcribes greedily without timestamps, splitting longer recordings
+Send a mono 16 kHz PCM16 WAV up to one hour and 112 MiB. The `language` field
+accepts a code (`zh`), the primary subtag of a locale (`zh-TW`) or an English name
+(`Chinese`). All three select the same token if the model has it. Omit the field,
+leave it empty or pass `auto` to detect the language per clip.
+The worker transcribes greedily without timestamps, splitting longer recordings
 into clips of at most 30 seconds. It looks for quiet frames near each boundary. Clips
 are decoded independently, so a word crossing a boundary can be repeated or missed.
-Whisper supports batch transcription only.
+Whisper supports batch transcription only. Eight requests are held at once (a ninth
+gets a `429`).
 
 Nemotron Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 
