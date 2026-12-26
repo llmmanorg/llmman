@@ -234,7 +234,7 @@ mod tests {
             .collect();
         let dft = basis(&window);
         let mut energy = Vec::new();
-        for frame in frames(&pcm).chunks_exact(FFT) {
+        for frame in frames(&pcm).as_chunks::<FFT>().0 {
             // One-hot filterbank picking bins 0, 1, 50 and 200.
             let dot = |k: usize| {
                 frame
@@ -257,7 +257,7 @@ mod tests {
         ];
         let mel = log_mel(&energy, 4).unwrap();
         assert_eq!(mel.len(), 4 * FRAMES);
-        for (row, want) in mel.chunks_exact(FRAMES).zip(expected) {
+        for (row, want) in mel.as_chunks::<FRAMES>().0.iter().zip(expected) {
             for (a, b) in row.iter().zip(want) {
                 assert!((a - b).abs() < 2e-5);
             }
