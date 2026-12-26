@@ -248,7 +248,7 @@ fn parse_cpu_max(content: &str) -> Option<f64> {
     let mut parts = content.split_whitespace();
     let quota: f64 = parts.next()?.parse().ok()?;
     let period: f64 = parts.next()?.parse().ok()?;
-    (quota > 0.0 && period > 0.0).then(|| quota / period)
+    (quota > 0.0 && period > 0.0).then_some(quota / period)
 }
 
 /// Online CPUs from /sys/devices/system/cpu/online, the baseline
