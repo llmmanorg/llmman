@@ -242,24 +242,7 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     if name.eq_ignore_ascii_case("cline") {
         cline::ensure_cline_installed()?;
     }
-    // Rejects the arguments after `--` that docker-agent cannot be
-    // launched with. Here rather than in the launcher so the refusal
-    // comes before the daemon starts and a model is pulled.
-    if name.eq_ignore_ascii_case("docker-agent") {
-        docker_agent::check_docker_agent_args(&args.extra_args)?;
-    }
-    if name.eq_ignore_ascii_case("muse") {
-        muse::check_muse_args(&args.extra_args)?;
-    }
-    if name.eq_ignore_ascii_case("pool") {
-        pool::check_pool_args(&args.extra_args)?;
-    }
-    if name.eq_ignore_ascii_case("dsh") {
-        dsh::check_dsh_args(&args.extra_args)?;
-    }
-    if name.eq_ignore_ascii_case("kimi") && overflow.is_none() {
-        kimi::check_kimi_args(args.model.as_deref(), &args.extra_args)?;
-    }
+    check_args(name, args, overflow.is_some())?;
     // Each launcher looks for its program only once it runs, which is
     // after the daemon has started and the model has been pulled: a
     // missing agent would otherwise cost a download first.
@@ -839,6 +822,21 @@ fn check_installed(name: &str) -> anyhow::Result<()> {
         "docker-agent" => Err(docker_agent::docker_agent_missing()),
         "goose-desktop" => Err(goose_desktop::goose_desktop_missing()),
         _ => anyhow::bail!("{} is not installed", i.binary),
+    }
+}
+
+/// Refuses the arguments after `--` that `name`'s launcher cannot take.
+/// `run` calls it before the daemon starts, so a refusal costs no daemon
+/// start or model pull.
+fn check_args(name: &str, args: &LaunchArgs, paired: bool) -> anyhow::Result<()> {
+    let extra_args = &args.extra_args;
+    match canonical_integration(name) {
+        Some("docker-agent") => docker_agent::check_docker_agent_args(extra_args),
+        Some("muse") => muse::check_muse_args(extra_args),
+        Some("pool") => pool::check_pool_args(extra_args),
+        Some("dsh") => dsh::check_dsh_args(extra_args),
+        Some("kimi") if !paired => kimi::check_kimi_args(args.model.as_deref(), extra_args),
+        _ => Ok(()),
     }
 }
 
@@ -1527,6 +1525,50 @@ mod tests {
     fn check_installed_leaves_cline_and_unknown_names_alone() {
         assert!(check_installed("cline").is_ok());
         assert!(check_installed("not-an-integration").is_ok());
+    }
+
+    #[test]
+    fn check_args_reaches_each_launchers_own_check() {
+        type OwnCheck = fn(&[String]) -> anyhow::Result<()>;
+        let own_checks: [(&str, OwnCheck, &[&str]); 7] = [
+            (
+                "docker-agent",
+                docker_agent::check_docker_agent_args,
+                &["--model", "x"],
+            ),
+            (
+                "DOCKER-AGENT",
+                docker_agent::check_docker_agent_args,
+                &["--model", "x"],
+            ),
+            ("muse", muse::check_muse_args, &["login"]),
+            ("muse-code", muse::check_muse_args, &["login"]),
+            ("pool", pool::check_pool_args, &["login"]),
+            ("dsh", dsh::check_dsh_args, &["web"]),
+            ("dsh", dsh::check_dsh_args, &["--patch", "/tmp/x.yml"]),
+        ];
+        for (name, own_check, forwarded) in own_checks {
+            let argv: Vec<&str> = [name, "--"]
+                .into_iter()
+                .chain(forwarded.iter().copied())
+                .collect();
+            let args = launch_args(&argv);
+            let own_refusal = own_check(&args.extra_args).unwrap_err().to_string();
+            let refusal = check_args(name, &args, false).unwrap_err().to_string();
+            // Compared as text: muse's and pool's checks both refuse `login`.
+            assert_eq!(refusal, own_refusal, "{argv:?}");
+        }
+        for (argv, paired) in [
+            (&["claude", "--", "--model", "x"][..], false),
+            (&["claude", "--", "--model", "x"], true),
+            (&["not-an-integration", "--", "--model", "x"], false),
+            // Paired, kimi's check is skipped, so this passes whether or
+            // not kimi is installed.
+            (&["kimi", "--model", "x", "--", "--config", "{}"], true),
+        ] {
+            let args = launch_args(argv);
+            assert!(check_args(argv[0], &args, paired).is_ok(), "{argv:?}");
+        }
     }
 
     /// A SIGTERM to llmman reaches the agent, and llmman waits for it.
