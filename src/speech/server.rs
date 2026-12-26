@@ -219,7 +219,7 @@ pub(crate) struct Form {
 pub(crate) enum Dialect {
     /// `file`, `model`, `language` and `response_format=json`, plus `temperature`
     /// and `prompt`, taken and ignored, and `stream`, which must be `false`, from
-    /// generic OpenAI clients: Canary.
+    /// generic OpenAI clients: Canary and Whisper.
     Canary,
     /// The speech-LM worker's: Canary's plus `prompt`, `diarization` and the rest of its own.
     Extended,
@@ -310,7 +310,7 @@ pub(crate) async fn parse_form(
             "prompt" if dialect == Dialect::Extended => {
                 once(&mut prompt, &name, field.text().await.map_err(malformed)?)?
             }
-            // Canary's decoder prompt is fixed special tokens with no free text, so a generic
+            // Canary and Whisper use fixed special tokens with no free text, so a generic
             // client's `prompt` and `temperature` are read and dropped whole.
             "prompt" if dialect == Dialect::Canary => once(
                 &mut ignored_prompt,
@@ -849,12 +849,24 @@ async fn transcriptions(
             PromptError::UnsupportedLanguage(req.language).to_string(),
         ));
     }
-    let samples = req.samples.len();
+    transcription_task(permit, req.samples.len(), move |gone| {
+        run_locked(&s, &gone, &req)
+    })
+    .await
+}
+
+/// Hold admission until the blocking compute ends, including if the client
+/// disconnects and the request drops its abort guard.
+pub(super) async fn transcription_task(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    samples: usize,
+    run: impl FnOnce(Arc<AtomicBool>) -> Result<String, Error> + Send + 'static,
+) -> Result<Json<Value>, Error> {
     let guard = Guard::new();
     let gone = guard.gone.clone();
     let text = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run_locked(&s, &gone, &req)
+        run(gone)
     })
     .await
     .map_err(|e| Error::Failed(format!("transcription task failed: {e}")))??;

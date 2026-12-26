@@ -228,14 +228,24 @@ llama-server's `timings` need no asking.
 audio support (an `--mmproj` projector, supplied when the model image
 carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
-which have their own). A Canary speech model, the Nemotron streaming ASR models and
+which have their own). Canary, Whisper, the Nemotron streaming ASR models and
 Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
 `file`, `model`, `language`, `response_format=json`, `temperature`, `prompt` and `stream`:
 `temperature` and `prompt` are ignored, since Canary takes no text prompt; `stream` must be
 `false` (or empty); `language` may be omitted or `auto`, which means the model's default
 (`en` when it lists it, else its first language; Canary detects none). Its reply is
-`{"text": ..., "usage": {"type": "duration", "seconds": ...}}`, the audio length. Nemotron
-Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
+`{"text": ..., "usage": {"type": "duration", "seconds": ...}}`, the audio length.
+
+Multilingual Whisper GGUFs in the transcribe.cpp layout, such as
+`hf.co/levirve/Breeze-ASR-26-gguf:Q8_0`, use the same fields and JSON reply as Canary.
+Send a mono 16 kHz PCM16 WAV up to 4 MiB. A language code such as `zh` selects the
+language token. An omitted, empty or `auto` language asks the model to detect it per
+clip. The worker transcribes greedily without timestamps, splitting longer recordings
+into clips of at most 30 seconds. It looks for quiet frames near each boundary. Clips
+are decoded independently, so a word crossing a boundary can be repeated or missed.
+Whisper supports batch transcription only.
+
+Nemotron Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 
 | Field | |
 |---|---|

@@ -607,7 +607,7 @@ fn body<'g>(
 }
 
 /// `2 * n_layers` resident F32 tensors of shape `ne`.
-fn resident_pairs(be: &Backend, n_layers: usize, ne: [i64; 2]) -> Result<Resident> {
+pub(super) fn resident_pairs(be: &Backend, n_layers: usize, ne: [i64; 2]) -> Result<Resident> {
     let shapes = vec![ne.as_slice(); 2 * n_layers];
     Resident::new(be, ty::F32, &shapes)
 }
@@ -617,7 +617,7 @@ fn resident_pairs(be: &Backend, n_layers: usize, ne: [i64; 2]) -> Result<Residen
 /// F32 or `None`; returns `[d_model, n]` with the heads merged head-major
 /// as NeMo does. Scores accumulate in F32 and are scaled by
 /// `1 / sqrt(head_dim)` inside the softmax.
-fn attention<'g>(
+pub(super) fn attention<'g>(
     g: &'g Graph<'g>,
     q: Tensor<'g>,
     k: Tensor<'g>,

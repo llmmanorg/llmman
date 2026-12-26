@@ -16,6 +16,7 @@ already exists for the model format it finds, and runs it unmodified.
 | safetensors | [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | macOS: llmman's own `uv`-installed copy, installed when the daemon starts, or the one on your `PATH` — per `--runtime`, as for `llama-server`; preferred over `vllm` |
 | GGUF diffusion (LTX-2) | llmman itself, on ggml | The `libggml`/`libllama` next to `llama-server`; see [the blog post](https://llmmanorg.github.io/blog/image-audio-and-video-generation/) |
 | GGUF diffusion (FLUX.2 [klein]) | llmman itself, on ggml | The same libraries; see [below](#flux2-klein) |
+| GGUF speech (Canary, multilingual Whisper) | llmman itself, on ggml (CPU) | The same libraries, see [transcriptions](api.md#openai-api-notes) |
 | GGUF streaming ASR (Nemotron Speech Streaming, Nemotron 3.5 ASR Streaming) | llmman itself, on ggml | The same libraries (GPU when there is one, `LLMMAN_ASR_CPU=1` for the CPU); see [below](#nemotron-streaming-asr) |
 | GGUF speech-LM (Nemotron 3.5 Transcribe) | llmman itself: its audio encoder on ggml, the decoder in `libllama` | The same libraries; see [below](#nemotron-transcribe) |
 | Diffusers safetensors or GGUF (Qwen-Image 2.1) | llmman itself, on ggml | The same libraries; see [below](#qwen-image-21) |
@@ -45,14 +46,14 @@ so the first request is never stuck behind a silent download. On macOS
 llmman's own `uv` and `mlx-lm`, `path` uses `PATH`'s, `auto` installs
 and falls back to `PATH` (see [MLX](#mlx-macos)).
 
-A Canary speech model resolves `auto` on its own, on its first load. Its
+A Canary or Whisper speech model resolves `auto` on its own, on its first load. Its
 worker computes on the CPU and runs the CPU llama.cpp image, so a
 container engine "works" for it without the NVIDIA Container Toolkit; under
 `auto` the CPU image still has to start, or the engine is skipped. The
 order is the same (`docker`, `podman`, `bin`, `path`), the answer is kept
 for later speech loads, and the general answer for every other model is
 untouched: a host whose GPU probe skipped containers for llama-server
-still runs its speech worker in one. `--pull-only` with a Canary model
+still runs its speech worker in one. `--pull-only` with either model
 warms the CPU image under this rule, once the general answer picked a
 container engine. An explicit `--runtime` applies to both as written.
 
