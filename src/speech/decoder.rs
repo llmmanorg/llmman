@@ -168,9 +168,7 @@ pub struct Session<'a> {
     max_kv: usize,
     /// Tokens already written to the cache; the next token's position.
     n_past: Cell<usize>,
-    /// `2 * n_layers` F32 `[d_model, frames]`: layer `l`'s cross keys at
-    /// `2l` and values at `2l + 1`.
-    cross: Resident,
+    cross: CrossCache,
     /// `2 * n_layers` F32 `[d_model, max_kv]`: layer `l`'s self keys at
     /// `2l` and values at `2l + 1`, row `p` holding position `p`; zero
     /// past `n_past`.
@@ -216,7 +214,7 @@ impl<'a> Session<'a> {
                 dec.n_layers
             );
         }
-        let cross = resident_pairs(be, dec.n_layers, [dec.d_model as i64, frames as i64])?;
+        let cross = CrossCache::new(be, dec.n_layers, dec.head_dim, dec.n_heads, frames)?;
         let cache = resident_pairs(be, dec.n_layers, [dec.d_model as i64, max_kv as i64])?;
         // The step graph reads the whole window, so the rows no token
         // has written yet must be finite for their masked scores to
@@ -227,14 +225,9 @@ impl<'a> Session<'a> {
         let enc = gr.input_f32(&[dec.d_model as i64, frames as i64], enc_out, "enc_out");
         let g = &gr;
         for (l, layer) in layers.iter().enumerate() {
-            gr.store(
-                g.linear(enc, layer.cross_k, Some(layer.cross_k_b)),
-                cross.tensor(2 * l),
-            );
-            gr.store(
-                g.linear(enc, layer.cross_v, Some(layer.cross_v_b)),
-                cross.tensor(2 * l + 1),
-            );
+            let k = g.linear(enc, layer.cross_k, Some(layer.cross_k_b));
+            let v = g.linear(enc, layer.cross_v, Some(layer.cross_v_b));
+            cross.store(g, l, k, v);
         }
         gr.compute(be)?;
 
@@ -279,7 +272,6 @@ impl<'a> Session<'a> {
             &tensors,
             &self.cross,
             &self.cache,
-            self.frames,
             gr,
             tokens,
             pos,
@@ -349,7 +341,6 @@ impl<'a> Session<'a> {
             &tensors,
             &self.cross,
             &self.cache,
-            self.frames,
             &gr,
             tokens,
             pos,
@@ -520,9 +511,8 @@ fn greedy(
 fn body<'g>(
     dec: &Decoder,
     t: &CanaryTensors<'g>,
-    cross: &'g Resident,
+    cross: &'g CrossCache,
     cache: &'g Resident,
-    frames: usize,
     gr: &'g Graph<'g>,
     tokens: Tensor<'g>,
     pos: Tensor<'g>,
@@ -581,13 +571,7 @@ fn body<'g>(
 
         let h = layer_norm(g, x, layer.norm2, layer.norm2_b);
         let q = g.linear(h, layer.cross_q, Some(layer.cross_q_b));
-        let o = attention(
-            g,
-            q,
-            window(cross.tensor(2 * l), frames as i64),
-            window(cross.tensor(2 * l + 1), frames as i64),
-            None,
-        );
+        let o = cross.attend(g, l, q);
         let cross_out = g.linear(o, layer.cross_o, Some(layer.cross_o_b));
         x = g.add(x, cross_out);
 
@@ -612,6 +596,59 @@ pub(super) fn resident_pairs(be: &Backend, n_layers: usize, ne: [i64; 2]) -> Res
     Resident::new(be, ty::F32, &shapes)
 }
 
+/// Cross keys [head_dim, heads, frames] and values [frames, head_dim, heads].
+/// Each clip needs the same values for prefill and every subsequent token.
+/// Store the permuted view directly into the contiguous resident buffer once.
+pub(super) struct CrossCache(Resident);
+
+impl CrossCache {
+    pub(super) fn new(
+        be: &Backend,
+        layers: usize,
+        head_dim: usize,
+        heads: usize,
+        frames: usize,
+    ) -> Result<Self> {
+        let (d, h, t) = (head_dim as i64, heads as i64, frames as i64);
+        let k = [d, h, t];
+        let v = [t, d, h];
+        let shapes = [k.as_slice(), v.as_slice()].repeat(layers);
+        Ok(Self(Resident::new(be, ty::F32, &shapes)?))
+    }
+
+    pub(super) fn store<'g>(
+        &'g self,
+        g: &'g Graph<'g>,
+        layer: usize,
+        k: Tensor<'g>,
+        v: Tensor<'g>,
+    ) {
+        let keys = self.0.tensor(2 * layer);
+        let [d, h, t, _] = keys.shape();
+        g.store(g.reshape_3d(k, d, h, t), keys);
+        g.store(
+            value_view(g, g.reshape_3d(v, d, h, t)),
+            self.0.tensor(2 * layer + 1),
+        );
+    }
+
+    pub(super) fn attend<'g>(
+        &'g self,
+        g: &'g Graph<'g>,
+        layer: usize,
+        q: Tensor<'g>,
+    ) -> Tensor<'g> {
+        let k = self.0.tensor(2 * layer);
+        let v = self.0.tensor(2 * layer + 1);
+        attention_with_values(g, q, k, v, None)
+    }
+}
+
+/// [head_dim, heads, rows] to [rows, head_dim, heads] for probs . v.
+fn value_view<'g>(g: &'g Graph<'g>, v: Tensor<'g>) -> Tensor<'g> {
+    g.permute(v, 1, 2, 0, 3)
+}
+
 /// Multi-head attention of the queries `q`, `[d_model, n]`, over the key
 /// and value windows `[head_dim, n_heads, n_kv]`, with `mask` `[n_kv, n]`
 /// F32 or `None`; returns `[d_model, n]` with the heads merged head-major
@@ -624,13 +661,22 @@ pub(super) fn attention<'g>(
     v: Tensor<'g>,
     mask: Option<Tensor<'g>>,
 ) -> Tensor<'g> {
+    attention_with_values(g, q, k, g.cont(value_view(g, v)), mask)
+}
+
+/// As above, with V already contiguous in [n_kv, head_dim, head] order.
+fn attention_with_values<'g>(
+    g: &'g Graph<'g>,
+    q: Tensor<'g>,
+    k: Tensor<'g>,
+    v: Tensor<'g>,
+    mask: Option<Tensor<'g>>,
+) -> Tensor<'g> {
     let [d_model, n, _, _] = q.shape();
     let [head_dim, n_heads, _, _] = k.shape();
     // [head_dim, n, head] and [head_dim, n_kv, head]
     let q = g.permute(g.reshape_3d(q, head_dim, n_heads, n), 0, 2, 1, 3);
     let k = g.permute(k, 0, 2, 1, 3);
-    // [n_kv, head_dim, head] so that probs . v gives [n, head_dim, head]
-    let v = g.cont(g.permute(v, 1, 2, 0, 3));
     // [n_kv, n, head]
     let scores = g.prec_f32(g.mul_mat(k, q));
     let probs = g.soft_max_ext(scores, mask, 1.0 / (head_dim as f32).sqrt(), 0.0);
@@ -693,6 +739,40 @@ mod tests {
     use super::*;
 
     const INF: f32 = f32::NEG_INFINITY;
+
+    #[test]
+    fn cached_cross_attention_matches_direct_attention_for_prefill_and_step() -> Result<()> {
+        let Some(dir) = std::env::var_os("LLMMAN_GGML_DIR") else {
+            return Ok(());
+        };
+        let api = Box::leak(Box::new(crate::mediagen::ffi::Api::load(
+            std::path::Path::new(&dir),
+        )?));
+        let be = Backend::new(api, false, 1, 256)?;
+        let cross = CrossCache::new(&be, 1, 4, 2, 5)?;
+        let keys: Vec<_> = (0..40).map(|i| (i % 11) as f32 / 11.).collect();
+        let values: Vec<_> = (0..40).map(|i| i as f32).collect();
+        {
+            let g = Graph::new(api, 256)?;
+            let k = g.input_f32(&[8, 5], &keys, "k");
+            let v = g.input_f32(&[8, 5], &values, "v");
+            cross.store(&g, 0, k, v);
+            g.compute(&be)?;
+        }
+        for n in [3, 1] {
+            let g = Graph::new(api, 256)?;
+            let q = g.input_f32(&[8, n], &keys[..8 * n as usize], "q");
+            let k = g.input_f32(&[4, 2, 5], &keys, "k");
+            let v = g.input_f32(&[4, 2, 5], &values, "v");
+            let direct = attention(&g, q, k, v, None);
+            let cached = cross.attend(&g, 0, q);
+            g.mark_output(direct);
+            g.mark_output(cached);
+            g.compute(&be)?;
+            assert_eq!(g.output_f32(cached), g.output_f32(direct));
+        }
+        Ok(())
+    }
 
     #[test]
     fn causal_mask_prefill_is_lower_triangular() {

@@ -4,7 +4,7 @@ use anyhow::{ensure, Result};
 
 use super::model::{AUDIO_CTX, BINS, FFT, FRAMES, HEAD_DIM, HOP, TEXT_CTX};
 use super::Worker;
-use crate::mediagen::backend::{Graph, Resident};
+use crate::mediagen::backend::Graph;
 use crate::mediagen::ffi::Tensor;
 use crate::speech::{decoder, encoder::layer_norm};
 
@@ -143,16 +143,20 @@ impl Worker {
         Ok(g.output_f32(x))
     }
 
-    fn cross_cache(&self, enc: &[f32]) -> Result<Resident> {
+    fn cross_cache(&self, enc: &[f32]) -> Result<decoder::CrossCache> {
         let dims = [self.cfg.dim as i64, AUDIO_CTX as i64];
-        let cross = decoder::resident_pairs(&self.be, self.cfg.dec, dims)?;
+        let cross = decoder::CrossCache::new(
+            &self.be,
+            self.cfg.dec,
+            HEAD_DIM,
+            self.cfg.dim / HEAD_DIM,
+            AUDIO_CTX,
+        )?;
         let g = Graph::new(self.be.api, self.be.max_nodes())?;
         let x = g.input_f32(&dims, enc, "encoded");
         for i in 0..self.cfg.dec {
-            for (j, k) in ["k", "v"].into_iter().enumerate() {
-                let projection = self.linear(&g, x, &format!("dec.blocks.{i}.cross_attn.{k}"))?;
-                g.store(projection, cross.tensor(2 * i + j));
-            }
+            let proj = |name| self.linear(&g, x, &format!("dec.blocks.{i}.cross_attn.{name}"));
+            cross.store(&g, i, proj("k")?, proj("v")?);
         }
         g.compute(&self.be)?;
         Ok(cross)
@@ -188,19 +192,17 @@ impl Worker {
                     .expect("ggml_set_rows checked at load");
                 g.mark_output(updated);
             }
-            let attend = |q, k, v, mask| {
-                decoder::attention(&g, q, self.heads(&g, k), self.heads(&g, v), mask)
-            };
-            let o = attend(
+            let o = decoder::attention(
+                &g,
                 proj("q")?,
-                cache.tensor(2 * i),
-                cache.tensor(2 * i + 1),
+                self.heads(&g, cache.tensor(2 * i)),
+                self.heads(&g, cache.tensor(2 * i + 1)),
                 Some(causal),
             );
             x = g.add(x, self.linear(&g, o, &format!("{p}.self_attn.out"))?);
             let h = self.norm(&g, x, &format!("{p}.norm_cross"))?;
             let q = self.linear(&g, h, &format!("{p}.cross_attn.q"))?;
-            let o = attend(q, cross.tensor(2 * i), cross.tensor(2 * i + 1), None);
+            let o = cross.attend(&g, i, q);
             x = g.add(x, self.linear(&g, o, &format!("{p}.cross_attn.out"))?);
             x = self.ffn(&g, x, &p)?;
         }
