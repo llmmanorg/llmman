@@ -185,10 +185,10 @@ impl Info {
         })
     }
 
-    /// Whether the speech worker runs this GGUF: a Canary model (`general.architecture` is
-    /// `canary`) or [`Info::is_streaming_asr`]. Listings, `/api/show` and daemon refusals share this answer.
+    /// Whether a native speech worker runs this GGUF. Listings, `/api/show`
+    /// and daemon refusals share this answer.
     pub fn is_speech(&self) -> bool {
-        self.architecture() == Some("canary") || self.is_streaming_asr()
+        matches!(self.architecture(), Some("canary" | "whisper")) || self.is_streaming_asr()
     }
 
     /// Whether this is a Nemotron streaming ASR model in NeMo-Speech.cpp's layout: `asr`
@@ -1047,6 +1047,20 @@ mod tests {
         assert!(info(&[("general.architecture", "canary")]).is_speech());
         assert!(!info(&[("general.architecture", "llama")]).is_speech());
         assert!(!info(&[]).is_speech());
+    }
+
+    #[test]
+    fn whisper_routes_by_architecture_only() {
+        let mut info = Info::default();
+        info.metadata
+            .insert("general.name".into(), Value::String("whisper".into()));
+        assert!(!info.is_speech());
+        info.metadata.insert(
+            "general.architecture".into(),
+            Value::String("whisper".into()),
+        );
+        assert!(info.is_speech());
+        assert!(!info.is_streaming_asr());
     }
 
     #[test]

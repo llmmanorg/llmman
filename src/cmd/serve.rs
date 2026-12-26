@@ -258,7 +258,7 @@ pub struct ServeArgs {
 
     /// Run as the backend for MODEL on this port, the way `llama-server
     /// --port` is for a GGUF: the media backend of a diffusion model or
-    /// the speech worker of a Canary GGUF; see `model_backend`.
+    /// the worker of a speech GGUF (see `model_backend`).
     #[arg(long, hide = true, requires = "model")]
     pub port: Option<u16>,
 
@@ -2520,8 +2520,8 @@ impl Task {
     }
 }
 
-/// A Canary worker computes on the CPU, so it takes the CPU-only runtime; speech-LM
-/// and streaming ASR workers use the GPU when there is one.
+/// Canary and Whisper use the CPU runtime. Speech-LM and streaming ASR
+/// workers use the GPU when there is one.
 fn speech_workload(gpu: bool) -> Workload {
     if gpu {
         Workload::General
@@ -3003,9 +3003,9 @@ async fn resolve_target(
                         stderr_tail = Some(tail);
                         ModelProcess::Local(Engine::Ds4, child, None)
                     }
-                    // A Canary GGUF runs in this binary's speech worker,
+                    // A speech GGUF runs in this binary's worker,
                     // spawned the way the media backend is but from the
-                    // CPU image (see SPEECH_BACKEND). Not OOM-retryable
+                    // CPU image for Canary and Whisper. Not OOM-retryable
                     // either. The worker re-resolves its reference, so it
                     // gets `load_ref`, the manifest verified above.
                     (GgufArm::Speech { container: true }, Some(ociman)) => {
@@ -5101,20 +5101,20 @@ async fn model_backend(model_ref: &str, port: u16, args: &ServeArgs) -> anyhow::
             let info = crate::gguf::read_info(&path)?;
             if !is_speech_model(&info) {
                 anyhow::bail!(
-                    "{model_ref} is a GGUF for llama-server, not a Canary, Nemotron streaming \
+                    "{model_ref} is a GGUF for llama-server, not a Canary, Whisper, Nemotron streaming \
                      ASR or Nemotron Transcribe GGUF; `llmman serve MODEL --port PORT` runs \
-                     only a diffusion model, a Canary or streaming ASR GGUF or a speech-LM \
+                     only a diffusion model, a Canary, Whisper or streaming ASR GGUF or a speech-LM \
                      decoder with its audio encoder"
                 );
             }
             if info.is_streaming_asr() {
                 return asr_backend(model_ref, &path, port, args).await;
             }
-            speech_backend(model_ref, &path, port, args).await
+            speech_backend(model_ref, &path, info, port, args).await
         }
         other => anyhow::bail!(
             "{model_ref} is a {} model; `llmman serve MODEL --port PORT` runs only \
-             a diffusion model, a Canary GGUF or a speech-LM decoder",
+             a diffusion model, a speech GGUF or a speech-LM decoder",
             other.format()
         ),
     }
@@ -5222,27 +5222,34 @@ async fn mediagen_backend(
     crate::mediagen::http::serve("mediagen", router, (args.host, port).into()).await
 }
 
-/// The speech worker of a Canary GGUF at `path` ([`Engine::Speech`]):
+/// The speech worker of a Canary or Whisper GGUF at `path` ([`Engine::Speech`]):
 /// the model loads once onto the CPU backend, then
-/// `speech::server` answers `/v1/audio/transcriptions` on `port`.
+/// the worker answers `/v1/audio/transcriptions` on `port`.
 async fn speech_backend(
     model_ref: &str,
     path: &Path,
+    info: crate::gguf::Info,
     port: u16,
     args: &ServeArgs,
 ) -> anyhow::Result<()> {
     let (api, lib_dir) = load_ggml_api(args).await?;
     let n_threads = backend_threads();
     let model_path = path.to_path_buf();
-    let worker = tokio::task::spawn_blocking(move || {
+    let name = model_ref.to_owned();
+    let display = path.to_string_lossy().into_owned();
+    let router = tokio::task::spawn_blocking(move || {
         // The scheduler must hold the largest graph the model builds; an
         // undersized one aborts the process inside ggml.
-        let info = crate::gguf::read_info(&model_path)?;
+        if info.architecture() == Some("whisper") {
+            let worker = crate::speech::whisper::Worker::load(&model_path, api, n_threads)?;
+            return Ok::<_, anyhow::Error>(crate::speech::whisper::router(worker, name, display));
+        }
         let hp = crate::speech::model::CanaryHParams::from_info(&info)?;
         let max_nodes = crate::speech::graph_nodes(hp.enc_n_layers.max(hp.dec_n_layers) as usize);
         let be = crate::mediagen::backend::Backend::new(api, false, n_threads, max_nodes)?;
         let model = crate::speech::model::load(&model_path, &be)?;
-        crate::speech::server::Worker::new(be, model)
+        let worker = crate::speech::server::Worker::new(be, model)?;
+        Ok(crate::speech::server::router(worker, name, display))
     })
     .await?
     .with_context(|| {
@@ -5252,11 +5259,6 @@ async fn speech_backend(
             lib_dir.display()
         )
     })?;
-    let router = crate::speech::server::router(
-        worker,
-        model_ref.to_string(),
-        path.to_string_lossy().into_owned(),
-    );
     crate::mediagen::http::serve("speech", router, (args.host, port).into()).await
 }
 
@@ -5361,7 +5363,7 @@ fn mediagen_backend_args(model_ref: &str, port: u16) -> [String; 4] {
 
 /// Spawns this binary as `model_ref`'s backend, `llmman serve MODEL --port
 /// PORT` (see `run`): the media backend of a diffusion model, the speech
-/// worker of a Canary GGUF. `workload` is whose runtime answer the child
+/// worker of a speech GGUF. `workload` is whose runtime answer the child
 /// inherits (see `runtime::Workload`).
 /// `model` (a diffusion model's file) adds the environment it needs
 /// ([`crate::mediagen::backend_env`]).
@@ -5623,7 +5625,7 @@ fn metrics_router(enabled: bool) -> Router<AppState> {
 /// for a local llama.cpp, whatever the model is; for a container engine,
 /// `classify` the model (its error, such as a model not yet in the store,
 /// surfaces here and nowhere earlier) and then pull that engine's image,
-/// or run the CPU-only resolution for a Canary GGUF, which pulls the CPU
+/// or run the CPU-only resolution for Canary or Whisper, which pulls the CPU
 /// image. The matrix of runtimes and stored or unstored models is tested
 /// on this function.
 #[derive(Debug, PartialEq, Eq)]
@@ -5682,7 +5684,7 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
         }
         crate::modelpack::ModelFormat::SafeTensors => crate::container::ContainerEngine::Vllm,
         crate::modelpack::ModelFormat::Omni => crate::container::ContainerEngine::VllmOmni,
-        // A Canary GGUF runs in the speech worker's CPU image, whatever
+        // Canary and Whisper use the speech worker's CPU image, whatever
         // the host's GPU; every other GGUF in llama-server's.
         crate::modelpack::ModelFormat::Gguf => {
             let speech = match resolve_model(&store_path, &crate::default_cache()?, &model_ref)? {

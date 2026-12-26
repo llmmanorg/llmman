@@ -1,0 +1,245 @@
+//! In-process transcription of multilingual Whisper GGUFs (transcribe.cpp layout).
+mod graph;
+mod model;
+
+use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, State},
+    http::HeaderMap,
+    routing::post,
+    Json, Router,
+};
+use std::{
+    path::Path,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+};
+use tokenizers::{decoders::byte_level::ByteLevel, Decoder};
+use tokio::sync::Semaphore;
+
+use super::{
+    loop_guard::LoopGuard,
+    server::{self, Error},
+};
+use crate::mediagen::{
+    backend::Backend,
+    ffi::Api,
+    http,
+    weights::{self, LoadOpts, Weights},
+};
+use model::{Config, TEXT_CTX};
+
+pub struct Worker {
+    cfg: Arc<Config>,
+    weights: Weights,
+    basis: Vec<f32>,
+    be: Backend,
+}
+
+impl Worker {
+    pub fn load(path: &Path, api: &'static Api, threads: i32) -> Result<Self> {
+        anyhow::ensure!(
+            api.ggml_set_rows.is_some(),
+            "Whisper requires ggml_set_rows from the pinned llama.cpp release"
+        );
+        let cfg = Arc::new(Config::from_info(&crate::gguf::read_info_full(path)?)?);
+        let idx = weights::read_index(path)?;
+        cfg.check(&idx)?;
+        let be = Backend::new(
+            api,
+            false,
+            threads,
+            super::graph_nodes(cfg.enc.max(cfg.dec)),
+        )?;
+        let weights = Weights::load_files_indexed(
+            api,
+            &[path],
+            &[idx],
+            be.weight_buft(),
+            &LoadOpts::default(),
+        )?;
+        let basis = graph::basis(&weights.read_f32("frontend.window")?);
+        Ok(Self {
+            cfg,
+            weights,
+            basis,
+            be,
+        })
+    }
+
+    fn transcribe(
+        &mut self,
+        mut samples: &[i16],
+        language: Option<usize>,
+        gone: Arc<AtomicBool>,
+    ) -> Result<String, Error> {
+        if samples.is_empty() {
+            return Err(Error::Invalid("the audio is empty".into()));
+        }
+        self.be.set_abort_flag(gone);
+        let mut texts = Vec::new();
+        while !samples.is_empty() {
+            if self.be.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let (pcm, tail) = samples.split_at(clip_len(samples));
+            samples = tail;
+            if pcm.iter().all(|&s| s == 0) {
+                continue;
+            }
+            let failure = |e| server::compute_error(e, self.be.cancelled());
+            let Some(mel) = self.features(pcm).map_err(failure)? else {
+                continue;
+            };
+            let encoded = self.encode(&mel).map_err(failure)?;
+            let text = self.decode(&encoded, language).map_err(failure)?;
+            if !text.is_empty() {
+                texts.push(text);
+            }
+        }
+        Ok(texts.join(" "))
+    }
+}
+
+/// Start with evenly sized clips, then look back about five seconds for
+/// a quiet frame, as in speech-LM realtime. Keep enough samples in this
+/// clip that the remaining ones still fit in the same number of windows.
+fn clip_len(samples: &[i16]) -> usize {
+    const MAX: usize = server::CLIP_SECONDS * server::SAMPLE_RATE;
+    if samples.len() <= MAX {
+        return samples.len();
+    }
+    let n = samples.len().div_ceil(MAX);
+    let target = samples.len() / n;
+    let prefix = &samples[..target];
+    // Keep a pause at the original boundary. An even quieter frame far
+    // back in the clip could leave one side with only background noise.
+    if super::salm_realtime::ends_in_quiet_frame(prefix) {
+        return target;
+    }
+    let earliest = samples.len() - (n - 1) * MAX;
+    let window = (target - earliest).min(5 * server::SAMPLE_RATE);
+    super::salm_realtime::quietest_cut(prefix, window).max(earliest)
+}
+
+impl Config {
+    fn language(&self, language: Option<&str>) -> Result<Option<usize>, Error> {
+        let code = language.unwrap_or_default().trim();
+        if code.is_empty() || code.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        self.languages
+            .iter()
+            .find(|(lang, _)| lang.eq_ignore_ascii_case(code))
+            .map(|(_, id)| Some(*id))
+            .ok_or_else(|| Error::Invalid(format!("unsupported Whisper language: {code}")))
+    }
+
+    /// Greedy transcription without timestamps. Language detection uses
+    /// only the language-token logits at the start of the transcript.
+    fn greedy(
+        &self,
+        language: Option<usize>,
+        mut step: impl FnMut(usize, usize) -> Result<Vec<f32>>,
+    ) -> Result<String> {
+        let scores = step(0, self.sot)?;
+        let language = match language {
+            Some(id) => id,
+            None => self
+                .languages
+                .iter()
+                .map(|(_, id)| *id)
+                .filter(|&id| scores[id].is_finite())
+                .min_by(|&a, &b| scores[b].total_cmp(&scores[a]))
+                .context("no finite Whisper language scores")?,
+        };
+        step(1, language)?;
+        step(2, self.transcribe)?;
+        let mut logits = step(3, self.no_timestamps)?;
+        let mut pieces = Vec::new();
+        let mut guard = LoopGuard::new(0);
+        // The four prompt tokens count toward the decoder context.
+        for pos in 4..TEXT_CTX {
+            for &id in &self.suppress {
+                logits[id] = f32::NEG_INFINITY;
+            }
+            if pos == 4 {
+                for &id in &self.begin_suppress {
+                    logits[id] = f32::NEG_INFINITY;
+                }
+            }
+            let (token, _) = logits[..=self.eot]
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_finite())
+                // Like argmax, keep the first token on an exact tie.
+                .min_by(|(_, a), (_, b)| b.total_cmp(a))
+                .context("no finite Whisper token scores")?;
+            if token == self.eot {
+                break;
+            }
+            pieces.push(self.tokens[token].clone());
+            if guard.push(token as i32) {
+                pieces.truncate(guard.keep());
+                break;
+            }
+            if pos + 1 == TEXT_CTX {
+                break;
+            }
+            logits = step(pos, token)?;
+        }
+        let text = ByteLevel::default()
+            .decode(pieces)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(text.trim().to_owned())
+    }
+}
+
+struct Server {
+    // Validate the language before waiting for another transcription.
+    cfg: Arc<Config>,
+    worker: Mutex<Worker>,
+    inflight: Arc<Semaphore>,
+    limits: server::Limits,
+}
+
+async fn transcriptions(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<serde_json::Value>, Error> {
+    let (permit, body, content_type) =
+        server::read_transcription(&s.inflight, &headers, body, &s.limits).await?;
+    let form = server::parse_form(&body, &content_type, &s.limits, server::Dialect::Canary).await?;
+    let samples = server::decode_wav(&form.file, &s.limits)?;
+    let language = s.cfg.language(form.language.as_deref())?;
+    server::transcription_task(permit, samples.len(), move |gone| {
+        let mut worker = s.worker.lock().unwrap_or_else(|e| e.into_inner());
+        worker.transcribe(&samples, language, gone)
+    })
+    .await
+}
+
+/// Batch transcription and discovery, with no realtime route.
+pub fn router(worker: Worker, model_name: String, model_path: String) -> Router {
+    let limits = server::Limits::default();
+    let s = Arc::new(Server {
+        cfg: worker.cfg.clone(),
+        worker: Mutex::new(worker),
+        inflight: Arc::new(Semaphore::new(limits.max_inflight)),
+        limits,
+    });
+    Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(transcriptions).layer(DefaultBodyLimit::disable()),
+        )
+        .with_state(s)
+        .merge(http::discovery_routes(server::discovery(
+            "whisper", model_name, model_path,
+        )))
+        .merge(http::text_routes_refused(server::NOT_SUPPORTED))
+}
+
+#[cfg(test)]
+mod tests;
