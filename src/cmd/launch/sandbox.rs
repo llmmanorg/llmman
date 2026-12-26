@@ -3207,7 +3207,7 @@ mod tests {
         std::fs::create_dir_all(&state_dir).unwrap();
 
         let script = format!(
-            "#!/bin/sh\nexec 2>\"{err}\"\nset -eu\nprintf '%s\\n' \"$@\" > \"{args}\"\nenv_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--environment-file\" ]; then shift; env_file=\"$1\"; fi\n  shift || true\ndone\nls -la \"$env_file\" >&2\ncp \"$env_file\" \"{env}\"\nstat -c '%a' \"$env_file\" > \"{mode}\"\nexit 42\n",
+            "#!/bin/sh\nexec 2>\"{err}\"\nset -eu\nprintf '%s\\n' \"$@\" > \"{args}\"\nenv_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--environment-file\" ]; then shift; env_file=\"$1\"; fi\n  shift || true\ndone\nls -la \"$env_file\" >&2\ncp \"$env_file\" \"{env}\"\nprintf '%s' \"$env_file\" > \"{mode}\"\nexit 42\n",
             err = trace_err.display(),
             args = trace_args.display(),
             env = trace_env.display(),
@@ -3265,7 +3265,13 @@ mod tests {
         let env_json = std::fs::read_to_string(&trace_env).unwrap();
         assert!(env_json.contains("OPENAI_API_KEY=sk-run-nvx-secret"));
         assert!(env_json.contains("HOME=/home/llmman"));
-        assert_eq!(std::fs::read_to_string(&trace_mode).unwrap().trim(), "600");
+        let env_file_path = std::fs::read_to_string(&trace_mode).unwrap();
+        let mode = std::fs::metadata(env_file_path.trim())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
 
         // Replace .git with a symlink and confirm fail-closed refusal
         let target = tmp.path().join("outside");
