@@ -118,7 +118,7 @@ fn greedy_transcription_suppresses_tokens_and_joins_utf8_bytes_before_decoding()
     assert_eq!(zh, Some(11));
     assert!(matches!(cfg.language(Some("fr")), Err(Error::Invalid(_))));
     let mut seen = vec![];
-    let text = cfg
+    let (text, id) = cfg
         .greedy(zh, |pos, id| {
             seen.push(id);
             let mut v = vec![-1.; 16];
@@ -138,6 +138,7 @@ fn greedy_transcription_suppresses_tokens_and_joins_utf8_bytes_before_decoding()
         })
         .unwrap();
     assert_eq!(seen, [9, 11, 13, 14, 0, 1, 2, 3, 4, 5]);
+    assert_eq!(id, 11);
     assert_eq!(text, "公園散步");
 }
 
@@ -160,6 +161,7 @@ fn no_speech_requires_both_a_strong_prediction_and_a_weak_transcript() {
                 Ok(scores)
             })
             .unwrap()
+            .0
         };
         assert_eq!(decode(None, 4., 0.1), "");
         assert_eq!(decode(Some(11), 4., 0.1), "");
@@ -179,7 +181,7 @@ fn automatic_language_selects_only_language_tokens_and_stops_at_the_context_limi
         cfg.language(Some("auto")).unwrap()
     );
     let mut seen = vec![];
-    let text = cfg
+    let (text, id) = cfg
         .greedy(None, |pos, id| {
             seen.push(id);
             let mut v = vec![0.; 16];
@@ -193,6 +195,7 @@ fn automatic_language_selects_only_language_tokens_and_stops_at_the_context_limi
             Ok(v)
         })
         .unwrap();
+    assert_eq!(id, 10);
     assert_eq!(&seen[..4], [9, 10, 13, 14]);
     assert_eq!(seen.len(), TEXT_CTX - 1);
     assert_eq!(text.len(), TEXT_CTX - 4);
@@ -261,6 +264,37 @@ fn a_quiet_cut_avoids_mid_word_splits_without_adding_an_extra_clip() {
 }
 
 #[test]
+fn quiet_cuts_and_silence_keep_their_time_in_the_transcript() {
+    let cfg = Config::from_info(&header()).unwrap();
+    let rate = server::SAMPLE_RATE;
+    let mut pcm = vec![1024; server::CLIP_SECONDS * rate + 1];
+    pcm[14 * rate..14 * rate + rate / 50].fill(0);
+    let (clips, language) = cfg
+        .clips(&pcm, None, |samples| {
+            Ok((samples.len() != 14 * rate).then(|| ("你好".into(), 11)))
+        })
+        .unwrap();
+    assert_eq!(language, "zh");
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].end, 14 * rate);
+    assert!(clips[0].text.is_empty());
+    assert_eq!(clips[1].end, pcm.len());
+    assert_eq!(server::join_clips(&clips), "你好");
+
+    let mut ids = [10, 11].into_iter();
+    let (_, first) = cfg
+        .clips(&pcm, None, |_| Ok(ids.next().map(|id| ("a".into(), id))))
+        .unwrap();
+    assert_eq!(first, cfg.languages.iter().find(|l| l.1 == 10).unwrap().0);
+    let (_, auto) = cfg
+        .clips(&pcm, None, |_| Ok(Some((String::new(), 10))))
+        .unwrap();
+    assert_eq!(auto, "und");
+    let (_, forced) = cfg.clips(&pcm, Some(11), |_| Ok(None)).unwrap();
+    assert_eq!(forced, "zh");
+}
+
+#[test]
 fn transcribes_a_wav_on_a_real_model() -> Result<()> {
     let var = |name: &str| std::env::var(name).ok();
     let (Some(dir), Some(gguf), Some(wav)) = (
@@ -278,9 +312,10 @@ fn transcribes_a_wav_on_a_real_model() -> Result<()> {
         .cfg
         .language(var("LLMMAN_WHISPER_LANG").as_deref())
         .unwrap();
-    let text = worker
+    let (clips, _) = worker
         .transcribe(&pcm, language, Arc::new(AtomicBool::new(false)))
         .unwrap();
+    let text = server::join_clips(&clips);
     eprintln!("{text}");
     if let Some(expected) = var("LLMMAN_WHISPER_EXPECTED") {
         assert_eq!(text, expected);

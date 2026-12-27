@@ -164,7 +164,7 @@ impl Worker {
 
     /// The same one-token graph serves both prompt and generated tokens.
     /// Cache rows are overwritten in order and masked past the current row.
-    pub(super) fn decode(&self, enc: &[f32], language: Option<usize>) -> Result<String> {
+    pub(super) fn decode(&self, enc: &[f32], language: Option<usize>) -> Result<(String, usize)> {
         let cross = self.cross_cache(enc)?;
         let cache = decoder::resident_pairs(
             &self.be,
