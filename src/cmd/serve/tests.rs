@@ -10888,7 +10888,7 @@ async fn v1_models_asks_peers_for_one_model_only_when_it_is_not_loaded_here() {
 }
 
 /// A peer's row is returned for any spelling of the name asked for, a mount's
-/// short ID included, and never for a digest.
+/// short ID included, and never for a digest the peer answers with a tag.
 #[tokio::test]
 async fn v1_models_takes_a_peers_row_only_under_the_name_asked_for() {
     let (other, other_asked) = recording_server(serde_json::json!({
@@ -10925,6 +10925,43 @@ async fn v1_models_takes_a_peers_row_only_under_the_name_asked_for() {
     }
     assert_eq!(other_asked.lock().unwrap().len(), 6);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A peer's row answers a digest the peer holds under that digest's name, but
+/// not one it holds under a tag.
+#[tokio::test]
+async fn v1_models_takes_a_peers_digest_named_row_for_that_digest() {
+    let (_, peer, peer_dir) = serve_store(
+        "v1peerdigest",
+        &[("bydigest", GGUF_V3, "model.gguf", gguf_bytes(&[]))],
+    )
+    .await;
+    let store = OciStore::open(&peer_dir).unwrap();
+    let tag = "docker.io/ai/bydigest:latest";
+    let desc = store.find(tag).unwrap();
+    let digest_ref = format!("docker.io/ai/bydigest@{}", desc.digest);
+    // As a pull by digest stores it.
+    store.tag(desc.clone(), &digest_ref).unwrap();
+    assert!(store.remove_exact(tag).unwrap());
+
+    let dir = fresh_store_dir("v1peerdigestfront");
+    let mut inner = test_inner(dir.clone());
+    inner.peers = vec![peer.clone()];
+    let base = serve_router(AppState(Arc::new(inner))).await;
+    let path = format!("/v1/models/{digest_ref}");
+
+    let (status, row) = get_json(&base, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["id"], digest_ref.as_str());
+
+    store.tag(desc, tag).unwrap();
+    assert!(store.remove_exact(&digest_ref).unwrap());
+    let (status, row) = get_json(&peer, &path).await;
+    assert_eq!((status, &row["id"]), (StatusCode::OK, &tag.into()));
+    let (status, _) = get_json(&base, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A listed path, object-store or ModelScope ID is retrievable, and no peer is
