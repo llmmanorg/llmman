@@ -1289,6 +1289,41 @@ mod tests {
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].name, "hf.co/o/S:latest");
         assert!(only[0].default);
+
+        // Over-limit GGUF shards stay out of variants and do not fall back to safetensors,
+        // matching `pull`.
+        let over_limit_only = [
+            file("M-Q4_K_M-1-of-100000.gguf", 10),
+            file("model.safetensors", 80),
+        ];
+        assert!(hugging_face_variants("hf.co/o/O", &over_limit_only).is_empty());
+
+        let with_usable_other = [
+            file("M-Q4_K_M-1-of-100000.gguf", 10),
+            file("M-Q8_0.gguf", 40),
+            file("model.safetensors", 80),
+        ];
+        let other_variants: Vec<_> = hugging_face_variants("hf.co/o/O", &with_usable_other)
+            .into_iter()
+            .map(|v| (v.name, v.size, v.default))
+            .collect();
+        assert_eq!(
+            other_variants,
+            [("hf.co/o/O:Q8_0".to_string(), Some(40), true)]
+        );
+
+        let with_usable_same = [
+            file("M-Q4_K_M-1-OF-100000.GGUF_V2", 10),
+            file("M-Q4_K_M.gguf", 40),
+        ];
+        let same_variants: Vec<_> = hugging_face_variants("hf.co/o/O", &with_usable_same)
+            .into_iter()
+            .map(|v| (v.name, v.size, v.default))
+            .collect();
+        assert_eq!(
+            same_variants,
+            [("hf.co/o/O:Q4_K_M".to_string(), Some(40), true)]
+        );
     }
 
     fn hit(name: &str, pulls: u64, likes: u64) -> Hit {
