@@ -175,12 +175,10 @@ Mac restarts. Run the command again after a restart.
   custom layer. Integrations that ignore config-dir env vars and hardcode
   `$HOME/.<tool>` (for example `aider`, `gemini`, `openclaw`, and `claude`
   without `CLAUDE_CONFIG_DIR`) use `/home/llmman` rather than the mounted host
-  state directory. Agents that keep SQLite WAL databases in their data or
-  state directories (such as `opencode`'s `opencode.db`) currently hang after
-  schema bootstrap on `nvx`'s `virtio-fs` mounts unless the guest layer itself
-  redirects `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME` to guest `/tmp`
-  (setting those variables on the host also moves `llmman`'s mounted
-  `State::Dir` targets). Environment variables are passed through a private `0600` JSON file
+  state directory. SQLite WAL databases hang on `nvx`'s `virtio-fs` mounts,
+  so llmman sets `OPENCODE_DB=/tmp/opencode.db` for `opencode` (unless already
+  set in the guest env); session history ends with the VM. Other agents with
+  SQLite WAL databases in mounted directories can still hang. Environment variables are passed through a private `0600` JSON file
   (`--environment-file`) rather than on the command line.
 - **openshell** creates the sandbox with OpenShell's default filesystem
   policy plus a writable `/home/agent`, since the default hides the

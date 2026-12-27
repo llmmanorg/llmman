@@ -1466,6 +1466,17 @@ fn nvx_warn_unwritable(user: &str, dir: &Path) {
     }
 }
 
+/// SQLite in WAL mode hangs on `nvx`'s `virtio-fs` mounts, so opencode's
+/// database goes to the guest's own `/tmp` (session history ends with the VM).
+/// Preserves an `OPENCODE_DB` already placed in the guest environment map
+/// (`OPENCODE_DB` is not in `PASSTHROUGH_ENV`).
+fn nvx_redirect_opencode_db(bin: &Path, env: &mut BTreeMap<String, String>) {
+    if bin.file_name() == Some(std::ffi::OsStr::new("opencode")) {
+        env.entry("OPENCODE_DB".to_string())
+            .or_insert_with(|| "/tmp/opencode.db".to_string());
+    }
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -1718,9 +1729,10 @@ fn run_nvx_with(
     for mount in &mounts.mounts {
         nvx_warn_unwritable(&config.workload_user, Path::new(&mount.host));
     }
-    let env_map = guest_env(Path::new(NVX_GUEST_HOME), env, |name| {
+    let mut env_map = guest_env(Path::new(NVX_GUEST_HOME), env, |name| {
         std::env::var(name).ok()
     })?;
+    nvx_redirect_opencode_db(bin, &mut env_map);
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
     let workdir = workdir
@@ -2959,6 +2971,19 @@ mod tests {
         assert!(nvx_can_write("65534:65534", 1000, 1000, 0o757));
         // The owner's bits apply even when others have more.
         assert!(!nvx_can_write("1000:1000", 1000, 1000, 0o577));
+    }
+
+    #[test]
+    fn nvx_redirects_only_opencode_db_and_keeps_an_override() {
+        let mut env = BTreeMap::new();
+        nvx_redirect_opencode_db(Path::new("/usr/bin/claude"), &mut env);
+        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode.sh"), &mut env);
+        assert!(env.is_empty());
+        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode"), &mut env);
+        assert_eq!(env["OPENCODE_DB"], "/tmp/opencode.db");
+        env.insert("OPENCODE_DB".to_string(), "/x.db".to_string());
+        nvx_redirect_opencode_db(Path::new("opencode"), &mut env);
+        assert_eq!(env["OPENCODE_DB"], "/x.db");
     }
 
     #[test]
