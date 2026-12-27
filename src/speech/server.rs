@@ -573,7 +573,7 @@ impl Worker {
                 texts.push(text);
             }
         }
-        Ok(texts.join(" "))
+        Ok(join_clips(&texts))
     }
 
     /// Mel features, encoder and decoder over one clip.
@@ -615,6 +615,130 @@ impl Worker {
 fn clip_ranges(len: usize, max: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
     let n = len.div_ceil(max.max(1)).max(1);
     (0..n).map(move |i| i * len / n..(i + 1) * len / n)
+}
+
+/// Joins transcribed clips into one transcript.
+///
+/// Adjacent non-empty clips are separated by a single ASCII space unless the
+/// boundary is between scripts written without spaces between words, or
+/// hugs East Asian opening, closing, or middle-dot punctuation, where no
+/// space belongs. Empty and whitespace-only clips are skipped, and outer whitespace
+/// on each clip is trimmed so clips carrying boundary spaces do not produce
+/// double spaces.
+pub(crate) fn join_clips<S: AsRef<str>>(clips: &[S]) -> String {
+    let cap = clips.iter().map(|c| c.as_ref().len()).sum::<usize>() + clips.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    for clip in clips {
+        let clip = clip.as_ref().trim();
+        if clip.is_empty() {
+            continue;
+        }
+        if out
+            .chars()
+            .next_back()
+            .zip(clip.chars().next())
+            .is_some_and(|(prev, next)| needs_space(prev, next))
+        {
+            out.push(' ');
+        }
+        out.push_str(clip);
+    }
+    out
+}
+
+fn needs_space(prev: char, next: char) -> bool {
+    !(is_unspaced(prev) && is_unspaced(next)
+        || no_space_after_cjk_punct(prev)
+        || no_space_before_cjk_punct(next))
+}
+
+/// Chinese, Japanese, Thai, Lao, Khmer and Myanmar characters and East Asian
+/// fullwidth/halfwidth punctuation, which join across clip boundaries without
+/// a space. Excludes Korean Hangul (which uses spaces between words),
+/// ideographic space (U+3000), and fullwidth Latin letters or digits.
+fn is_unspaced(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E01}'..='\u{0E3A}'
+            | '\u{0E40}'..='\u{0EFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{19E0}'..='\u{19FF}'
+            | '\u{2E80}'..='\u{2FDF}'
+            | '\u{3001}'..='\u{303F}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{A9E0}'..='\u{A9FF}'
+            | '\u{AA60}'..='\u{AA7F}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF9F}'
+            | '\u{1B000}'..='\u{1B16F}'
+            | '\u{20000}'..='\u{323AF}'
+    )
+}
+
+fn no_space_after_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '〈' | '《'
+            | '「'
+            | '『'
+            | '【'
+            | '〔'
+            | '〖'
+            | '〘'
+            | '〚'
+            | '〝'
+            | '・'
+            | '（'
+            | '［'
+            | '｛'
+            | '｟'
+            | '｢'
+            | '･'
+    )
+}
+
+fn no_space_before_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〕'
+            | '〗'
+            | '〙'
+            | '〛'
+            | '〞'
+            | '〟'
+            | '・'
+            | '！'
+            | '）'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '？'
+            | '］'
+            | '｝'
+            | '｠'
+            | '｡'
+            | '｣'
+            | '､'
+            | '･'
+    )
 }
 
 pub struct Server {
@@ -1371,6 +1495,135 @@ pub(crate) mod tests {
             assert_eq!(r.last().unwrap().end, len);
             assert!(r.windows(2).all(|w| w[0].end == w[1].start), "{len}: {r:?}");
         }
+    }
+
+    #[test]
+    fn join_clips_omits_space_between_unspaced_scripts_while_keeping_word_boundaries() {
+        // Pure Chinese and Japanese (Han, Hiragana, Katakana, prolonged mark, iteration/zero, Bopomofo, Ext B, halfwidth Katakana).
+        assert_eq!(join_clips(&["今天天气", "很好"]), "今天天气很好");
+        assert_eq!(
+            join_clips(&["今日は", "いい天気です"]),
+            "今日はいい天気です"
+        );
+        assert_eq!(join_clips(&["東京", "タワー"]), "東京タワー");
+        assert_eq!(join_clips(&["コーヒー", "を飲む"]), "コーヒーを飲む");
+        assert_eq!(join_clips(&["日", "々"]), "日々");
+        assert_eq!(join_clips(&["二", "〇二六"]), "二〇二六");
+        assert_eq!(join_clips(&["ㄅㄆ", "ㄇㄈ"]), "ㄅㄆㄇㄈ");
+        assert_eq!(join_clips(&["ｱｲｳ", "ｴｵ"]), "ｱｲｳｴｵ");
+        assert_eq!(
+            join_clips(&["\u{20000}", "\u{20001}"]),
+            "\u{20000}\u{20001}"
+        );
+        assert_eq!(join_clips(&["\u{1B002}", "の"]), "\u{1B002}の");
+
+        // Thai, Lao, Khmer and Myanmar.
+        assert_eq!(join_clips(&["สวัสดี", "ครับ"]), "สวัสดีครับ");
+        assert_eq!(join_clips(&["ສະບາຍ", "ດີ"]), "ສະບາຍດີ");
+        assert_eq!(join_clips(&["សួស្តី", "អ្នក"]), "សួស្តីអ្នក");
+        assert_eq!(join_clips(&["မင်္ဂလာ", "ပါ"]), "မင်္ဂလာပါ");
+        assert_eq!(join_clips(&["ใช้", "Whisper"]), "ใช้ Whisper");
+
+        // English, accented Latin, and Korean Hangul preserve word boundaries.
+        assert_eq!(join_clips(&["Hello", "world"]), "Hello world");
+        assert_eq!(
+            join_clips(&["Hello world.", "How are you?"]),
+            "Hello world. How are you?"
+        );
+        assert_eq!(join_clips(&["café", "naïve"]), "café naïve");
+        assert_eq!(
+            join_clips(&["안녕하세요", "반갑습니다"]),
+            "안녕하세요 반갑습니다"
+        );
+
+        // Mixed CJK and Latin keep a word boundary around Latin words.
+        assert_eq!(join_clips(&["我用了", "Whisper"]), "我用了 Whisper");
+        assert_eq!(join_clips(&["Whisper", "模型很好用"]), "Whisper 模型很好用");
+        assert_eq!(join_clips(&["Hello", "世界"]), "Hello 世界");
+        assert_eq!(join_clips(&["Hello,", "世界"]), "Hello, 世界");
+        assert_eq!(join_clips(&["你好。", "Hello"]), "你好。 Hello");
+
+        // CJK punctuation joins tightly with CJK and hugs opening/closing marks across Latin.
+        assert_eq!(
+            join_clips(&["今天天气很好。", "我们去散步吧。"]),
+            "今天天气很好。我们去散步吧。"
+        );
+        assert_eq!(
+            join_clips(&["今天天气很好", "，我们去散步。"]),
+            "今天天气很好，我们去散步。"
+        );
+        assert_eq!(join_clips(&["真的吗？", "是的！"]), "真的吗？是的！");
+        assert_eq!(join_clips(&["她说", "「你好」"]), "她说「你好」");
+        assert_eq!(
+            join_clips(&["「你好。」", "「再见。」"]),
+            "「你好。」「再见。」"
+        );
+        assert_eq!(
+            join_clips(&["我用了 Rust", "，效果很好。"]),
+            "我用了 Rust，效果很好。"
+        );
+        assert_eq!(
+            join_clips(&["他提到了「", "Whisper", "」模型"]),
+            "他提到了「Whisper」模型"
+        );
+        assert_eq!(join_clips(&["Whisper・", "Canary"]), "Whisper・Canary");
+        assert_eq!(join_clips(&["Whisper", "・Canary"]), "Whisper・Canary");
+        assert_eq!(join_clips(&["Hello", "（中文）"]), "Hello （中文）");
+        assert_eq!(
+            join_clips(&["你好（Hello）", "world"]),
+            "你好（Hello） world"
+        );
+
+        // Digits never glue together across clip boundaries.
+        assert_eq!(join_clips(&["2025", "2026"]), "2025 2026");
+        assert_eq!(join_clips(&["Chapter 1", "2"]), "Chapter 1 2");
+        assert_eq!(join_clips(&["2026", "年"]), "2026 年");
+        assert_eq!(join_clips(&["第", "3章"]), "第 3章");
+        assert_eq!(join_clips(&["二〇二六", "年"]), "二〇二六年");
+
+        // Empty and whitespace-only clips (including ideographic space) are skipped.
+        assert_eq!(join_clips::<&str>(&[]), "");
+        assert_eq!(join_clips(&[""]), "");
+        assert_eq!(join_clips(&["", "   ", "\t\n", "\u{3000}"]), "");
+        assert_eq!(join_clips(&["", "你好", "", "世界", ""]), "你好世界");
+        assert_eq!(join_clips(&["你好", "\u{3000}", "世界"]), "你好世界");
+        assert_eq!(
+            join_clips(&["", "Hello", "   ", "world", ""]),
+            "Hello world"
+        );
+
+        // Pre-existing outer whitespace does not create double spaces or stray CJK gaps;
+        // internal whitespace within a clip is preserved untouched.
+        assert_eq!(join_clips(&["Hello ", "world"]), "Hello world");
+        assert_eq!(join_clips(&["Hello", " world"]), "Hello world");
+        assert_eq!(join_clips(&["Hello ", " world"]), "Hello world");
+        assert_eq!(join_clips(&["你好 ", "世界"]), "你好世界");
+        assert_eq!(join_clips(&["你好", " 世界"]), "你好世界");
+        assert_eq!(
+            join_clips(&["  Hello   world  ", "  again  "]),
+            "Hello   world again"
+        );
+
+        // Multi-clip sequences with alternating scripts, punctuation, and empty clips.
+        assert_eq!(
+            join_clips(&["第一段", "", "第二段。", "第三段"]),
+            "第一段第二段。第三段"
+        );
+        assert_eq!(
+            join_clips(&["今天讨论", "Whisper", "和", "Canary", "两个模型。"]),
+            "今天讨论 Whisper 和 Canary 两个模型。"
+        );
+        assert_eq!(
+            join_clips(&[
+                "前半は日本語",
+                "です。",
+                "",
+                "Next is English.",
+                "後半も",
+                "日本語です。",
+            ]),
+            "前半は日本語です。 Next is English. 後半も日本語です。"
+        );
     }
 
     #[tokio::test]
