@@ -155,6 +155,11 @@ pub fn analyze(buf: &[i16], floor: Option<f32>) -> Activity {
     }
 }
 
+/// Whether the last 20 ms are already below the speech threshold.
+pub(super) fn ends_in_quiet_frame(buf: &[i16]) -> bool {
+    frame_db(&buf[buf.len().saturating_sub(FRAME)..]) <= SPEECH_MIN_DBFS
+}
+
 pub fn quietest_cut(buf: &[i16], window: usize) -> usize {
     let from = buf.len().saturating_sub(window) / FRAME * FRAME;
     buf[from..]

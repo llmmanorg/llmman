@@ -41,7 +41,7 @@ pub const MIN_SAMPLES: usize = 320;
 const PREFILL_CHUNK: usize = 512;
 
 /// BCP-47 primary subtag and the language name the decoder's hint uses.
-const LANGUAGES: &[(&str, &str)] = &[
+pub(super) const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
     ("ar", "Arabic"),
     ("zh", "Chinese"),

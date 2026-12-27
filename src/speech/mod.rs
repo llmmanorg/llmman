@@ -12,6 +12,9 @@
 //! it parses and bounds a transcription request, runs that sequence
 //! one request at a time and answers in the OpenAI shapes.
 //!
+//! `whisper` uses the same CPU backend, attention and HTTP helpers with
+//! Whisper's own frontend, Transformer blocks and byte-level vocabulary.
+//!
 //! NVIDIA's Nemotron 3.5 Transcribe is a speech-LM and shares the front
 //! end and the HTTP side: `pee` is its audio encoder (two RoPE
 //! Transformers over the mel, windowed for long audio), `salm` the prompt
@@ -42,6 +45,7 @@ pub mod server;
 pub mod spec;
 pub mod transcript;
 pub mod wav;
+pub mod whisper;
 
 /// Graph nodes the encoder over `n_layers` blocks, or a decoder prefill
 /// or step over `n_layers` layers, needs, with room to spare; the
