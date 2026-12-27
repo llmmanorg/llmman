@@ -142,6 +142,35 @@ fn greedy_transcription_suppresses_tokens_and_joins_utf8_bytes_before_decoding()
 }
 
 #[test]
+fn no_speech_requires_both_a_strong_prediction_and_a_weak_transcript() {
+    for name in ["<|nospeech|>", "<|nocaptions|>"] {
+        let mut cfg = Config::from_info(&header()).unwrap();
+        cfg.tokens.insert(cfg.no_timestamps, name.into());
+        cfg.no_timestamps += 1;
+        let decode = |language, silence, end| {
+            cfg.greedy(language, |pos, _| {
+                // A large offset tests stability. Of 17 tokens only six can start text.
+                let mut scores = vec![1000.; cfg.tokens.len()];
+                match pos {
+                    0 => scores[14] += silence,
+                    3 => scores[6] += 10., // suppressed
+                    4 => scores[cfg.eot] += end,
+                    _ => {}
+                }
+                Ok(scores)
+            })
+            .unwrap()
+        };
+        assert_eq!(decode(None, 4., 0.1), "");
+        assert_eq!(decode(Some(11), 4., 0.1), "");
+        // The same weak first token followed by a confident end averages above -1.
+        assert_eq!(decode(None, 4., 10.), "公");
+        // No speech is still the most likely token, but below the 0.6 threshold.
+        assert_eq!(decode(None, 3., 0.1), "公");
+    }
+}
+
+#[test]
 fn automatic_language_selects_only_language_tokens_and_stops_at_the_context_limit() {
     let mut cfg = Config::from_info(&header()).unwrap();
     cfg.tokens[..6].fill("x".to_owned());

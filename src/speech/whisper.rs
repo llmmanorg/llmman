@@ -222,6 +222,15 @@ fn language_code(input: &str) -> Option<&str> {
     Some(primary)
 }
 
+// Shift by the largest finite logit. Ignore the same masked and
+// non-finite scores as the greedy selection below.
+fn log_probability(scores: &[f32], token: usize) -> f32 {
+    let finite = scores.iter().copied().filter(|s| s.is_finite());
+    let peak = finite.clone().fold(f32::NEG_INFINITY, f32::max);
+    let sum = finite.map(|s| (s - peak).exp()).sum::<f32>();
+    scores[token] - peak - sum.ln()
+}
+
 impl Config {
     fn language(&self, language: Option<&str>) -> Result<Option<usize>, Error> {
         let code = language.unwrap_or_default().trim();
@@ -246,6 +255,13 @@ impl Config {
         mut step: impl FnMut(usize, usize) -> Result<Vec<f32>>,
     ) -> Result<String> {
         let scores = step(0, self.sot)?;
+        // Whisper scores silence at SOT over the full vocabulary, even
+        // with an explicit language. Some GGUFs use the HF spelling.
+        let likely_silent = (self.transcribe + 1..self.no_timestamps).any(|id| {
+            matches!(self.tokens[id].as_str(), "<|nospeech|>" | "<|nocaptions|>")
+                && scores[id].is_finite()
+                && log_probability(&scores, id).exp() > 0.6
+        });
         let language = match language {
             Some(id) => id,
             None => self
@@ -260,6 +276,8 @@ impl Config {
         step(2, self.transcribe)?;
         let mut logits = step(3, self.no_timestamps)?;
         let mut pieces = Vec::new();
+        let mut sum_logprob = 0.;
+        let mut sampled = 0;
         let mut guard = LoopGuard::new(0);
         // The four prompt tokens count toward the decoder context.
         for pos in 4..TEXT_CTX {
@@ -278,6 +296,12 @@ impl Config {
                 // Like argmax, keep the first token on an exact tie.
                 .min_by(|(_, a), (_, b)| b.total_cmp(a))
                 .context("no finite Whisper token scores")?;
+            // Only uncertain clips need this extra pass. Include the
+            // end token and normalize over just the allowed logits.
+            if likely_silent {
+                sum_logprob += log_probability(&logits[..=self.eot], token);
+                sampled += 1;
+            }
             if token == self.eot {
                 break;
             }
@@ -290,6 +314,9 @@ impl Config {
                 break;
             }
             logits = step(pos, token)?;
+        }
+        if likely_silent && sum_logprob / sampled as f32 <= -1. {
+            return Ok(String::new());
         }
         let text = ByteLevel::default()
             .decode(pieces)

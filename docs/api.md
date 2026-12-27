@@ -245,6 +245,8 @@ leave it empty or pass `auto` to detect the language per clip.
 The worker transcribes greedily without timestamps, splitting longer recordings
 into clips of at most 30 seconds. It looks for quiet frames near each boundary. Clips
 are decoded independently, so a word crossing a boundary can be repeated or missed.
+Whisper skips a clip when its no-speech probability exceeds 0.6 and the mean log
+probability of the decoded tokens is at most -1.
 Whisper supports batch transcription only. Eight requests are held at once (a ninth
 gets a `429`).
 
