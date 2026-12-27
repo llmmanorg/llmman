@@ -462,7 +462,7 @@ pub fn select_speculative_draft(
 enum GgufName<'a> {
     Standalone,
     /// Prefix, index and total from `<prefix>-NNNNN-of-MMMMM.gguf` or `.gguf_v2`.
-    Shard(&'a str, u32, u32),
+    Shard(&'a str, u64, u64),
     Malformed(&'a str),
 }
 
@@ -472,9 +472,9 @@ fn parse_gguf_shard(path: &str) -> GgufName<'_> {
         return GgufName::Standalone;
     };
     if let Some((prefix, index, total)) = crate::modelpack::split_gguf_stem(stem) {
-        return match (index.parse(), total.parse()) {
-            (Ok(i), Ok(n)) => GgufName::Shard(prefix, i, n),
-            _ => GgufName::Malformed(prefix),
+        return match crate::modelpack::parse_gguf_shard_numbers(index, total) {
+            Ok((i, n)) => GgufName::Shard(prefix, i, n),
+            Err(_) => GgufName::Malformed(prefix),
         };
     }
     // Mask a sign before digits only to recognize malformed splits. Keep the
@@ -515,7 +515,7 @@ fn gguf_shards(models: &[&HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
         }
     };
     let chosen_dir = dirname(&chosen.path);
-    let mut shards: Vec<(u32, HfFile)> = models
+    let mut shards: Vec<(u64, HfFile)> = models
         .iter()
         .copied()
         .filter_map(|f| {
@@ -535,7 +535,7 @@ fn gguf_shards(models: &[&HfFile], chosen: &HfFile) -> Result<Vec<HfFile>> {
             file.path
         );
     }
-    if shards.len() as u32 != total {
+    if shards.len() as u64 != total {
         anyhow::bail!(
             "incomplete GGUF split {prefix:?}: found {} of {total} shards",
             shards.len()
@@ -1473,6 +1473,20 @@ mod tests {
                     }
                     assert!(!can_fall_back_to_weights(tag, &err));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn over_limit_shard_numbers_do_not_hide_a_usable_gguf() {
+        let good = file("m-Q4_K_M.gguf", 20);
+        for path in ["m-Q4_K_M-1-of-100000.gguf", "m-Q4_K_M-100000-OF-2.GGUF_V2"] {
+            let bad = file(path, 10);
+            for tag in ["", "Q4_K_M"] {
+                let picked = select_gguf(&[bad.clone(), good.clone()], tag).unwrap();
+                assert_eq!(picked[0].path, good.path);
+                let err = select_gguf(std::slice::from_ref(&bad), tag).unwrap_err();
+                assert!(!can_fall_back_to_weights(tag, &err));
             }
         }
     }

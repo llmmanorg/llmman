@@ -597,25 +597,31 @@ fn shard_err(name: &std::ffi::OsStr, detail: impl std::fmt::Display) -> anyhow::
     anyhow::anyhow!("split GGUF {}: {detail}", name.to_string_lossy())
 }
 
+/// Parse the two digit runs from [`split_gguf_stem`], allowing leading zeroes.
+/// Callers check the index against the total so they can name the offending
+/// file in a split.
+pub(crate) fn parse_gguf_shard_numbers(index: &str, total: &str) -> anyhow::Result<(u64, u64)> {
+    let number = |digits: &str, field: &str| {
+        digits
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n <= MAX_SPLIT_SHARDS)
+            .with_context(|| {
+                format!("invalid shard {field} {digits} in filename suffix (maximum {MAX_SPLIT_SHARDS})")
+            })
+    };
+    Ok((number(index, "index")?, number(total, "count")?))
+}
+
 fn split_suffix(name: &std::ffi::OsStr) -> anyhow::Result<Option<(u64, u64)>> {
     let name_str = name.to_string_lossy();
     let base = name_str.rsplit(['/', '\\']).next().unwrap_or(&name_str);
     let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
         return Ok(None);
     };
-    let idx: u64 = idx.parse().map_err(|_| {
-        shard_err(
-            name,
-            format_args!("invalid shard index {idx} in filename suffix"),
-        )
-    })?;
-    let total: u64 = total.parse().map_err(|_| {
-        shard_err(
-            name,
-            format_args!("invalid shard count {total} in filename suffix"),
-        )
-    })?;
-    Ok(Some((idx, total)))
+    parse_gguf_shard_numbers(idx, total)
+        .map(Some)
+        .map_err(|err| shard_err(name, err))
 }
 
 /// Validates and orders pre-parsed GGUF shard headers, returning each entry
@@ -1620,10 +1626,9 @@ fn read_gguf_info_from_sources(
             }
             info.parameter_count = 0;
         } else if split_suffix(&sources[0].0)
-            .ok()
-            .flatten()
-            .is_some_and(|(_, total)| total > 1)
+            .map_or(true, |suffix| suffix.is_some_and(|(_, total)| total > 1))
         {
+            // A malformed split suffix is not evidence of a complete model.
             info.parameter_count = 0;
         }
         return Some(info);
@@ -3971,6 +3976,33 @@ mod tests {
         let cache = store.root().join("cache");
         let dir = cache.join(format!("{hex}{SPLIT_DIR_SUFFIX}"));
         (store, cache, dir)
+    }
+
+    #[test]
+    fn split_suffix_caps_values_and_accepts_leading_zeroes() {
+        let name = std::ffi::OsStr::new("dir/m-099999-OF-099999.GGUF_V2");
+        assert_eq!(
+            split_suffix(name).unwrap(),
+            Some((MAX_SPLIT_SHARDS, MAX_SPLIT_SHARDS))
+        );
+        for name in ["m-1-of-100000.gguf", "m-100000-of-2.gguf_v2"] {
+            let err = split_suffix(name.as_ref()).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_over_limit_shard_does_not_report_a_standalone_parameter_count() {
+        let name = "m-1-of-100000.gguf";
+        let sources = vec![(name.into(), Some(PathBuf::from(name)))];
+        let info = read_gguf_info_from_sources(sources, true, |_| {
+            Ok(crate::gguf::Info {
+                parameter_count: 42,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(info.parameter_count, 0);
     }
 
     #[test]
