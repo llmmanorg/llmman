@@ -394,13 +394,24 @@ fn send_waiting_out_rate_limits(
     token: Option<&str>,
 ) -> Result<reqwest::blocking::Response> {
     let authorization = authorization_for(url, token);
-    let mut retries = 0;
-    loop {
+    wait_out_rate_limits(url, authorization.is_some(), || {
         let mut request = client.get(url).header("user-agent", "llmman");
         if let Some(value) = &authorization {
             request = request.header(reqwest::header::AUTHORIZATION, value.clone());
         }
-        let resp = request.send().with_context(|| format!("query {url}"))?;
+        request
+    })
+}
+
+/// Sends the request `build` makes, as [`send_waiting_out_rate_limits`] does.
+fn wait_out_rate_limits(
+    url: &str,
+    authorized: bool,
+    build: impl Fn() -> reqwest::blocking::RequestBuilder,
+) -> Result<reqwest::blocking::Response> {
+    let mut retries = 0;
+    loop {
+        let resp = build().send().with_context(|| format!("query {url}"))?;
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -417,7 +428,7 @@ fn send_waiting_out_rate_limits(
                 );
                 std::thread::sleep(wait);
             }
-            _ => return Err(rate_limit_error(url, &limit, authorization.is_some())),
+            _ => return Err(rate_limit_error(url, &limit, authorized)),
         }
     }
 }
@@ -475,11 +486,18 @@ fn pointer_asset(release: &Release) -> Option<&Asset> {
 }
 
 /// Parses the tag out of a downloaded `nightly-tag.txt`: trims
-/// surrounding whitespace (the file ends in a newline) and rejects an
-/// empty result.
+/// surrounding whitespace (the file ends in a newline) and accepts only a
+/// plain tag, since the text goes into the path of an API request that may
+/// carry the token.
 fn parse_pointer_tag(content: &str) -> Option<&str> {
-    let trimmed = content.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let tag = content.trim();
+    let plain = !tag.is_empty()
+        && tag.len() <= 200
+        && !tag.starts_with('/')
+        && !tag.ends_with('/')
+        && !tag.contains("..")
+        && !tag.contains(|c: char| c.is_whitespace() || c.is_control() || "%?#\\".contains(c));
+    plain.then_some(tag)
 }
 
 /// Fetches release metadata like [`fetch_release`], then dereferences
@@ -494,9 +512,10 @@ fn resolve_release(
     repo: &str,
     version: Option<&str>,
 ) -> Result<Release> {
+    let token = github_token();
     resolve_release_with(
         |v| fetch_release(client, API_BASE, repo, v),
-        |url| fetch_text(client, url),
+        |asset| fetch_asset_text(client, API_BASE, repo, asset, token.as_deref()),
         version,
     )
 }
@@ -505,7 +524,7 @@ fn resolve_release(
 /// fetches injected as closures so tests can drive it in memory.
 fn resolve_release_with(
     fetch_release_fn: impl Fn(Option<&str>) -> Result<Release>,
-    fetch_text_fn: impl Fn(&str) -> Result<String>,
+    fetch_text_fn: impl Fn(&Asset) -> Result<String>,
     version: Option<&str>,
 ) -> Result<Release> {
     let release = fetch_release_fn(version)?;
@@ -513,11 +532,12 @@ fn resolve_release_with(
         return Ok(release);
     };
     let pointer_tag = &release.tag_name;
-    let content = fetch_text_fn(&pointer.browser_download_url).with_context(|| {
+    let content = fetch_text_fn(pointer).with_context(|| {
         format!("download {NIGHTLY_POINTER} from pointer release {pointer_tag}")
     })?;
-    let tag = parse_pointer_tag(&content)
-        .ok_or_else(|| anyhow!("pointer release {pointer_tag}'s {NIGHTLY_POINTER} is empty"))?;
+    let tag = parse_pointer_tag(&content).ok_or_else(|| {
+        anyhow!("pointer release {pointer_tag}'s {NIGHTLY_POINTER} is empty or not a plain tag")
+    })?;
     let dereferenced = fetch_release_fn(Some(tag)).with_context(|| {
         format!("pointer release {pointer_tag} names tag {tag}, but fetching that release failed")
     })?;
@@ -534,6 +554,25 @@ fn resolve_release_with(
 /// Downloads `url` as plain text, for the small [`NIGHTLY_POINTER`] file.
 fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
     http_get(client, url, "download")?
+        .text()
+        .with_context(|| format!("read body of {url}"))
+}
+
+/// Downloads the small text `asset` of `repo`'s release, as
+/// [`download_asset`] does a file.
+fn fetch_asset_text(
+    client: &reqwest::blocking::Client,
+    api_base: &str,
+    repo: &str,
+    asset: &Asset,
+    token: Option<&str>,
+) -> Result<String> {
+    let Some((url, request)) = asset_api_request(client, api_base, repo, asset, token) else {
+        return fetch_text(client, &asset.browser_download_url);
+    };
+    let authorized = authorization_for_api(api_base, &url, token).is_some();
+    let resp = wait_out_rate_limits(&url, authorized, request)?;
+    check_status(resp, &url, "download")?
         .text()
         .with_context(|| format!("read body of {url}"))
 }
@@ -1255,10 +1294,7 @@ fn asset_api_url(api_base: &str, repo: &str, asset: &Asset, token: Option<&str>)
 }
 
 /// Downloads `asset` of `repo`'s release to `dest`, by [`asset_api_url`]
-/// when there is one, else from its `browser_download_url`. The token goes
-/// to `api_base` only ([`authorization_for_api`]); the API answers with a
-/// redirect to a storage host, and the HTTP client drops `authorization`
-/// from a request that follows a redirect to another host or port.
+/// when there is one, else from its `browser_download_url`.
 fn download_asset(
     client: &reqwest::blocking::Client,
     api_base: &str,
@@ -1268,7 +1304,7 @@ fn download_asset(
     dest: &Path,
     marker: Option<&DownloadMarker>,
 ) -> Result<()> {
-    let Some(url) = asset_api_url(api_base, repo, asset, token) else {
+    let Some((url, request)) = asset_api_request(client, api_base, repo, asset, token) else {
         return download_to_file(
             client,
             &asset.browser_download_url,
@@ -1277,14 +1313,35 @@ fn download_asset(
             marker,
         );
     };
-    let mut request = client
-        .get(&url)
-        .header("user-agent", "llmman")
-        .header(reqwest::header::ACCEPT, "application/octet-stream");
-    if let Some(value) = authorization_for_api(api_base, &url, token) {
-        request = request.header(reqwest::header::AUTHORIZATION, value);
-    }
-    download_request_to_file(request, &url, dest, &asset.name, marker)
+    download_request_to_file(request(), &url, dest, &asset.name, marker)
+}
+
+/// The [`asset_api_url`] of `asset` and a maker of requests for its bytes,
+/// with the token. The token goes to `api_base` only: the API redirects to
+/// a storage host, and the HTTP client drops `authorization` on a redirect
+/// to another host or port.
+fn asset_api_request<'a>(
+    client: &'a reqwest::blocking::Client,
+    api_base: &'a str,
+    repo: &str,
+    asset: &Asset,
+    token: Option<&'a str>,
+) -> Option<(String, impl Fn() -> reqwest::blocking::RequestBuilder + 'a)> {
+    let url = asset_api_url(api_base, repo, asset, token)?;
+    let request = {
+        let url = url.clone();
+        move || {
+            let mut request = client
+                .get(&url)
+                .header("user-agent", "llmman")
+                .header(reqwest::header::ACCEPT, "application/octet-stream");
+            if let Some(value) = authorization_for_api(api_base, &url, token) {
+                request = request.header(reqwest::header::AUTHORIZATION, value);
+            }
+            request
+        }
+    };
+    Some((url, request))
 }
 
 fn download_request_to_file(
@@ -2399,11 +2456,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_pointer_tag_trims_and_rejects_blank_content() {
+    fn parse_pointer_tag_trims_and_accepts_only_a_plain_tag() {
         assert_eq!(parse_pointer_tag("b10621\n"), Some("b10621"));
         assert_eq!(parse_pointer_tag("  b10621  "), Some("b10621"));
-        assert_eq!(parse_pointer_tag(""), None);
-        assert_eq!(parse_pointer_tag("\n  \n"), None);
+        assert_eq!(parse_pointer_tag("v0.3.0"), Some("v0.3.0"));
+        assert_eq!(parse_pointer_tag("release/1.0"), Some("release/1.0"));
+        let longest = "b".repeat(200);
+        assert_eq!(parse_pointer_tag(&longest), Some(longest.as_str()));
+        let too_long = "b".repeat(201);
+        for refused in [
+            "",
+            "\n  \n",
+            "../../../other/repo/releases/tags/x",
+            "b1/../b2",
+            "%2e%2e/x",
+            "b1?x=1",
+            "b1#frag",
+            "b 1",
+            "b1\0x",
+            "/b1",
+            "b1/",
+            "b1\\x",
+            &too_long,
+        ] {
+            assert_eq!(parse_pointer_tag(refused), None, "{refused:?}");
+        }
     }
 
     fn pointer_release(tag: &str) -> Release {
@@ -3277,6 +3354,137 @@ mod tests {
         let seen = seen.join().unwrap();
         assert!(request_line(&seen[0]).contains("/releases/download/"));
         assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+    }
+
+    /// [`private_repo`] with a pointer file's text for the asset's content.
+    fn private_repo_pointer(request: &str) -> Reply {
+        let (status, headers, body) = private_repo(request);
+        let body = if status.starts_with("200") {
+            "b12359\n".to_owned()
+        } else {
+            body
+        };
+        (status, headers, body)
+    }
+
+    fn fetch_pointer_text(
+        api_base: &str,
+        repo: &str,
+        asset: &Asset,
+        token: Option<&str>,
+    ) -> Result<String> {
+        fetch_asset_text(&local_client(), api_base, repo, asset, token)
+    }
+
+    #[test]
+    fn a_private_mirror_pointer_file_is_read_through_the_api_with_the_token() {
+        let (base, seen) = serve_routes(1, private_repo_pointer);
+        let asset = mirror_asset(&base, Some(42));
+        let text = fetch_pointer_text(&base, PRIVATE_MIRROR, &asset, Some("tok-1")).unwrap();
+        assert_eq!(text, "b12359\n");
+        let seen = seen.join().unwrap();
+        assert_eq!(
+            request_line(&seen[0]),
+            "GET /repos/example-owner/example-mirror/releases/assets/42 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn a_pointer_file_is_read_from_its_browser_url_without_a_token_upstream_or_with_no_id() {
+        let cases = [
+            (PRIVATE_MIRROR, None, Some(42)),
+            (DEFAULT_REPO, Some("tok-1"), Some(42)),
+            (PRIVATE_MIRROR, Some("tok-1"), None),
+        ];
+        for (repo, token, id) in cases {
+            let (base, seen) = serve_routes(1, |_| reply("200 OK", &[], "b12359\n"));
+            let asset = mirror_asset(&base, id);
+            assert_eq!(
+                fetch_pointer_text(&base, repo, &asset, token).unwrap(),
+                "b12359\n"
+            );
+            let seen = seen.join().unwrap();
+            assert!(request_line(&seen[0]).contains("/releases/download/"));
+            assert!(!seen[0].to_ascii_lowercase().contains("authorization"));
+        }
+    }
+
+    #[test]
+    fn a_short_rate_limit_on_a_pointer_file_is_waited_out() {
+        let (base, seen) = serve_script(vec![
+            reply(TOO_MANY, &["retry-after: 0"], "{}"),
+            reply("200 OK", &[], "b12359\n"),
+        ]);
+        let asset = mirror_asset(&base, Some(42));
+        assert_eq!(
+            fetch_pointer_text(&base, PRIVATE_MIRROR, &asset, Some("tok-1")).unwrap(),
+            "b12359\n"
+        );
+        assert_eq!(seen.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_pointer_file_the_token_cannot_read_is_a_plain_http_error() {
+        let (base, _seen) = serve_routes(1, private_repo_pointer);
+        let asset = mirror_asset(&base, Some(42));
+        let err = fetch_pointer_text(&base, PRIVATE_MIRROR, &asset, Some("other-token"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("returned 404"), "{err}");
+        assert!(!err.contains("other-token"), "{err}");
+    }
+
+    #[test]
+    fn a_private_mirror_pointer_release_is_dereferenced_through_the_api() {
+        let (base, seen) = serve_routes(1, private_repo_pointer);
+        let pointer = || Release {
+            tag_name: "v1.0.0".into(),
+            assets: vec![Asset {
+                name: NIGHTLY_POINTER.into(),
+                ..mirror_asset(&base, Some(42))
+            }],
+        };
+        let release = resolve_release_with(
+            |v| {
+                Ok(if v == Some("v1.0.0") {
+                    pointer()
+                } else {
+                    binary_release("b12359")
+                })
+            },
+            |asset| fetch_pointer_text(&base, PRIVATE_MIRROR, asset, Some("tok-1")),
+            Some("v1.0.0"),
+        )
+        .unwrap();
+        assert_eq!(release.tag_name, "b12359");
+        let seen = seen.join().unwrap();
+        assert!(request_line(&seen[0]).contains("/releases/assets/42 "));
+    }
+
+    #[test]
+    fn a_refused_pointer_file_is_an_error_and_looks_up_no_second_release() {
+        let (base, seen) = serve_routes(1, |_| reply("200 OK", &[], "b1/../b2\n"));
+        let lookups = std::cell::Cell::new(0);
+        let err = resolve_release_with(
+            |_v| {
+                lookups.set(lookups.get() + 1);
+                Ok(Release {
+                    tag_name: "v1.0.0".into(),
+                    assets: vec![Asset {
+                        name: NIGHTLY_POINTER.into(),
+                        ..mirror_asset(&base, Some(42))
+                    }],
+                })
+            },
+            |asset| fetch_pointer_text(&base, PRIVATE_MIRROR, asset, Some("tok-1")),
+            Some("v1.0.0"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not a plain tag"), "{err}");
+        assert!(!err.contains("b1/../b2"), "{err}");
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(seen.join().unwrap().len(), 1);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Cheap CLI checks that spawn the built binary; no model or network.
 
+mod common;
+
 use std::process::Command;
 
-fn llmman() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_llmman"))
-}
+use common::{llmman, llmman_with_store};
 
 /// A bare `llmman` prints help and exits 0 (clap's default for a missing
 /// subcommand is 2, which package validators flag as a broken install).
@@ -54,6 +54,19 @@ fn serve_detach_conflicts_with_non_daemon_modes() {
     }
 }
 
+fn usage_in(home: &std::path::Path) -> impl Fn(&[&str]) -> String + '_ {
+    let store = home.join("store");
+    move |args| {
+        let out = llmman_with_store(home, &store)
+            .arg("usage")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
 #[test]
 fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
     use chrono::TimeZone;
@@ -75,16 +88,7 @@ fn usage_notes_matching_replies_that_hit_a_limit_without_inflating_totals() {
         });
         llmman::promptlog::append_line(&path, &line).unwrap();
     }
-    let usage = |args: &[&str]| {
-        let out = llmman()
-            .arg("usage")
-            .args(args)
-            .env("LLMMAN_MODELS", dir.path().join("store"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let usage = usage_in(dir.path());
     let table = usage(&[]);
     assert!(table.ends_with("2 replies hit a limit\n"), "{table}");
     assert!(table.contains("kept") && !table.contains("lost"));
@@ -174,21 +178,18 @@ fn usage_limited_by_model_filters_by_provider_and_both_date_bounds() {
         });
         llmman::promptlog::append_line(&path, &line).unwrap();
     }
-    let out = llmman()
-        .args([
-            "usage",
-            "--limited",
-            "--by",
-            "model",
-            "--provider",
-            "hosted",
-        ])
-        .args(["--since", since, "--before", before])
-        .env("LLMMAN_MODELS", dir.path().join("store"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let table = String::from_utf8(out.stdout).unwrap();
+    let usage = usage_in(dir.path());
+    let table = usage(&[
+        "--limited",
+        "--by",
+        "model",
+        "--provider",
+        "hosted",
+        "--since",
+        since,
+        "--before",
+        before,
+    ]);
     let lines: Vec<_> = table.lines().collect();
     assert_eq!(lines.len(), 3, "{table}");
     assert_eq!(
@@ -237,7 +238,7 @@ fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
     ] {
         llmman::promptlog::append(&path, &value).unwrap();
     }
-    let child = llmman()
+    let child = llmman_with_store(dir.path(), &dir.path().join("store"))
         .args([
             "log",
             "-f",
@@ -249,7 +250,6 @@ fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
             "--grep",
             "keep",
         ])
-        .env("LLMMAN_MODELS", dir.path().join("store"))
         .env("LLMMAN_PAGER", "exit 1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -774,11 +774,8 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
 /// `llmman` against the server at `addr`, keeping everything it would write
 /// under `home`: a daemon it started would put `serve.log` there.
 fn llmman_at(addr: &str, home: &std::path::Path) -> Command {
-    let mut cmd = llmman();
-    cmd.env("LLMMAN_HOST", addr)
-        .env("LLMMAN_MODELS", home.join("store"))
-        .env("HOME", home)
-        .env("USERPROFILE", home);
+    let mut cmd = llmman_with_store(home, &home.join("store"));
+    cmd.env("LLMMAN_HOST", addr);
     cmd
 }
 
@@ -816,6 +813,85 @@ fn assert_pull_reuses(addr: &str, seen: &Seen, what: &str) {
 fn pull_reuses_an_ollama_at_llmman_host() {
     let (addr, seen) = fake_ollama();
     assert_pull_reuses(&addr, &seen, "an Ollama");
+}
+
+const TORRENT_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// `llmman pull reference` against a fake daemon: the output, stdout and
+/// stderr joined, and what the daemon saw.
+fn pull_against_fake_daemon(reference: &str) -> (std::process::Output, String, Seen) {
+    let (addr, seen) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let out = llmman_at(&addr, home.path())
+        .args(["pull", reference])
+        .output()
+        .expect("spawn llmman");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out, shown, seen)
+}
+
+/// Magnet links and `.torrent` URLs carry `&`, `?`, `=` and `%`: `pull` must
+/// send them to the daemon exactly as typed.
+#[test]
+fn pull_sends_torrent_references_to_the_daemon_exactly_as_typed() {
+    let hash = TORRENT_HASH;
+    let references = [
+        format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Example+Model&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce"
+        ),
+        format!("torrent://{hash}/Example-Model"),
+        "https://models.example/example.torrent?token=a&b=c".to_string(),
+        "/srv/torrents/example model.torrent".to_string(),
+    ];
+    for reference in references {
+        let (out, shown, seen) = pull_against_fake_daemon(&reference);
+        assert!(out.status.success(), "{reference}: {shown}");
+        let bodies: Vec<serde_json::Value> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/pull "))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 1, "{reference}");
+        assert_eq!(bodies[0]["model"].as_str(), Some(reference.as_str()));
+    }
+}
+
+/// The daemon needs a tracker passkey and a URL's credentials, but nothing the
+/// CLI prints may repeat them.
+#[test]
+fn pull_prints_no_torrent_credentials() {
+    let hash = TORRENT_HASH;
+    for reference in [
+        "https://alice:hunter2@models.example/example.torrent?token=hunter3".to_string(),
+        format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Example&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dhunter2"
+        ),
+    ] {
+        let (out, shown, seen) = pull_against_fake_daemon(&reference);
+        assert!(out.status.success(), "{reference}: {shown}");
+        assert!(!shown.contains("hunter") && !shown.contains("alice"), "{shown}");
+        let sent = seen.lock().unwrap().join("\n");
+        assert!(sent.contains("hunter2"), "the daemon is sent {reference}: {sent}");
+    }
+}
+
+/// A magnet link without an info hash is refused before any daemon is asked,
+/// and the error must not echo the trackers.
+#[test]
+fn pull_refuses_a_magnet_link_without_an_info_hash_without_asking_the_daemon() {
+    let (out, shown, seen) = pull_against_fake_daemon(
+        "magnet:?dn=x&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dhunter2",
+    );
+    assert!(!out.status.success());
+    assert!(shown.contains("no info hash"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 /// Stands for the daemon a fake server claims to be: dies if the CLI
@@ -1332,12 +1408,9 @@ fn cp_refuses_a_model_directory_served_in_place() {
     let model = tempfile::tempdir().unwrap();
     let dirs = format!("qwen={}", model.path().display());
     for args in [["cp", "qwen", "other"], ["cp", "other", "qwen:latest"]] {
-        let out = llmman()
+        let out = llmman_with_store(home.path(), &home.path().join("store"))
             .args(args)
             .env("LLMMAN_MODEL_DIRS", &dirs)
-            .env("LLMMAN_MODELS", home.path().join("store"))
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman");
         assert!(!out.status.success(), "{args:?}");
@@ -1355,15 +1428,12 @@ fn cp_refuses_a_model_directory_served_in_place() {
 fn rm_refuses_a_model_directory_served_in_place() {
     let home = tempfile::tempdir().unwrap();
     let model = tempfile::tempdir().unwrap();
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &home.path().join("store"))
         .args(["rm", "qwen:latest"])
         .env(
             "LLMMAN_MODEL_DIRS",
             format!("not-an-entry,qwen={}", model.path().display()),
         )
-        .env("LLMMAN_MODELS", home.path().join("store"))
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman");
     assert!(!out.status.success());
@@ -1401,12 +1471,9 @@ fn tiny_gguf(strings: &[(&str, &str)]) -> Vec<u8> {
 
 fn scan(args: &[&str]) -> std::process::Output {
     let home = tempfile::tempdir().unwrap();
-    llmman()
+    llmman_with_store(home.path(), &home.path().join("store"))
         .arg("scan")
         .args(args)
-        .env("LLMMAN_MODELS", home.path().join("store"))
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman")
 }
@@ -1583,11 +1650,8 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
             true,
         )
         .unwrap();
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["scan", "docker.io/test/scan-me:latest", "--json"])
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1635,11 +1699,8 @@ fn stored_models_are_named_by_the_id_ls_shows() {
         )
         .unwrap();
     let run = |args: &[&str]| {
-        let out = llmman()
+        let out = llmman_with_store(home.path(), &store_path)
             .args(args)
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1653,10 +1714,8 @@ fn stored_models_are_named_by_the_id_ls_shows() {
 
     run(&["show", &id]);
     run(&["cp", &id, "docker.io/test/copy:v1"]);
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["rm", &id])
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
         .output()
         .expect("spawn llmman");
     assert!(!out.status.success());
@@ -1677,7 +1736,7 @@ fn build_honors_source_date_epoch_for_reproducible_manifest() {
 
     let run_build = |store_name: &str, epoch: &str| {
         let store_path = home.path().join(store_name);
-        llmman()
+        llmman_with_store(home.path(), &store_path)
             .args([
                 "build",
                 "--raw",
@@ -1689,9 +1748,6 @@ fn build_honors_source_date_epoch_for_reproducible_manifest() {
                 "org.example.a=2",
             ])
             .arg(src.path())
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("SOURCE_DATE_EPOCH", epoch)
             .output()
             .expect("spawn llmman build")
@@ -1744,12 +1800,9 @@ fn resolve_supports_openvino_ir_only_modelpack() {
         .build(src.path(), reference, &Default::default(), true)
         .unwrap();
 
-    let out = llmman()
+    let out = llmman_with_store(home.path(), &store_path)
         .args(["resolve", reference, "--no-pull", "--cache"])
         .arg(&cache_path)
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman resolve");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1769,12 +1822,9 @@ fn resolve_supports_openvino_ir_only_modelpack() {
         b"ov-weights"
     );
 
-    let dir_out = llmman()
+    let dir_out = llmman_with_store(home.path(), &store_path)
         .args(["resolve", "--dir", reference, "--no-pull", "--cache"])
         .arg(&cache_path)
-        .env("LLMMAN_MODELS", &store_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .output()
         .expect("spawn llmman resolve --dir");
     let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
@@ -1789,11 +1839,8 @@ fn resolve_supports_openvino_ir_only_modelpack() {
 
     // `serve <stored-openvino-ref> --pull-only` must also reject on native runtimes.
     for runtime in ["bin", "auto"] {
-        let serve_out = llmman()
+        let serve_out = llmman_with_store(home.path(), &store_path)
             .args(["serve", reference, "--pull-only", "--runtime", runtime])
-            .env("LLMMAN_MODELS", &store_path)
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .output()
             .expect("spawn llmman serve --pull-only");
         assert!(

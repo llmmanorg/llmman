@@ -1077,6 +1077,19 @@ pub fn parse_id(raw: &str) -> Option<String> {
         .then(|| hex.to_ascii_lowercase())
 }
 
+/// Whether `reference` names a source, not a taggable registry reference: an
+/// absolute path, a URI, or on Windows a drive-letter `.torrent` path. Its text
+/// is the name, whatever `:` or `@` it holds.
+fn is_opaque(reference: &str) -> bool {
+    is_opaque_on(reference, cfg!(windows))
+}
+
+fn is_opaque_on(reference: &str, windows: bool) -> bool {
+    reference.starts_with('/')
+        || reference.contains("://")
+        || crate::sources::torrent::reference::names_metainfo_path(reference, windows)
+}
+
 /// Splits `<name>[:tag]@<digest>` into the part before `@` and the digest.
 /// The `@` has to follow the last `/`, so a host or namespace component
 /// cannot be mistaken for one; a reference without a digest comes back
@@ -1120,7 +1133,7 @@ fn split_at_suffix(reference: &str) -> Option<(&str, &str)> {
     // component is part of the name, not a digest, and splitting it
     // would let `s3://bucket/model@sha256:…` resolve to a stored
     // `s3://bucket/model` of that digest instead of importing the key.
-    if reference.starts_with('/') || reference.contains("://") {
+    if is_opaque(reference) {
         return None;
     }
     let last_slash = reference.rfind('/').map_or(0, |i| i + 1);
@@ -1226,7 +1239,7 @@ fn same_ref_name(stored: &str, requested: &str) -> bool {
 
 pub(crate) fn manifest_ref_path(root: &Path, reference: &str) -> PathBuf {
     let key = default_tag(reference);
-    let opaque = reference.starts_with('/') || reference.contains("://");
+    let opaque = is_opaque(reference);
     let mut path = root.join(MANIFESTS_V2_DIR);
     if opaque {
         // `~` cannot be emitted by escape_ref_segment, so opaque names cannot
@@ -1444,7 +1457,7 @@ fn collect_refs_strict(dir: &Path, out: &mut Vec<Descriptor>) -> anyhow::Result<
 /// `ms://`, ...) or an absolute local path — since those never carry a
 /// tag and appending one would corrupt them.
 pub fn default_tag(reference: &str) -> String {
-    if reference.starts_with('/') || reference.contains("://") {
+    if is_opaque(reference) {
         return reference.to_owned();
     }
     // The tag goes before a revision: `hf.co/o/r:latest@abc`.
@@ -1963,6 +1976,28 @@ mod tests {
         assert_eq!(default_tag("gs://bucket/key"), "gs://bucket/key");
         assert_eq!(default_tag("ms://owner/repo"), "ms://owner/repo");
         assert_eq!(default_tag("/abs/path/model.gguf"), "/abs/path/model.gguf");
+    }
+
+    #[test]
+    fn a_windows_torrent_path_is_opaque_only_on_windows() {
+        for path in ["C:/models/example.torrent", "C:\\models\\example.torrent"] {
+            assert!(is_opaque_on(path, true), "{path}");
+            assert!(!is_opaque_on(path, false), "{path}");
+        }
+        // not a metainfo path on any host, so a tag still applies
+        assert!(!is_opaque_on("C:/models/example", true));
+        assert!(!is_opaque_on("docker.io/ai/m.torrent", true));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                default_tag("C:/models/example.torrent"),
+                "C:/models/example.torrent"
+            );
+            assert_eq!(
+                split_ref_digest("C:/models/a@b:c.torrent"),
+                ("C:/models/a@b:c.torrent", None)
+            );
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ use anyhow::{anyhow, Context};
 use crate::storage::OciStore;
 
 mod layers;
+pub mod mistral;
 use layers::{Compression, Encoding};
 
 const HF_GGUF_MEDIA_TYPE: &str = "application/vnd.docker.ai.gguf.v3";
@@ -103,6 +104,12 @@ impl ModelPath {
             | ModelPath::Omni(_)
             | ModelPath::OpenVino(_) => None,
         }
+    }
+
+    /// Whether this is a safetensors directory in Mistral's native layout (see
+    /// [`mistral`]), which only vLLM loads.
+    pub fn is_mistral_native(&self) -> bool {
+        matches!(self, ModelPath::SafeTensors(dir) if mistral::dir_is_native_layout(dir))
     }
 
     /// A short, stable string identifying which variant this is — used by
@@ -590,25 +597,31 @@ fn shard_err(name: &std::ffi::OsStr, detail: impl std::fmt::Display) -> anyhow::
     anyhow::anyhow!("split GGUF {}: {detail}", name.to_string_lossy())
 }
 
+/// Parse the two digit runs from [`split_gguf_stem`], allowing leading zeroes.
+/// Callers check the index against the total so they can name the offending
+/// file in a split.
+pub(crate) fn parse_gguf_shard_numbers(index: &str, total: &str) -> anyhow::Result<(u64, u64)> {
+    let number = |digits: &str, field: &str| {
+        digits
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n <= MAX_SPLIT_SHARDS)
+            .with_context(|| {
+                format!("invalid shard {field} {digits} in filename suffix (maximum {MAX_SPLIT_SHARDS})")
+            })
+    };
+    Ok((number(index, "index")?, number(total, "count")?))
+}
+
 fn split_suffix(name: &std::ffi::OsStr) -> anyhow::Result<Option<(u64, u64)>> {
     let name_str = name.to_string_lossy();
     let base = name_str.rsplit(['/', '\\']).next().unwrap_or(&name_str);
     let Some((_, idx, total)) = strip_gguf_ext(base).and_then(split_gguf_stem) else {
         return Ok(None);
     };
-    let idx: u64 = idx.parse().map_err(|_| {
-        shard_err(
-            name,
-            format_args!("invalid shard index {idx} in filename suffix"),
-        )
-    })?;
-    let total: u64 = total.parse().map_err(|_| {
-        shard_err(
-            name,
-            format_args!("invalid shard count {total} in filename suffix"),
-        )
-    })?;
-    Ok(Some((idx, total)))
+    parse_gguf_shard_numbers(idx, total)
+        .map(Some)
+        .map_err(|err| shard_err(name, err))
 }
 
 /// Validates and orders pre-parsed GGUF shard headers, returning each entry
@@ -1261,10 +1274,26 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
 
     let config_says_image = config_types("inputTypes").iter().any(|t| t == "image");
 
-    if has_projector_layer(manifest) || config_says_image {
+    if has_projector_layer(manifest)
+        || config_says_image
+        || native_layout_has_vision(store, manifest)
+    {
         caps.push(CAPABILITY_VISION.to_string());
     }
     caps
+}
+
+/// Whether `manifest` is in Mistral's native layout and its `params.json`
+/// declares a vision encoder.
+fn native_layout_has_vision(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> bool {
+    mistral::manifest_is_native_layout(manifest)
+        && manifest
+            .layers
+            .iter()
+            .find(|l| layer_filepath(l) == Some(mistral::PARAMS_FILE))
+            .and_then(|l| read_layer_text(store, l).ok())
+            .and_then(|text| mistral::parse_params(text.as_bytes()))
+            .is_some_and(|params| mistral::has_vision(&params))
 }
 
 /// `caps` (from [`capabilities`]) plus what only the GGUF header and chat
@@ -1597,10 +1626,9 @@ fn read_gguf_info_from_sources(
             }
             info.parameter_count = 0;
         } else if split_suffix(&sources[0].0)
-            .ok()
-            .flatten()
-            .is_some_and(|(_, total)| total > 1)
+            .map_or(true, |suffix| suffix.is_some_and(|(_, total)| total > 1))
         {
+            // A malformed split suffix is not evidence of a complete model.
             info.parameter_count = 0;
         }
         return Some(info);
@@ -1991,6 +2019,17 @@ pub fn stored_manifest_format(
     }
 }
 
+/// Whether the stored `model_ref` is in Mistral's native layout (see
+/// [`mistral`]); `false` when its manifest cannot be read.
+pub fn stored_is_mistral_native(store_path: &Path, model_ref: &str) -> bool {
+    OciStore::open(store_path)
+        .and_then(|store| {
+            let desc = store.find(model_ref)?;
+            store.read_manifest(&desc.digest)
+        })
+        .is_ok_and(|manifest| mistral::manifest_is_native_layout(&manifest))
+}
+
 /// The "nothing servable" error, naming the file extensions that were there.
 fn no_servable_layer(model_ref: &str, manifest: &crate::storage::oci::Manifest) -> anyhow::Error {
     let exts: std::collections::HashSet<String> = manifest
@@ -2225,7 +2264,8 @@ fn dir_gguf_info_with_reader(
 
 /// What a model directory on disk is served as, as [`resolve_model`] says of a
 /// stored one: a root `.gguf` (first non-`mmproj` is the model, first `mmproj`
-/// its projector), else a root `config.json` as safetensors. A Diffusers
+/// its projector), else a root `config.json` (or the Mistral native layout,
+/// see [`mistral`]) as safetensors. A Diffusers
 /// pipeline is refused: the media backend loads it from the store.
 pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
     let ggufs = root_ggufs(dir)?;
@@ -2240,7 +2280,7 @@ pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
             dir.display()
         );
     }
-    if dir.join("config.json").is_file() {
+    if dir.join("config.json").is_file() || mistral::dir_is_native_layout(dir) {
         return Ok(ModelPath::SafeTensors(dir.to_path_buf()));
     }
     anyhow::bail!(
@@ -3936,6 +3976,33 @@ mod tests {
         let cache = store.root().join("cache");
         let dir = cache.join(format!("{hex}{SPLIT_DIR_SUFFIX}"));
         (store, cache, dir)
+    }
+
+    #[test]
+    fn split_suffix_caps_values_and_accepts_leading_zeroes() {
+        let name = std::ffi::OsStr::new("dir/m-099999-OF-099999.GGUF_V2");
+        assert_eq!(
+            split_suffix(name).unwrap(),
+            Some((MAX_SPLIT_SHARDS, MAX_SPLIT_SHARDS))
+        );
+        for name in ["m-1-of-100000.gguf", "m-100000-of-2.gguf_v2"] {
+            let err = split_suffix(name.as_ref()).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_over_limit_shard_does_not_report_a_standalone_parameter_count() {
+        let name = "m-1-of-100000.gguf";
+        let sources = vec![(name.into(), Some(PathBuf::from(name)))];
+        let info = read_gguf_info_from_sources(sources, true, |_| {
+            Ok(crate::gguf::Info {
+                parameter_count: 42,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(info.parameter_count, 0);
     }
 
     #[test]

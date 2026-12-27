@@ -252,10 +252,7 @@ async fn pull_from_scoped(
                 layers,
             )?
         }
-        // Only fall back to safetensors when the repo has no GGUF files
-        // at all — a user-requested tag/quant that doesn't exist should
-        // be a hard error, not a silent format switch.
-        Err(e) if !tag.is_empty() && tag != "latest" => return Err(e),
+        Err(e) if !api::can_fall_back_to_weights(&tag, &e) => return Err(e),
         Err(_) => {
             // refuse a GGUF-less NeMo ASR checkpoint before fetching its unusable weights
             if api::may_be_nemo_asr_checkpoint(&files) {
@@ -1078,6 +1075,27 @@ mod tests {
                 assert!(!held, "{} holds the token", entry.path().display());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_default_pull_preserves_split_errors_instead_of_switching_formats() {
+        let endpoint = mock_repo(&[
+            ("m-Q4_K_M-00001-of-00002.gguf", b"first"),
+            ("m-Q4_K_M-00003-of-00002.gguf", b"third"),
+            ("model.safetensors", b"weights"),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-bad-index", |_| {
+            endpoint.clone()
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("m-Q4_K_M-00003-of-00002.gguf"),
+            "{err:#}"
+        );
+        assert!(oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest").is_err());
     }
 
     #[tokio::test]

@@ -91,6 +91,9 @@ pub struct Conf {
     /// See [`pull_pickle`].
     #[serde(default)]
     pub pull: PullConf,
+    /// BitTorrent sources — see [`torrent`].
+    #[serde(default)]
+    pub torrent: TorrentConf,
     /// How `llmman push|pull|list user@host:` runs ssh, see [`ssh`].
     #[serde(default)]
     pub ssh: SshConf,
@@ -564,6 +567,149 @@ pub struct PullConf {
     pub pickle: Option<String>,
 }
 
+/// The `[torrent]` section: how a `magnet:` or `.torrent` pull uses the
+/// network. Strings, so `llmman config set` can write them; the
+/// `LLMMAN_TORRENT_*` environment variables win over the file.
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TorrentConf {
+    /// `off` (default): accept no inbound connection. `on`: accept peers on
+    /// a free TCP port. A number 1-65535: on that port.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Seconds to keep sharing the files after a download, 0 (default) to
+    /// stop at once. Needs `listen`.
+    #[serde(default)]
+    pub seed: Option<String>,
+    /// `on` (default) or `off`: look peers up in the BitTorrent DHT.
+    #[serde(default)]
+    pub dht: Option<String>,
+}
+
+/// The longest `[torrent] seed`: a week.
+const MAX_TORRENT_SEED_SECONDS: u64 = 7 * 24 * 3600;
+
+/// `[torrent]` and its environment variables, parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TorrentPolicy {
+    /// The inbound TCP port, `Some(0)` for any free one; `None`: none.
+    pub listen: Option<u16>,
+    pub seed_seconds: u64,
+    pub dht: bool,
+}
+
+impl Default for TorrentPolicy {
+    /// No inbound connection, no sharing after the download, DHT lookups on.
+    fn default() -> Self {
+        Self {
+            listen: None,
+            seed_seconds: 0,
+            dht: true,
+        }
+    }
+}
+
+fn parse_on_off(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(format!("{other:?} is not \"on\" or \"off\"")),
+    }
+}
+
+fn parse_torrent_listen(value: &str) -> Result<Option<u16>, String> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "on" | "true" | "yes" => Ok(Some(0)),
+        "off" | "false" | "no" | "0" => Ok(None),
+        port => port
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|_| format!("{port:?} is not \"on\", \"off\" or a port from 1 to 65535")),
+    }
+}
+
+fn parse_torrent_seed(value: &str) -> Result<u64, String> {
+    match value.trim().parse::<u64>() {
+        Ok(seconds) if seconds <= MAX_TORRENT_SEED_SECONDS => Ok(seconds),
+        _ => Err(format!(
+            "{:?} is not a number of seconds from 0 to {MAX_TORRENT_SEED_SECONDS}",
+            value.trim()
+        )),
+    }
+}
+
+type TorrentKey = (
+    &'static str,
+    &'static str,
+    fn(&TorrentConf) -> Option<&str>,
+    fn(&mut TorrentPolicy, &str) -> Result<(), String>,
+);
+
+/// Per `[torrent]` key: name, environment variable, file value, parser.
+const TORRENT_KEYS: [TorrentKey; 3] = [
+    (
+        "listen",
+        "LLMMAN_TORRENT_LISTEN",
+        |c| c.listen.as_deref(),
+        |p, v| {
+            p.listen = parse_torrent_listen(v)?;
+            Ok(())
+        },
+    ),
+    (
+        "seed",
+        "LLMMAN_TORRENT_SEED",
+        |c| c.seed.as_deref(),
+        |p, v| {
+            p.seed_seconds = parse_torrent_seed(v)?;
+            Ok(())
+        },
+    ),
+    (
+        "dht",
+        "LLMMAN_TORRENT_DHT",
+        |c| c.dht.as_deref(),
+        |p, v| {
+            p.dht = parse_on_off(v)?;
+            Ok(())
+        },
+    ),
+];
+
+/// `[torrent]` merged over the files (later files win per key), then the
+/// environment. An unreadable configuration or an unparsable value is an
+/// error, not the default.
+pub fn torrent() -> Result<TorrentPolicy, String> {
+    let env = TORRENT_KEYS.map(|(_, var, ..)| std::env::var(var).ok());
+    torrent_from(env.each_ref().map(|v| v.as_deref()), files()?)
+}
+
+fn torrent_from(env: [Option<&str>; 3], files: &[File]) -> Result<TorrentPolicy, String> {
+    let mut policy = TorrentPolicy::default();
+    for file in files {
+        for (key, _, get, set) in TORRENT_KEYS {
+            if let Some(v) = get(&file.conf.torrent) {
+                set(&mut policy, v)
+                    .map_err(|e| format!("{}: torrent.{key}: {e}", file.path.display()))?;
+            }
+        }
+    }
+    for ((_, var, _, set), v) in TORRENT_KEYS.into_iter().zip(env) {
+        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+            set(&mut policy, v).map_err(|e| format!("{var}: {e}"))?;
+        }
+    }
+    if policy.seed_seconds > 0 && policy.listen.is_none() {
+        return Err(
+            "torrent seed is set but torrent listen is off: sharing needs an inbound port \
+             (set torrent.listen, or LLMMAN_TORRENT_LISTEN)"
+                .to_string(),
+        );
+    }
+    Ok(policy)
+}
+
 /// The `[ssh]` section: how `llmman push|pull|list user@host:` runs ssh.
 /// Every value is a string so `llmman config set ssh.command "..."` can
 /// write it; the environment variable of the same meaning and the command
@@ -883,6 +1029,11 @@ fn validate(conf: &Conf) -> Result<(), String> {
     }
     if let Some(value) = &conf.verify.sources {
         crate::verify::Sources::parse(value).map_err(|e| format!("verify.sources: {e}"))?;
+    }
+    for (key, _, get, set) in TORRENT_KEYS {
+        if let Some(v) = get(&conf.torrent) {
+            set(&mut TorrentPolicy::default(), v).map_err(|e| format!("torrent.{key}: {e}"))?;
+        }
     }
     let mut seen: HashMap<String, &str> = HashMap::new();
     for (host, r) in &conf.registries {
@@ -1714,6 +1865,71 @@ mod tests {
             dir: PathBuf::from(format!("/{name}")),
             conf: conf(text),
         }
+    }
+
+    #[test]
+    fn torrent_defaults_are_conservative_and_the_environment_wins_over_the_files() {
+        let none = [None, None, None];
+        assert_eq!(
+            torrent_from(none, &[]),
+            Ok(TorrentPolicy {
+                listen: None,
+                seed_seconds: 0,
+                dht: true
+            })
+        );
+        let files = [
+            pull_file(
+                "etc",
+                "[torrent]\nlisten = \"6881\"\nseed = \"60\"\ndht = \"off\"\n",
+            ),
+            pull_file("home", "[torrent]\nlisten = \"on\"\n"),
+        ];
+        assert_eq!(
+            torrent_from(none, &files),
+            Ok(TorrentPolicy {
+                listen: Some(0),
+                seed_seconds: 60,
+                dht: false
+            })
+        );
+        assert_eq!(
+            torrent_from([Some("off"), Some("0"), Some("on")], &files),
+            Ok(TorrentPolicy {
+                listen: None,
+                seed_seconds: 0,
+                dht: true
+            })
+        );
+        assert_eq!(
+            torrent_from([Some(" 51413 "), Some(""), None], &[])
+                .unwrap()
+                .listen,
+            Some(51413)
+        );
+    }
+
+    #[test]
+    fn torrent_settings_that_cannot_work_or_make_no_sense_are_errors_not_defaults() {
+        let err = torrent_from([None, Some("30"), None], &[]).unwrap_err();
+        assert!(err.contains("needs an inbound port"), "{err}");
+        let err = torrent_from([Some("maybe"), None, None], &[]).unwrap_err();
+        assert!(err.contains("LLMMAN_TORRENT_LISTEN"), "{err}");
+        let err = torrent_from([None, Some("-1"), None], &[]).unwrap_err();
+        assert!(err.contains("LLMMAN_TORRENT_SEED"), "{err}");
+        let err = torrent_from([None, Some("99999999"), None], &[]).unwrap_err();
+        assert!(err.contains("from 0 to"), "{err}");
+        let err = torrent_from([None, None, Some("sometimes")], &[]).unwrap_err();
+        assert!(err.contains("LLMMAN_TORRENT_DHT"), "{err}");
+        for bad in [
+            "[torrent]\nlisten = \"70000\"\n",
+            "[torrent]\nseed = \"soon\"\n",
+            "[torrent]\ndht = \"2\"\n",
+            "[torrent]\nlistn = \"on\"\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("[torrent]\nlisten = \"on\"\nseed = \"5\"\ndht = \"on\"\n").is_ok());
     }
 
     #[test]

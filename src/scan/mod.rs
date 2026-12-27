@@ -545,6 +545,31 @@ mod tests {
             .any(|f| f.id == "LLMMAN-SAFETENSORS-INDEX" && f.severity == Severity::High));
     }
 
+    #[test]
+    fn a_mistral_native_directory_scans_clean_and_its_shard_index_is_checked() {
+        let d = tempfile::tempdir().unwrap();
+        St::clean().write(d.path(), "consolidated-00001-of-00002.safetensors");
+        St::clean().write(d.path(), "consolidated-00002-of-00002.safetensors");
+        fs::write(
+            d.path().join("consolidated.safetensors.index.json"),
+            r#"{"weight_map":{"a":"consolidated-00001-of-00002.safetensors","b":"consolidated-00002-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        fs::write(d.path().join("params.json"), r#"{"dim":8,"n_layers":1}"#).unwrap();
+        fs::write(
+            d.path().join("tekken.json"),
+            r#"{"vocab":[{"rank":0,"token_bytes":"AA==","token_str":"x"}],"special_tokens":[{"rank":0,"token_str":"[TOOL_CALLS]"}]}"#,
+        )
+        .unwrap();
+        let r = scan_dir_of(d.path());
+        assert!(r.findings.is_empty(), "{:#?}", r.findings);
+
+        fs::remove_file(d.path().join("consolidated-00002-of-00002.safetensors")).unwrap();
+        let r = scan_dir_of(d.path());
+        assert!(r.findings.iter().any(|f| f.id == "LLMMAN-SAFETENSORS-INDEX"
+            && f.detail.contains("consolidated-00002-of-00002")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_named_pipe_is_skipped_not_opened() {

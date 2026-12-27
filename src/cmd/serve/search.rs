@@ -89,10 +89,13 @@ pub(super) async fn handle_popular(
 pub(super) struct NameParam {
     #[serde(default)]
     name: String,
+    /// As [`SearchParams::fit`], for `/llmman/search/model`'s variants.
+    #[serde(default)]
+    fit: Option<String>,
 }
 
-/// `GET /llmman/search/model?name=<a search row's name>`: its tags with
-/// their sizes, and the repo's facts, for the Models page's card.
+/// `GET /llmman/search/model?name=<a search row's name>[&fit=1]`: its tags
+/// with their sizes, and the repo's facts, for the Models page's card.
 pub(super) async fn handle_model(
     Query(params): Query<NameParam>,
 ) -> Result<Json<ModelCard>, AppError> {
@@ -103,9 +106,12 @@ pub(super) async fn handle_model(
             "`name` must not be empty",
         ));
     }
-    let card = search::model_card(name)
+    let mut card = search::model_card(name)
         .await
         .map_err(|e| AppError(e, StatusCode::BAD_GATEWAY))?;
+    if want_fit(params.fit.as_deref()) {
+        search::fit_variants(&mut card.variants).await;
+    }
     Ok(Json(card))
 }
 

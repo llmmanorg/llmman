@@ -124,7 +124,8 @@ start another chat or open another page.
   like a reply. A model already here can be chatted with, loaded,
   unloaded or deleted. The search box also takes a full reference, with
   its registry or scheme — an OCI image, `hf.co/…`, `ms://…`, `ngc://…`,
-  `s3://…`, `gs://…` — and pulls it. Owners' pictures load from Hugging
+  `s3://…`, `gs://…`, a `magnet:?…` link or an https `.torrent` URL — and
+  pulls it. Owners' pictures load from Hugging
   Face and Gravatar through `/llmman/search/avatar`, the one thing the
   page fetches from outside the daemon; without one, or with an API key
   the browser cannot attach to an image request, the row shows initials.

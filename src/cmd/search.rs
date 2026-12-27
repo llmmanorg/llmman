@@ -151,6 +151,15 @@ pub fn run(args: &SearchArgs) -> Result<()> {
 /// is a warning and the other's rows still print; both failing is an
 /// error. Also `llmman serve`'s `/llmman/search`.
 pub async fn search(query: &str, limit: u32, registry: Option<Registry>) -> Result<Vec<Hit>> {
+    let (named, query) = split_reference(query);
+    let registry = match (registry, named) {
+        // `--registry` contradicting the pasted prefix matches nothing.
+        (Some(asked), Some(named)) if asked != named => return Ok(Vec::new()),
+        (asked, named) => asked.or(named),
+    };
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
     let client = hf::api_client()?;
     match registry {
         Some(Registry::Docker) => search_docker_hub(&client, query, limit).await,
@@ -163,6 +172,55 @@ pub async fn search(query: &str, limit: u32, registry: Option<Registry>) -> Resu
             both(docker, hugging_face)
         }
     }
+}
+
+/// A pasted reference (`hf://o/r`, `https://huggingface.co/o/r/tree/main`,
+/// `docker.io/ai/qwen3:latest`) as the registry it names and the `owner/repo`
+/// to search there; a tag is dropped from any `owner/repo`. Else unchanged.
+fn split_reference(query: &str) -> (Option<Registry>, &str) {
+    use Registry::{Docker, Hf};
+    fn strip<'a, T: Copy>(s: &'a str, table: &[(&str, T)]) -> Option<(T, &'a str)> {
+        table.iter().find_map(|&(prefix, t)| {
+            let head = s.get(..prefix.len())?;
+            head.eq_ignore_ascii_case(prefix)
+                .then(|| (t, &s[prefix.len()..]))
+        })
+    }
+    let scheme = strip(
+        query,
+        &[
+            ("hf://", Some(Hf)),
+            ("huggingface://", Some(Hf)),
+            ("https://", None),
+            ("http://", None),
+        ],
+    );
+    let rest = scheme.map_or(query, |(_, rest)| rest);
+    let host = strip(
+        rest,
+        &[
+            ("hf.co/", Hf),
+            ("huggingface.co/", Hf),
+            ("docker.io/", Docker),
+        ],
+    );
+    let named = host
+        .map(|(registry, _)| registry)
+        .or(scheme.and_then(|s| s.0));
+    if named.is_none() && (scheme.is_some() || !query.contains('/')) {
+        return (None, query);
+    }
+    let path = host.map_or(rest, |(_, path)| path);
+    let path = path[..path.find(['@', '?', '#']).unwrap_or(path.len())].trim_end_matches('/');
+    let path = match path.match_indices('/').nth(1) {
+        Some((i, _)) if named.is_some() => &path[..i],
+        _ => path,
+    };
+    let path = match path.rsplit_once(':') {
+        Some((path, tag)) if !tag.contains('/') => path,
+        _ => path,
+    };
+    (named, path)
 }
 
 /// What `llmman serve`'s Models page lists before any search: Docker
@@ -255,7 +313,7 @@ async fn search_docker_hub(client: &reqwest::Client, query: &str, limit: u32) ->
         (Ok(a), Err(_)) | (Err(_), Ok(a)) => vec![a],
         (Err(e), Err(_)) => return Err(e.context("Docker Hub model search")),
     };
-    Ok(docker_hub_hits(pages, limit))
+    Ok(docker_hub_hits(pages, query, limit))
 }
 
 /// One page, most pulled first, optionally limited to a Hub `type`.
@@ -274,8 +332,10 @@ fn docker_hub_search_url(query: &str, kind: Option<&'static str>) -> Result<reqw
 }
 
 /// Filters and merges Hub pages, dropping repeats, most pulled first;
-/// stable, so ties keep Hub's order.
-fn docker_hub_hits(pages: Vec<HubSearchResponse>, limit: u32) -> Vec<Hit> {
+/// stable, so ties keep Hub's order. An `owner/repo` query must prefix the
+/// qualified name: Hub's fuzzy match returns unrelated repos.
+fn docker_hub_hits(pages: Vec<HubSearchResponse>, query: &str, limit: u32) -> Vec<Hit> {
+    let query = query.to_lowercase();
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<HubResult> = pages
         .into_iter()
@@ -284,8 +344,8 @@ fn docker_hub_hits(pages: Vec<HubSearchResponse>, limit: u32) -> Vec<Hit> {
         .filter(|r| seen.insert(r.name.clone()))
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.raw_pull_count.unwrap_or(0)));
+    let prefix = format!("docker.io/{query}");
     rows.into_iter()
-        .take(limit as usize)
         .map(|r| {
             // Hub omits the official namespace; a pullable reference needs it.
             let name = if r.name.contains('/') {
@@ -301,6 +361,8 @@ fn docker_hub_hits(pages: Vec<HubSearchResponse>, limit: u32) -> Vec<Hit> {
                 fit: None,
             }
         })
+        .filter(|h| !query.contains('/') || h.name.to_lowercase().starts_with(&prefix))
+        .take(limit as usize)
         .collect()
 }
 
@@ -404,6 +466,10 @@ pub struct Variant {
     pub tag: String,
     /// Bytes `pull` downloads for it, when the registry says.
     pub size: Option<u64>,
+    /// [`FitInfo::fit`] of `size`, only when looked up
+    /// (`/llmman/search/model?fit=1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<u64>,
     /// What `pull` takes when no tag is given.
     pub default: bool,
     /// This computer cannot run it (an MLX build off Apple silicon).
@@ -529,6 +595,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             name: format!("{name}:latest"),
             tag: "latest".into(),
             size,
+            fit: None,
             default: true,
             unsupported: false,
         }]
@@ -540,12 +607,17 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             _ => Vec::new(),
         };
     }
-    let Ok(default) = hf::api::select_gguf(files, "") else {
-        let weights = hf::api::select_downloadable_hf_files(files);
-        if weights.is_empty() {
-            return Vec::new();
+    let default = match hf::api::select_gguf(files, "") {
+        Ok(picked) => picked,
+        Err(e) if hf::api::can_fall_back_to_weights("", &e) => {
+            let weights = hf::api::select_downloadable_hf_files(files);
+            if weights.is_empty() {
+                return Vec::new();
+            }
+            return only(Some(size(&weights)).filter(|&s| s > 0));
         }
-        return only(Some(size(&weights)).filter(|&s| s > 0));
+        // A broken default split need not prevent pulling other quants by tag.
+        Err(_) => Vec::new(),
     };
     let projector = hf::api::select_mmproj(files).map_or(0, |f| f.size.max(0) as u64);
     let mut seen = std::collections::HashSet::new();
@@ -562,6 +634,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
                 name: format!("{name}:{label}"),
                 default: picked.first().map(|f| &f.path) == default.first().map(|f| &f.path),
                 size: Some(size(&picked) + projector),
+                fit: None,
                 tag: label,
                 unsupported: false,
             })
@@ -672,6 +745,7 @@ async fn docker_hub_card(client: &reqwest::Client, name: &str, repo: &str) -> Re
                 unsupported: is_mlx_tag(&t.name)
                     && !cfg!(all(target_os = "macos", target_arch = "aarch64")),
                 size: t.full_size,
+                fit: None,
                 tag: t.name,
             })
             .collect(),
@@ -739,24 +813,39 @@ pub async fn fits(hits: &[Hit]) -> Vec<FitInfo> {
         token.as_deref(),
         hits,
         FIT_BUDGET,
-        async {
-            *FIT_MEMORY
-                .get_or_init(|| async {
-                    let vram = match tokio::time::timeout(
-                        FIT_BUDGET,
-                        tokio::task::spawn_blocking(hostgpu::detect_with_vram),
-                    )
-                    .await
-                    {
-                        Ok(Ok((_, vram))) => vram,
-                        _ => 0,
-                    };
-                    hostgpu::memory_bytes(vram)
-                })
-                .await
-        },
+        fit_memory(),
     )
     .await
+}
+
+/// The model memory FIT percentages are of, from [`FIT_MEMORY`].
+async fn fit_memory() -> u64 {
+    *FIT_MEMORY
+        .get_or_init(|| async {
+            let vram = match tokio::time::timeout(
+                FIT_BUDGET,
+                tokio::task::spawn_blocking(hostgpu::detect_with_vram),
+            )
+            .await
+            {
+                Ok(Ok((_, vram))) => vram,
+                _ => 0,
+            };
+            hostgpu::memory_bytes(vram)
+        })
+        .await
+}
+
+/// Sets each of a card's variants' `fit`, against the same memory as a
+/// search row's.
+pub async fn fit_variants(variants: &mut [Variant]) {
+    attach_variant_fits(variants, fit_memory().await);
+}
+
+fn attach_variant_fits(variants: &mut [Variant], memory: u64) {
+    for variant in variants {
+        variant.fit = variant.size.and_then(|s| fit_percent(s, memory));
+    }
 }
 
 async fn lookup_fits(
@@ -941,7 +1030,7 @@ mod tests {
         ]}"#;
         let typed: HubSearchResponse = serde_json::from_str(typed).unwrap();
         let untyped: HubSearchResponse = serde_json::from_str(untyped).unwrap();
-        let hits = docker_hub_hits(vec![typed, untyped], 4);
+        let hits = docker_hub_hits(vec![typed, untyped], "qwen", 4);
         let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
         // A bare name is the official `library/` namespace. Rows with no
         // pull count sort last, keeping Hub's order among themselves.
@@ -966,6 +1055,79 @@ mod tests {
         );
         assert_eq!(hits[3].pulls, None);
         assert_eq!(hits[3].updated, None);
+    }
+
+    #[test]
+    fn pasted_references_name_their_registry() {
+        use Registry::{Docker, Hf};
+        let q = "Qwen/Qwen3.8-27B-FP8";
+        for (query, want) in [
+            ("hf://Qwen/Qwen3.8-27B-FP8", (Some(Hf), q)),
+            (
+                "huggingface://Qwen/Qwen3.8-27B-FP8@refs/pr/1",
+                (Some(Hf), q),
+            ),
+            ("hf.co/Qwen/Qwen3.8-27B-FP8@main", (Some(Hf), q)),
+            ("hf.co/Qwen/Qwen3.8-27B-FP8:Q4_K_M@sha256:ab", (Some(Hf), q)),
+            (
+                "HTTPS://HuggingFace.co/Qwen/Qwen3.8-27B-FP8/",
+                (Some(Hf), q),
+            ),
+            (
+                "https://huggingface.co/Qwen/Qwen3.8-27B-FP8/tree/main",
+                (Some(Hf), q),
+            ),
+            ("https://hf.co/Qwen/Qwen3.8-27B-FP8?x=1#y", (Some(Hf), q)),
+            ("docker.io/ai/qwen4", (Some(Docker), "ai/qwen4")),
+            (
+                "https://docker.io/ai/qwen4:latest",
+                (Some(Docker), "ai/qwen4"),
+            ),
+            ("hf.co/", (Some(Hf), "")),
+            ("Qwen/Qwen3.8-27B-FP8:Q4_K_M", (None, q)),
+            ("ai/qwen4", (None, "ai/qwen4")),
+            ("qwen", (None, "qwen")),
+            ("qwen:4b", (None, "qwen:4b")),
+            ("https://example.com/a:b", (None, "https://example.com/a:b")),
+            ("http://localhost:8080", (None, "http://localhost:8080")),
+        ] {
+            assert_eq!(split_reference(query), want, "{query}");
+        }
+    }
+
+    /// Hub's fuzzy match answers `Qwen/Qwen3.8-27B-FP8` with unrelated
+    /// `ai/` repos; an `owner/repo` query keeps only rows it prefixes.
+    #[test]
+    fn docker_hub_owner_repo_query_drops_unrelated_rows() {
+        let page = r#"{"results": [
+            {"name": "otherai/qwen", "raw_pull_count": 950,
+             "media_types": ["application/vnd.cncf.model.manifest.v1+json"]},
+            {"name": "qwen-official", "raw_pull_count": 1,
+             "media_types": ["application/vnd.cncf.model.manifest.v1+json"]},
+            {"name": "ai/qwen3", "raw_pull_count": 900,
+             "media_types": ["application/vnd.cncf.model.manifest.v1+json"]},
+            {"name": "ai/qwen4", "raw_pull_count": 5,
+             "media_types": ["application/vnd.cncf.model.manifest.v1+json"]}
+        ]}"#;
+        let hits = |query| {
+            let page: HubSearchResponse = serde_json::from_str(page).unwrap();
+            let hits = docker_hub_hits(vec![page], query, 10);
+            hits.into_iter().map(|h| h.name).collect::<Vec<_>>()
+        };
+        assert!(hits("Qwen/Qwen3.8-27B-FP8").is_empty());
+        assert_eq!(hits("AI/Qwen4"), ["docker.io/ai/qwen4"]);
+        assert_eq!(hits("ai/qwen").len(), 2);
+        assert_eq!(hits("library/qwen"), ["docker.io/library/qwen-official"]);
+    }
+
+    #[tokio::test]
+    async fn explicit_registry_contradicting_a_prefix_matches_nothing() {
+        for (query, registry) in [
+            ("hf.co/a/b", Registry::Docker),
+            ("https://docker.io/ai/qwen4", Registry::Hf),
+        ] {
+            assert!(search(query, 5, Some(registry)).await.unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1047,6 +1209,20 @@ mod tests {
             lfs: None,
             xet_hash: None,
         }
+    }
+
+    #[test]
+    fn an_invalid_default_split_keeps_other_quantizations_visible() {
+        let files = [
+            file_of("m-Q4_K_M-00001-of-00002.gguf", 10),
+            file_of("m-Q4_K_M-00003-of-00002.gguf", 10),
+            file_of("m-Q8_0.gguf", 40),
+            file_of("model.safetensors", 80),
+        ];
+        let variants = hugging_face_variants("hf.co/o/M", &files);
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].tag, "Q8_0");
+        assert!(!variants[0].default);
     }
 
     #[test]
@@ -1142,6 +1318,28 @@ mod tests {
              docker.io/ai/qwen3             614.3K    210      -          42%\n\
              hf.co/unsloth/Qwen3-8B-GGUF    12.9M     989      -          -\n"
         );
+    }
+
+    /// A card's variants are measured like search rows, and say nothing
+    /// unless looked up.
+    #[test]
+    fn variant_fits_are_percents_of_memory_and_left_out_until_looked_up() {
+        let variant = |size| Variant {
+            name: "hf.co/o/r:Q4".into(),
+            tag: "Q4".into(),
+            size,
+            fit: None,
+            default: true,
+            unsupported: false,
+        };
+        let mut variants = [variant(Some(61)), variant(None)];
+        assert!(serde_json::to_value(&variants[0])
+            .unwrap()
+            .get("fit")
+            .is_none());
+        attach_variant_fits(&mut variants, 100);
+        assert_eq!(variants[0].fit, Some(61));
+        assert_eq!(variants[1].fit, None);
     }
 
     /// The web UI's tiers: 60% exactly is still green, 90% still yellow.

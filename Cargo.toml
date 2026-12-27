@@ -203,6 +203,9 @@ xet-runtime         = { version = "=1.8.1", optional = true }
 # latter alone, so there is exactly one TLS stack in the binary.
 aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"], optional = true }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+# BitTorrent sources (src/sources/torrent). `rust-tls` keeps OpenSSL out of the tree;
+# the default `http-api-client` is for rqbit's own HTTP API, which llmman does not use.
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"], optional = true }
 # SigV4 request signing for Bedrock (src/sigv4.rs) and the types the SDK's credential
 # chain hands back. Both are already compiled for the S3 source above.
 aws-sigv4  = { version = "1", optional = true }
@@ -271,6 +274,7 @@ daemon = [
 	"dep:xet-runtime",
 	"dep:aws-config",
 	"dep:aws-sdk-s3",
+	"dep:librqbit",
 	"dep:aws-runtime",
 	"dep:aws-types",
 	"dep:ring",

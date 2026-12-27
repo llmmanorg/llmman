@@ -195,7 +195,7 @@ so what modctl packaged under `tokenizer/` is in `/model/tokenizer/`.
 
 All of it is mounted, docs, code and datasets included, not only what a server
 needs. A model directory with `config.json` at its root is what vLLM and
-SGLang take; for llama.cpp, `-m` names the GGUF file in it.
+SGLang take (vLLM also takes [Mistral's native layout](backends.md#mistrals-native-layout)); for llama.cpp, `-m` names the GGUF file in it.
 
 Files are readable by everyone, writable by no one, and executable only if the
 artifact says so.
@@ -233,7 +233,7 @@ Symbolic and hard links are skipped, as modctl does; device nodes, FIFOs and
 sparse files fail the layer. A failed layer fails the mount, and nothing
 outside the volume's directory is written.
 
-llmman pulls more than ModelPack artifacts (`hf.co/...`, `s3://...` and the
+llmman pulls more than ModelPack artifacts (`hf.co/...`, `s3://...`, `magnet:...` and the
 other sources of `llmman pull`), and those references work as volumes too. Only
 ModelPack artifacts carry the compatibility guarantee above.
 
@@ -346,7 +346,7 @@ Do not remove a model a running pod mounts: its files disappear from the pod.
 | Plain-HTTP registries (`serverscheme: http`) | `localhost` and `127.0.0.1` only | any, per registry |
 | Signature policy for pulls | yes (`[verify]`) | no |
 | tar, tar+gzip, tar+zstd layers | all | raw and tar (modctl's decoder matches the `.raw` and `.tar` suffixes) |
-| Other sources (`hf.co/`, `s3://`, ...) | yes | no |
+| Other sources (`hf.co/`, `s3://`, `magnet:`, ...) | yes | no |
 | Language | Go plugin running the Rust `llmman` binary | Go |
 
 ## What has been verified

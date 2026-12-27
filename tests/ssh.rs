@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 mod common;
 
-use common::{safetensors, text};
+use common::{llmman_with_store, safetensors, text};
 use llmman::hub::sign;
 use llmman::storage::OciStore;
 
@@ -63,10 +63,8 @@ impl Env {
 
     /// `llmman` run as the local user, with the fake ssh.
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_llmman"));
+        let mut c = llmman_with_store(&self.path("home-local"), &self.path("local"));
         c.args(args)
-            .env("LLMMAN_MODELS", self.path("local"))
-            .env("HOME", self.path("home-local"))
             .env("LLMMAN_SSH", self.path("bin/ssh"))
             .env("FAKE_SSH_LOG", self.path("ssh.log"))
             .env("FAKE_SSH_STORE", self.path("remote"))
@@ -218,7 +216,7 @@ fn push_then_pull_through_a_fake_ssh_with_a_login_banner() {
 }
 
 #[test]
-fn unsafe_remotes_never_start_ssh_and_registry_references_keep_their_meaning() {
+fn unsafe_remotes_never_start_ssh() {
     let e = Env::new();
     for bad in [
         "alice@-oProxyCommand=touch:m",
@@ -231,14 +229,6 @@ fn unsafe_remotes_never_start_ssh_and_registry_references_keep_their_meaning() {
         assert!(text(&out).contains("Error:"), "{bad}: {}", text(&out));
     }
     assert_eq!(e.ssh_invocations(), 0, "ssh must not have been started");
-
-    // A digest reference is a registry reference: the ssh-only flags are refused as for any registry reference.
-    let digest = format!("name@sha256:{}", "ab".repeat(32));
-    let out = e.run(&["push", &digest, "--force"]);
-    assert!(text(&out).contains("registry reference"), "{}", text(&out));
-    let out = e.run(&["pull", "docker.io/ai/m:v1", "--as", "x"]);
-    assert!(text(&out).contains("registry reference"), "{}", text(&out));
-    assert_eq!(e.ssh_invocations(), 0);
 }
 
 #[test]
@@ -529,10 +519,8 @@ fn a_running_daemon_lists_a_model_that_just_arrived_over_ssh() {
         .local_addr()
         .unwrap()
         .port();
-    let daemon = Command::new(env!("CARGO_BIN_EXE_llmman"))
+    let daemon = llmman_with_store(&e.path("home-remote"), &e.path("remote"))
         .args(["serve", "--runtime", "path"])
-        .env("LLMMAN_MODELS", e.path("remote"))
-        .env("HOME", e.path("home-remote"))
         .env("LLMMAN_HOST", format!("127.0.0.1:{port}"))
         .env("LLMMAN_NO_AUTOSTART", "1")
         .stdout(std::process::Stdio::null())
@@ -978,6 +966,20 @@ fn the_summary_progress_and_quiet_flags() {
 #[test]
 fn failures_have_stable_exit_codes_and_say_what_ssh_said() {
     let e = Env::new();
+
+    // Registry references, including digests, reject ssh-only flags with status 1.
+    let digest = format!("name@sha256:{}", "ab".repeat(32));
+    for args in [
+        &["push", &digest, "--force"][..],
+        &["pull", "docker.io/ai/m:v1", "--as", "x"],
+        &["list", "docker.io/ai/m:v1", "-6"],
+    ] {
+        let out = e.run(args);
+        assert_eq!(code(&out), 1, "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("registry reference"), "{}", text(&out));
+    }
+    assert_eq!(e.ssh_invocations(), 0);
+
     demo(&e);
     // ssh itself fails (exit 255), as for a refused login: reason, hint, exit 4.
     let failing = e.path("bin/failing-ssh");

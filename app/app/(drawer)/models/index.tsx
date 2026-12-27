@@ -32,6 +32,7 @@ import {
   registryOf,
   repoOf,
   shortName,
+  storedTorrent,
 } from "@/components/models/logic";
 import { useModelsTab } from "@/components/models/ModelsTabContext";
 import { ModelCardView } from "@/components/models/ModelCard";
@@ -149,6 +150,8 @@ export default function Models() {
   // pulled as typed, after asking. One already here just opens.
   const openReference = useCallback(
     (ref: string) => {
+      const stored = storedTorrent(ref, local);
+      if (stored) return openModel(repoOf(stored.id));
       const repo = repoOf(ref);
       if (holdsRef(ref, local) || referenceOpensCard(ref)) {
         if (repo !== ref) pick(repo, ref);

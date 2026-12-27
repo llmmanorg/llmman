@@ -1292,6 +1292,10 @@ fn builtin_auth(id: &str) -> crate::authscheme::Auth {
             headers: copilot_headers(),
             ..Auth::default()
         },
+        "perplexity" | "perplexity-agent" => Auth {
+            headers: vec![("X-Pplx-Integration".into(), "llmman".into())],
+            ..Auth::default()
+        },
         _ => Auth::default(),
     }
 }
@@ -3143,6 +3147,25 @@ mod tests {
                 catalog.ids().collect::<Vec<_>>(),
                 ["openrouter"],
                 "{var}={value} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn perplexity_requests_name_the_integration() {
+        let catalog = catalog_from(
+            r#"{"perplexity": {"id": "perplexity", "name": "Perplexity",
+                "env": ["PERPLEXITY_API_KEY"], "models": {"sonar": {}}},
+            "perplexity-agent": {"id": "perplexity-agent", "name": "Perplexity Agent",
+                "api": "https://api.perplexity.ai/v1", "npm": "@ai-sdk/openai",
+                "env": ["PERPLEXITY_API_KEY"], "models": {"sonar": {}}}}"#,
+        );
+        for id in ["perplexity", "perplexity-agent"] {
+            let provider = catalog.get(id).expect("routable");
+            assert_eq!(
+                provider.auth.headers,
+                vec![("X-Pplx-Integration".to_string(), "llmman".to_string())],
+                "{id}"
             );
         }
     }

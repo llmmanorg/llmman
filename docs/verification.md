@@ -79,7 +79,7 @@ files win — see [configuration.md](configuration.md#llmmanconf)):
 [verify]
 # Applies to any reference no rule below matches. Default "off".
 default = "off"
-# "deny" refuses Hugging Face, ms://, s3://, paths under "enforce". Default "allow".
+# "deny" refuses Hugging Face, ms://, s3://, magnet:, paths under "enforce". Default "allow".
 sources = "allow"
 
 [[verify.trust]]
@@ -253,7 +253,7 @@ makes that safe.
 |---|---|
 | `pull` from an OCI registry | Policy applied. Checked *before* any layer is fetched, so a rejected model costs one manifest lookup instead of a multi-gigabyte download, then re-confirmed against the digest actually stored — a tag repointed mid-pull cannot slip past the check that just passed. Under `enforce`, a failure removes the reference again. |
 | A model already in the store | Re-checked against the digest held locally, on every `pull` and on the auto-pull an inference request triggers. Being on disk is not the same as being trusted: it may have arrived before the policy existed, or under `warn`. Costs nothing when no policy applies. |
-| `pull` from HuggingFace, `ms://`, `ngc://`, `s3://`, `gs://`, a local path | Not checked: there is no signature to find. `[verify] sources = "deny"` refuses it where the mode is `enforce`. See [Sources with no signature](#sources-with-no-signature). |
+| `pull` from HuggingFace, `ms://`, `ngc://`, `s3://`, `gs://`, BitTorrent (`magnet:`, `.torrent`), a local path | Not checked: there is no signature to find. `[verify] sources = "deny"` refuses it where the mode is `enforce`. See [Sources with no signature](#sources-with-no-signature). |
 | `resolve` (the vLLM plugin, `llmman-csi`) | The same as `pull`, to a model it pulls and to one already in the store. |
 | `transfer` from an OCI registry | Source checked under the same policy as `pull`: re-publishing an unverified model under your own name is how a supply-chain problem propagates, and a transfer that skipped the check would launder one past a policy `pull` enforces. |
 | `transfer` from one of the sources above | The same `sources` rule as `pull`. |
@@ -269,7 +269,7 @@ signed a digest is a no-op.
 
 ## Sources with no signature
 
-Hugging Face, ModelScope (`ms://`), NGC, S3, GCS and local paths publish no
+Hugging Face, ModelScope (`ms://`), NGC, S3, GCS, BitTorrent and local paths publish no
 signature, so a pull from one is **not verified**, whatever `default` or a
 `[[verify.trust]]` rule says. Three opt-in settings narrow what such a pull
 can do. None verifies who published the model.
@@ -334,7 +334,7 @@ naming the source and the setting, wherever the mode for it is `enforce`:
 `default`, a `[[verify.trust]]` rule whose `pattern` matches it, or
 `LLMMAN_VERIFY`. A Hugging Face reference is matched as `hf.co/owner/repo`,
 with the host case-folded and any tag or revision dropped; `ms://owner/repo`,
-`s3://bucket/key` and paths are matched as written. Under `warn` the pull goes
+`s3://bucket/key`, `torrent://<hash>/<name>` and paths are matched as written. Under `warn` the pull goes
 ahead and prints a notice; under `off` or `allow` nothing changes.
 
 One check, `verify::check_source`, covers `pull`, `run`, `launch`, `resolve`,
