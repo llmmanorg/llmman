@@ -152,18 +152,17 @@ async fn model_rows(
     };
     if aggregation::aggregates(state, headers) && ask_peers {
         let path = only.map_or_else(|| "/v1/models".to_string(), crate::daemon::model_path);
+        let asked_key = only.and_then(|reference| super::mounted::reference_key(reference).ok());
         for (_, peer) in aggregation::poll::<serde_json::Value>(state, &path).await {
             let peer_rows = match only {
                 // Only a row for the model asked for, under any spelling of its
                 // name: a peer may resolve the name differently, and a digest's
                 // tag row may hold another digest.
-                Some(reference)
+                Some(_)
                     if peer["id"]
                         .as_str()
                         .and_then(|id| super::mounted::reference_key(id).ok())
-                        .is_some_and(|key| {
-                            super::mounted::reference_key(reference).is_ok_and(|asked| asked == key)
-                        }) =>
+                        .is_some_and(|key| asked_key.as_ref() == Some(&key)) =>
                 {
                     std::slice::from_ref(&peer)
                 }
