@@ -97,7 +97,7 @@ impl Worker {
                 texts.push(text);
             }
         }
-        Ok(texts.join(" "))
+        Ok(server::join_clips(&texts))
     }
 }
 
