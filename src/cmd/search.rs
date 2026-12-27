@@ -1211,6 +1211,13 @@ mod tests {
         }
     }
 
+    fn variant_details(variants: &[Variant]) -> Vec<(&str, Option<u64>, bool)> {
+        variants
+            .iter()
+            .map(|v| (v.name.as_str(), v.size, v.default))
+            .collect()
+    }
+
     #[test]
     fn an_invalid_default_split_keeps_other_quantizations_visible() {
         let files = [
@@ -1252,13 +1259,9 @@ mod tests {
             file("mmproj-F16.gguf", 90),
         ];
         let variants = hugging_face_variants("hf.co/o/M", &files);
-        let got: Vec<_> = variants
-            .iter()
-            .map(|v| (v.name.as_str(), v.size, v.default))
-            .collect();
         // Each with the projector `pull` adds to it.
         assert_eq!(
-            got,
+            variant_details(&variants),
             [
                 ("hf.co/o/M:Q4_K_M", Some(590), true),
                 ("hf.co/o/M:Q8_0", Some(890), false),
@@ -1270,13 +1273,10 @@ mod tests {
             file("M-Q8_0-00002-OF-00002.GGUF_V2", 400),
             file("mmproj-F16.GGUF_V2", 90),
         ];
-        let upper_variants: Vec<_> = hugging_face_variants("hf.co/o/U", &upper_files)
-            .into_iter()
-            .map(|v| (v.name, v.size, v.default))
-            .collect();
+        let upper_variants = hugging_face_variants("hf.co/o/U", &upper_files);
         assert_eq!(
-            upper_variants,
-            [("hf.co/o/U:Q8_0".to_string(), Some(890), true)]
+            variant_details(&upper_variants),
+            [("hf.co/o/U:Q8_0", Some(890), true)]
         );
 
         // A safetensors repo is one download, named as a tagless pull is stored.
@@ -1289,40 +1289,37 @@ mod tests {
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].name, "hf.co/o/S:latest");
         assert!(only[0].default);
+    }
 
+    #[test]
+    fn hugging_face_variants_skip_over_limit_shards() {
         // Over-limit GGUF shards stay out of variants and do not fall back to safetensors,
         // matching `pull`.
         let over_limit_only = [
-            file("M-Q4_K_M-1-of-100000.gguf", 10),
-            file("model.safetensors", 80),
+            file_of("M-Q4_K_M-1-of-100000.gguf", 10),
+            file_of("model.safetensors", 80),
         ];
         assert!(hugging_face_variants("hf.co/o/O", &over_limit_only).is_empty());
 
         let with_usable_other = [
-            file("M-Q4_K_M-1-of-100000.gguf", 10),
-            file("M-Q8_0.gguf", 40),
-            file("model.safetensors", 80),
+            file_of("M-Q4_K_M-1-of-100000.gguf", 10),
+            file_of("M-Q8_0.gguf", 40),
+            file_of("model.safetensors", 80),
         ];
-        let other_variants: Vec<_> = hugging_face_variants("hf.co/o/O", &with_usable_other)
-            .into_iter()
-            .map(|v| (v.name, v.size, v.default))
-            .collect();
+        let other_variants = hugging_face_variants("hf.co/o/O", &with_usable_other);
         assert_eq!(
-            other_variants,
-            [("hf.co/o/O:Q8_0".to_string(), Some(40), true)]
+            variant_details(&other_variants),
+            [("hf.co/o/O:Q8_0", Some(40), true)]
         );
 
         let with_usable_same = [
-            file("M-Q4_K_M-1-OF-100000.GGUF_V2", 10),
-            file("M-Q4_K_M.gguf", 40),
+            file_of("M-Q4_K_M-1-OF-100000.GGUF_V2", 10),
+            file_of("M-Q4_K_M.gguf", 40),
         ];
-        let same_variants: Vec<_> = hugging_face_variants("hf.co/o/O", &with_usable_same)
-            .into_iter()
-            .map(|v| (v.name, v.size, v.default))
-            .collect();
+        let same_variants = hugging_face_variants("hf.co/o/O", &with_usable_same);
         assert_eq!(
-            same_variants,
-            [("hf.co/o/O:Q4_K_M".to_string(), Some(40), true)]
+            variant_details(&same_variants),
+            [("hf.co/o/O:Q4_K_M", Some(40), true)]
         );
     }
 
