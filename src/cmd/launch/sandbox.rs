@@ -121,6 +121,7 @@ const OPENSHELL_HOST: &str = "host.openshell.internal";
 const IMAGE_ENV: &str = "LLMMAN_SANDBOX_IMAGE";
 
 const NVX_LAYER_ENV: &str = "LLMMAN_NVX_LAYER";
+const NVX_LAYER_FORMAT_ENV: &str = "LLMMAN_NVX_LAYER_FORMAT";
 const NVX_SCRATCH_ENV: &str = "LLMMAN_NVX_SCRATCH";
 const NVX_GATEWAY: &str = "192.0.2.1";
 const NVX_NET: &str = "192.0.2.2/24";
@@ -131,6 +132,7 @@ const NVX_TIMEOUT_ENV: &str = "LLMMAN_NVX_TIMEOUT";
 const NVX_DEFAULT_TIMEOUT: &str = "86400";
 const NVX_MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 const NVX_GUEST_HOME: &str = "/home/llmman";
+const NVX_GUEST_HOME_FALLBACK: &str = "/home/llmman-sandbox";
 const NVX_ENV_FILE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Docker Sandboxes' agent images: the agent on `PATH`, `tini` entrypoint.
@@ -186,10 +188,26 @@ pub enum State {
     Files(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NvxLayerFormat {
+    Erofs,
+    Gpt,
+}
+
+impl NvxLayerFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            NvxLayerFormat::Erofs => "erofs",
+            NvxLayerFormat::Gpt => "gpt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NvxConfig {
     layer_path: PathBuf,
     layer_uuid: String,
+    layer_format: NvxLayerFormat,
     scratch: Option<PathBuf>,
     workload_user: String,
     memory_mib: Option<u32>,
@@ -1310,9 +1328,17 @@ fn openshell_exec_args(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct NvxStateDir {
+    host: PathBuf,
+    guest: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NvxMounts {
+    guest_home: &'static str,
     mounts: Vec<Mount>,
     deny_git: Option<PathBuf>,
+    mounted_state: Vec<(usize, String)>,
 }
 
 fn nvx_config_from_env() -> anyhow::Result<NvxConfig> {
@@ -1351,14 +1377,27 @@ fn nvx_config_from_env() -> anyhow::Result<NvxConfig> {
         Ok(val) if !val.trim().is_empty() => parse_nvx_timeout(&val)?,
         _ => NVX_DEFAULT_TIMEOUT.to_string(),
     };
+    let layer_format = match std::env::var(NVX_LAYER_FORMAT_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_layer_format(&val)?,
+        _ => NvxLayerFormat::Erofs,
+    };
     Ok(NvxConfig {
         layer_path,
         layer_uuid,
+        layer_format,
         scratch,
         workload_user,
         memory_mib,
         timeout,
     })
+}
+
+fn parse_nvx_layer_format(raw: &str) -> anyhow::Result<NvxLayerFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "erofs" => Ok(NvxLayerFormat::Erofs),
+        "gpt" => Ok(NvxLayerFormat::Gpt),
+        other => anyhow::bail!("{NVX_LAYER_FORMAT_ENV} must be 'erofs' or 'gpt', not {other:?}"),
+    }
 }
 
 fn parse_nvx_memory_mib(raw: &str) -> anyhow::Result<u32> {
@@ -1481,10 +1520,61 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn nvx_guest_home(workspace: &Path, state: &[NvxStateDir]) -> anyhow::Result<&'static str> {
+    let candidates = [NVX_GUEST_HOME, NVX_GUEST_HOME_FALLBACK];
+    if let Some(home) = candidates.into_iter().find(|home| {
+        let p = Path::new(home);
+        !paths_overlap(workspace, p) && state.iter().all(|s| !paths_overlap(&s.guest, p))
+    }) {
+        return Ok(home);
+    }
+    candidates
+        .into_iter()
+        .find(|home| !paths_overlap(workspace, Path::new(home)))
+        .with_context(|| {
+            format!(
+                "--sandbox nvx workspace {} overlaps both {NVX_GUEST_HOME} and {NVX_GUEST_HOME_FALLBACK}",
+                workspace.display()
+            )
+        })
+}
+
+fn nvx_state_env_var(integration: &str, dir_index: usize) -> Option<&'static str> {
+    match (integration, dir_index) {
+        ("claude", 0) => Some("CLAUDE_CONFIG_DIR"),
+        ("codex", 0) => Some("CODEX_HOME"),
+        ("pi" | "omp", 0) => Some("PI_CODING_AGENT_DIR"),
+        ("cline", 0) => Some("CLINE_DIR"),
+        ("copilot" | "copilot-cli", 0) => Some("COPILOT_HOME"),
+        ("copilot" | "copilot-cli", 1) => Some("GH_CONFIG_DIR"),
+        ("kimi", 0) => Some("KIMI_SHARE_DIR"),
+        ("kimi", 1) => Some("KIMI_CODE_HOME"),
+        ("vibe", 0) => Some("VIBE_HOME"),
+        ("hermes", 0) => Some("HERMES_HOME"),
+        ("openclaw", 0) => Some("OPENCLAW_STATE_DIR"),
+        ("qwen", 0) => Some("QWEN_HOME"),
+        ("grok", 0) => Some("GROK_HOME"),
+        _ => None,
+    }
+}
+
+fn nvx_apply_state_env(
+    integration: &str,
+    mounted_state: &[(usize, String)],
+    env: &mut BTreeMap<String, String>,
+) {
+    for (idx, guest) in mounted_state {
+        if let Some(var) = nvx_state_env_var(integration, *idx) {
+            env.entry(var.to_string()).or_insert_with(|| guest.clone());
+        }
+    }
+}
+
 fn nvx_mounts(
+    integration: &str,
     workspace: &Path,
     sandbox_home: &Path,
-    state: &[State],
+    state: &[NvxStateDir],
     deny_dot_git: bool,
 ) -> anyhow::Result<NvxMounts> {
     anyhow::ensure!(
@@ -1493,10 +1583,11 @@ fn nvx_mounts(
         workspace.display(),
         sandbox_home.display()
     );
+    let guest_home = nvx_guest_home(workspace, state)?;
     let mut mounts = vec![
         Mount {
             host: utf8(sandbox_home)?.to_string(),
-            guest: NVX_GUEST_HOME.to_string(),
+            guest: guest_home.to_string(),
             read_only: false,
         },
         Mount {
@@ -1505,30 +1596,40 @@ fn nvx_mounts(
             read_only: false,
         },
     ];
-    for entry in state {
-        let State::Dir(dir) = entry else {
-            continue;
-        };
-        let dir_str = utf8(dir)?;
+    let mut mounted_state = Vec::with_capacity(state.len());
+    for (idx, entry) in state.iter().enumerate() {
+        let host_str = utf8(&entry.host)?;
+        let guest_str = utf8(&entry.guest)?;
         let overlaps = mounts.iter().any(|existing| {
-            paths_overlap(dir, Path::new(&existing.host))
-                || paths_overlap(dir, Path::new(&existing.guest))
+            paths_overlap(&entry.host, Path::new(&existing.host))
+                || paths_overlap(&entry.guest, Path::new(&existing.guest))
         });
         if overlaps {
+            anyhow::ensure!(
+                integration != "dsh",
+                "--sandbox nvx cannot mount dsh config directory {} without overlapping an existing mount",
+                entry.guest.display()
+            );
             eprintln!(
                 "[llmman] skipping overlapping nvx state directory {}",
-                dir.display()
+                entry.guest.display()
             );
             continue;
         }
         mounts.push(Mount {
-            host: dir_str.to_string(),
-            guest: dir_str.to_string(),
+            host: host_str.to_string(),
+            guest: guest_str.to_string(),
             read_only: false,
         });
+        mounted_state.push((idx, guest_str.to_string()));
     }
     let deny_git = deny_dot_git.then(|| workspace.join(".git"));
-    Ok(NvxMounts { mounts, deny_git })
+    Ok(NvxMounts {
+        guest_home,
+        mounts,
+        deny_git,
+        mounted_state,
+    })
 }
 
 fn nvx_mount_spec(guest: &Path, host: &Path, read_only: bool) -> anyhow::Result<String> {
@@ -1589,6 +1690,8 @@ fn nvx_args(
         config.timeout.clone(),
         "--layer".into(),
         format!("distro,{},{}", utf8(&config.layer_path)?, config.layer_uuid),
+        "--layer-format".into(),
+        config.layer_format.as_str().into(),
     ];
     match &config.scratch {
         Some(scratch) => args.extend([
@@ -1709,29 +1812,34 @@ fn run_nvx_with(
         }
     };
 
-    let mut canonical_state = Vec::with_capacity(active.state.len());
+    let mut state_dirs = Vec::with_capacity(active.state.len());
     for entry in &active.state {
-        match entry {
-            State::Dir(dir) => {
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("create {}", dir.display()))?;
-                canonical_state.push(State::Dir(
-                    dir.canonicalize()
-                        .with_context(|| format!("resolve {}", dir.display()))?,
-                ));
-            }
-            other => canonical_state.push(other.clone()),
+        if let State::Dir(dir) = entry {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            state_dirs.push(NvxStateDir {
+                host: dir
+                    .canonicalize()
+                    .with_context(|| format!("resolve {}", dir.display()))?,
+                guest: dir.clone(),
+            });
         }
     }
 
-    let mounts = nvx_mounts(&workspace, &sandbox_home, &canonical_state, deny_dot_git)?;
+    let mounts = nvx_mounts(
+        &active.integration,
+        &workspace,
+        &sandbox_home,
+        &state_dirs,
+        deny_dot_git,
+    )?;
     #[cfg(unix)]
     for mount in &mounts.mounts {
         nvx_warn_unwritable(&config.workload_user, Path::new(&mount.host));
     }
-    let mut env_map = guest_env(Path::new(NVX_GUEST_HOME), env, |name| {
+    let mut env_map = guest_env(Path::new(mounts.guest_home), env, |name| {
         std::env::var(name).ok()
     })?;
+    nvx_apply_state_env(&active.integration, &mounts.mounted_state, &mut env_map);
     nvx_redirect_opencode_db(bin, &mut env_map);
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
@@ -3020,17 +3128,33 @@ mod tests {
         let sandbox_home = PathBuf::from("/data/llmman/sandbox/claude");
         let workspace = PathBuf::from("/home/me/src/repo");
         let state = [
-            State::Dir(PathBuf::from("/home/me/.claude")),
+            NvxStateDir {
+                host: PathBuf::from("/mnt/claude-real"),
+                guest: PathBuf::from("/home/me/.claude"),
+            },
             // Overlaps workspace -> must be skipped
-            State::Dir(PathBuf::from("/home/me/src/repo/subdir")),
+            NvxStateDir {
+                host: PathBuf::from("/home/me/src/repo/subdir"),
+                guest: PathBuf::from("/home/me/src/repo/subdir"),
+            },
             // Overlaps sandbox_home -> must be skipped
-            State::Dir(PathBuf::from("/data/llmman/sandbox/claude/nested")),
-            // Duplicate state dir -> must be skipped
-            State::Dir(PathBuf::from("/home/me/.claude")),
-            State::Files(PathBuf::from("/home/me/.claude.json")),
+            NvxStateDir {
+                host: PathBuf::from("/data/llmman/sandbox/claude/nested"),
+                guest: PathBuf::from("/data/llmman/sandbox/claude/nested"),
+            },
+            // Duplicate guest dir -> must be skipped
+            NvxStateDir {
+                host: PathBuf::from("/mnt/other"),
+                guest: PathBuf::from("/home/me/.claude"),
+            },
         ];
 
-        let plan = nvx_mounts(&workspace, &sandbox_home, &state, true).unwrap();
+        let plan = nvx_mounts("claude", &workspace, &sandbox_home, &state, true).unwrap();
+        assert_eq!(plan.guest_home, NVX_GUEST_HOME);
+        assert_eq!(
+            plan.mounted_state,
+            vec![(0, "/home/me/.claude".to_string())]
+        );
         assert_eq!(
             plan.mounts,
             vec![
@@ -3045,7 +3169,7 @@ mod tests {
                     read_only: false,
                 },
                 Mount {
-                    host: "/home/me/.claude".into(),
+                    host: "/mnt/claude-real".into(),
                     guest: "/home/me/.claude".into(),
                     read_only: false,
                 },
@@ -3066,6 +3190,7 @@ mod tests {
     #[test]
     fn nvx_args_build_expected_flags_for_ram_and_scratch_uppers() {
         let mounts = NvxMounts {
+            guest_home: NVX_GUEST_HOME,
             mounts: vec![
                 Mount {
                     host: "/data/sandbox/claude".into(),
@@ -3079,11 +3204,13 @@ mod tests {
                 },
             ],
             deny_git: Some(PathBuf::from("/home/me/app/.git")),
+            mounted_state: vec![],
         };
         let ram_args = nvx_args(
             &NvxConfig {
                 layer_path: PathBuf::from("/opt/ubuntu.erofs"),
                 layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Erofs,
                 scratch: None,
                 workload_user: NVX_WORKLOAD_USER.into(),
                 memory_mib: None,
@@ -3108,6 +3235,8 @@ mod tests {
                 "86400",
                 "--layer",
                 "distro,/opt/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59",
+                "--layer-format",
+                "erofs",
                 "--upper",
                 "ram",
                 "--workload-user",
@@ -3149,6 +3278,7 @@ mod tests {
             &NvxConfig {
                 layer_path: PathBuf::from("/opt/ubuntu.erofs"),
                 layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Gpt,
                 scratch: Some(PathBuf::from("/opt/scratch.ext4")),
                 workload_user: "1000:1000".into(),
                 memory_mib: Some(1024),
@@ -3171,6 +3301,71 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--memory-mib", "1024"]));
         assert!(scratch_args.windows(2).any(|w| w == ["--timeout", "180"]));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--layer-format", "gpt"]));
+    }
+
+    #[test]
+    fn nvx_parses_layer_format_and_rejects_unknown() {
+        assert_eq!(
+            parse_nvx_layer_format("erofs").unwrap(),
+            NvxLayerFormat::Erofs
+        );
+        assert_eq!(
+            parse_nvx_layer_format(" GPT ").unwrap(),
+            NvxLayerFormat::Gpt
+        );
+        for bad in ["", "ext4", "qcow2"] {
+            assert!(parse_nvx_layer_format(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nvx_guest_home_avoids_workspace_overlap_and_dsh_refuses_skipped_state() {
+        let sandbox_home = PathBuf::from("/data/llmman/sandbox/dsh");
+        let workspace = PathBuf::from("/home/llmman/project");
+        let dsh_state = [NvxStateDir {
+            host: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
+            guest: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
+        }];
+        let plan = nvx_mounts("dsh", &workspace, &sandbox_home, &dsh_state, false).unwrap();
+        assert_eq!(plan.guest_home, NVX_GUEST_HOME_FALLBACK);
+        assert_eq!(plan.mounts[0].guest, NVX_GUEST_HOME_FALLBACK);
+
+        let overlapping_dsh = [NvxStateDir {
+            host: PathBuf::from("/home/llmman/project/dsh"),
+            guest: PathBuf::from("/home/llmman/project/dsh"),
+        }];
+        assert!(nvx_mounts("dsh", &workspace, &sandbox_home, &overlapping_dsh, false).is_err());
+    }
+
+    #[test]
+    fn nvx_apply_state_env_sets_missing_vars_and_preserves_overrides() {
+        let mut env = BTreeMap::new();
+        nvx_apply_state_env("openclaw", &[(0, "/home/me/.openclaw".into())], &mut env);
+        assert_eq!(env["OPENCLAW_STATE_DIR"], "/home/me/.openclaw");
+
+        let mut hermes = BTreeMap::new();
+        nvx_apply_state_env("hermes", &[(0, "/home/me/.hermes".into())], &mut hermes);
+        assert_eq!(hermes["HERMES_HOME"], "/home/me/.hermes");
+
+        let mut pi = BTreeMap::new();
+        pi.insert("PI_CODING_AGENT_DIR".into(), "/custom/pi".into());
+        nvx_apply_state_env("pi", &[(0, "/home/me/.pi/agent".into())], &mut pi);
+        assert_eq!(pi["PI_CODING_AGENT_DIR"], "/custom/pi");
+
+        let mut kimi = BTreeMap::new();
+        nvx_apply_state_env(
+            "kimi",
+            &[
+                (0, "/home/me/.kimi".into()),
+                (1, "/home/me/.kimi-code".into()),
+            ],
+            &mut kimi,
+        );
+        assert_eq!(kimi["KIMI_SHARE_DIR"], "/home/me/.kimi");
+        assert_eq!(kimi["KIMI_CODE_HOME"], "/home/me/.kimi-code");
     }
 
     #[test]
@@ -3222,14 +3417,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         let sbx_home = tmp.path().join("sbx-home");
-        let state_dir = tmp.path().join("state");
+        let state_real = tmp.path().join("state-real");
+        let state_dir = tmp.path().join("state-link");
         let trace_args = tmp.path().join("args.txt");
         let trace_env = tmp.path().join("env.json");
         let trace_mode = tmp.path().join("mode.txt");
         let trace_err = tmp.path().join("err.txt");
         let fake_nvx = tmp.path().join("fake-nvx");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&state_real).unwrap();
+        symlink(&state_real, &state_dir).unwrap();
 
         let script = format!(
             "#!/bin/sh\nexec 2>\"{err}\"\nset -eu\nprintf '%s\\n' \"$@\" > \"{args}\"\nenv_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--environment-file\" ]; then shift; env_file=\"$1\"; fi\n  shift || true\ndone\nls -la \"$env_file\" >&2\ncp \"$env_file\" \"{env}\"\nprintf '%s' \"$env_file\" > \"{mode}\"\nexit 42\n",
@@ -3250,6 +3447,7 @@ mod tests {
             nvx: Some(NvxConfig {
                 layer_path: tmp.path().join("ubuntu.erofs"),
                 layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Erofs,
                 scratch: None,
                 workload_user: "1000:1000".into(),
                 memory_mib: Some(1024),
@@ -3285,11 +3483,29 @@ mod tests {
         assert!(args_text.contains("--memory-mib\n1024\n"));
         assert!(args_text.contains("--timeout\n180\n"));
         assert!(args_text.contains("--mount-deny\n"));
+        assert!(args_text.contains("--layer-format\nerofs\n"));
+        let state_mount = format!(
+            "{},{},rw\n",
+            tmp.path().join("state-link").display(),
+            tmp.path()
+                .join("state-real")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        assert!(
+            args_text.contains(&state_mount),
+            "missing {state_mount:?} in {args_text}"
+        );
         assert!(!args_text.contains("sk-run-nvx-secret"));
 
         let env_json = std::fs::read_to_string(&trace_env).unwrap();
         assert!(env_json.contains("OPENAI_API_KEY=sk-run-nvx-secret"));
         assert!(env_json.contains("HOME=/home/llmman"));
+        assert!(env_json.contains(&format!(
+            "CLAUDE_CONFIG_DIR={}",
+            tmp.path().join("state-link").display()
+        )));
         let env_file_path = std::fs::read_to_string(&trace_mode).unwrap();
         let mode = std::fs::metadata(env_file_path.trim())
             .unwrap()
