@@ -371,11 +371,13 @@ impl Source {
         let bytes = res.bytes().await?.to_vec();
         self.downloaded
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        if reference.starts_with("sha256:") && sha256_of(&bytes) != reference {
-            bail!(
-                "the source's manifest {reference} hashes to {}",
-                sha256_of(&bytes)
-            );
+        // A tag cannot hold a ':', so a reference with one is a digest.
+        if reference.contains(':') {
+            split_digest(reference).context("the source's digest")?;
+            let got = sha256_of(&bytes);
+            if got != reference {
+                bail!("the source's manifest {reference} hashes to {got}");
+            }
         }
         let mt = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -743,9 +745,12 @@ fn copy_manifest<'a>(
         let preserve = ctx.opts.preserve_digests;
         let (new_bytes, new_type) = if is_index(&doc, &media_type) {
             let mut idx = doc.clone();
+            for child in idx["manifests"].as_array().into_iter().flatten() {
+                split_digest(child["digest"].as_str().unwrap_or(""))
+                    .context("a manifest in the source's index")?;
+            }
             for child in idx["manifests"].as_array_mut().into_iter().flatten() {
                 let digest = child["digest"].as_str().unwrap_or("").to_string();
-                split_digest(&digest).context("a manifest in the source's index")?;
                 let (cb, cmt) = ctx.source.manifest(&digest).await?;
                 let (nd, ns, nmt) = copy_manifest(ctx, cb, cmt, None, report).await?;
                 if !preserve {
@@ -805,6 +810,14 @@ async fn copy_image_blobs(
     let cfg_digest = config["digest"].as_str().unwrap_or("").to_string();
     let cfg_size = config["size"].as_u64().unwrap_or(0);
     let cfg_type = config["mediaType"].as_str().unwrap_or("").to_string();
+    let layers: Vec<Value> = doc["layers"].as_array().cloned().unwrap_or_default();
+    // Digests name scratch files and URLs, so they are all checked before anything is copied.
+    for layer in &layers {
+        if !is_foreign_layer(layer["mediaType"].as_str().unwrap_or("")) {
+            split_digest(layer["digest"].as_str().unwrap_or(""))
+                .context("a layer of the source")?;
+        }
+    }
     // The config is read first: its `diff_ids` are the digests of the uncompressed layers, which
     // tells the copy what the destination already holds without downloading anything.
     let mut diff_ids: Vec<String> = Vec::new();
@@ -821,13 +834,18 @@ async fn copy_image_blobs(
                     .map_err(anyhow::Error::from)
                     .and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
                 {
+                    // One bad entry would shift the rest onto the wrong layers, so then none is used.
                     diff_ids = c["rootfs"]["diff_ids"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|d| d.as_str().map(str::to_string))
-                        .filter(|d| split_digest(d).is_ok())
-                        .collect();
+                        .map(|d| {
+                            d.as_str()
+                                .filter(|d| split_digest(d).is_ok())
+                                .map(str::to_string)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default();
                 }
             }
             if !present {
@@ -843,28 +861,31 @@ async fn copy_image_blobs(
             }
         }
     }
-    let layers: Vec<Value> = doc["layers"].as_array().cloned().unwrap_or_default();
     let ids_match = diff_ids.len() == layers.len();
-    // Digests name scratch files and URLs, so they are checked before either is made.
-    for layer in &layers {
-        if !is_foreign_layer(layer["mediaType"].as_str().unwrap_or("")) {
-            split_digest(layer["digest"].as_str().unwrap_or(""))
-                .context("a layer of the source")?;
-        }
-    }
     // A layer listed twice is copied once: two copies at once would share its scratch files.
-    let mut first: HashMap<&str, usize> = HashMap::new();
+    // A foreign layer is never copied, so it doesn't stand in for an ordinary one.
+    fn key(l: &Value) -> Option<(&str, &str)> {
+        let mt = l["mediaType"].as_str().unwrap_or("");
+        (!is_foreign_layer(mt)).then(|| (l["digest"].as_str().unwrap_or(""), mt))
+    }
+    let mut first: HashMap<(&str, &str), usize> = HashMap::new();
     for (i, layer) in layers.iter().enumerate() {
-        first
-            .entry(layer["digest"].as_str().unwrap_or(""))
-            .or_insert(i);
+        if let Some(k) = key(layer) {
+            first.entry(k).or_insert(i);
+        }
     }
     let jobs: Vec<(usize, Value)> = layers
         .iter()
         .enumerate()
-        .filter(|(i, l)| first[l["digest"].as_str().unwrap_or("")] == *i)
+        .filter(|(i, l)| key(l).is_none_or(|k| first[&k] == *i))
         .map(|(i, l)| (i, l.clone()))
         .collect();
+    // One digest under two media types is two jobs with the same scratch files, so they take turns.
+    let turns: HashMap<&str, tokio::sync::Mutex<()>> = first
+        .keys()
+        .map(|(digest, _)| (*digest, Default::default()))
+        .collect();
+    let turns = &turns;
     let results: Vec<anyhow::Result<(usize, Value, BlobOutcome, bool)>> =
         futures::stream::iter(jobs)
             .map(|(i, layer)| {
@@ -877,6 +898,7 @@ async fn copy_image_blobs(
                         // a foreign layer is named in the manifest, never stored
                         return Ok((i, layer, BlobOutcome::default(), false));
                     }
+                    let _turn = turns[digest.as_str()].lock().await;
                     if preserve || !is_image_layer(&mt) {
                         let o = ctx.blob_as_is(&digest, size, &mt).await?;
                         return Ok((i, layer, o, true));
@@ -909,10 +931,27 @@ async fn copy_image_blobs(
     if cfg_type == MT_DOCKER_CONFIG {
         out["config"]["mediaType"] = json!(MT_OCI_CONFIG);
     }
+    // A repeat takes the copy's digest and size, and keeps its own annotations.
     out["layers"] = Value::Array(
         layers
             .iter()
-            .map(|l| done[&first[l["digest"].as_str().unwrap_or("")]].clone())
+            .enumerate()
+            .map(|(i, l)| match key(l).map(|k| first[&k]) {
+                Some(f) if f != i && is_image_layer(l["mediaType"].as_str().unwrap_or("")) => {
+                    let d = &done[&f];
+                    let mut e = json!({
+                        "mediaType": d["mediaType"],
+                        "digest": d["digest"],
+                        "size": d["size"],
+                    });
+                    if let Some(a) = layer_annotations(l) {
+                        e["annotations"] = a;
+                    }
+                    e
+                }
+                Some(f) if f != i => l.clone(),
+                _ => done[&i].clone(),
+            })
             .collect(),
     );
     // A Docker schema 2 manifest has no `artifactType`; an OCI manifest of an image does not need one.
@@ -1508,7 +1547,8 @@ mod tests {
     fn serving(payload: Vec<u8>) -> axum::Router {
         use axum::http::{Method, StatusCode, Uri};
         use axum::response::IntoResponse;
-        axum::Router::new().fallback(move |m: Method, uri: Uri| {
+        // The body is read, or closing on it can reset the connection under the client.
+        axum::Router::new().fallback(move |m: Method, uri: Uri, _: axum::body::Bytes| {
             let payload = payload.clone();
             async move {
                 let p = uri.path();
@@ -1544,6 +1584,84 @@ mod tests {
                 .unwrap();
             assert_eq!(report.layers_copied, 1);
             assert_eq!(out["layers"], json!([layer, layer]));
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_layer_keeps_each_entry_s_file_path() {
+        let payload = vec![7u8; 4096];
+        let digest = sha256_of(&payload);
+        let (base, handle) = spawn_mock(serving(payload.clone())).await;
+        for mt in [MT_OCI_TAR, "application/vnd.cncf.model.weight.v1.raw"] {
+            let named = |path: &str| {
+                json!({
+                    "mediaType": mt,
+                    "digest": digest,
+                    "size": payload.len(),
+                    "annotations": { "org.cncf.model.filepath": path },
+                })
+            };
+            let doc = json!({ "config": {}, "layers": [named("a.json"), named("b.json")] });
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = mock_ctx(&base, dir.path().to_path_buf(), 8);
+            let mut report = CopyReport::default();
+            let out = copy_image_blobs(&ctx, &doc, false, &mut report)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.layers_copied, 1, "{mt}");
+            assert_eq!(out["layers"], doc["layers"], "{mt}");
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn one_digest_under_two_media_types_is_copied_without_a_clash() {
+        let payload = vec![7u8; 4096];
+        let digest = sha256_of(&payload);
+        let (base, handle) = spawn_mock(serving(payload.clone())).await;
+        let typed = |mt: &str| json!({ "mediaType": mt, "digest": digest, "size": payload.len() });
+        let doc = json!({
+            "config": {},
+            "layers": [
+                typed("application/vnd.cncf.model.doc.v1.raw"),
+                typed("application/vnd.cncf.model.code.v1.raw"),
+            ],
+        });
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = mock_ctx(&base, dir.path().to_path_buf(), 8);
+            let mut report = CopyReport::default();
+            let out = copy_image_blobs(&ctx, &doc, false, &mut report)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(out["layers"], doc["layers"]);
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_entry_does_not_stand_in_for_a_layer_with_its_digest() {
+        let payload = vec![7u8; 4096];
+        let digest = sha256_of(&payload);
+        let (base, handle) = spawn_mock(serving(payload.clone())).await;
+        let foreign = json!({
+            "mediaType": "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+            "digest": digest,
+            "size": payload.len(),
+        });
+        let layer = json!({ "mediaType": MT_OCI_TAR, "digest": digest, "size": payload.len() });
+        let doc = json!({ "config": {}, "layers": [foreign, layer] });
+        for preserve in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = mock_ctx(&base, dir.path().to_path_buf(), 8);
+            let mut report = CopyReport::default();
+            copy_image_blobs(&ctx, &doc, preserve, &mut report)
+                .await
+                .unwrap();
+            assert_eq!(report.layers_copied, 1, "preserve {preserve}");
         }
         handle.abort();
     }
