@@ -1254,6 +1254,20 @@ fn login_only_key_env(id: &str) -> Option<&'static str> {
     (id == "github-copilot").then_some("COPILOT_GITHUB_TOKEN")
 }
 
+/// GMI Cloud's docs have its users export `GMI_API_KEY`, while the catalog
+/// names `GMICLOUD_API_KEY`. The catalog's variable wins when both are set,
+/// and stays the one a missing key is reported under.
+/// <https://docs.gmicloud.ai/coding-tools/codex>
+fn vendor_key_env(id: &str, catalog_var: String, sources: &Sources<'_>) -> String {
+    const GMI: &str = "GMI_API_KEY";
+    let set = |var: &str| (sources.vars)(id, var).is_some_and(|value| !value.trim().is_empty());
+    if id == "gmicloud" && !set(&catalog_var) && set(GMI) {
+        GMI.to_string()
+    } else {
+        catalog_var
+    }
+}
+
 /// The headers Copilot's API wants, which the OpenAI-compatible wire does
 /// not send on its own. litellm
 /// `litellm/llms/github_copilot/common_utils.py:15-22,73-92` (the set that
@@ -1406,7 +1420,7 @@ fn routable(id: &str, raw: RawProvider, sources: &Sources<'_>) -> Option<Provide
         id: id.to_string(),
         name: raw.name,
         base_url: base_url_of(&base_url),
-        key_env: Some(key_env),
+        key_env: Some(vendor_key_env(id, key_env, sources)),
         wire,
         key_optional: false,
         // Sorted by id, since `models` came out of a BTreeMap.
@@ -3017,6 +3031,45 @@ mod tests {
             move |_: &str, name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         Catalog::from_json_with(json.as_bytes(), &Sources::with_vars(&lookup, logins))
             .expect("fixture parses")
+    }
+
+    #[test]
+    fn gmicloud_reads_the_key_variable_its_own_docs_name() {
+        const GMI: &str = r#"{
+            "gmicloud": {
+                "id": "gmicloud", "name": "GMI Cloud",
+                "api": "https://api.gmi-serving.com/v1",
+                "npm": "@ai-sdk/openai-compatible", "env": ["GMICLOUD_API_KEY"],
+                "models": { "deepseek-ai/DeepSeek-V4-Pro": {} }
+            },
+            "other": {
+                "id": "other", "name": "Other",
+                "api": "https://other.example/v1",
+                "npm": "@ai-sdk/openai-compatible", "env": ["OTHER_API_KEY"],
+                "models": { "m": {} }
+            }
+        }"#;
+        let key_env = |vars: &[(&str, &str)], id: &str| {
+            catalog_with_vars(GMI, vars, false)
+                .get(id)
+                .and_then(|p| p.key_env.clone())
+        };
+        let gmi = ("GMI_API_KEY", "k1");
+        let catalog = ("GMICLOUD_API_KEY", "k2");
+        for (vars, expected) in [
+            (&[gmi][..], "GMI_API_KEY"),
+            (&[gmi, catalog][..], "GMICLOUD_API_KEY"),
+            (&[gmi, ("GMICLOUD_API_KEY", " ")][..], "GMI_API_KEY"),
+            (&[catalog][..], "GMICLOUD_API_KEY"),
+            (&[][..], "GMICLOUD_API_KEY"),
+        ] {
+            assert_eq!(
+                key_env(vars, "gmicloud").as_deref(),
+                Some(expected),
+                "{vars:?}"
+            );
+        }
+        assert_eq!(key_env(&[gmi], "other").as_deref(), Some("OTHER_API_KEY"));
     }
 
     const TEMPLATED: &str = r#"{
