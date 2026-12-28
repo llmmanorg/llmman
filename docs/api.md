@@ -230,14 +230,14 @@ carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
 which have their own). Canary, Whisper, the Nemotron streaming ASR models and
 Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
-`file`, `model`, `language`, `response_format=json`, `temperature`, `prompt` and `stream`:
+`file`, `model`, `language`, `response_format`, `temperature`, `prompt` and `stream`:
 `temperature` and `prompt` are ignored, since Canary takes no text prompt; `stream` must be
 `false` (or empty); `language` may be omitted or `auto`, which means the model's default
-(`en` when it lists it, else its first language; Canary detects none). Its reply is
+(`en` when it lists it, else its first language; Canary detects none). Its default `json` reply is
 `{"text": ..., "usage": {"type": "duration", "seconds": ...}}`, the audio length.
 
 Multilingual Whisper GGUFs in the transcribe.cpp layout, such as
-`hf.co/levirve/Breeze-ASR-26-gguf:Q8_0`, use the same fields and JSON reply as Canary.
+`hf.co/levirve/Breeze-ASR-26-gguf:Q8_0`, use the same fields and reply formats as Canary.
 Send a mono 16 kHz PCM16 WAV up to one hour and 112 MiB. The `language` field
 accepts a code (`zh`), the primary subtag of a locale (`zh-TW`) or an English name
 (`Chinese`). All three select the same token if the model has it. Omit the field,
@@ -249,6 +249,13 @@ Whisper skips a clip when its no-speech probability exceeds 0.6 and the mean log
 probability of the decoded tokens is at most -1.
 Whisper supports batch transcription only. Eight requests are held at once (a ninth
 gets a `429`).
+
+For both Canary and Whisper, `response_format=text` returns the transcript as plain
+text. `verbose_json` returns `task`, `language`, `duration`, `text` and `segments`,
+one per clip with text. Each segment has `id`, `seek` (0), `start`, `end` and `text`.
+Times in seconds mark clip boundaries.
+Neither model supplies word times. Under `auto`, Whisper reports the language of
+the first nonempty clip, or `und` if there is none.
 
 Nemotron Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):
 

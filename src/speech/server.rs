@@ -22,13 +22,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use super::align::Segment;
 use super::decoder::{self, Decoder};
 use super::encoder::Encoder;
 use super::mel::{FeatureExtractor, MelConfig, MelError, Normalize};
 use super::model::{CanaryModel, Frontend};
 use super::prompt::PromptError;
 use super::realtime::{realtime, COMMIT_SECONDS, IDLE_SECONDS, MAX_SESSIONS, WRITE_SECONDS};
-use super::transcript::Format;
+use super::transcript::{self, Format, Granularity, Timing};
 use super::wav::{self, WavError};
 use crate::mediagen::backend::Backend;
 use crate::mediagen::http::{self, Discovery};
@@ -38,7 +39,7 @@ pub(crate) const SAMPLE_RATE: usize = 16_000;
 
 /// Longest clip the model sees at once. Canary 1B v2 was trained on
 /// utterances up to 40 s; longer audio is cut into equal clips of at most
-/// this length, transcribed one by one and joined with spaces. NeMo's own
+/// this length, transcribed one by one and joined. NeMo's own
 /// chunked script does the same with 40 s clips; its dynamic chunking
 /// overlaps and merges them, which this does not.
 pub const CLIP_SECONDS: usize = 30;
@@ -205,7 +206,7 @@ pub(crate) struct Form {
     pub(crate) language: Option<String>,
     /// `None` when absent or blank; only [`Dialect::Extended`] accepts it.
     pub(crate) prompt: Option<String>,
-    /// As sent; Canary has it checked here (`json` alone), the others leave it to the route.
+    /// As sent, absent or empty means JSON.
     pub(crate) response_format: Option<String>,
     pub(crate) granularities: Vec<String>,
     pub(crate) diarization: bool,
@@ -217,7 +218,7 @@ pub(crate) struct Form {
 /// The set of fields a worker takes; anything outside it is a 400.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    /// `file`, `model`, `language` and `response_format=json`, plus `temperature`
+    /// `file`, `model`, `language` and `response_format`, plus `temperature`
     /// and `prompt`, taken and ignored, and `stream`, which must be `false`, from
     /// generic OpenAI clients: Canary and Whisper.
     Canary,
@@ -356,13 +357,6 @@ pub(crate) async fn parse_form(
     let file = file.ok_or_else(|| Error::Invalid("field \"file\" is required".into()))?;
     model.ok_or_else(|| Error::Invalid("field \"model\" is required".into()))?;
     let response_format = response_format.filter(|f| !f.is_empty());
-    if let (Dialect::Canary, Some(format)) = (dialect, &response_format) {
-        if format != "json" {
-            return Err(Error::Invalid(format!(
-                "response_format {format:?} is not supported, only json is"
-            )));
-        }
-    }
     if let Some(stream) = stream_field.as_deref().map(str::trim) {
         if !stream.is_empty() && !stream.eq_ignore_ascii_case("false") {
             return Err(Error::Invalid(format!(
@@ -404,6 +398,22 @@ pub(crate) fn decode_wav(file: &[u8], limits: &Limits) -> Result<Vec<i16>, Error
     })
 }
 
+/// Canary and Whisper have clip boundaries but no word alignment.
+pub(super) async fn clip_form(
+    body: &[u8],
+    content_type: &str,
+    limits: &Limits,
+) -> Result<(Form, Format), Error> {
+    let form = parse_form(body, content_type, limits, Dialect::Canary).await?;
+    let name = form.response_format.as_deref().unwrap_or("json");
+    match Format::parse(name) {
+        Some(format @ (Format::Json | Format::Text | Format::VerboseJson)) => Ok((form, format)),
+        _ => Err(Error::Invalid(format!(
+            "response_format {name:?} is not supported, the formats are json, text and verbose_json"
+        ))),
+    }
+}
+
 /// Parses a Canary transcription body ([`parse_form`]); a `language` that is absent, empty or
 /// `auto` (Canary detects none, so it means the model's default) is [`default_language`] of
 /// `languages`, the model's.
@@ -413,13 +423,23 @@ pub async fn parse_transcription(
     limits: &Limits,
     languages: &[String],
 ) -> Result<Request, Error> {
-    let form = parse_form(body, content_type, limits, Dialect::Canary).await?;
+    let (req, _) = canary_request(body, content_type, limits, languages).await?;
+    Ok(req)
+}
+
+async fn canary_request(
+    body: &[u8],
+    content_type: &str,
+    limits: &Limits,
+    languages: &[String],
+) -> Result<(Request, Format), Error> {
+    let (form, format) = clip_form(body, content_type, limits).await?;
     let samples = decode_wav(&form.file, limits)?;
     let language = match form.language {
         Some(l) if !l.trim().is_empty() && !l.trim().eq_ignore_ascii_case("auto") => l,
         _ => default_language(languages)?,
     };
-    Ok(Request { samples, language })
+    Ok((Request { samples, language }, format))
 }
 
 /// The `/v1/audio/transcriptions` reply: `text` plus OpenAI's `usage` of type `duration`, the
@@ -561,19 +581,19 @@ impl Worker {
         samples: &[i16],
         language: &str,
         gone: Arc<AtomicBool>,
-    ) -> Result<String, Error> {
+    ) -> Result<Vec<Clip>, Error> {
         self.be.set_abort_flag(gone);
-        let mut texts = Vec::new();
+        let mut clips = Vec::new();
         for clip in clip_ranges(samples.len(), CLIP_SECONDS * SAMPLE_RATE) {
             if self.be.cancelled() {
                 return Err(Error::Cancelled);
             }
-            let text = self.transcribe_clip(&samples[clip], language)?;
-            if !text.is_empty() {
-                texts.push(text);
-            }
+            clips.push(Clip {
+                end: clip.end,
+                text: self.transcribe_clip(&samples[clip], language)?,
+            });
         }
-        Ok(join_clips(&texts))
+        Ok(clips)
     }
 
     /// Mel features, encoder and decoder over one clip.
@@ -590,6 +610,9 @@ impl Worker {
                 MelError::InvalidConfig(_) => Error::Failed(e.to_string()),
                 MelError::Cancelled => Error::Cancelled,
             })?;
+        if is_silent(samples) {
+            return Ok(String::new());
+        }
         let run = self
             .enc
             .run(&self.model, &self.be, &mel, &[])
@@ -615,6 +638,68 @@ impl Worker {
 fn clip_ranges(len: usize, max: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
     let n = len.div_ceil(max.max(1)).max(1);
     (0..n).map(move |i| i * len / n..(i + 1) * len / n)
+}
+
+/// Whether every sample is zero, which no model needs to see.
+pub(super) fn is_silent(samples: &[i16]) -> bool {
+    samples.iter().all(|&s| s == 0)
+}
+
+/// A decoded clip and its exclusive end in the original PCM samples.
+/// A silent clip still occupies its full interval.
+pub(super) struct Clip {
+    pub(super) text: String,
+    pub(super) end: usize,
+}
+
+impl AsRef<str> for Clip {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+fn clip_reply(clips: Vec<Clip>, language: &str, format: Format) -> Response {
+    let text = join_clips(&clips);
+    let samples = clips.last().map_or(0, |clip| clip.end);
+    match format {
+        Format::Json => Json(transcription_reply(&text, samples)).into_response(),
+        Format::Text => format!("{text}\n").into_response(),
+        Format::VerboseJson => {
+            let mut start = 0.0;
+            let segments = clips
+                .into_iter()
+                .filter_map(|clip| {
+                    let end = clip.end as f64 / SAMPLE_RATE as f64;
+                    let start = std::mem::replace(&mut start, end);
+                    (!clip.text.is_empty()).then_some(Segment {
+                        text: clip.text,
+                        start,
+                        end,
+                        speaker: None,
+                        words: 0..0,
+                    })
+                })
+                .collect();
+            let timing = Timing {
+                words: vec![],
+                segments,
+                duration: samples as f64 / SAMPLE_RATE as f64,
+            };
+            let gran = Granularity {
+                word: false,
+                segment: true,
+            };
+            Json(transcript::verbose_json(
+                "transcribe",
+                language,
+                &text,
+                &timing,
+                gran,
+            ))
+            .into_response()
+        }
+        Format::Srt | Format::Vtt => unreachable!("clip_form rejects subtitle formats"),
+    }
 }
 
 /// Joins transcribed clips into one transcript.
@@ -820,11 +905,11 @@ pub(crate) fn response_format(field: Option<&str>) -> Result<Format, Error> {
 
 /// Takes the worker lock and runs the pipeline with `gone` as its abort
 /// flag, unless the client already left.
-pub(crate) fn run_locked(
+pub(super) fn run_locked(
     s: &Server,
     gone: &Arc<AtomicBool>,
     req: &Request,
-) -> Result<String, Error> {
+) -> Result<Vec<Clip>, Error> {
     let mut worker = s.worker.lock().unwrap_or_else(|e| e.into_inner());
     if gone.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
@@ -959,22 +1044,23 @@ pub(crate) async fn read_transcription_with(
 
 /// POST /v1/audio/transcriptions: admitted by `inflight`, then the parsed
 /// request runs on a blocking thread under the worker lock; the reply is
-/// [`transcription_reply`].
+/// [`clip_reply`].
 async fn transcriptions(
     State(s): State<Shared>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<Value>, Error> {
+) -> Result<Response, Error> {
     let (permit, body, content_type) =
         read_transcription(&s.inflight, &headers, body, &s.limits).await?;
-    let req = parse_transcription(&body, &content_type, &s.limits, &s.languages).await?;
+    let (req, format) = canary_request(&body, &content_type, &s.limits, &s.languages).await?;
     if !s.languages.contains(&req.language) {
         return Err(Error::Invalid(
             PromptError::UnsupportedLanguage(req.language).to_string(),
         ));
     }
-    transcription_task(permit, req.samples.len(), move |gone| {
-        run_locked(&s, &gone, &req)
+    transcription_task(permit, format, move |gone| {
+        let clips = run_locked(&s, &gone, &req)?;
+        Ok((clips, req.language))
     })
     .await
 }
@@ -983,12 +1069,12 @@ async fn transcriptions(
 /// disconnects and the request drops its abort guard.
 pub(super) async fn transcription_task(
     permit: tokio::sync::OwnedSemaphorePermit,
-    samples: usize,
-    run: impl FnOnce(Arc<AtomicBool>) -> Result<String, Error> + Send + 'static,
-) -> Result<Json<Value>, Error> {
+    format: Format,
+    run: impl FnOnce(Arc<AtomicBool>) -> Result<(Vec<Clip>, String), Error> + Send + 'static,
+) -> Result<Response, Error> {
     let guard = Guard::new();
     let gone = guard.gone.clone();
-    let text = tokio::task::spawn_blocking(move || {
+    let (clips, language) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         run(gone)
     })
@@ -997,7 +1083,7 @@ pub(super) async fn transcription_task(
     // The guard drops here; its flag stays registered with the backend
     // until the next request replaces it, and nothing computes before then.
     drop(guard);
-    Ok(Json(transcription_reply(&text, samples)))
+    Ok(clip_reply(clips, &language, format))
 }
 
 /// The worker's routes over `worker`, with [`Limits::default`], plus the
@@ -1308,7 +1394,6 @@ pub(crate) mod tests {
         assert!(form.diarization);
         assert_eq!(form.target_language.as_deref(), Some("de"));
         for (name, value) in [
-            ("response_format", "verbose_json"),
             ("timestamp_granularities[]", "word"),
             ("diarization", "true"),
             ("target_language", "de"),
@@ -1345,14 +1430,109 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bad_response_format_is_400() {
-        let mut parts = good_parts();
-        parts.push(part("response_format", None, b"srt"));
-        let err = parse(&multipart(&parts), &small_limits())
+    async fn clip_formats_keep_json_usage_and_render_text_or_clip_times() {
+        for name in [
+            None,
+            Some(""),
+            Some("json"),
+            Some("text"),
+            Some("verbose_json"),
+        ] {
+            let mut parts = good_parts();
+            if let Some(name) = name {
+                parts.push(part("response_format", None, name.as_bytes()));
+            }
+            let (req, format) = canary_request(
+                &multipart(&parts),
+                &content_type(),
+                &small_limits(),
+                &languages(&["zh"]),
+            )
             .await
-            .unwrap_err();
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(matches!(err, Error::Invalid(m) if m.contains("\"srt\"")));
+            .unwrap();
+            let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+            let response = transcription_task(permit, format, move |_| {
+                let clips = clip_ranges(31 * SAMPLE_RATE, CLIP_SECONDS * SAMPLE_RATE)
+                    .zip(["你好", "世界"])
+                    .map(|(range, text)| Clip {
+                        text: text.into(),
+                        end: range.end,
+                    })
+                    .collect();
+                Ok((clips, req.language))
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let (head, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+            if name == Some("text") {
+                assert_eq!(
+                    head.headers[header::CONTENT_TYPE],
+                    "text/plain; charset=utf-8"
+                );
+                assert_eq!(bytes, "你好世界\n");
+                continue;
+            }
+            assert_eq!(head.headers[header::CONTENT_TYPE], "application/json");
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            if name == Some("verbose_json") {
+                assert_eq!(
+                    reply,
+                    json!({
+                        "task": "transcribe", "language": "zh", "duration": 31.0, "text": "你好世界",
+                        "segments": [
+                            {"id": 0, "seek": 0, "start": 0.0, "end": 15.5, "text": "你好"},
+                            {"id": 1, "seek": 0, "start": 15.5, "end": 31.0, "text": "世界"}
+                        ]
+                    })
+                );
+            } else {
+                assert_eq!(reply, transcription_reply("你好世界", 31 * SAMPLE_RATE));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_clip_has_no_segment_but_keeps_its_time() {
+        let clips = ["", "a", "", "b"]
+            .iter()
+            .zip(1..)
+            .map(|(text, end)| Clip {
+                text: text.to_string(),
+                end: end * SAMPLE_RATE,
+            })
+            .collect();
+        let body = clip_reply(clips, "en", Format::VerboseJson).into_body();
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["duration"], 4.0);
+        assert_eq!(
+            reply["segments"],
+            json!([
+                {"id": 0, "seek": 0, "start": 1.0, "end": 2.0, "text": "a"},
+                {"id": 1, "seek": 0, "start": 3.0, "end": 4.0, "text": "b"}
+            ])
+        );
+    }
+
+    #[test]
+    fn only_all_zero_samples_are_silent() {
+        assert!(is_silent(&[0; 4]));
+        assert!(!is_silent(&[0, 0, 1, 0]));
+    }
+
+    #[tokio::test]
+    async fn bad_response_format_is_400() {
+        for name in ["srt", "vtt", "unknown"] {
+            let mut parts = good_parts();
+            parts.push(part("response_format", None, name.as_bytes()));
+            let err = parse(&multipart(&parts), &small_limits())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+            assert!(matches!(err, Error::Invalid(m) if m.contains(&format!("{name:?}"))));
+        }
     }
 
     #[tokio::test]

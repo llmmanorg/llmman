@@ -7,8 +7,9 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, State},
     http::HeaderMap,
+    response::Response,
     routing::post,
-    Json, Router,
+    Router,
 };
 use std::{
     path::Path,
@@ -19,7 +20,7 @@ use tokio::sync::Semaphore;
 
 use super::{
     loop_guard::LoopGuard,
-    server::{self, Error},
+    server::{self, Clip, Error},
 };
 use crate::mediagen::{
     backend::Backend,
@@ -69,35 +70,63 @@ impl Worker {
 
     fn transcribe(
         &mut self,
-        mut samples: &[i16],
+        samples: &[i16],
         language: Option<usize>,
         gone: Arc<AtomicBool>,
-    ) -> Result<String, Error> {
+    ) -> Result<(Vec<Clip>, String), Error> {
         if samples.is_empty() {
             return Err(Error::Invalid("the audio is empty".into()));
         }
         self.be.set_abort_flag(gone);
-        let mut texts = Vec::new();
-        while !samples.is_empty() {
+        self.cfg.clips(samples, language, |pcm| {
             if self.be.cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (pcm, tail) = samples.split_at(clip_len(samples));
-            samples = tail;
-            if pcm.iter().all(|&s| s == 0) {
-                continue;
+            if server::is_silent(pcm) {
+                return Ok(None);
             }
             let failure = |e| server::compute_error(e, self.be.cancelled());
             let Some(mel) = self.features(pcm).map_err(failure)? else {
-                continue;
+                return Ok(None);
             };
             let encoded = self.encode(&mel).map_err(failure)?;
-            let text = self.decode(&encoded, language).map_err(failure)?;
-            if !text.is_empty() {
-                texts.push(text);
+            self.decode(&encoded, language).map(Some).map_err(failure)
+        })
+    }
+}
+
+impl Config {
+    fn clips(
+        &self,
+        mut samples: &[i16],
+        language: Option<usize>,
+        mut decode: impl FnMut(&[i16]) -> Result<Option<(String, usize)>, Error>,
+    ) -> Result<(Vec<Clip>, String), Error> {
+        let mut clips = Vec::new();
+        let len = samples.len();
+        let mut detected = language;
+        while !samples.is_empty() {
+            let (pcm, tail) = samples.split_at(clip_len(samples));
+            samples = tail;
+            let mut clip = Clip {
+                text: String::new(),
+                end: len - tail.len(),
+            };
+            if let Some((text, id)) = decode(pcm)? {
+                // Report the first speech language, but keep detecting per clip.
+                if !text.is_empty() {
+                    detected.get_or_insert(id);
+                }
+                clip.text = text;
             }
+            clips.push(clip);
         }
-        Ok(server::join_clips(&texts))
+        let code = self
+            .languages
+            .iter()
+            .find(|(_, id)| Some(*id) == detected)
+            .map_or("und", |(code, _)| code.as_str());
+        Ok((clips, code.to_owned()))
     }
 }
 
@@ -253,7 +282,7 @@ impl Config {
         &self,
         language: Option<usize>,
         mut step: impl FnMut(usize, usize) -> Result<Vec<f32>>,
-    ) -> Result<String> {
+    ) -> Result<(String, usize)> {
         let scores = step(0, self.sot)?;
         // Whisper scores silence at SOT over the full vocabulary, even
         // with an explicit language. Some GGUFs use the HF spelling.
@@ -316,12 +345,12 @@ impl Config {
             logits = step(pos, token)?;
         }
         if likely_silent && sum_logprob / sampled as f32 <= -1. {
-            return Ok(String::new());
+            return Ok((String::new(), language));
         }
         let text = ByteLevel::default()
             .decode(pieces)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(text.trim().to_owned())
+        Ok((text.trim().to_owned(), language))
     }
 }
 
@@ -337,16 +366,16 @@ async fn transcriptions(
     State(s): State<Arc<Server>>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<serde_json::Value>, Error> {
+) -> Result<Response, Error> {
     let (permit, body, content_type) =
         server::read_transcription_with(&s.inflight, &headers, body, &s.limits, true).await?;
-    let form = server::parse_form(&body, &content_type, &s.limits, server::Dialect::Canary).await?;
+    let (form, format) = server::clip_form(&body, &content_type, &s.limits).await?;
     drop(body);
     let language = s.cfg.language(form.language.as_deref())?;
     let samples = server::decode_wav(&form.file, &s.limits)?;
     drop(form.file);
     super::salm_server::check_max_length(samples.len())?;
-    server::transcription_task(permit, samples.len(), move |gone| {
+    server::transcription_task(permit, format, move |gone| {
         let mut worker = s.worker.lock().unwrap_or_else(|e| e.into_inner());
         worker.transcribe(&samples, language, gone)
     })

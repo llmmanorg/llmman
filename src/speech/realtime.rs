@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 
 use super::prompt::PromptError;
 use super::server::{
-    default_language, run_locked, Error, Guard, Request, Shared, CLIP_SECONDS, COMMIT_EMPTY,
-    DEFAULT_LANGUAGE, FRAMING_ALLOWANCE, SAMPLE_RATE,
+    default_language, join_clips, run_locked, Error, Guard, Request, Shared, CLIP_SECONDS,
+    COMMIT_EMPTY, DEFAULT_LANGUAGE, FRAMING_ALLOWANCE, SAMPLE_RATE,
 };
 use super::wav;
 
@@ -687,7 +687,9 @@ async fn run_realtime(s: Shared, socket: WebSocket) {
                     }
                     previous_item = Some(item.clone());
                     let server = s.clone();
-                    let work = move |gone: Arc<AtomicBool>| run_locked(&server, &gone, &req);
+                    let work = move |gone: Arc<AtomicBool>| {
+                        run_locked(&server, &gone, &req).map(|clips| join_clips(&clips))
+                    };
                     let Some(result) =
                         run_commit(&permit, &mut conn, &mut queued, s.commit, work).await
                     else {
