@@ -12,6 +12,10 @@ llmman launch opencode --provider openrouter --model qwen/qwen3-coder
 llmman usage --since yesterday                      # what that session cost, per model
 ```
 
+A provider's key variable is the one `llmman providers` shows. For GMI Cloud
+(`gmicloud`) that is `GMICLOUD_API_KEY`, and `GMI_API_KEY`, the name GMI's own
+docs use, works when the former is unset.
+
 Requests still go through `llmman serve`; `--provider` changes where the
 daemon forwards them, not who the client talks to, so local and hosted
 models share one endpoint and one integration config.

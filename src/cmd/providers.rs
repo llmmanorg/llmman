@@ -149,7 +149,8 @@ mod tests {
     /// it, so none may collapse into another.
     #[test]
     fn key_status_reports_the_key_that_would_actually_be_used() {
-        let mut p = summary("openai", "OpenAI");
+        // An id with no variable of its own, so the developer's keys don't count.
+        let mut p = summary("llmman-test-provider", "Test");
         assert_eq!(key_status(&p), "unset");
         // Held by the daemon but withheld: the bind needs fixing, not
         // the variable.

@@ -2133,8 +2133,15 @@ impl ProviderSummary {
     /// Whether *this* process holds the key — the other way one reaches
     /// a provider, sent per request (see `client_api_key` in cmd::serve).
     pub fn key_here(&self) -> bool {
-        crate::providers::key_for(&self.id, self.key_env.as_deref()).is_some()
+        own_key(&self.id).is_some()
     }
+}
+
+/// Provider `id`'s key, from the variable this process itself ties to it
+/// ([`crate::providers::own_key_env`]).
+fn own_key(id: &str) -> Option<String> {
+    let own = crate::providers::own_key_env(id).flatten();
+    crate::providers::key_for(id, own.as_deref())
 }
 
 /// Every provider `--provider` accepts, as the running daemon sees them.
@@ -2233,8 +2240,7 @@ impl ProviderDetail {
     /// otherwise name any secret in this environment and be sent it. The
     /// `llmman.conf` entry is keyed by the provider id.
     pub fn api_key(&self) -> Option<String> {
-        let own = crate::providers::own_key_env(&self.id).flatten();
-        crate::providers::key_for(&self.id, own.as_deref())
+        own_key(&self.id)
     }
 
     /// Just the ids, for a caller that only needs to name one (see
