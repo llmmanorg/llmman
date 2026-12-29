@@ -442,6 +442,7 @@ fn declares_context_window(integration: &str) -> bool {
             | "omp"
             | "kimi"
             | "openclaw"
+            | "hermes"
             | "vibe"
             | "muse"
             | "pool"
@@ -1316,9 +1317,9 @@ fn with_widened_start<'a>(
 /// the load, and a reused daemon keeps whatever it was started with.
 /// [`served_context_window`] is the fallback for a backend that reports
 /// none of its own, vLLM and MLX among them.
-fn local_context_window(model: &str, trained: Option<u64>) -> Option<u64> {
-    crate::daemon::loaded_context_length(model)
-        .or_else(|| served_context_window(super::serve::context_length_from_env(), trained))
+fn local_context_window(model: &str, trained: Option<u64>) -> anyhow::Result<Option<u64>> {
+    Ok(crate::daemon::loaded_context_length(model)?
+        .or_else(|| served_context_window(super::serve::context_length_from_env(), trained)))
 }
 
 /// A hybrid pair's window: whichever half holds more.
@@ -1915,6 +1916,7 @@ mod tests {
         assert!(declares_context_window("goose-desktop"));
         assert!(declares_context_window("kimi"));
         assert!(declares_context_window("openclaw"));
+        assert!(declares_context_window("hermes"));
         // claude is told it through CLAUDE_CODE_MAX_CONTEXT_TOKENS
         assert!(declares_context_window("claude"));
         // copilot sizes its prompt budget and model list from it

@@ -11,8 +11,9 @@ use super::{exec_with_env, find_on_path, server};
 /// hermes: writes its own `~/.hermes/config.yaml` provider entry
 /// pointing at our /v1 endpoint, skipping the messaging-gateway/
 /// desktop-build setup a full wizard would also handle, which llmman's
-/// own launch has no equivalent for. The provider lists every model of
-/// the list, which hermes's `/model` offers; the config holds no key.
+/// own launch has no equivalent for. The provider lists the models of the
+/// list ([`ModelList::for_slow_start`]), which hermes's `/model` offers; the
+/// config holds no key.
 pub(super) fn launch_hermes(
     model: &str,
     vision: bool,
@@ -20,6 +21,7 @@ pub(super) fn launch_hermes(
     extra_args: &[String],
 ) -> anyhow::Result<()> {
     let bin = find_on_path("hermes").ok_or_else(|| anyhow::anyhow!("hermes is not installed"))?;
+    let models = &models.for_slow_start("hermes");
     write_hermes_config(
         if model.is_empty() { "default" } else { model },
         vision,

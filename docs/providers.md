@@ -704,13 +704,13 @@ installed:
 | `vibe` | Mistral Vibe CLI | yes |
 | `muse` | Meta Muse Code (also `muse-code`; its session, `resume` and `exec`; run its other subcommands with `muse` directly; offered the first 300 models, or as many as fit on its command line) | yes |
 | `pool` | Poolside Pool (its standalone mode, so no `pool login`; its session and `exec`; run its other subcommands with `pool` directly) | yes |
-| `hermes` | Hermes Agent | yes, but the daemon holds the key (below) |
+| `hermes` | Hermes Agent (offered the first 300 models: it reads its list at every start) | yes, but the daemon holds the key (below) |
 | `agy` | Antigravity CLI (offered in the list's order: the launched provider's models first) | yes |
 | `gemini` | Gemini CLI (one model: `/model` does not change it) | yes: its model calls go to `llmman serve`, and it holds a session token or the daemon's own key, never a provider key |
 | `cline` | Cline | yes |
 | `kimi` | Kimi Code CLI (the end-of-life Python kimi-cli takes pulled models only) | yes |
 | `copilot` | GitHub Copilot CLI (`copilot`, BYOK; up to 256 models in `/model`, below) | yes: it holds a session token, never a provider key |
-| `openclaw` | OpenClaw | yes, but the daemon holds the key (below) |
+| `openclaw` | OpenClaw (offered the first 300 models: it reads its list at every start) | yes, but the daemon holds the key (below) |
 | `omp` | OMP coding agent (pulled models only) | no: it stops at startup on a model id that names two vendors, such as `llmman.provider/amazon-bedrock/openai.gpt-5.4` |
 
 Any extra arguments after `--` are forwarded to the integration's own CLI.

@@ -218,8 +218,10 @@ pub(super) fn resolve(
         None => {
             // A bare launch's stored model was pulled already; a named one is pulled here, with
             // progress, rather than failing inside the agent. Serve's own preload is
-            // fire-and-forget and only on a cold start.
+            // fire-and-forget and only on a cold start. One that does not load stops the
+            // launch, as the agent would retry it for minutes.
             let (thinking, vision, window) = stored_facts(integration, args, &start.reference)?;
+            let window = window?;
             start.thinking = thinking
                 .as_ref()
                 .map(|t| t.choices().into_iter().map(String::from).collect());
@@ -257,18 +259,20 @@ pub(super) fn resolve(
 
 /// What only the loaded side of a stored model knows: its template's thinking controls, whether it
 /// takes images, and the window it is served (read live, which loads the model, and only for an
-/// integration with somewhere to put it). The model is pulled first, with progress, if it is not.
+/// integration with somewhere to put it), or why it does not load. The model is pulled first, with
+/// progress, if it is not.
 fn stored_facts(
     integration: &str,
     args: &LaunchArgs,
     reference: &str,
-) -> anyhow::Result<(Option<Thinking>, bool, Option<u64>)> {
+) -> anyhow::Result<(Option<Thinking>, bool, anyhow::Result<Option<u64>>)> {
     let info = args.hf_token.ensure_pulled(reference)?;
     let window = (declares_context_window(integration)
         && (!integration.eq_ignore_ascii_case("claude")
             || claude::runs_model(reference, &args.extra_args)))
     .then(|| local_context_window(reference, info.context_length()))
-    .flatten();
+    .transpose()
+    .map(Option::flatten);
     Ok((
         info.thinking_controls().map(Thinking::Template),
         info.vision(),
@@ -324,6 +328,10 @@ pub(super) fn pair(
         .unwrap_or_default();
     crate::daemon::ensure_server(&model)?;
     let (thinking, vision, local_window) = stored_facts(integration, args, &model)?;
+    let local_window = local_window.unwrap_or_else(|e| {
+        eprintln!("[llmman] warning: {e:#}; only requests routed to {hosted} will be answered");
+        None
+    });
     super::check_provider_supported(integration)?;
     // The local half, which serves by default, keeps its thinking choices.
     let remote = super::resolve_provider_model(overflow_provider, hosted, integration)?;

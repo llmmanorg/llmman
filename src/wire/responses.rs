@@ -1081,19 +1081,18 @@ fn convert_responses_content(content: &Value) -> anyhow::Result<Value> {
                 parts.push(json!({ "type": "text", "text": text }));
             }
             Some("input_image") => {
-                // A `file_id` image has no URL to send; skipped, as Ollama skips it.
-                if let Some(url) = block
+                // Without a URL (a `file_id`) the model would answer unseen.
+                let url = block
                     .get("image_url")
                     .and_then(Value::as_str)
                     .filter(|u| !u.is_empty())
-                {
-                    has_image = true;
-                    let mut image_url = json!({ "url": url });
-                    if let Some(detail) = block.get("detail").filter(|d| d.is_string()) {
-                        image_url["detail"] = detail.clone();
-                    }
-                    parts.push(json!({ "type": "image_url", "image_url": image_url }));
+                    .ok_or_else(|| anyhow::anyhow!("input_image needs an image_url"))?;
+                has_image = true;
+                let mut image_url = json!({ "url": url });
+                if let Some(detail) = block.get("detail").filter(|d| d.is_string()) {
+                    image_url["detail"] = detail.clone();
                 }
+                parts.push(json!({ "type": "image_url", "image_url": image_url }));
             }
             Some("input_file") => anyhow::bail!("file inputs are not currently supported"),
             other => anyhow::bail!("unknown content type: {}", other.unwrap_or("")),
@@ -2487,6 +2486,12 @@ mod tests {
             "content": [{ "type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA" }]
         }]}));
         assert!(audio.unwrap_err().to_string().contains("input_audio"));
+
+        let by_id = from_responses_request(&json!({ "model": "m", "input": [{
+            "role": "user",
+            "content": [{ "type": "input_image", "file_id": "f" }]
+        }]}));
+        assert!(by_id.unwrap_err().to_string().contains("image_url"));
 
         // An item carrying context this cannot replay is refused too.
         let compaction = from_responses_request(&json!({ "model": "m", "input": [

@@ -204,7 +204,7 @@ fn convert_message(
                     parts.push(json!({ "type": "text", "text": text }));
                 }
             }
-            "image" => parts.extend(image_part(block)),
+            "image" => parts.push(image_part(block)?),
             "tool_use" if role != "assistant" => {
                 return Err(anyhow!(
                     "parse Anthropic request: tool_use in a {role} turn"
@@ -248,6 +248,19 @@ fn convert_message(
                     })?;
                 let result = block.get("content").unwrap_or(&Value::Null);
                 let mut text = content_text(result);
+                for block in result.as_array().into_iter().flatten() {
+                    let kind = block["type"].as_str().unwrap_or("");
+                    let image = (kind == "image").then(|| image_part(block).ok());
+                    match image.flatten() {
+                        Some(image) => parts.push(image),
+                        None if kind == "image" || is_unseen_input(kind) => {
+                            text.push_str(&format!(
+                                "\n[{kind} omitted: it cannot be shown to this model]"
+                            ));
+                        }
+                        None => {}
+                    }
+                }
                 if block["is_error"] == true {
                     text = format!("Error: {text}");
                 }
@@ -256,16 +269,14 @@ fn convert_message(
                     "tool_call_id": id,
                     "content": text,
                 }));
-                if let Some(blocks) = result.as_array() {
-                    parts.extend(
-                        blocks
-                            .iter()
-                            .filter(|b| b["type"] == "image")
-                            .flat_map(image_part),
-                    );
-                }
             }
-            // Thinking has no chat-completion input form; documents none at all.
+            kind if is_unseen_input(kind) => {
+                return Err(anyhow!(
+                    "parse Anthropic request: {kind} blocks are not supported here; \
+                     send text or images"
+                ));
+            }
+            // Thinking has no chat-completion input form.
             _ => {}
         }
     }
@@ -298,19 +309,33 @@ fn convert_message(
     Ok(())
 }
 
-/// An `image` block as an `image_url` part, if its source is usable.
-fn image_part(block: &Value) -> Option<Value> {
-    let source = block.get("source")?;
-    let url = match source["type"].as_str()? {
-        "base64" => format!(
-            "data:{};base64,{}",
+/// Whether a block carries input a chat completion has no form for. Left out
+/// silently, the model would answer as if it had seen it: one the caller sends
+/// is refused, and one a tool returned is named to the model, as an error would
+/// come back on every later turn of the session.
+fn is_unseen_input(kind: &str) -> bool {
+    matches!(
+        kind,
+        "document" | "search_result" | "container_upload" | "audio" | "video"
+    )
+}
+
+/// An `image` block as an `image_url` part.
+fn image_part(block: &Value) -> anyhow::Result<Value> {
+    let source = &block["source"];
+    let url = match (source["type"].as_str(), &source["data"], &source["url"]) {
+        (Some("base64"), Value::String(data), _) => format!(
+            "data:{};base64,{data}",
             source["media_type"].as_str().unwrap_or("image/png"),
-            source["data"].as_str()?
         ),
-        "url" => source["url"].as_str()?.to_string(),
-        _ => return None,
+        (Some("url"), _, Value::String(url)) => url.clone(),
+        _ => {
+            return Err(anyhow!(
+                "parse Anthropic request: an image needs a base64 or url source"
+            ))
+        }
     };
-    Some(json!({ "type": "image_url", "image_url": { "url": url } }))
+    Ok(json!({ "type": "image_url", "image_url": { "url": url } }))
 }
 
 /// A client tool as an OpenAI function. Server tools (`web_search_*`,
@@ -1409,6 +1434,44 @@ mod tests {
             chat["messages"][3],
             json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]})
         );
+    }
+
+    /// Input the model would never see is an error from the caller and a note
+    /// from a tool; a block that is only a trace of an earlier turn is neither.
+    #[test]
+    fn input_without_a_chat_completion_form_is_not_dropped_silently() {
+        let user = |block: Value| {
+            json!({ "model": "m", "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "What is this?" }, block
+            ] }] })
+        };
+        let in_result = |block: Value| {
+            user(
+                json!({ "type": "tool_result", "tool_use_id": "a", "content": [
+                    { "type": "text", "text": "read a.pdf" }, block
+                ] }),
+            )
+        };
+        let pdf = json!({ "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "AAAA" } });
+        let video = json!({ "type": "video", "source": { "type": "base64", "media_type": "video/mp4", "data": "AAAA" } });
+        let by_id = json!({ "type": "image", "source": { "type": "file", "file_id": "f" } });
+        for (block, kind) in [(pdf, "document"), (video, "video"), (by_id, "image")] {
+            let err = from_messages_request(&user(block.clone()), "m").unwrap_err();
+            assert!(err.to_string().contains(kind), "{err}");
+            let (chat, _) = from_messages_request(&in_result(block), "m").unwrap();
+            assert_eq!(
+                chat["messages"][0]["content"],
+                format!("read a.pdf\n[{kind} omitted: it cannot be shown to this model]")
+            );
+        }
+        assert!(from_messages_request(
+            &user(json!({ "type": "redacted_thinking", "data": "x" })),
+            "m"
+        )
+        .is_ok());
+        let trace = in_result(json!({ "type": "tool_reference", "tool_name": "Bash" }));
+        let (chat, _) = from_messages_request(&trace, "m").unwrap();
+        assert_eq!(chat["messages"][0]["content"], "read a.pdf");
     }
 
     #[test]

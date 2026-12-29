@@ -202,10 +202,51 @@ pub(super) fn remembered_model() -> Option<String> {
     )
 }
 
+/// The port openclaw's gateway listens on unless its environment or config
+/// says otherwise.
+const DEFAULT_GATEWAY_PORT: u16 = 18789;
+
+/// Where openclaw's own UI looks for its gateway on this machine; `None` when
+/// the config names a gateway elsewhere.
+fn local_gateway_port(config: &serde_json::Value, env: Option<&str>) -> Option<u16> {
+    if config.pointer("/gateway/mode").and_then(|m| m.as_str()) == Some("remote") {
+        return None;
+    }
+    let configured = config.pointer("/gateway/port").and_then(|p| p.as_u64());
+    env.and_then(|port| port.trim().parse().ok())
+        .or_else(|| configured.and_then(|port| u16::try_from(port).ok()))
+        .or(Some(DEFAULT_GATEWAY_PORT))
+}
+
+/// Whether openclaw's gateway answers, or is another machine's to run.
+fn gateway_answers() -> bool {
+    let config = onboarded_config()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let env = std::env::var("OPENCLAW_GATEWAY_PORT").ok();
+    local_gateway_port(&config, env.as_deref()).is_none_or(|port| {
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_ok()
+    })
+}
+
+/// The caller's arguments, or `chat` for a launch without any while no gateway
+/// answers: bare `openclaw` opens a UI that can only talk to a gateway, which
+/// onboarding does not start, and `chat` is the same UI without one.
+fn openclaw_args(extra_args: &[String], gateway_answers: impl FnOnce() -> bool) -> Vec<String> {
+    if extra_args.is_empty() && !gateway_answers() {
+        vec!["chat".to_string()]
+    } else {
+        extra_args.to_vec()
+    }
+}
+
 /// openclaw: runs its non-interactive onboarding once ([`onboarding_args`]),
-/// then on every launch writes a provider holding the whole model list with
-/// the starting model as primary, and hands off to it. The gateway, TUI and
-/// channel setup are left to openclaw's own defaults.
+/// then on every launch writes a provider holding the model list
+/// ([`ModelList::for_slow_start`]) with the starting model as primary, and
+/// hands off to it, in its local UI when no gateway runs ([`openclaw_args`]).
+/// The gateway and channel setup are left to openclaw's own defaults.
 pub(super) fn launch_openclaw(
     model: &str,
     models: &ModelList,
@@ -221,6 +262,7 @@ pub(super) fn launch_openclaw(
     }
     if let (false, Some(config)) = (model.is_empty(), onboarded_config()) {
         let server = server();
+        let models = &models.for_slow_start("openclaw");
         if let Err(e) = common::write_json_merged(&config, "openclaw", |existing| {
             with_models(existing, &server, models)
         }) {
@@ -228,12 +270,34 @@ pub(super) fn launch_openclaw(
         }
     }
 
-    exec_with_env(&bin, extra_args, &[])
+    exec_with_env(&bin, &openclaw_args(extra_args, gateway_answers), &[])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_launch_without_a_gateway_opens_the_local_ui() {
+        assert_eq!(openclaw_args(&[], || false), ["chat"]);
+        assert!(openclaw_args(&[], || true).is_empty());
+        let asked = ["agent".to_string(), "--local".to_string()];
+        assert_eq!(
+            openclaw_args(&asked, || panic!("nothing to look up")),
+            asked
+        );
+    }
+
+    #[test]
+    fn the_gateway_is_looked_for_where_openclaw_looks() {
+        let port = |config: serde_json::Value, env| local_gateway_port(&config, env);
+        let configured = serde_json::json!({ "gateway": { "mode": "local", "port": 19000 } });
+        assert_eq!(port(serde_json::json!({}), None), Some(18789));
+        assert_eq!(port(configured.clone(), None), Some(19000));
+        assert_eq!(port(configured, Some("19100")), Some(19100));
+        let remote = serde_json::json!({ "gateway": { "mode": "remote", "port": 19000 } });
+        assert_eq!(port(remote, None), None);
+    }
 
     /// Onboarding with `--auth-choice ollama` and no `--custom-model-id` had
     /// openclaw pick gemma4 and pull it (over 5 GB) before the launch went on.

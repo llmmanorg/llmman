@@ -1435,6 +1435,13 @@ fn unknown_architecture(detail: &str) -> Option<&str> {
     Some(arch)
 }
 
+/// The projector named by llama.cpp's `unknown projector type: resampler` in
+/// a failed load's output, where the lines are joined with ` | `.
+fn unknown_projector(detail: &str) -> Option<&str> {
+    let (_, rest) = detail.split_once("unknown projector type: ")?;
+    rest.split_whitespace().next()
+}
+
 /// Polls `process`'s readiness endpoint ([`Engine::ready_path`]) until
 /// ready, bailing out early if `process` itself exits first (so a
 /// crash-on-startup doesn't hang the caller for the whole deadline).
@@ -1480,6 +1487,13 @@ pub(super) async fn wait_for_ready(
                 return Err(anyhow!(
                     "the inference server did not recognise the model architecture '{arch}' \
                      and exited while loading"
+                ));
+            }
+            if let Some(projector) = detail.as_deref().and_then(unknown_projector) {
+                return Err(anyhow!(
+                    "the inference server did not recognise the model's image or audio projector \
+                     '{projector}' and exited while loading; `llmman serve --llama-cpp-version` \
+                     chooses another llama.cpp build"
                 ));
             }
             let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
@@ -1784,6 +1798,30 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
             unknown_architecture("unknown model architecture: 'unterminated"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_load_that_dies_on_an_unknown_projector_names_it_and_the_option() {
+        let tail = OutputTail::default();
+        for line in [
+            "load_model: unknown projector type: muse-glimmer-1.5",
+            "",
+            "srv load_model: failed to load multimodal model",
+        ] {
+            tail.lock().unwrap().push_back(line.into());
+        }
+        let mut process = exited_process().await;
+        let err = wait_for_ready(&Client::new(), 1, &mut process, Some(&tail))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("projector 'muse-glimmer-1.5'"), "{err}");
+        assert!(err.contains("--llama-cpp-version"), "{err}");
+        assert!(
+            !err.contains("srv load_model"),
+            "raw log text leaked: {err}"
+        );
+        assert!(!super::super::config::looks_like_oom(&err));
     }
 
     async fn exited_process() -> ModelProcess {
