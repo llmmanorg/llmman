@@ -710,6 +710,29 @@ share one Xet session and read token. hf-xet's own `HF_XET_*` variables apply.
 Only a file that is not on Xet, such as a licence or `README`, is read over the
 plain `resolve` URL.
 
+### Model source credentials
+
+Non-OCI sources other than Hugging Face take credentials from environment variables:
+
+| Source | Variables | Notes |
+|---|---|---|
+| `ms://owner/repo[:revision]` | `MODELSCOPE_API_TOKEN`, `MODELSCOPE_ENDPOINT` | Token is optional and sent only to an `https://` endpoint; `modelscope://` is an alias, and revision defaults to `master` |
+| `ngc://org[/team]/model[:version]` | `NGC_API_KEY` | Required; version defaults to `latest` |
+| `s3://bucket/prefix` | Standard AWS credential chain (`AWS_*`, `~/.aws`, SSO, roles), `AWS_ENDPOINT_URL`, `AWS_S3_USE_PATH_STYLE=true` | The last two are for MinIO and other S3-compatible stores |
+| `gs://bucket/prefix` | `GOOGLE_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` | Without either, access is anonymous |
+
+`llmman pull` runs in the background server, so these variables must be set in
+the server's environment before `llmman serve` starts; setting them only for
+`llmman pull` has no effect if the server is already running. `llmman transfer`
+reads them in its own process.
+
+For `gs://`, `GOOGLE_ACCESS_TOKEN` is used directly when set. If only
+`GOOGLE_APPLICATION_CREDENTIALS` is set, llmman validates the JSON file for a
+`client_email` field but does not mint a token from its private key; instead it
+requests a token from the Google Cloud metadata server
+(`metadata.google.internal`) and falls back to anonymous access if none
+answers. Set `GOOGLE_ACCESS_TOKEN` for authenticated `gs://` pulls off GCP.
+
 ## Environment variables
 
 Daemon-wide settings, set before `llmman serve` starts. llmman is a very
