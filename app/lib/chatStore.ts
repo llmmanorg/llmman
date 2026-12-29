@@ -26,6 +26,7 @@ import {
   type MediaOptions,
 } from "@/lib/media";
 import { removeConversationMedia, removeMedia, storeMedia } from "@/lib/mediaFiles";
+import { clearDraft } from "@/lib/drafts";
 import { promptWithFiles, type AttachedFile } from "@/lib/files";
 
 export type Phase = "idle" | "loading-model" | "thinking" | "streaming" | "generating";
@@ -117,11 +118,9 @@ export async function openConversation(id: string, fresh?: Conversation): Promis
 
 /** Forgets a conversation (after it was deleted). */
 export function dropConversation(id: string) {
-  running.get(id)?.abort();
   // A temporary chat's results were kept for the chat only.
   if (states.get(id)?.conv?.temporary) void removeConversationMedia([id]);
-  states.delete(id);
-  emit();
+  dropConversations([id]);
 }
 
 /** Another model for the chat; its thinking level is the new model's default again. */
@@ -184,6 +183,7 @@ export async function setPinned(id: string, pinned: boolean): Promise<void> {
 export function dropConversations(ids: string[]) {
   for (const id of ids) {
     running.get(id)?.abort();
+    clearDraft(id);
     states.delete(id);
   }
   emit();

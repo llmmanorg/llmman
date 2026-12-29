@@ -41,6 +41,7 @@ import {
   stop,
   useConversation,
 } from "@/lib/chatStore";
+import { clearDraft, getDraft, setDraft as saveDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/errorText";
 import { pickTextFiles, readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILES, type AttachedFile } from "@/lib/files";
@@ -103,9 +104,12 @@ export function ChatScreen({
   useEffect(() => {
     if (known && focused && conv) void activate(conv.server);
   }, [known, focused, conv, activate]);
-  const [draft, setDraft] = useState(initialDraft ?? "");
-  const [images, setImages] = useState<string[]>([]);
-  const [files, setFiles] = useState<AttachedFile[]>([]);
+  const [draft, setDraft] = useState(() => initialDraft ?? getDraft(id)?.text ?? "");
+  const [images, setImages] = useState<string[]>(() => getDraft(id)?.images ?? []);
+  const [files, setFiles] = useState<AttachedFile[]>(() => getDraft(id)?.files ?? []);
+  useEffect(() => {
+    saveDraft(id, { text: draft, images, files });
+  }, [id, draft, images, files]);
   const [attaching, setAttaching] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [missing, setMissing] = useState(false);
@@ -184,6 +188,8 @@ export function ChatScreen({
     if (!client || !model || (!text.trim() && !withImages.length && !withFiles.length) || busy || !conv)
       return;
     if (withImages.length && !canAttach) return;
+    // The first send can open the chat at its new address before the effect runs.
+    clearDraft(id);
     setDraft("");
     setImages([]);
     setFiles([]);

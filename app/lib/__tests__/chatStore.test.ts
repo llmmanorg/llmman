@@ -7,6 +7,8 @@ import { fakeFetch, fixture, llmman401, response } from "@/test/fakeFetch";
 import {
   __resetChatStore,
   cutAt,
+  dropConversation,
+  dropConversations,
   editFrom,
   getConversationState as state,
   historyFor,
@@ -19,6 +21,8 @@ import {
   stop,
 } from "../chatStore";
 import { loadConversation, newConversation } from "../conversations";
+import { getDraft, setDraft } from "../drafts";
+import { adoptTemporary, endTemporary } from "../temporaryChat";
 
 jest.mock("expo-crypto", () => {
   let n = 0;
@@ -37,6 +41,22 @@ async function fresh(model = "m") {
   await openConversation(conv.id, conv);
   return conv.id;
 }
+
+it("forgets drafts when deleting chats or ending a temporary chat", async () => {
+  const a = await fresh();
+  const b = await fresh();
+  const temp = newConversation(URL, "m", undefined, { temporary: true });
+  await openConversation(temp.id, temp);
+  adoptTemporary(temp.id);
+  for (const id of [a, b, temp.id]) setDraft(id, { text: "unsent", images: [], files: [] });
+  dropConversation(a);
+  expect(getDraft(a)).toBeUndefined();
+  endTemporary();
+  expect(getDraft(temp.id)).toBeUndefined();
+  expect(getDraft(b)?.text).toBe("unsent");
+  dropConversations([b]);
+  expect(getDraft(b)).toBeUndefined();
+});
 
 it("sends, streams the reply, titles and saves the conversation", async () => {
   const { fetch, calls } = fakeFetch(() => response(fixture("chat-smollm.sse")));

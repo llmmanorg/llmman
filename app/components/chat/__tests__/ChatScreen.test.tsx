@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react-
 import { Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
+import { pickImages } from "@/lib/attachments";
+import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
 import { idleDictation } from "@/test/dictation";
 import type { Dictation } from "@/lib/voice/useDictation";
 
@@ -92,6 +94,8 @@ jest.mock("@/lib/fileAttach", () => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  clearDraft("a");
+  clearDraft("b");
   mockDictation = { ...idleDictation };
   mockActive = mockServer;
   mockFocused = true;
@@ -240,6 +244,57 @@ describe("Enter on the web", () => {
     await fireEvent.changeText(field(), "hello");
     expect(await enter({ shiftKey: true })).not.toHaveBeenCalled();
     expect(mockSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("unsent messages", () => {
+  it("prefers a prompt from a link to the previous text", async () => {
+    setDraft("a", { text: "previous", images: [], files: [] });
+    await render(<ChatScreen id="a" initialDraft="from a link" />);
+    expect(field().props.value).toBe("from a link");
+  });
+
+  it("restores only this chat's text and attachments until the message is sent", async () => {
+    const image = "data:image/png;base64,YQ==";
+    const file = { name: "draft.md", text: "hi", bytes: 2, truncated: false };
+    jest.mocked(pickImages).mockResolvedValueOnce([image]);
+    mockPickFiles.mockResolvedValueOnce({ files: [file], problems: [] });
+
+    const { rerender } = await render(<ChatScreen key="a" id="a" />);
+    await fireEvent.changeText(field(), "work in progress");
+    await fireEvent.press(screen.getByRole("button", { name: "Add to the message" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Photos" }));
+    await screen.findByRole("button", { name: "Remove image 1" });
+    await fireEvent.press(screen.getByRole("button", { name: "Add to the message" }));
+    await fireEvent.press(screen.getByRole("button", { name: "Files" }));
+    await screen.findByText("draft.md");
+
+    mockConv = { ...mockConv, id: "b" };
+    await rerender(<ChatScreen key="b" id="b" />);
+    expect(field().props.value).toBe("");
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+
+    mockConv = { ...mockConv, id: "a" };
+    await rerender(<ChatScreen key="a" id="a" />);
+    expect(field().props.value).toBe("work in progress");
+    // On the first message, Home can navigate to this chat as soon as send starts.
+    let draftAtSend = getDraft("a");
+    mockSend.mockImplementationOnce(async () => {
+      draftAtSend = getDraft("a");
+    });
+    await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+    expect(draftAtSend).toBeUndefined();
+    expect(mockSend).toHaveBeenCalledWith(
+      expect.anything(),
+      "a",
+      "work in progress",
+      expect.anything(),
+      [image],
+      { files: [file] },
+    );
+    await rerender(<ChatScreen key="reopen" id="a" />);
+    expect(field().props.value).toBe("");
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
   });
 });
 
