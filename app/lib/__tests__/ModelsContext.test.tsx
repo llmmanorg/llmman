@@ -109,3 +109,27 @@ test("a rejected daemon key keeps the repair action", async () => {
   await act(async () => result.current.loadProvider("a"));
   expect(explain(result.current.providers[0]?.error, mockClient).keyRejected).toBe(true);
 });
+
+test("a late answer from the previous server leaves the new server's models", async () => {
+  const named = (id: string) => [{ id, loaded: false }];
+  const showModel = async () => ({ capabilities: ["completion"] });
+  let answer!: () => void;
+  mockActive = {
+    ...mockClient,
+    showModel,
+    listLocal: () => new Promise<ReturnType<typeof named>>((r) => (answer = () => r(named("old-model")))),
+  } as unknown as typeof mockClient;
+  const { result, rerender } = await renderHook(() => useModels(), { wrapper });
+  mockActive = {
+    ...mockClient,
+    showModel,
+    url: "https://other.test",
+    listLocal: async () => named("new-model"),
+  } as unknown as typeof mockClient;
+  await rerender({});
+  expect(result.current.local.map((m) => m.id)).toEqual(["new-model"]);
+
+  await act(async () => answer());
+  expect(result.current.local.map((m) => m.id)).toEqual(["new-model"]);
+  expect(result.current.loading).toBe(false);
+});

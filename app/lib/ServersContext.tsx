@@ -75,27 +75,35 @@ export function ServersProvider({ children }: { children: ReactNode }) {
 
   // A new client when the active server or its key changes. `keyVersion`
   // bumps on every save so a changed key is picked up for the same URL.
+  // Renaming the server or saving its chat defaults keeps the client.
   const [keyVersion, setKeyVersion] = useState(0);
-  const [loaded, setLoaded] = useState<{ server: Server; keyVersion: number; client: ApiClient } | null>(
-    null,
-  );
+  const [loaded, setLoaded] = useState<{
+    id: string;
+    url: string;
+    keyVersion: number;
+    client: ApiClient;
+  } | null>(null);
+  const activeId = active?.id;
+  const activeUrl = active?.url;
   useEffect(() => {
     let cancelled = false;
-    if (!active) return;
-    getServerKey(active)
+    if (!activeId || !activeUrl) return;
+    getServerKey({ id: activeId })
       .catch(() => undefined)
       .then((key) => {
         if (cancelled) return;
         // The page's own daemon (web): its key is the page's, asked for on llmman's 401.
-        setLoaded({ server: active, keyVersion, client: buildClient(active, key) });
+        setLoaded({ id: activeId, url: activeUrl, keyVersion, client: buildClient({ url: activeUrl }, key) });
       });
     return () => {
       cancelled = true;
     };
-  }, [active, keyVersion]);
+  }, [activeId, activeUrl, keyVersion]);
   // A client built for another server, or before the last key change, is not handed out.
   const client =
-    loaded && loaded.server === active && loaded.keyVersion === keyVersion ? loaded.client : null;
+    loaded && loaded.id === activeId && loaded.url === activeUrl && loaded.keyVersion === keyVersion
+      ? loaded.client
+      : null;
 
   const run = useCallback((update: (l: ServerList) => Promise<ServerList>) => {
     const next = queue.current.then(async () => {
