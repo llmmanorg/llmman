@@ -625,7 +625,9 @@ mod tests {
             ("LLMMAN_MAX_QUEUE", "0", "-1", number),
             ("LLMMAN_MAX_LOADED_MODELS", "0", "two", number),
             ("LLMMAN_KEEP_ALIVE", "1h30m", "1d", duration),
+            ("LLMMAN_KEEP_ALIVE", "-5m", "-garbage", duration),
             ("LLMMAN_LOAD_TIMEOUT", "-1", "-oops", duration),
+            ("LLMMAN_LOAD_TIMEOUT", "-10m", "--1", duration),
         ] {
             let warnings = |v: &str| setting_warnings(|key| (key == name).then(|| v.into()));
             assert!(warnings(good).is_empty(), "{name}={good}");

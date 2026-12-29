@@ -745,7 +745,9 @@ parallel slot count, queue limit, loaded model limit, keep-alive duration
 or load timeout. The server still starts with the usual defaults. Leaving
 one of these settings blank uses its default without a warning. Use a
 plain number for context lengths (`LLMMAN_CONTEXT_LENGTH=32768`) and
-express a day in hours (`LLMMAN_KEEP_ALIVE=24h`).
+express a day in hours (`LLMMAN_KEEP_ALIVE=24h`). A negative duration such
+as `-5m` means no time limit. A typo such as `-5min` or `--1` gives a
+warning and uses the default instead.
 
 | Variable | Effect |
 |----------|--------|
