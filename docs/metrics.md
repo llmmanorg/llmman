@@ -25,7 +25,7 @@ scrape_configs:
 
 ## Metric families
 
-Seventeen metric families:
+Eighteen metric families:
 
 | Metric | Type | Labels | What it tells you |
 |--------|------|--------|-------------------|
@@ -39,6 +39,7 @@ Seventeen metric families:
 | `llmman_model_up` | gauge | `model`, `engine` | 1 while the backend process is alive, 0 once it has died but llmman has not noticed. |
 | `llmman_requests_in_flight` | gauge | `model` | Requests a loaded model is serving or holding, including responses still being sent. |
 | `llmman_requests_queued` | gauge | `model` | Estimate of those waiting for a free parallel slot (from `LLMMAN_NUM_PARALLEL`, or `total_slots` in `llama-server`'s `/props` when unset). Absent where no positive slot count is known (diffusion, non-`llama-server` engines, or `/props` without `total_slots`). |
+| `llmman_requests_forwarded_total` | counter | `model`, `reason` | Requests sent to an [aggregation](aggregation.md) peer: `loaded` (it has the model and this node does not), `placed` (nobody had it, and it went there to load; `model` is `other` when no node has it stored), `busy` (loaded here too, every slot taken), `affinity` (the conversation's prompt cache is there). |
 | `llmman_model_loads_total` | counter | `model` | Cold starts per model — the churn a too-small `LLMMAN_MAX_LOADED_MODELS` produces. |
 | `llmman_model_load_duration_seconds` | histogram | `model` | How long a cold start takes, from admission to ready. |
 | `llmman_model_load_oom_retries_total` | counter | `model`, `strategy` | Loads that hit an out-of-memory failure and retried: `evict_others`, `split_mode`, `ctx_shrink`. |

@@ -21,8 +21,8 @@ use super::openai::apply_default_repeat_penalty;
 use super::relay::{convert_upstream, relay_rewriting_model, relay_stream_rewriting_model};
 use super::sched::{begin_activity, ActivityGuard};
 use super::{
-    backend_wire_model, chat_body, repeat_penalty_applies, send_chat_completion, AppError,
-    AppState, LoadOptions, Target,
+    aggregation, backend_wire_model, chat_body, repeat_penalty_applies, send_chat_completion,
+    AppError, AppState, LoadOptions, Target,
 };
 use crate::wire::anthropic::MESSAGES_ROUTE;
 use crate::wire::messages;
@@ -48,11 +48,15 @@ pub(super) async fn handle_anthropic_messages(
     let model_ref = raw["model"].as_str().unwrap_or("").to_string();
     // No `request_threads`: the Anthropic Messages API has no Ollama
     // options blob, so there is no num_thread to forward.
+    let opts = LoadOptions {
+        session: aggregation::body_session(&state, &headers, &raw),
+        ..LoadOptions::default()
+    };
     send_with_hybrid_fallback(
         &state,
         &model_ref,
         Some(&headers),
-        LoadOptions::default(),
+        opts,
         |model, target, guard| anthropic_messages_to(&state, &headers, &raw, model, target, guard),
     )
     .await

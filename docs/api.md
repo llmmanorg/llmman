@@ -486,8 +486,9 @@ refused (403) where the daemon would not spend its own provider key for
 the caller: a daemon reachable beyond loopback without `LLMMAN_API_KEYS`,
 or a page on another site (see [authentication](#authentication)).
 
-`/llmman/node` reports this node's memory and loaded/stored models; it
-is what aggregation peers ask each other. See [aggregation.md](aggregation.md).
+`/llmman/node` reports this node's memory, its loaded/stored models and
+how busy the loaded ones are; it is what aggregation peers ask each
+other. See [aggregation.md](aggregation.md).
 
 `/llmman/search?q=<query>` is `llmman search` over HTTP: the same Docker
 Hub and Hugging Face rows in the same order, as `{"models": [{name,
@@ -706,7 +707,7 @@ connection the process makes, providers included.
 `/metrics` is a Prometheus scrape target, off by default because an
 open daemon has no authentication; with keys configured it requires one
 like every other route. `LLMMAN_METRICS=1 llmman serve` turns it on;
-the seventeen metric families and how to read them are in
+the eighteen metric families and how to read them are in
 [metrics.md](metrics.md).
 
 ## CORS

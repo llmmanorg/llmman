@@ -13,7 +13,10 @@ use super::hybrid::send_with_hybrid_fallback;
 use super::sched::{begin_activity, ActivityGuard};
 use super::stream::bytes_to_lines;
 use super::types::OAIChatRequest;
-use super::{backend_wire_model, collect_body, post_chat, AppError, AppState, LoadOptions, Target};
+use super::{
+    aggregation, backend_wire_model, collect_body, post_chat, AppError, AppState, LoadOptions,
+    Target,
+};
 use crate::wire::gemini::{
     fold_gemini_stream, gemini_method, gemini_oai_request as translate_gemini_request,
     GeminiMethod, GeminiRequest, StreamConverter,
@@ -66,11 +69,16 @@ pub(super) async fn handle_pinned_gemini(
     }
     let req: GeminiRequest = serde_json::from_value(body)
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let opening = req.contents.first().map(|c| &c.parts);
+    let opts = LoadOptions {
+        session: aggregation::session(&state, &headers, None, opening),
+        ..LoadOptions::default()
+    };
     send_with_hybrid_fallback(
         &state,
         &selected_model,
         Some(&headers),
-        LoadOptions::default(),
+        opts,
         |model, target, guard| gemini_request_to(&state, &req, model, target, guard, method),
     )
     .await

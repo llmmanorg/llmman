@@ -132,6 +132,7 @@ Environment Variables:
       LLMMAN_HYBRID_LOCAL_BYTES      Largest request a hybrid pair serves locally, in bytes (0 disables; default: from the context length)
       LLMMAN_KEEP_ALIVE              The duration that models stay loaded in memory (default \"5m\")
       LLMMAN_MAX_LOADED_MODELS       Maximum number of loaded models (default: unbounded)
+      LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
       LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
       LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
       LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics (default: off)
@@ -355,6 +356,8 @@ struct Inner {
     max_loaded_models: usize,
     // Peer origins (`http://host:port`) — see the `aggregation` module.
     peers: Vec<String>,
+    // What this node knows of them between requests, likewise.
+    pool: aggregation::Pool,
     // See hostgpu::memory_bytes; what `aggregation` weighs this node by.
     memory: u64,
     store_path: PathBuf,
@@ -1396,6 +1399,7 @@ async fn unload_everywhere(
     model: &str,
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
+    state.0.pool.cancel_start(&running_key(state, model));
     let local = unload_model(state, model).await;
     if aggregation::unload(state, model, headers).await {
         return Ok(());
@@ -1760,6 +1764,17 @@ impl Drop for PendingLoadGuard {
     }
 }
 
+/// A loaded-model slot if one is free under `max_loaded` (`0` = unbounded).
+/// Taken even then: it is what `llmman_models_loading` counts.
+fn reserve_free_slot(
+    state: &AppState,
+    mgr: &mut ModelManager,
+    max_loaded: usize,
+) -> Option<PendingLoadGuard> {
+    let free = max_loaded == 0 || mgr.running.len() + mgr.pending_loads < max_loaded;
+    free.then(|| PendingLoadGuard::reserve(state, mgr))
+}
+
 /// Reserves a loaded-model slot for a brand-new load, enforcing
 /// `LLMMAN_MAX_LOADED_MODELS` (`0` = unbounded). Counts
 /// `running.len() + pending_loads`, holding the reservation until the
@@ -1777,18 +1792,10 @@ async fn enforce_max_loaded_models(
     state: &AppState,
     max_loaded: usize,
 ) -> Result<PendingLoadGuard, AppError> {
-    if max_loaded == 0 {
-        // Nothing to enforce, but the reservation is still taken: it is
-        // what `llmman_models_loading` counts, and unbounded is the
-        // default, so an unarmed guard here would leave that gauge
-        // reading zero on almost every daemon.
-        let mut mgr = state.0.manager.lock().await;
-        return Ok(PendingLoadGuard::reserve(state, &mut mgr));
-    }
     loop {
         let mut mgr = state.0.manager.lock().await;
-        if mgr.running.len() + mgr.pending_loads < max_loaded {
-            return Ok(PendingLoadGuard::reserve(state, &mut mgr));
+        if let Some(slot) = reserve_free_slot(state, &mut mgr, max_loaded) {
+            return Ok(slot);
         }
         if mgr.running.len() < max_loaded {
             // Capacity is only used up by other loads' reservations,
@@ -2467,6 +2474,11 @@ struct LoadOptions {
     /// model loaded with another is reloaded (see [`retire_for_context`]);
     /// none uses whichever is loaded. See [`ctx_for_load`] for what takes it.
     ctx: Option<u32>,
+    /// The conversation it belongs to, if known ([`aggregation::session`]).
+    session: Option<u64>,
+    /// Stays with a copy loaded here however busy: it only loads the model or
+    /// sets its `keep_alive`, or needs this node's truncation (`/api/embed`).
+    stays: bool,
 }
 
 /// What a request does with its model, so a decision model (see
@@ -2543,6 +2555,11 @@ async fn ensure_model_for(
     opts: LoadOptions,
     task: Task,
 ) -> Result<(String, Target, ActivityGuard), AppError> {
+    // Another node's further copy is loaded whatever it will be asked.
+    let task = match aggregation::is_replica(headers) {
+        true => Task::Other,
+        false => task,
+    };
     let (model, target, guard) = resolve_target(state, model_ref, headers, opts, task).await?;
     // A cold load was refused in resolve_target; this is a model already
     // loaded: a decision model, or a speech worker another request loaded.
@@ -2569,6 +2586,19 @@ async fn ensure_model_for(
     // here; a hybrid retry's overwrites the first.
     usage::note_target(&model, &target);
     Ok((model, target, guard))
+}
+
+/// What [`resolve_target`] answers for a request a peer will serve.
+fn forwarded(
+    state: &AppState,
+    model_ref: &str,
+    forward: aggregation::Forward,
+) -> (String, Target, ActivityGuard) {
+    (
+        model_ref.to_string(),
+        aggregation::target(state, forward.origin),
+        ActivityGuard::for_peer(state, model_ref, forward.claim),
+    )
 }
 
 /// [`ensure_model_for`], before the usage ledger is told the outcome.
@@ -2644,19 +2674,24 @@ async fn resolve_target(
     if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
         // Already loaded, so no pull and no re-check: a policy tightened
         // since the load takes effect on the next load, not mid-flight.
+        //
+        // Busy, and a peer may have a less busy copy. Not for a hybrid pair,
+        // whose hosted half stands in for a local refusal only
+        // (`with_hybrid_fallback`), nor, as below, a mounted directory.
+        if mounted.is_none() && hybrid_side.is_none() {
+            if let Some(forward) = aggregation::spill(state, model_ref, headers, opts).await {
+                guard.release_idle();
+                return Ok(forwarded(state, model_ref, forward));
+            }
+        }
         return Ok((model_ref.to_string(), Target::Local(port), guard));
     }
 
-    // Not loaded here: a peer may have it, or more room for it. The
-    // guard is a no-op one, as for a provider. A mounted directory is never
-    // routed to a peer.
+    // Not loaded here: a peer may have it, or more room for it. A mounted
+    // directory is never routed to a peer.
     if mounted.is_none() {
-        if let Some(peer) = aggregation::route(state, model_ref, headers).await {
-            return Ok((
-                model_ref.to_string(),
-                aggregation::target(state, peer),
-                ActivityGuard::new(state, model_ref),
-            ));
+        if let Some(forward) = aggregation::route(state, model_ref, headers, opts).await {
+            return Ok(forwarded(state, model_ref, forward));
         }
     }
 
@@ -2677,6 +2712,12 @@ async fn resolve_target(
     // waited for the lock above.
     if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
         return Ok((model_ref.to_string(), Target::Local(port), guard));
+    }
+
+    // Refused rather than pull or evict for it, here and below.
+    let replica = aggregation::is_replica(headers);
+    if replica {
+        aggregation::admit_replica(state, model_ref).await?;
     }
 
     // Pull if missing — and run pull_serialized even when present, so a
@@ -2883,6 +2924,11 @@ async fn resolve_target(
         Some(reserved) => reserved,
         None => match media_slot {
             Some(reserved) => reserved,
+            None if replica => {
+                let mut mgr = state.0.manager.lock().await;
+                reserve_free_slot(state, &mut mgr, state.0.max_loaded_models)
+                    .ok_or_else(|| aggregation::refuse_replica(model_ref))?
+            }
             None => enforce_max_loaded_models(state, state.0.max_loaded_models).await?,
         },
     };
@@ -2926,7 +2972,7 @@ async fn resolve_target(
         }
     }
     let mut shrink_attempts = 0u32;
-    let mut evicted_others = false;
+    let mut evicted_others = replica;
     let mut split_mode_relaxed = false;
     let mut process;
     let mut port = find_free_port()?;
@@ -3514,6 +3560,10 @@ async fn backend_wire_model(state: &AppState, target: &Target, canonical_model: 
     // for why that reference has to be namespaced in the first place.
     if let Target::Remote(remote) = target {
         return remote.model.clone();
+    }
+    // Nor is a peer's name for it that of a copy loaded here.
+    if let Target::Peer(_) = target {
+        return canonical_model.to_string();
     }
     state
         .0
@@ -5933,6 +5983,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         .iter()
         .map(|p| crate::daemon::peer_url(p))
         .collect();
+    let max_replicas = crate::config::max_replicas().map_err(anyhow::Error::msg)?;
 
     // The accelerator probe only weighs this node in aggregation, so
     // it's skipped without peers. spawn_blocking: it spawns a subprocess.
@@ -6102,6 +6153,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         max_queue: max_queue_from_env(),
         max_loaded_models: max_loaded_models_from_env(),
         peers,
+        pool: aggregation::Pool::new(max_replicas),
         memory,
         store_path,
         cache_path,

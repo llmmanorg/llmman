@@ -1621,6 +1621,67 @@ async fn ensure_model_places_a_cold_model_on_the_roomiest_reachable_node() {
     );
 }
 
+/// `/llmman/node` says how busy each loaded model is, and leaves out what it
+/// does not know. A request that spills gives up its claim here.
+#[tokio::test]
+async fn a_node_reports_its_load_and_spills_when_its_slots_are_busy() {
+    let model = "docker.io/ai/m:latest";
+    let mut idle = node(8 << 30, &[model], &[model]);
+    let load = aggregation::Load {
+        slots: Some(1),
+        ..Default::default()
+    };
+    idle.load = Some(HashMap::from([(model.to_string(), load)]));
+    let (origin, seen) = mock_peer(idle).await;
+    let state = state_with_peers(vec![origin], 8 << 30);
+    let mut busy = running_model_fixture(None, Duration::ZERO, 2);
+    busy.parallel_slots = Some(2);
+    let other = running_model_fixture(None, Duration::ZERO, 0);
+    {
+        let mut mgr = state.0.manager.lock().await;
+        mgr.running.insert(model.into(), busy);
+        mgr.running.insert("other:latest".into(), other);
+    }
+    let url = serve_router(state.clone()).await;
+    let node = || async {
+        let reply = Client::new().get(format!("{url}/llmman/node")).send();
+        reply
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let want = serde_json::json!({
+        model: { "in_flight": 2, "slots": 2 },
+        "other:latest": { "in_flight": 0 },
+    });
+    assert_eq!(node().await["load"], want);
+
+    let body = serde_json::json!({ "model": model, "messages": [
+        { "role": "user", "content": "hi" },
+    ] });
+    let sent = Client::new()
+        .post(format!("{url}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK);
+    let calls = seen.lock().await;
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "/v1/chat/completions");
+    assert_eq!(calls[0].1[aggregation::HOP], "1");
+    let released = async {
+        while node().await["load"] != want {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(60);
+    let released = tokio::time::timeout(limit, released).await;
+    released.expect("the claim here is given up");
+}
+
 /// Listings cover the peers' models too, unless a peer is asking.
 #[tokio::test]
 async fn listings_cover_the_aggregation_except_for_a_peer_asking() {
@@ -3050,6 +3111,12 @@ async fn backend_wire_model_is_the_canonical_name_for_every_engine_except_mlx() 
             "/cache/mlx-model/abcd",
             "an Engine::Mlx backend must be addressed by its real directory path, not its human-readable name"
         );
+    let peer = aggregation::target(&state, "http://peer".into());
+    assert_eq!(
+        backend_wire_model(&state, &peer, "mlx-model").await,
+        "mlx-model",
+        "the path is this node's"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8502,6 +8569,99 @@ impl Drop for FakeLlamaServer {
     }
 }
 
+/// A load that is another node's further copy neither pulls nor evicts: it
+/// is refused, and what was loaded stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_further_copy_loads_only_into_free_room() {
+    let fake = FakeLlamaServer::new("replica");
+    let model = "docker.io/ai/ctxmodel";
+    let headers = headers_with(&[(aggregation::HOP, "1"), ("x-llmman-replica", "1")]);
+    let load = |state: AppState, model: &'static str| {
+        let headers = headers.clone();
+        async move {
+            let opts = LoadOptions::default();
+            ensure_model_for(&state, model, Some(&headers), opts, Task::Other)
+                .await
+                .map(|(_, target, _)| target)
+        }
+    };
+    let state = |max_loaded_models, memory| {
+        fake.state_with("ctxmodel", &[], &[], |inner| {
+            inner.max_loaded_models = max_loaded_models;
+            inner.memory = memory;
+        })
+    };
+    let refused = |result: Result<Target, AppError>, why: &str| {
+        let err = result.expect_err(why);
+        assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE, "{why}: {:#}", err.0);
+    };
+
+    let full = state(1, 8 << 30);
+    let idle = running_model_fixture(None, Duration::ZERO, 0);
+    full.0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("idle".into(), idle);
+    refused(load(full.clone(), model).await, "it would evict");
+    assert!(full.0.manager.lock().await.running.contains_key("idle"));
+    refused(
+        load(state(0, 8 << 30), "docker.io/ai/absent").await,
+        "it would pull",
+    );
+    refused(load(state(0, 1), model).await, "it does not fit");
+    assert_eq!(
+        fake.ctx_sizes(),
+        Vec::<String>::new(),
+        "nothing was started"
+    );
+
+    let target = load(state(0, 8 << 30), model).await;
+    assert!(
+        matches!(target, Ok(Target::Local(_))),
+        "{:?}",
+        target.err().map(|e| e.0)
+    );
+}
+
+/// Every copy elsewhere is full and there is room here: this node loads one,
+/// and serves the next request itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_room_loads_its_own_copy_of_a_busy_model() {
+    let fake = FakeLlamaServer::new("own-replica");
+    let model = "docker.io/ai/ctxmodel:latest";
+    let mut busy = node(8 << 30, &[model], &[model]);
+    let load = aggregation::Load {
+        in_flight: 4,
+        slots: Some(4),
+        context: Some(3072),
+    };
+    busy.load = Some(HashMap::from([(model.to_string(), load)]));
+    let (origin, _) = mock_peer(busy).await;
+    let state = fake.state_with("ctxmodel", &[], &[], |inner| {
+        inner.peers = vec![origin];
+        inner.memory = 8 << 30;
+    });
+    let headers = HeaderMap::new();
+    let ensure = || ensure_model(&state, model, Some(&headers), None);
+    let (_, target, _) = ensure().await.unwrap();
+    assert!(matches!(target, Target::Peer(_)), "{target:?}");
+    let loaded = async {
+        while !state.0.manager.lock().await.running.contains_key(model) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let limit = Duration::from_secs(60);
+    let loaded = tokio::time::timeout(limit, loaded).await;
+    loaded.expect("a copy is loaded here");
+    let (_, target, _) = ensure().await.unwrap();
+    assert!(matches!(target, Target::Local(_)), "{target:?}");
+    assert_eq!(fake.ctx_sizes(), ["3072"], "the busy copy's window");
+}
+
 /// `num_ctx` is the window a model is loaded with (cut to the trained
 /// context); a different one reloads it, while none uses what is loaded.
 #[cfg(unix)]
@@ -9561,6 +9721,17 @@ async fn a_decision_model_refuses_to_generate_or_embed() {
     assert_eq!(m.in_flight, 0);
     assert_eq!(m.last_active, long_ago, "a refusal is not activity");
     drop(mgr);
+
+    // Another node's further copy only loads it.
+    let resp = stand_in_client()
+        .post(format!("{base}/api/generate"))
+        .header(aggregation::HOP, "1")
+        .header("x-llmman-replica", "1")
+        .json(&serde_json::json!({ "model": "clef-flash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // Its own route works, and other models are unaffected.
     let ok = systemone(

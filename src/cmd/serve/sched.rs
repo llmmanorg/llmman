@@ -206,6 +206,8 @@ pub(super) struct ActivityGuard {
     /// under the same name later is left alone. `None` for a guard that
     /// claimed nothing local, which then touches no runner.
     runner: Option<u64>,
+    /// Counts the request on the peer serving it, for as long.
+    _sent: Option<super::aggregation::Claim>,
 }
 
 impl ActivityGuard {
@@ -219,7 +221,19 @@ impl ActivityGuard {
             keep_alive: None,
             touch: true,
             runner: None,
+            _sent: None,
         }
+    }
+
+    /// The guard for a request a peer serves: nothing local is claimed.
+    pub(super) fn for_peer(
+        state: &AppState,
+        model_key: &str,
+        sent: super::aggregation::Claim,
+    ) -> Self {
+        let mut guard = Self::new(state, model_key);
+        guard._sent = Some(sent);
+        guard
     }
 
     /// A guard for the claim made on `runner`'s `in_flight`.

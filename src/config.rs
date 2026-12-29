@@ -38,6 +38,7 @@
 //! [aggregation]                        # cmd::serve::aggregation
 //! peers = "asahi,spark:17434"
 //! api_key = "..."                      # presented to peers; defaults to the first auth key
+//! max_replicas = "2"                   # most nodes a busy model is loaded on; 0: no cap
 //!
 //! [auth]                               # cmd::serve::auth
 //! api_keys = "k1,k2"                   # what a request to this daemon must present
@@ -174,6 +175,9 @@ pub struct AggregationConf {
     /// Presented to peers, as `LLMMAN_PEER_API_KEY`; see [`peer_api_key`].
     #[serde(default)]
     api_key: Option<String>,
+    /// As `LLMMAN_MAX_REPLICAS`; see [`max_replicas`]. A string like `peers`.
+    #[serde(default)]
+    max_replicas: Option<String>,
 }
 
 impl std::fmt::Debug for AggregationConf {
@@ -181,6 +185,7 @@ impl std::fmt::Debug for AggregationConf {
         f.debug_struct("AggregationConf")
             .field("peers", &self.peers)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("max_replicas", &self.max_replicas)
             .finish()
     }
 }
@@ -1035,6 +1040,9 @@ fn validate(conf: &Conf) -> Result<(), String> {
             set(&mut TorrentPolicy::default(), v).map_err(|e| format!("torrent.{key}: {e}"))?;
         }
     }
+    if let Some(value) = &conf.aggregation.max_replicas {
+        parse_max_replicas(value)?;
+    }
     let mut seen: HashMap<String, &str> = HashMap::new();
     for (host, r) in &conf.registries {
         let canonical = canonical_registry_host(host).ok_or_else(|| {
@@ -1719,6 +1727,34 @@ fn peers_from(env: Option<&str>, files: &[File]) -> Vec<String> {
             .rev()
             .find_map(|f| f.conf.aggregation.peers.as_deref())
     }))
+}
+
+/// Most nodes to start a busy model on: `LLMMAN_MAX_REPLICAS` when set, else
+/// the last file that sets `aggregation.max_replicas`. 0, no cap, by default
+/// and for a blank.
+pub fn max_replicas() -> Result<usize, String> {
+    max_replicas_from(
+        std::env::var("LLMMAN_MAX_REPLICAS").ok().as_deref(),
+        files().unwrap_or_default(),
+    )
+}
+
+fn max_replicas_from(env: Option<&str>, files: &[File]) -> Result<usize, String> {
+    let set = |f: &File| f.conf.aggregation.max_replicas.clone();
+    let value = env
+        .map(str::to_string)
+        .or_else(|| files.iter().rev().find_map(set))
+        .unwrap_or_default();
+    parse_max_replicas(&value)
+}
+
+fn parse_max_replicas(value: &str) -> Result<usize, String> {
+    match value.trim() {
+        "" => Ok(0),
+        n => n.parse().map_err(|_| {
+            format!("LLMMAN_MAX_REPLICAS / aggregation.max_replicas must be a number, not {n:?}")
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2441,6 +2477,19 @@ ps = "off""#,
         assert!(peers_from(None, &[system(), opted_out]).is_empty());
         assert!(peers_from(None, &[]).is_empty());
         assert!(parse("[aggregation]\npeer = \"a\"").is_err());
+    }
+
+    #[test]
+    fn max_replicas_is_uncapped_unless_set_and_a_typo_is_an_error() {
+        let system = || file("[aggregation]\nmax_replicas = \"3\"");
+        let user = file("[aggregation]\nmax_replicas = \"1\"");
+        assert_eq!(max_replicas_from(None, &[]), Ok(0));
+        assert_eq!(max_replicas_from(None, &[system()]), Ok(3));
+        assert_eq!(max_replicas_from(None, &[system(), user]), Ok(1));
+        assert_eq!(max_replicas_from(Some(" 2 "), &[system()]), Ok(2));
+        assert_eq!(max_replicas_from(Some(""), &[system()]), Ok(0));
+        assert!(max_replicas_from(Some("two"), &[]).is_err());
+        assert!(parse("[aggregation]\nmax_replicas = \"two\"").is_err());
     }
 
     /// The daemon's own keys and the peer key are secrets: redacted in

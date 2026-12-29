@@ -388,11 +388,15 @@ pub(super) async fn proxy_openai_generation(
 ) -> Result<Response, AppError> {
     let req = parse_openai_request(&body)?;
     let model_ref = req["model"].as_str().unwrap_or("").to_string();
+    let opts = LoadOptions {
+        session: aggregation::body_session(state, headers, &req),
+        ..LoadOptions::default()
+    };
     send_with_hybrid_fallback(
         state,
         &model_ref,
         Some(headers),
-        LoadOptions::default(),
+        opts,
         |model, target, guard| {
             proxy_openai_generation_to(
                 state,
