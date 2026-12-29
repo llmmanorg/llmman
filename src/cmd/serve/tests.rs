@@ -4910,6 +4910,175 @@ async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
     assert!(store.list().unwrap().is_empty());
 }
 
+/// A state with its own store and cache under one directory.
+async fn import_daemon() -> (AppState, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut inner = test_inner(dir.path().join("store"));
+    inner.cache_path = dir.path().join("cache");
+    let state = AppState(Arc::new(inner));
+    let base = serve_router(state.clone()).await;
+    (state, base, dir)
+}
+
+/// Uploads `bytes` as `file`, then creates `model` from it.
+async fn import_gguf(base: &str, model: &str, file: &str, bytes: &[u8]) {
+    use sha2::Digest as _;
+    let client = Client::new();
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(bytes));
+    let up = client
+        .post(format!("{base}/api/blobs/{digest}"))
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(up.status().is_success(), "{model}: {}", up.status());
+    let created = client
+        .post(format!("{base}/api/create"))
+        .json(&serde_json::json!({"model": model, "files": {file: digest}, "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK, "{model}");
+}
+
+/// `model` as `/api/show` and as the `details` of its `/api/tags` row.
+async fn show_and_tag(base: &str, model: &str) -> (serde_json::Value, serde_json::Value) {
+    let client = Client::new();
+    let show = client
+        .post(format!("{base}/api/show"))
+        .json(&serde_json::json!({ "model": model }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(show.status(), StatusCode::OK, "{model}");
+    let tags = client.get(format!("{base}/api/tags")).send().await.unwrap();
+    assert_eq!(tags.status(), StatusCode::OK, "{model}");
+    let tags: serde_json::Value = tags.json().await.unwrap();
+    let row = tags["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == model)
+        .unwrap_or_else(|| panic!("{model} not listed: {tags}"));
+    (show.json().await.unwrap(), row["details"].clone())
+}
+
+/// A GGUF imported by `/api/create` is described like the same file pulled,
+/// without unpacking it, and a first load changes nothing.
+#[tokio::test]
+async fn a_created_gguf_shows_its_details_before_any_load() {
+    let template = "{%- if tools %}{{- tools | tojson }}{%- endif %}\
+                    {%- if enable_thinking %}<think>{%- endif %}";
+    let bytes = crate::gguf::test_gguf_bytes_with_strings(
+        &[("general.file_type", 15)],
+        &[("tokenizer.chat_template", template)],
+    );
+
+    let (state, base, _dir) = import_daemon().await;
+    let (pulled, created) = ("docker.io/ai/pulled:latest", "docker.io/ai/created:latest");
+    store_one_model(
+        &OciStore::open(&state.0.store_path).unwrap(),
+        "pulled",
+        GGUF_V3,
+        "m.gguf",
+        &bytes,
+    );
+    import_gguf(&base, created, "m.gguf", &bytes).await;
+
+    let (show, details) = show_and_tag(&base, created).await;
+    assert_eq!(details["family"], "llama");
+    assert_eq!(details["parameter_size"], "32");
+    assert_eq!(details["quantization_level"], "Q4_K_M");
+    assert_eq!(show["details"], details);
+    assert_eq!(show["template"], template);
+    assert_eq!(
+        show["capabilities"],
+        serde_json::json!(["completion", "tools", "thinking"])
+    );
+    assert_eq!(
+        (show.clone(), details.clone()),
+        show_and_tag(&base, pulled).await
+    );
+
+    // Only the upload is in the cache: neither route unpacked the layer.
+    let cached: Vec<_> = std::fs::read_dir(&state.0.cache_path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(cached, ["blobs"]);
+
+    crate::modelpack::resolve_model(&state.0.store_path, &state.0.cache_path, created).unwrap();
+    assert_eq!((show, details), show_and_tag(&base, created).await);
+}
+
+/// An upload is untrusted: a header that is cut off or lies about its sizes
+/// leaves the fields empty.
+#[tokio::test]
+async fn a_created_gguf_with_a_hostile_header_shows_empty_details() {
+    fn header(tensors: u64, kvs: u64, rest: &[&[u8]]) -> Vec<u8> {
+        let mut buf = b"GGUF\x03\0\0\0".to_vec();
+        buf.extend(tensors.to_le_bytes());
+        buf.extend(kvs.to_le_bytes());
+        buf.extend(rest.concat());
+        buf
+    }
+    let key = [&1u64.to_le_bytes()[..], b"k"].concat();
+    let array = 9u32.to_le_bytes();
+    let whole = gguf_bytes(&[]);
+    // One byte short, so the tar padding after it would complete the header.
+    let cut = &whole[..whole.len() - 1];
+    let nested: Vec<u8> = [&array[..], &1u64.to_le_bytes()].concat().repeat(4096);
+    let cases = [
+        ("cut", cut.to_vec()),
+        ("magic", b"GGUF".to_vec()),
+        ("empty", Vec::new()),
+        ("kvs", header(0, u64::MAX, &[])),
+        ("tensors", header(u64::MAX, 0, &[])),
+        ("string", header(0, 1, &[&u64::MAX.to_le_bytes()])),
+        (
+            "array",
+            header(
+                0,
+                1,
+                &[&key, &array, &0u32.to_le_bytes(), &u64::MAX.to_le_bytes()],
+            ),
+        ),
+        // Within the limit on lengths, but past the end of the file.
+        (
+            "skip",
+            header(
+                0,
+                1,
+                &[
+                    &key,
+                    &array,
+                    &0u32.to_le_bytes(),
+                    &9_000_000u64.to_le_bytes(),
+                ],
+            ),
+        ),
+        ("nested", header(0, 1, &[&key, &array, &nested])),
+    ];
+    let (_state, base, _dir) = import_daemon().await;
+    for (name, bytes) in cases {
+        let model = format!("docker.io/ai/hostile-{name}:latest");
+        import_gguf(&base, &model, "m.gguf", &bytes).await;
+        let (show, details) = show_and_tag(&base, &model).await;
+        assert_eq!(details["format"], "gguf", "{name}");
+        for field in ["family", "parameter_size", "quantization_level"] {
+            assert_eq!(details[field], "", "{name}: {field}");
+        }
+        assert_eq!(show["details"], details, "{name}");
+        assert_eq!(show["model_info"], serde_json::json!({}), "{name}");
+        assert_eq!(show["template"], serde_json::Value::Null, "{name}");
+        assert_eq!(
+            show["capabilities"],
+            serde_json::json!(["completion"]),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn validate_pulled_gguf_splits_skips_image_indexes_and_validates_manifests() {
     let dir = tempfile::tempdir().unwrap();
@@ -12023,7 +12192,7 @@ async fn split_gguf_reports_summed_parameter_size_in_tags_and_show_for_stored_an
 }
 
 #[tokio::test]
-async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keeps_mounted_sets_apart(
+async fn split_gguf_defers_facts_cache_until_gzip_weight_shard_extracted_and_keeps_mounted_sets_apart(
 ) {
     let shard0 = crate::gguf::test_split_primary_gguf_bytes(
         2,
@@ -12035,12 +12204,12 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
     let shard1 =
         crate::gguf::test_split_sibling_with_tensors(1, 2, &["blk.1.weight", "blk.2.weight"]);
 
-    // Stored 2-shard model with shard 0 in an unextracted tar layer and shard 1
+    // Stored 2-shard model with shard 0 in an unextracted gzip layer and shard 1
     // as a raw GGUF blob: /api/tags must not cache partial facts from shard 1
     // alone, and once shard 0 is extracted it must report & cache full metadata.
-    let mut tar_buf = Vec::new();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     {
-        let mut builder = tar::Builder::new(&mut tar_buf);
+        let mut builder = tar::Builder::new(&mut gzip);
         let mut header = tar::Header::new_gnu();
         header.set_size(shard0.len() as u64);
         header.set_mode(0o644);
@@ -12053,7 +12222,10 @@ async fn split_gguf_defers_facts_cache_until_tar_weight_shard_extracted_and_keep
     let store_dir = fresh_store_dir("split-pending-cache");
     let store = OciStore::open(&store_dir).unwrap();
     let mut d0 = store
-        .write_blob("application/vnd.oci.image.layer.v1.tar", &tar_buf)
+        .write_blob(
+            "application/vnd.cncf.model.weight.v1.tar+gzip",
+            &gzip.finish().unwrap(),
+        )
         .unwrap();
     d0.annotations.get_or_insert_with(Default::default).insert(
         "org.cncf.model.filepath".to_string(),
