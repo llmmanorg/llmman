@@ -31,6 +31,7 @@ use super::{
     LoadOptions, Target, Task,
 };
 use crate::fsutil::HashingWriter;
+use crate::hybrid::Reply;
 use crate::metrics::{self, UnloadReason};
 use crate::reasoning::{resolve_think, upstream_params, Facts, Request, Target as ReasoningTarget};
 use crate::storage::OciStore;
@@ -1623,6 +1624,7 @@ pub(super) async fn handle_ollama_chat(
         &model_ref,
         Some(&headers),
         opts,
+        Reply::asked(req.options.as_ref(), &["num_predict"]),
         |model, target, guard| {
             ollama_chat_to(&state, &headers, &req, model, target, guard, started)
         },
@@ -1775,6 +1777,7 @@ pub(super) async fn handle_ollama_generate(
         &model_ref,
         Some(&headers),
         opts,
+        Reply::asked(req.options.as_ref(), &["num_predict"]),
         |model, target, guard| {
             ollama_generate_to(&state, &headers, &req, model, target, guard, started)
         },

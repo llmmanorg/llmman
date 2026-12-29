@@ -17,6 +17,7 @@ use super::{
     aggregation, backend_wire_model, collect_body, post_chat, AppError, AppState, LoadOptions,
     Target,
 };
+use crate::hybrid::Reply;
 use crate::wire::gemini::{
     fold_gemini_stream, gemini_method, gemini_oai_request as translate_gemini_request,
     GeminiMethod, GeminiRequest, StreamConverter,
@@ -79,6 +80,7 @@ pub(super) async fn handle_pinned_gemini(
         &selected_model,
         Some(&headers),
         opts,
+        Reply::asked(req.generation_config.as_ref(), &["maxOutputTokens"]),
         |model, target, guard| gemini_request_to(&state, &req, model, target, guard, method),
     )
     .await
@@ -218,11 +220,16 @@ mod tests {
                     Ok((model, target, guard))
                 }
             };
-            let result =
-                with_hybrid_fallback(PAIR, Some(&headers), resolve, |model, target, guard| {
+            let result = with_hybrid_fallback(
+                PAIR,
+                Some(&headers),
+                resolve,
+                |_, _| async { true },
+                |model, target, guard| {
                     gemini_request_to(&state, &req, model, target, guard, GeminiMethod::Stream)
-                })
-                .await;
+                },
+            )
+            .await;
             if pinned {
                 assert!(result
                     .unwrap_err()

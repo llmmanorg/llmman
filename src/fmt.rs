@@ -106,6 +106,24 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// US dollars, two places above a cent, four below.
+pub fn money(value: f64) -> String {
+    if value == 0.0 {
+        "$0.00".into()
+    } else if value < 0.0001 {
+        "<$0.0001".into()
+    } else if value < 0.01 {
+        format!("${value:.4}")
+    } else {
+        format!("${value:.2}")
+    }
+}
+
+/// [`money`] for billionths of a dollar.
+pub fn nano_dollars(nano_usd: u64) -> String {
+    money(nano_usd as f64 / 1e9)
+}
+
 /// Human-scaled parameter/element count (e.g. "7.2B", "600.0M",
 /// "125.0K") — used by `llmman show` to render a GGUF/safetensors model's
 /// total parameter count, mirroring `ollama show`'s own

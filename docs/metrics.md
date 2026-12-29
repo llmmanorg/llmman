@@ -25,7 +25,7 @@ scrape_configs:
 
 ## Metric families
 
-llmman's own, eighteen:
+llmman's own, nineteen:
 
 | Metric | Type | Labels | What it tells you |
 |--------|------|--------|-------------------|
@@ -44,6 +44,7 @@ llmman's own, eighteen:
 | `llmman_model_load_duration_seconds` | histogram | `model` | How long a cold start takes, from admission to ready. |
 | `llmman_model_load_oom_retries_total` | counter | `model`, `strategy` | Loads that hit an out-of-memory failure and retried: `evict_others`, `split_mode`, `ctx_shrink`. |
 | `llmman_model_unloads_total` | counter | `model`, `reason` | `idle`, `requested`, `crashed`, `oom`, `evicted`, `reloaded`, `switched` (an idle image or video model unloaded for another). |
+| `llmman_hybrid_decisions_total` | counter | `side`, `reason` | Where [hybrid pairs](providers.md#hybrid-model-pairs) sent requests. `cloud`: `pinned`, `size`, `queue`, `refused` (the retry after the local model refused the request for its size). `local`: `pinned`, `default`, or a request the [spending cap](providers.md#spending-cap) kept here: `spending_cap`, `no_price`, `unrecorded`. A request that reaches the retry counts twice, once per decision. |
 | `llmman_http_requests_total` | counter | `route`, `status` | Request rate and error rate by matched route. |
 | `llmman_http_request_ttfb_seconds` | histogram | `route` | Time to response headers. This is the latency number. |
 | `llmman_http_request_duration_seconds` | histogram | `route` | Time to the last byte of the body. |

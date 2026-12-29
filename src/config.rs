@@ -43,6 +43,10 @@
 //! [auth]                               # cmd::serve::auth
 //! api_keys = "k1,k2"                   # what a request to this daemon must present
 //!
+//! [hybrid]                             # cmd::serve::hybrid
+//! queue     = "2"                      # requests that may wait locally before the hosted half
+//! daily_usd = "5"                      # what pairs may spend a day on their own decision
+//!
 //! [registries."docker.io"]             # crate::ffi, go-shim
 //! mirrors = "https://mirror.gcr.io,registry-mirror.corp:5000"
 //!
@@ -95,6 +99,9 @@ pub struct Conf {
     /// BitTorrent sources — see [`torrent`].
     #[serde(default)]
     pub torrent: TorrentConf,
+    /// When a hybrid pair leaves this machine, see [`hybrid`].
+    #[serde(default)]
+    pub hybrid: HybridConf,
     /// How `llmman push|pull|list user@host:` runs ssh, see [`ssh`].
     #[serde(default)]
     pub ssh: SshConf,
@@ -644,15 +651,57 @@ fn parse_torrent_seed(value: &str) -> Result<u64, String> {
     }
 }
 
-type TorrentKey = (
+/// One key of a section `C` parsed into a policy `P`: name, environment
+/// variable, file value, parser.
+type Key<C, P> = (
     &'static str,
     &'static str,
-    fn(&TorrentConf) -> Option<&str>,
-    fn(&mut TorrentPolicy, &str) -> Result<(), String>,
+    fn(&C) -> Option<&str>,
+    fn(&mut P, &str) -> Result<(), String>,
 );
 
-/// Per `[torrent]` key: name, environment variable, file value, parser.
-const TORRENT_KEYS: [TorrentKey; 3] = [
+/// `keys` of one section merged over the files (later files win per key), then
+/// the environment (`env`, one value per key; a blank one is unset).
+fn merge_section<C, P: Default>(
+    section: &str,
+    keys: &[Key<C, P>],
+    conf: fn(&Conf) -> &C,
+    env: &[Option<&str>],
+    files: &[File],
+) -> Result<P, String> {
+    let mut policy = P::default();
+    for file in files {
+        for (key, _, get, set) in keys {
+            if let Some(v) = get(conf(&file.conf)) {
+                set(&mut policy, v)
+                    .map_err(|e| format!("{}: {section}.{key}: {e}", file.path.display()))?;
+            }
+        }
+    }
+    for ((_, var, _, set), v) in keys.iter().zip(env) {
+        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+            set(&mut policy, v).map_err(|e| format!("{var}: {e}"))?;
+        }
+    }
+    Ok(policy)
+}
+
+/// Checks each of `keys` that `conf` sets.
+fn validate_section<C, P: Default>(
+    section: &str,
+    keys: &[Key<C, P>],
+    conf: &C,
+) -> Result<(), String> {
+    for (key, _, get, set) in keys {
+        if let Some(v) = get(conf) {
+            set(&mut P::default(), v).map_err(|e| format!("{section}.{key}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// `[torrent]`'s keys.
+const TORRENT_KEYS: [Key<TorrentConf, TorrentPolicy>; 3] = [
     (
         "listen",
         "LLMMAN_TORRENT_LISTEN",
@@ -691,20 +740,7 @@ pub fn torrent() -> Result<TorrentPolicy, String> {
 }
 
 fn torrent_from(env: [Option<&str>; 3], files: &[File]) -> Result<TorrentPolicy, String> {
-    let mut policy = TorrentPolicy::default();
-    for file in files {
-        for (key, _, get, set) in TORRENT_KEYS {
-            if let Some(v) = get(&file.conf.torrent) {
-                set(&mut policy, v)
-                    .map_err(|e| format!("{}: torrent.{key}: {e}", file.path.display()))?;
-            }
-        }
-    }
-    for ((_, var, _, set), v) in TORRENT_KEYS.into_iter().zip(env) {
-        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
-            set(&mut policy, v).map_err(|e| format!("{var}: {e}"))?;
-        }
-    }
+    let policy = merge_section("torrent", &TORRENT_KEYS, |c| &c.torrent, &env, files)?;
     if policy.seed_seconds > 0 && policy.listen.is_none() {
         return Err(
             "torrent seed is set but torrent listen is off: sharing needs an inbound port \
@@ -713,6 +749,91 @@ fn torrent_from(env: [Option<&str>; 3], files: &[File]) -> Result<TorrentPolicy,
         );
     }
     Ok(policy)
+}
+
+/// The `[hybrid]` section: when a hybrid pair (see [`crate::hybrid`]) sends a
+/// request to its hosted half unasked. Strings, so `llmman config set` can
+/// write them; the `LLMMAN_HYBRID_*` environment variables win over the file.
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct HybridConf {
+    /// How many requests may wait for the local model before the next one goes
+    /// to the hosted half; `off` (default) for no such rule.
+    #[serde(default)]
+    pub queue: Option<String>,
+    /// US dollars a day for requests llmman itself sends to the hosted half;
+    /// `off` (default) for no cap.
+    #[serde(default)]
+    pub daily_usd: Option<String>,
+}
+
+/// `[hybrid]` and its environment variables, parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HybridPolicy {
+    pub queue: Option<u32>,
+    /// Billionths of a US dollar.
+    pub daily_nano_usd: Option<u64>,
+}
+
+fn is_off(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("off")
+}
+
+fn parse_hybrid_queue(value: &str) -> Result<Option<u32>, String> {
+    if is_off(value) {
+        return Ok(None);
+    }
+    let value = value.trim();
+    let requests = value.parse::<u32>();
+    requests
+        .map(Some)
+        .map_err(|_| format!("{value:?} is not \"off\" or a number of requests"))
+}
+
+fn parse_daily_usd(value: &str) -> Result<Option<u64>, String> {
+    if is_off(value) {
+        return Ok(None);
+    }
+    let value = value.trim();
+    match value.strip_prefix('$').unwrap_or(value).parse::<f64>() {
+        Ok(usd) if (0.0..=1e9).contains(&usd) => Ok(Some((usd * 1e9).round() as u64)),
+        _ => Err(format!(
+            "{value:?} is not \"off\" or an amount in US dollars, such as 5 or 0.50"
+        )),
+    }
+}
+
+/// `[hybrid]`'s keys.
+const HYBRID_KEYS: [Key<HybridConf, HybridPolicy>; 2] = [
+    (
+        "queue",
+        "LLMMAN_HYBRID_QUEUE",
+        |c| c.queue.as_deref(),
+        |p, v| {
+            p.queue = parse_hybrid_queue(v)?;
+            Ok(())
+        },
+    ),
+    (
+        "daily_usd",
+        "LLMMAN_HYBRID_DAILY_USD",
+        |c| c.daily_usd.as_deref(),
+        |p, v| {
+            p.daily_nano_usd = parse_daily_usd(v)?;
+            Ok(())
+        },
+    ),
+];
+
+/// `[hybrid]` merged over the files, then the environment. An unreadable
+/// configuration or an unparsable value is an error, not the default.
+pub fn hybrid() -> Result<HybridPolicy, String> {
+    let env = HYBRID_KEYS.map(|(_, var, ..)| std::env::var(var).ok());
+    hybrid_from(env.each_ref().map(|v| v.as_deref()), files()?)
+}
+
+fn hybrid_from(env: [Option<&str>; 2], files: &[File]) -> Result<HybridPolicy, String> {
+    merge_section("hybrid", &HYBRID_KEYS, |c| &c.hybrid, &env, files)
 }
 
 /// The `[ssh]` section: how `llmman push|pull|list user@host:` runs ssh.
@@ -1035,11 +1156,8 @@ fn validate(conf: &Conf) -> Result<(), String> {
     if let Some(value) = &conf.verify.sources {
         crate::verify::Sources::parse(value).map_err(|e| format!("verify.sources: {e}"))?;
     }
-    for (key, _, get, set) in TORRENT_KEYS {
-        if let Some(v) = get(&conf.torrent) {
-            set(&mut TorrentPolicy::default(), v).map_err(|e| format!("torrent.{key}: {e}"))?;
-        }
-    }
+    validate_section("torrent", &TORRENT_KEYS, &conf.torrent)?;
+    validate_section("hybrid", &HYBRID_KEYS, &conf.hybrid)?;
     if let Some(value) = &conf.aggregation.max_replicas {
         parse_max_replicas(value)?;
     }
@@ -1966,6 +2084,49 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("[torrent]\nlisten = \"on\"\nseed = \"5\"\ndht = \"on\"\n").is_ok());
+    }
+
+    #[test]
+    fn hybrid_settings_are_off_by_default_and_the_environment_wins_over_the_files() {
+        assert_eq!(hybrid_from([None, None], &[]), Ok(HybridPolicy::default()));
+        let files = [
+            pull_file("etc", "[hybrid]\nqueue = \"4\"\ndaily_usd = \"5\"\n"),
+            pull_file("home", "[hybrid]\nqueue = \"0\"\n"),
+        ];
+        let policy = |queue, daily_nano_usd| {
+            Ok(HybridPolicy {
+                queue,
+                daily_nano_usd,
+            })
+        };
+        assert_eq!(
+            hybrid_from([None, Some("  ")], &files),
+            policy(Some(0), Some(5_000_000_000)),
+            "0 is a limit, not off"
+        );
+        assert_eq!(
+            hybrid_from([Some("OFF"), Some("$0.50")], &files),
+            policy(None, Some(500_000_000))
+        );
+        assert_eq!(
+            hybrid_from([Some("3"), Some("off")], &files),
+            policy(Some(3), None)
+        );
+    }
+
+    #[test]
+    fn a_hybrid_setting_nobody_can_read_is_an_error_and_not_off() {
+        for bad in ["-1", "two", "1.5", "on"] {
+            let err = hybrid_from([Some(bad), None], &[]).unwrap_err();
+            assert!(err.contains("LLMMAN_HYBRID_QUEUE"), "{err}");
+        }
+        for bad in ["-1", "five", "NaN", "inf", "1e300", "5 EUR"] {
+            let err = hybrid_from([None, Some(bad)], &[]).unwrap_err();
+            assert!(err.contains("LLMMAN_HYBRID_DAILY_USD"), "{err}");
+        }
+        let err = parse("[hybrid]\ndaily_usd = \"lots\"\n").unwrap_err();
+        assert!(err.contains("hybrid.daily_usd"), "{err}");
+        assert!(parse("[hybrid]\nqueu = \"1\"\n").is_err());
     }
 
     #[test]

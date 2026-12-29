@@ -34,6 +34,7 @@ use super::{
     running_by_digest, send_chat_completion, AppError, AppState, Engine, LoadOptions, Target, Task,
     CHAT_COMPLETIONS_ROUTE, CHAT_INPUT_TOKENS_ROUTE,
 };
+use crate::hybrid::Reply;
 use crate::ordered::Ordered;
 use crate::reasoning::{apply_to_chat, Facts};
 use crate::wire::openai::{
@@ -390,13 +391,20 @@ pub(super) async fn proxy_openai_generation(
     let model_ref = req["model"].as_str().unwrap_or("").to_string();
     let opts = LoadOptions {
         session: aggregation::body_session(state, headers, &req),
+        completion: !matches!(llama_path, CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE),
         ..LoadOptions::default()
+    };
+    let limits: &[&str] = match llama_path {
+        RESPONSES_ROUTE => &["max_output_tokens"],
+        CHAT_COMPLETIONS_ROUTE => &["max_completion_tokens", "max_tokens"],
+        _ => &["max_tokens"],
     };
     send_with_hybrid_fallback(
         state,
         &model_ref,
         Some(headers),
         opts,
+        Reply::asked(Some(&req), limits),
         |model, target, guard| {
             proxy_openai_generation_to(
                 state,

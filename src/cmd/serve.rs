@@ -61,6 +61,7 @@ pub(crate) use sched::parse_keep_alive_str;
 mod search;
 mod sessions;
 mod shell;
+mod spend;
 mod stream;
 mod types;
 mod usage;
@@ -130,6 +131,8 @@ Environment Variables:
       LLMMAN_CONTEXT_LENGTH          Context size for llama-server/vLLM/SGLang when set (default 262144 for llama-server)
       LLMMAN_EMBEDDING_CONTEXT_LENGTH  Context size for embedding models, over LLMMAN_CONTEXT_LENGTH (0: trained context)
       LLMMAN_HYBRID_LOCAL_BYTES      Largest request a hybrid pair serves locally, in bytes (0 disables; default: from the context length)
+      LLMMAN_HYBRID_QUEUE            Requests that may wait for a hybrid pair's local model before the next goes to the hosted one (default: off)
+      LLMMAN_HYBRID_DAILY_USD        US dollars a day hybrid pairs may spend unasked on hosted models (default: no cap)
       LLMMAN_KEEP_ALIVE              The duration that models stay loaded in memory (default \"5m\")
       LLMMAN_MAX_LOADED_MODELS       Maximum number of loaded models (default: unbounded)
       LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
@@ -323,6 +326,8 @@ struct Inner {
     // `ctx_size`. A stated budget is the user's, so no loaded model's
     // own window replaces it (mirrors `ctx_size_explicit`).
     hybrid_local_bytes_explicit: bool,
+    // `[hybrid]`: the queue rule and the daily spending cap.
+    hybrid: hybrid::Hybrid,
     // See flash_attention_from_env's doc comment — forwarded verbatim to
     // every spawn_llama_server/container::spawn call, local or
     // containerized.
@@ -1426,16 +1431,18 @@ async fn unload_everywhere(
 /// claim always has an owner, from this moment until the caller's own
 /// `begin_activity`/`refresh_activity` takes over.
 async fn check_running(state: &AppState, model_ref: &str) -> Option<(u16, ActivityGuard)> {
-    check_running_for(state, model_ref, None).await
+    check_running_for(state, model_ref, None, &mut None).await
 }
 
 /// [`check_running`] for a request with a `num_ctx`: a model loaded with
 /// another window, or being retired, is not reused (see
-/// [`retire_for_context`]).
+/// [`retire_for_context`]). A claim ends `waiting` under the same lock, so the
+/// queue rule never counts the request twice.
 async fn check_running_for(
     state: &AppState,
     model_ref: &str,
     ctx: Option<u32>,
+    waiting: &mut Option<hybrid::Waiting>,
 ) -> Option<(u16, ActivityGuard)> {
     let mut mgr = state.0.manager.lock().await;
     if let Some(m) = mgr.running.get_mut(model_ref) {
@@ -1444,6 +1451,7 @@ async fn check_running_for(
                 return None;
             }
             m.in_flight += 1;
+            drop(waiting.take());
             return Some((
                 m.port,
                 ActivityGuard::for_runner(state, model_ref, m.runner_id),
@@ -1517,6 +1525,7 @@ async fn check_running_by_digest(
     model_ref: &str,
     digest: &str,
     ctx: Option<u32>,
+    waiting: &mut Option<hybrid::Waiting>,
 ) -> Option<(String, u16, ActivityGuard)> {
     let mut mgr = state.0.manager.lock().await;
     let key = running_by_digest(&mgr.running, model_ref, digest)?
@@ -1540,6 +1549,7 @@ async fn check_running_by_digest(
         return None;
     }
     m.in_flight += 1;
+    drop(waiting.take());
     let port = m.port;
     let guard = ActivityGuard::for_runner(state, &key, m.runner_id);
     Some((key, port, guard))
@@ -2097,12 +2107,20 @@ impl Target {
     /// that signs its requests (AWS SigV4) signs this one here, once its
     /// URL, headers and body are final, because the signature covers
     /// exactly the bytes that go out; every other target sends as before.
+    /// What a provider does with it is noted for the hybrid spending cap.
     async fn send(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
         let signer = match self {
             Self::Remote(remote) => remote.credential.as_ref().and_then(|c| c.signer.clone()),
             _ => None,
         };
-        crate::authscheme::send(req, signer.as_deref()).await
+        let sent = crate::authscheme::send(req, signer.as_deref());
+        if !self.is_remote() {
+            return sent.await;
+        }
+        usage::note_sent();
+        let answer = sent.await;
+        usage::note_answer(&answer);
+        answer
     }
 
     fn is_remote(&self) -> bool {
@@ -2491,6 +2509,9 @@ struct LoadOptions {
     /// Stays with a copy loaded here however busy: it only loads the model or
     /// sets its `keep_alive`, or needs this node's truncation (`/api/embed`).
     stays: bool,
+    /// `/v1/completions`, which a hosted half may have no equivalent of
+    /// ([`refusal::wire_refusal`]).
+    completion: bool,
 }
 
 /// What a request does with its model, so a decision model (see
@@ -2623,9 +2644,12 @@ async fn resolve_target(
 ) -> Result<(String, Target, ActivityGuard), AppError> {
     // First, so everything below sees one half rather than the pair. A
     // half is never itself a pair, so this cannot recurse.
-    let hybrid_side = match crate::hybrid::split_ref(model_ref) {
-        Some(pair) => Some(resolve_hybrid_side(state, &pair, headers).await?),
-        None => None,
+    let (hybrid_side, waiting) = match crate::hybrid::split_ref(model_ref) {
+        Some(pair) => {
+            let chosen = resolve_hybrid_side(state, &pair, headers, opts, task).await?;
+            (Some(chosen.model), chosen.waiting)
+        }
+        None => (None, None),
     };
     let model_ref = hybrid_side.as_deref().unwrap_or(model_ref);
 
@@ -2664,6 +2688,8 @@ async fn resolve_target(
         Some(m) => m.name.clone(),
         None => load_identity(&state.0.store_path, model_ref).map_err(AppError::bad_request)?,
     };
+    // Until the request has a claim on the model.
+    let mut waiting = waiting.or_else(|| hybrid::Waiting::enter(state, &load_id));
     let requested = model_ref;
     let model_ref = match mounted {
         Some(m) => m.name.clone(),
@@ -2683,7 +2709,7 @@ async fn resolve_target(
     // reusable runner (server/sched.go): only a request that actually
     // needs scheduling work (waiting on a concurrent load, or starting
     // a fresh one) below counts against the cap.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, &mut waiting).await {
         // Already loaded, so no pull and no re-check: a policy tightened
         // since the load takes effect on the next load, not mid-flight.
         //
@@ -2722,7 +2748,7 @@ async fn resolve_target(
 
     // Someone else may have finished loading this model while we
     // waited for the lock above.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, &mut waiting).await {
         return Ok((model_ref.to_string(), Target::Local(port), guard));
     }
 
@@ -2768,7 +2794,7 @@ async fn resolve_target(
     let model_ref = model_ref.as_str();
 
     // Re-check in case that stored form differs from the key above.
-    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx).await {
+    if let Some((port, guard)) = check_running_for(state, model_ref, opts.ctx, &mut waiting).await {
         return Ok((model_ref.to_string(), Target::Local(port), guard));
     }
 
@@ -2789,7 +2815,7 @@ async fn resolve_target(
     // not resolve to; see `check_running_by_digest`'s doc comment for the
     // order that produces one.
     if let Some((key, port, guard)) =
-        check_running_by_digest(state, model_ref, &desc.digest, opts.ctx).await
+        check_running_by_digest(state, model_ref, &desc.digest, opts.ctx, &mut waiting).await
     {
         return Ok((key, Target::Local(port), guard));
     }
@@ -3440,6 +3466,7 @@ async fn resolve_target(
     // Same locked step as the insert, so this load is never both in
     // `running` and still reserved — see `PendingLoadGuard::release_into`.
     pending_load_guard.release_into(&mut mgr);
+    drop(waiting.take());
     drop(mgr);
     metrics::record_model_load(model_ref, load_started.elapsed());
     Ok((
@@ -4025,7 +4052,8 @@ async fn claim_llama_server(state: &AppState, key: &str) -> Option<(u16, Activit
                 .and_then(|store| store.find(key))
                 .ok()?
                 .digest;
-            let (_, port, guard) = check_running_by_digest(state, key, &digest, None).await?;
+            let (_, port, guard) =
+                check_running_by_digest(state, key, &digest, None, &mut None).await?;
             (port, guard)
         }
     };
@@ -6200,6 +6228,11 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         .build()
         .context("build http client")?;
 
+    let usage_log = crate::usage::enabled_from_env()
+        .then(crate::usage::path)
+        .transpose()?;
+    let hybrid = hybrid::Hybrid::from_config(usage_log.as_deref())?;
+
     let state = AppState(Arc::new(Inner {
         manager: Mutex::new(ModelManager {
             running: HashMap::new(),
@@ -6227,6 +6260,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
             hybrid_local_bytes_env.as_deref(),
         )
         .is_some(),
+        hybrid,
         flash_attention: flash_attention_from_env(),
         kv_cache_type: kv_cache_type_from_env(),
         split_mode: sched_spread_from_env(),
@@ -6245,9 +6279,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         prompt_log: crate::promptlog::enabled_from_env()
             .then(crate::promptlog::path)
             .transpose()?,
-        usage_log: crate::usage::enabled_from_env()
-            .then(crate::usage::path)
-            .transpose()?,
+        usage_log,
         shell,
         auth,
         devices,
@@ -6461,6 +6493,8 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
 
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod hybrid_tests;
 
 #[cfg(test)]
 mod test_support;

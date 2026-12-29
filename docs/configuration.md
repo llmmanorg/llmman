@@ -109,6 +109,10 @@ listen = "off"                     # "on" or a port: accept peers; default accep
 seed   = "0"                       # seconds to keep sharing after a download; needs listen
 dht    = "on"                      # look peers up in the DHT
 
+[hybrid]
+queue     = "off"                  # requests that may wait locally before the hosted half
+daily_usd = "off"                  # US dollars a day pairs may spend unasked
+
 [aggregation]
 peers = "asahi, spark:17434"
 
@@ -506,6 +510,23 @@ Later files override earlier ones per key, and `LLMMAN_TORRENT_LISTEN`,
 `_SEED` and `_DHT` override them all. A value that does not parse, or `seed`
 with `listen` off, is an error, not the default.
 
+### Hybrid pair settings
+
+`[hybrid]` sets when a [hybrid pair](providers.md#hybrid-model-pairs) sends a
+request to its hosted half without being told to.
+
+- `queue` is `off` (the default) or how many requests may wait for the local
+  model before the next one goes to the hosted half. `0` lets none wait. See
+  [queue overflow](providers.md#queue-overflow).
+- `daily_usd` is `off` (the default: no cap) or an amount in US dollars, such
+  as `5` or `0.50`, per calendar day in the daemon's local time zone. `0`
+  sends nothing unasked. See [spending cap](providers.md#spending-cap).
+
+Later files override earlier ones per key, and `LLMMAN_HYBRID_QUEUE` and
+`LLMMAN_HYBRID_DAILY_USD` override them all. `llmman serve` reads them at
+startup and refuses to start on a value that does not parse, or on a cap with
+`LLMMAN_NOUSAGE` set: the spend is counted from the usage ledger.
+
 ### Aggregation peers
 
 `[aggregation]` names the other `llmman serve` daemons this one pools
@@ -690,6 +711,8 @@ setting may not behave identically.
 | `LLMMAN_CONTEXT_LENGTH` | Context size for llama-server/vLLM/SGLang/ds4 when set. Defaults to `262144` (256k) for llama-server, capped to each model's trained context; backend-specific forwarding is below. A llama-server model can be given its own with `options.num_ctx` on `/api/chat` and `/api/generate`, which wins over this (see [Ollama API notes](api.md#ollama-api-notes)). |
 | `LLMMAN_EMBEDDING_CONTEXT_LENGTH` | Context size for embedding models, in place of `LLMMAN_CONTEXT_LENGTH`. An embedding model reads its whole input in one batch as large as its context, so at the default it costs memory in proportion to its trained context (3.6 GiB for a 0.6B model trained to 32768); this lets one daemon serve a large-context chat model and a small embedder. Capped to the model's trained context, and `0` means that context. Unset, embedding models follow `LLMMAN_CONTEXT_LENGTH`. |
 | `LLMMAN_HYBRID_LOCAL_BYTES` | Largest request body, in bytes, that a [hybrid model pair](providers.md#hybrid-model-pairs) serves locally; anything larger goes to the hosted half. `0` disables the size rule; a request the local half then refuses as over its context is still retried on the hosted half. Set, it is never overridden by a load; unset, the budget is four bytes per token of the window the local half loaded with, falling back to the daemon's context size until then. |
+| `LLMMAN_HYBRID_QUEUE` | Overrides `[hybrid] queue`: how many requests may wait for a hybrid pair's local model before the next one goes to the hosted half, or `off` (the default). See [queue overflow](providers.md#queue-overflow). |
+| `LLMMAN_HYBRID_DAILY_USD` | Overrides `[hybrid] daily_usd`: US dollars per calendar day (local time) that hybrid pairs may spend on requests nobody pinned, or `off` (the default). See [spending cap](providers.md#spending-cap). |
 | `LLMMAN_KEEP_ALIVE` | The daemon-wide default `keep_alive` (how long an idle, unused model stays loaded before being unloaded). Defaults to 5 minutes. A negative value (`-1`) never unloads it and `0` unloads it as soon as a request finishes. Overridden per-request by `/api/chat`/`/api/generate`'s own `keep_alive` field. |
 | `LLMMAN_MAX_LOADED_MODELS` | Caps how many models this daemon keeps loaded at once, as one flat daemon-wide total (llmman has no per-model memory estimate to size an automatic per-GPU figure against). Once at the cap, the least-recently-used idle model is evicted to make room; if every loaded model is busy, the request gets a `503` instead. Defaults to `0` (unbounded, today's behavior, unchanged). |
 | `LLMMAN_MAX_QUEUE` | Caps how many requests `llmman serve` admits into scheduling at once; anything beyond that gets an immediate `503` (`server busy, please try again.  maximum pending requests exceeded`, two spaces included). Defaults to `512`. |

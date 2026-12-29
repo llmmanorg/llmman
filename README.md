@@ -631,7 +631,9 @@ llmman run gemma4 --overflow-provider anthropic --overflow-model claude-sonnet-5
 
 A request pinned with `x-llmman-route: local` or `cloud` goes where it
 says; otherwise one too large for the local model's context goes to the
-provider, and everything else stays on this machine. The pair travels as
+provider, and everything else stays on this machine. Two settings, both off
+by default, send requests out when too many wait for the local model and cap
+what pairs may spend a day. The pair travels as
 one ordinary model name, `llmman.hybrid/gemma4,anthropic/claude-sonnet-5`,
 so it works from any client on every inference endpoint. Details in
 [docs/providers.md](docs/providers.md#hybrid-model-pairs).

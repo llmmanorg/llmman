@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::body::{Body, HttpBody as _};
+use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
@@ -19,9 +19,11 @@ use chrono::{Datelike, Timelike};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 
+use crate::hybrid::Reply;
 use crate::providers::Cost;
-use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine};
+use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Tokens};
 
+use super::spend::Bill;
 use super::{aggregation, now_rfc3339, AppState, ChatBody, Target};
 
 tokio::task_local! {
@@ -35,6 +37,18 @@ struct Capture {
     upstream: Option<Arc<Mutex<Decoder>>>,
     /// [`ask_for_stream_usage`] asked for a chunk the client did not.
     strip_usage_chunk: bool,
+    /// What the request says of its reply, for a hybrid pair's estimate.
+    reply: Reply,
+    /// It arrived in peak hours ([`is_peak`]).
+    peak: bool,
+    hybrid: Option<Hybrid>,
+}
+
+/// A request a hybrid pair sent to its hosted half.
+struct Hybrid {
+    reason: &'static str,
+    /// Held against the daily cap, if there is one.
+    bill: Option<Bill>,
 }
 
 struct Routed {
@@ -87,6 +101,59 @@ fn content_type(headers: &HeaderMap) -> Option<&str> {
     headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
 }
 
+/// Records what the current request says of its reply.
+pub(super) fn note_reply(reply: Reply) {
+    let _ = CAPTURE.try_with(|capture| lock(capture).reply = reply);
+}
+
+/// What [`note_reply`] recorded, and whether the request arrived in peak
+/// hours; `None` if the current request's usage is not being recorded.
+pub(super) fn noted_reply() -> Option<(Reply, bool)> {
+    let noted = CAPTURE.try_with(|capture| {
+        let capture = lock(capture);
+        (capture.reply, capture.peak)
+    });
+    noted.ok()
+}
+
+/// Records that a hybrid pair sent the current request to its hosted half
+/// for `reason`. A no-op outside [`record_usage`].
+pub(super) fn note_hybrid(reason: &'static str, bill: Option<Bill>) {
+    let _ = CAPTURE.try_with(|capture| {
+        lock(capture).hybrid = Some(Hybrid { reason, bill });
+    });
+}
+
+fn with_bill(f: impl FnOnce(&mut Bill)) {
+    let _ = CAPTURE.try_with(|capture| {
+        if let Some(bill) = lock(capture).hybrid.as_mut().and_then(|h| h.bill.as_mut()) {
+            f(bill);
+        }
+    });
+}
+
+/// Records that the current request is being sent to a provider.
+pub(super) fn note_sent() {
+    with_bill(Bill::sent);
+}
+
+/// Records how the provider answered what [`note_sent`] announced. A failure
+/// past connecting may have cost something, so it is not a refusal.
+pub(super) fn note_answer(answer: &anyhow::Result<reqwest::Response>) {
+    with_bill(|bill| match answer {
+        Ok(resp) if resp.status().is_success() => bill.answered(),
+        Ok(_) => bill.refused(),
+        Err(e) => {
+            let sent = e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| !e.is_connect() && !e.is_builder());
+            if !sent {
+                bill.refused();
+            }
+        }
+    });
+}
+
 /// Sets `stream_options.include_usage` on a streamed OpenAI request so
 /// the ledger has usage to read; if the client had not, the chunk is
 /// stripped from its stream again. A no-op outside [`record_usage`].
@@ -130,7 +197,11 @@ pub(super) async fn record_usage(
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string());
-    let dialect = route.as_deref().and_then(Dialect::of_route);
+    // Gemini's countTokens shares a route with generation and reports no usage.
+    let dialect = route
+        .as_deref()
+        .filter(|_| !req.uri().path().ends_with(":countTokens"))
+        .and_then(Dialect::of_route);
     let (Some(route), Some(dialect)) = (route, dialect) else {
         return next.run(req).await;
     };
@@ -149,12 +220,17 @@ pub(super) async fn record_usage(
         .get::<crate::promptlog::PromptId>()
         .map(|id| id.0.clone());
 
-    let capture = Arc::new(Mutex::new(Capture::default()));
+    let capture = Arc::new(Mutex::new(Capture {
+        peak: is_peak(&time),
+        ..Default::default()
+    }));
     let response = CAPTURE.scope(capture.clone(), next.run(req)).await;
     let Capture {
         routed,
         upstream,
         strip_usage_chunk,
+        hybrid,
+        ..
     } = std::mem::take(&mut *lock(&capture));
     let routed =
         routed.filter(|r| response.status().is_success() && !(hopped && r.provider.is_none()));
@@ -174,7 +250,12 @@ pub(super) async fn record_usage(
         routed,
         decoder,
         upstream,
+        hybrid,
+        whole: false,
     };
+    if let Some(bill) = pending.bill() {
+        bill.relayed(0);
+    }
 
     let (mut parts, body) = response.into_parts();
     if strip_usage_chunk {
@@ -187,8 +268,9 @@ pub(super) async fn record_usage(
         // the reply's `Content-Length`. Anything larger streams below.
         return match axum::body::to_bytes(body, usize::MAX).await {
             Ok(bytes) => {
-                let out = pending.decoder.feed(bytes);
+                let out = pending.feed(bytes);
                 let rest = pending.decoder.finish();
+                pending.whole = true;
                 let body = if rest.is_empty() {
                     Body::from(out)
                 } else {
@@ -212,9 +294,12 @@ pub(super) async fn record_usage(
         .chain(futures::stream::once(async { None }))
         .filter_map(move |item| {
             let out = match item {
-                Some(Ok(chunk)) => Ok(pending.decoder.feed(chunk)),
+                Some(Ok(chunk)) => Ok(pending.feed(chunk)),
                 Some(Err(e)) => Err(e),
-                None => Ok(pending.decoder.finish()),
+                None => {
+                    pending.whole = true;
+                    Ok(pending.decoder.finish())
+                }
             };
             futures::future::ready(match out {
                 Ok(bytes) if bytes.is_empty() => None,
@@ -245,17 +330,57 @@ struct Pending {
     decoder: Decoder,
     /// Reads the provider's own reply, where the client gets a translation.
     upstream: Option<Arc<Mutex<Decoder>>>,
+    hybrid: Option<Hybrid>,
+    /// The reply came to its end, so usage it has not reported never comes.
+    whole: bool,
+}
+
+impl Pending {
+    /// Reads a chunk of the reply; returns what to send on in its place.
+    fn feed(&mut self, chunk: Bytes) -> Bytes {
+        if let Some(bill) = self.bill() {
+            bill.relayed(chunk.len());
+        }
+        self.decoder.feed(chunk)
+    }
+
+    fn bill(&mut self) -> Option<&mut Bill> {
+        self.hybrid.as_mut()?.bill.as_mut()
+    }
+
+    /// Counts the reply against the daily cap: the cost in its ledger `entry`,
+    /// if it has one. Zero tokens are no usage, as no prompt is empty, unless
+    /// the provider says it charged for them, which has no rate.
+    fn settle(&mut self, entry: Option<&LedgerEntry<Option<Tokens>>>) {
+        let unfinished = self.decoder.awaits_output();
+        let cut_short = !self.whole || self.decoder.failed();
+        let Some(bill) = self.bill() else {
+            return;
+        };
+        let (tokens, rate, cost) = entry.map_or((None, None, None), |e| (e.tokens, e.rate, e.cost));
+        let charged = cost.is_some() && rate.is_none();
+        let reported = tokens.filter(|t| charged || t.input > 0 || t.output > 0);
+        match reported.and(cost) {
+            Some(_) if unfinished => bill.cut_short(reported.zip(rate)),
+            Some(cost) => bill.cost(crate::usage::nano_usd(cost)),
+            None if cut_short => bill.cut_short(None),
+            None => bill.unreported(),
+        }
+    }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(upstream) = self.upstream.take() {
+            // The translation also knows of a connection that broke.
+            self.whole &= !self.decoder.failed();
             std::mem::swap(&mut self.decoder, &mut lock(&upstream));
         }
         self.decoder.finish();
         let tokens = self.decoder.tokens();
         let overflowed = self.decoder.overflowed();
         if tokens.is_none() && !overflowed {
+            self.settle(None);
             return;
         }
         let id = self
@@ -275,7 +400,12 @@ impl Drop for Pending {
             rate,
             cost,
         };
-        let line = LedgerLine { entry, overflowed };
+        self.settle(Some(&entry));
+        let line = LedgerLine {
+            entry,
+            overflowed,
+            hybrid: self.hybrid.take().map(|h| h.reason.to_string()),
+        };
         if let Err(e) = line.append(&self.log) {
             eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
         }
@@ -284,7 +414,173 @@ impl Drop for Pending {
 
 #[cfg(test)]
 mod tests {
+    use super::super::spend::Spend;
     use super::*;
+
+    /// On one fixed day, so no test can straddle midnight.
+    fn spend() -> Arc<Spend> {
+        let today = || chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        Spend::load_with(1, std::path::Path::new("no-such-ledger"), today).unwrap()
+    }
+
+    /// A dollar a thousand tokens, and at most a thousand of them out.
+    fn bill(spend: &Arc<Spend>) -> Bill {
+        let mut model = crate::providers::Model::new("m");
+        model.cost = Some(Cost::flat(1000.0, 1000.0));
+        model.max_output = Some(1000);
+        let estimate = crate::hybrid::Estimate::of(&model, Some(400), Reply::default()).unwrap();
+        Bill::new(spend.reserve(estimate.most()), estimate)
+    }
+
+    const MILLI: u64 = 1_000_000;
+
+    #[tokio::test]
+    async fn only_a_request_that_may_have_been_accepted_owes_its_prompt() {
+        let reply = |status: u16| {
+            let reply = axum::http::Response::builder().status(status).body("");
+            Ok(reqwest::Response::from(reply.unwrap()))
+        };
+        let unsendable = reqwest::Client::new().get("no url").send().await;
+        for (answer, owed) in [
+            (None, 100),
+            (Some(reply(200)), 1100),
+            (Some(reply(429)), 0),
+            (Some(unsendable.map_err(Into::into)), 0),
+            (Some(Err(anyhow::anyhow!("signing failed"))), 0),
+        ] {
+            let spend = spend();
+            let capture = Arc::new(Mutex::new(Capture::default()));
+            CAPTURE.sync_scope(capture, || {
+                note_hybrid("size", Some(bill(&spend)));
+                note_sent();
+                if let Some(answer) = &answer {
+                    note_answer(answer);
+                }
+            });
+            assert_eq!(spend.spent(), owed * MILLI, "{answer:?}");
+        }
+    }
+
+    /// A Messages stream opens with the prompt's real count and a
+    /// placeholder for the output, which the ledger takes as it is.
+    #[test]
+    fn a_messages_stream_cut_short_counts_more_than_its_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::usage::FILE);
+        let start = "data: {\"type\":\"message_start\",\"message\":{\"usage\":\
+                     {\"input_tokens\":50,\"output_tokens\":1}}}\n\n";
+        let end = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n";
+        // Translated from a stream that reports no usage.
+        let no_start = start.replace("50", "0").replace(":1}", ":0}");
+        let no_usage = format!("{no_start}{}", end.replace('3', "0"));
+        // At twice the ordinary rate.
+        let fast = start.replace(":1}", ":1,\"speed\":\"fast\"}");
+        let relayed = |body: &str| body.len().div_ceil(4) as u64;
+        for (body, whole, owed) in [
+            (start.to_string(), false, 50 + relayed(start)),
+            (format!("{start}{end}"), false, 53),
+            (no_start.clone(), false, 100 + relayed(&no_start)),
+            (no_usage.clone(), false, 100 + relayed(&no_usage)),
+            (no_usage, true, 1100),
+            (fast.clone(), false, 2 * (50 + relayed(&fast))),
+            (format!("{fast}{end}"), true, 2 * 53),
+        ] {
+            let spend = spend();
+            let mut bill = bill(&spend);
+            bill.sent();
+            bill.answered();
+            let mut pending = Pending {
+                log: log.clone(),
+                id: Some("a".repeat(40)),
+                time: "2026-09-10T14:02:11Z".into(),
+                route: "/v1/messages".into(),
+                client: None,
+                routed: Routed {
+                    model: "m".into(),
+                    provider: Some("p".into()),
+                    cost: Some(Cost {
+                        modes: vec![("fast".into(), 2.0)],
+                        ..Cost::flat(1000.0, 1000.0)
+                    }),
+                },
+                decoder: Decoder::stream(Dialect::Anthropic),
+                upstream: None,
+                hybrid: Some(Hybrid {
+                    reason: "size",
+                    bill: Some(bill),
+                }),
+                whole,
+            };
+            pending.feed(Bytes::from(body));
+            drop(pending);
+            assert_eq!(spend.spent(), owed * MILLI);
+        }
+        let lines: Vec<LedgerLine> = crate::promptlog::read_lines(&log).unwrap();
+        let output = |l: &LedgerLine| l.entry.tokens.unwrap().output;
+        assert_eq!(
+            lines.iter().map(output).collect::<Vec<_>>(),
+            [1, 3, 0, 0, 0, 1, 3]
+        );
+    }
+
+    /// Whatever the tokens would cost, and even where there are none or no
+    /// price is known.
+    #[test]
+    fn a_charge_the_provider_reports_is_what_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::usage::FILE);
+        for (priced, usage, owed) in [
+            (true, r#""prompt_tokens":9,"completion_tokens":9"#, 18),
+            (false, r#""prompt_tokens":9,"completion_tokens":9"#, 0),
+            (
+                false,
+                r#""prompt_tokens":9,"completion_tokens":9,"cost_in_usd_ticks":5000000000"#,
+                500,
+            ),
+            (
+                true,
+                r#""prompt_tokens":9,"completion_tokens":9,"cost_in_usd_ticks":5000000000"#,
+                500,
+            ),
+            (
+                true,
+                r#""prompt_tokens":0,"completion_tokens":0,"cost_in_usd_ticks":5000000000"#,
+                500,
+            ),
+            (true, r#""prompt_tokens":0,"completion_tokens":0"#, 1100),
+        ] {
+            let spend = spend();
+            let mut bill = if priced {
+                bill(&spend)
+            } else {
+                Bill::new(spend.reserve(0), crate::hybrid::Estimate::unpriced())
+            };
+            bill.sent();
+            bill.answered();
+            let mut upstream = Decoder::document(Dialect::OpenAi).provider("xai");
+            upstream.observe(format!(r#"{{"choices":[],"usage":{{{usage}}}}}"#).as_bytes());
+            drop(Pending {
+                log: log.clone(),
+                id: Some("a".repeat(40)),
+                time: "2026-09-10T14:02:11Z".into(),
+                route: "/v1/messages".into(),
+                client: None,
+                routed: Routed {
+                    model: "m".into(),
+                    provider: Some("xai".into()),
+                    cost: priced.then(|| Cost::flat(1000.0, 1000.0)),
+                },
+                decoder: Decoder::document(Dialect::Anthropic),
+                upstream: Some(Arc::new(Mutex::new(upstream))),
+                hybrid: Some(Hybrid {
+                    reason: "size",
+                    bill: Some(bill),
+                }),
+                whole: true,
+            });
+            assert_eq!(spend.spent(), owed * MILLI, "{usage}");
+        }
+    }
 
     #[test]
     fn peak_hours_are_weekday_mornings_in_utc() {
@@ -325,6 +621,8 @@ mod tests {
                 },
                 decoder: Decoder::stream(Dialect::OpenAi).line_limit(usage.len()),
                 upstream: None,
+                hybrid: None,
+                whole: true,
             };
             pending.decoder.observe(body.as_bytes());
         };
