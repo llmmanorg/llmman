@@ -1673,10 +1673,16 @@ fn nvx_mounts(
         });
         if overlaps {
             // Already visible at the same path through an earlier mount.
-            let visible = entry.host == entry.guest
-                && mounts
-                    .iter()
-                    .any(|m| m.host == m.guest && entry.guest.starts_with(&m.guest));
+            // Same relative offset under both guest target and canonical host
+            // source handles symlinked parents (macOS /var -> /private/var,
+            // Silverblue /home -> /var/home) while rejecting cross-target links.
+            let visible = mounts.iter().any(|m| {
+                entry
+                    .guest
+                    .strip_prefix(&m.guest)
+                    .ok()
+                    .is_some_and(|rel| entry.host.strip_prefix(&m.host).ok() == Some(rel))
+            });
             if visible {
                 mounted_state.push((idx, guest_str.to_string()));
                 continue;
@@ -3747,6 +3753,48 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".local")).unwrap();
         nvx_link_state(&home, Path::new(".local/share/goose"), target).unwrap();
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn nvx_allows_nested_and_duplicate_state_through_symlinked_parents() {
+        let sandbox_home = PathBuf::from("/private/var/sandbox/nvx/droid");
+        let workspace = PathBuf::from("/private/var/ws");
+        let state = [
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory"),
+                host: PathBuf::from("/private/var/folders/me/.factory"),
+            },
+            // Nested under symlinked parent -> visible at same relative offset.
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory/sessions"),
+                host: PathBuf::from("/private/var/folders/me/.factory/sessions"),
+            },
+            // Duplicate symlinked dir -> visible at offset "".
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory"),
+                host: PathBuf::from("/private/var/folders/me/.factory"),
+            },
+        ];
+        let plan = nvx_mounts("droid", &workspace, &sandbox_home, &state, &[]).unwrap();
+        assert_eq!(plan.mounts.len(), 3);
+        assert_eq!(
+            plan.mounted_state,
+            vec![
+                (0, "/var/folders/me/.factory".to_string()),
+                (1, "/var/folders/me/.factory/sessions".to_string()),
+                (2, "/var/folders/me/.factory".to_string()),
+            ]
+        );
+
+        // Symlink inside .factory pointing somewhere else must still fail closed.
+        let escaped = [
+            state[0].clone(),
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory/sub"),
+                host: PathBuf::from("/other/target"),
+            },
+        ];
+        assert!(nvx_mounts("droid", &workspace, &sandbox_home, &escaped, &[]).is_err());
     }
 
     #[test]
