@@ -104,6 +104,8 @@ pub mod aws;
 #[cfg(feature = "daemon")]
 pub mod azure;
 #[cfg(feature = "daemon")]
+pub mod bench;
+#[cfg(feature = "daemon")]
 pub mod chains;
 pub mod chat_template;
 #[cfg(feature = "daemon")]

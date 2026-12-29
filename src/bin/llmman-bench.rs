@@ -7,8 +7,9 @@
 //! Talks to `/v1/chat/completions` with `stream_options.include_usage`;
 //! `cmd::serve`'s OpenAI proxy forwards both request and response
 //! byte-for-byte to the backend `llama-server`, so its own final
-//! `usage` chunk gives real prompt/completion token counts here — this
-//! file only measures wall-clock time.
+//! `usage` chunk gives real prompt/completion token counts here — only
+//! wall-clock time is measured. `--url` sends the same requests to any
+//! other OpenAI-compatible server.
 //!
 //! Several behaviors are ported from `ollama-bench` for parity: varying
 //! the prompt per warmup/epoch/retry to defeat KV-cache prefix
@@ -18,19 +19,24 @@
 //! a daemon that may already be running), `-image` (no vision-bench
 //! path yet), `-k`/keep-alive-between-epochs (every model still ends
 //! up unloaded either way), and the `benchstat` format (`--format`
-//! stays `text`/`csv`, same information).
+//! has the same information).
+//!
+//! `--workload agent` is llmman's own: concurrent multi-turn sessions
+//! that reuse the prefix cache instead of defeating it. That workload and
+//! all measuring are in `llmman::bench`; docs/bench.md has the usage.
 
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
-use futures::TryStreamExt;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use tokio::io::AsyncBufReadExt;
+use clap::{Parser, ValueEnum};
+use serde_json::{json, Value};
 
+use llmman::bench::workload::{read_sessions, Source, Synthetic};
+use llmman::bench::{chat, run_level, Assistant, Endpoint, Generation, Level, Sample};
 use llmman::daemon;
+use llmman::fmt::columns;
 use llmman::shortnames;
 
 // ---------------------------------------------------------------------------
@@ -61,6 +67,20 @@ struct Args {
         required = true
     )]
     model: Vec<String>,
+
+    /// What to send: one prompt at a time, or concurrent agent sessions.
+    #[arg(long, value_enum, default_value_t = Workload::Prompt)]
+    workload: Workload,
+
+    /// Benchmark this OpenAI-compatible server (vLLM, llama-server, Ollama)
+    /// instead of llmman, e.g. `http://127.0.0.1:8000`. --model is then
+    /// sent as typed, and nothing is pulled or unloaded.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+
+    /// Environment variable holding the API key for --url.
+    #[arg(long, value_name = "VAR", requires = "url")]
+    api_key_env: Option<String>,
 
     /// Prompt sent on every request, tagged with a `[N]` marker per
     /// request (see `build_prompt`). Ignored when --prompt-tokens > 0.
@@ -95,7 +115,9 @@ struct Args {
     temperature: f32,
 
     /// Random seed forwarded to the backend when non-zero; 0 (default)
-    /// omits the field, matching `ollama-bench`'s own `-seed`.
+    /// omits the field, matching `ollama-bench`'s own `-seed`. Also seeds
+    /// the agent workload: use a new one to repeat a run on a server that
+    /// still has the last run's prompts cached.
     #[arg(long, default_value_t = 0, value_name = "N")]
     seed: u64,
 
@@ -103,8 +125,8 @@ struct Args {
     #[arg(long, default_value_t = 300, value_name = "SECONDS")]
     timeout: u64,
 
-    /// Output format: `text` (aligned table) or `csv`.
-    #[arg(long, default_value = "text", value_name = "text|csv")]
+    /// Output format: `text` (aligned table), `csv` or `json`.
+    #[arg(long, default_value = "text", value_name = "text|csv|json")]
     format: String,
 
     /// Write results to this file instead of stdout.
@@ -115,9 +137,54 @@ struct Args {
     #[arg(short = 'v', long)]
     verbose: bool,
 
-    /// Echo each streamed token to stderr as it arrives.
+    /// Echo each streamed token to stderr as it arrives (prompt workload).
     #[arg(long)]
     debug: bool,
+
+    #[command(flatten)]
+    agent: AgentArgs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Workload {
+    /// One request at a time, each prompt new to the prefix cache
+    Prompt,
+    /// Concurrent multi-turn sessions, each turn repeating the history
+    Agent,
+}
+
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Agent workload")]
+struct AgentArgs {
+    /// Sessions to run at once, one level after the other.
+    #[arg(long, value_name = "N", value_delimiter = ',', default_values_t = [1usize, 4, 8, 32])]
+    concurrency: Vec<usize>,
+
+    /// Replay these sessions instead of the built-in ones: a file of OpenAI
+    /// chat-completions request bodies, the last one of each session.
+    #[arg(long, value_name = "FILE")]
+    sessions: Option<PathBuf>,
+
+    /// Requests per built-in session.
+    #[arg(long, value_name = "N", default_value_t = Synthetic::default().turns)]
+    turns: usize,
+
+    /// Target size of the built-in system prompt and tool definitions.
+    #[arg(long, value_name = "N", default_value_t = Synthetic::default().system_tokens)]
+    system_tokens: usize,
+
+    /// Target average size of a built-in tool result.
+    #[arg(long, value_name = "N", default_value_t = Synthetic::default().tool_tokens)]
+    tool_tokens: usize,
+
+    /// Whose assistant turns the history carries.
+    #[arg(long, value_enum, default_value_t)]
+    assistant: Assistant,
+
+    /// Let the model end a turn before --max-tokens, instead of asking for
+    /// `ignore_eos`.
+    #[arg(long)]
+    stop_at_eos: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,9 +200,9 @@ fn main() {
 }
 
 fn run(args: &Args) -> anyhow::Result<()> {
-    if !matches!(args.format.as_str(), "text" | "csv") {
+    if !matches!(args.format.as_str(), "text" | "csv" | "json") {
         anyhow::bail!(
-            "--format must be \"text\" or \"csv\" (got {:?})",
+            "--format must be \"text\", \"csv\" or \"json\" (got {:?})",
             args.format
         );
     }
@@ -144,16 +211,31 @@ fn run(args: &Args) -> anyhow::Result<()> {
         // report an all-zero "success" instead of measuring nothing.
         anyhow::bail!("--epochs must be at least 1");
     }
-    // Unlike `llmman bench` (its former subcommand incarnation), this
-    // binary never spawns the daemon itself — see this file's own doc
-    // comment for why — so it needs an explicit, actionable error
-    // instead of a raw connection-refused a few requests in.
-    if !daemon::server_alive() {
-        anyhow::bail!(
+    let agent = match args.workload {
+        Workload::Agent => Some(Agent::new(args)?),
+        Workload::Prompt if args.agent.sessions.is_some() => {
+            anyhow::bail!("--sessions needs --workload agent")
+        }
+        Workload::Prompt => None,
+    };
+    let timeout = Duration::from_secs(args.timeout);
+    let endpoint = match &args.url {
+        Some(url) => {
+            let key = args.api_key_env.as_ref().map(|var| {
+                std::env::var(var).with_context(|| format!("--api-key-env: read ${var}"))
+            });
+            Endpoint::url(url, key.transpose()?.as_deref(), timeout)?
+        }
+        // Unlike `llmman bench` (its former subcommand incarnation), this
+        // binary never spawns the daemon itself — see this file's own doc
+        // comment for why — so it needs an explicit, actionable error
+        // instead of a raw connection-refused a few requests in.
+        None if !daemon::server_alive() => anyhow::bail!(
             "llmman serve is not running on {} — start it first (`llmman serve`), then retry",
             daemon::bind_addr()
-        );
-    }
+        ),
+        None => Endpoint::daemon(timeout)?,
+    };
     if args.verbose {
         eprintln!(
             "os: {} | arch: {}",
@@ -163,26 +245,45 @@ fn run(args: &Args) -> anyhow::Result<()> {
     }
 
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
-    let client = daemon::async_client_builder()?
-        .timeout(Duration::from_secs(args.timeout))
-        .build()
-        .context("build http client")?;
 
-    let mut results = Vec::with_capacity(args.model.len());
+    let mut prompt_results = Vec::new();
+    let mut agent_results = Vec::new();
     for raw_model in &args.model {
-        let model = shortnames::resolve(raw_model)?;
-        // Fail fast on a bad/unresolvable reference rather than only
-        // discovering it partway through warmup below.
-        daemon::ensure_model_pulled(&model, || Ok(None))?;
+        let model = if args.url.is_some() {
+            raw_model.clone()
+        } else {
+            let model = shortnames::resolve(raw_model)?;
+            // Fail fast on a bad/unresolvable reference rather than only
+            // discovering it partway through warmup below.
+            daemon::ensure_model_pulled(&model, || Ok(None))?;
+            model
+        };
 
-        let samples = bench_one_model(&rt, &client, &model, args);
+        let result = rt.block_on(async {
+            warm_up(&endpoint, &model, args).await?;
+            match &agent {
+                Some(agent) => {
+                    let levels = agent.run(&endpoint, &model, args).await;
+                    agent_results.push((raw_model.clone(), levels));
+                }
+                None => {
+                    let samples = bench_one_model(&endpoint, &model, args).await?;
+                    prompt_results.push((raw_model.clone(), Sample::mean(&samples)));
+                }
+            }
+            anyhow::Ok(())
+        });
         // Unload unconditionally — including on a failed/short-circuited
         // benchmark run — so a model never lingers resident (or
         // contends for VRAM with whatever gets benchmarked next) just
         // because one of its requests errored out. Mirrors
-        // `ollama-bench`'s own unconditional `unloadModel` call.
-        rt.block_on(unload_model(&client, &model));
-        results.push((raw_model.clone(), Sample::mean(&samples?)));
+        // `ollama-bench`'s own unconditional, best-effort `unloadModel`.
+        if args.url.is_none() {
+            if let Err(e) = daemon::unload(&model) {
+                eprintln!("[llmman-bench] WARNING: {model} may still be loaded: {e:#}");
+            }
+        }
+        result?;
     }
 
     let mut out: Box<dyn Write> = match &args.output {
@@ -196,34 +297,135 @@ fn run(args: &Args) -> anyhow::Result<()> {
         ),
         None => Box::new(std::io::stdout()),
     };
-    match args.format.as_str() {
-        "csv" => print_csv(&mut out, &results),
-        _ => print_table(&mut out, &results),
+    match (&agent, args.format.as_str()) {
+        (None, "csv") => print_csv(&mut out, &prompt_results),
+        (None, "json") => print_json(&mut out, &prompt_json(&prompt_results)),
+        (None, _) => print_table(&mut out, &prompt_results),
+        (Some(_), "csv") => print_agent_csv(&mut out, &agent_results),
+        (Some(agent), "json") => print_json(&mut out, &agent.json(&agent_results)),
+        (Some(_), _) => print_agent_table(&mut out, &agent_results),
     }
-    .context("write results")
+    .context("write results")?;
+
+    let levels = || agent_results.iter().flat_map(|(_, levels)| levels);
+    let errors: usize = levels().map(|l| l.errors).sum();
+    if errors > 0 {
+        let first = levels().find_map(|l| l.first_error.as_deref());
+        anyhow::bail!(
+            "{errors} request(s) failed, the first with: {}",
+            first.unwrap_or_default()
+        );
+    }
+    Ok(())
 }
 
-/// Runs every warmup and timed epoch for one model, retrying a short
-/// response as described on `Args::max_tokens`. Returns one `Sample`
-/// per timed epoch (not yet averaged — see `Sample::mean`).
-fn bench_one_model(
-    rt: &tokio::runtime::Runtime,
-    client: &Client,
-    model: &str,
-    args: &Args,
-) -> anyhow::Result<Vec<Sample>> {
+/// The untimed requests of `--warmup`.
+async fn warm_up(endpoint: &Endpoint, model: &str, args: &Args) -> anyhow::Result<()> {
     eprintln!(
-        "[llmman-bench] {model}: {} warmup + {} timed epoch(s)...",
-        args.warmup, args.epochs
+        "[llmman-bench] {model}: {} warmup request(s)...",
+        args.warmup
     );
     for i in 0..args.warmup {
         // Negative variants so they can never collide with a timed
         // epoch's own variant below.
         let variant = -(i as i64 + 1);
         let prompt = build_prompt(&args.prompt, args.prompt_tokens, variant);
-        rt.block_on(one_request(client, model, &prompt, args))?;
+        one_request(endpoint, model, &prompt, args).await?;
+    }
+    Ok(())
+}
+
+/// `--workload agent`: what to replay, and how.
+struct Agent {
+    source: Source,
+    concurrency: Vec<usize>,
+    assistant: Assistant,
+    generation: Generation,
+}
+
+impl Agent {
+    fn new(args: &Args) -> anyhow::Result<Self> {
+        let agent = &args.agent;
+        if agent.concurrency.contains(&0) || agent.turns == 0 {
+            anyhow::bail!("--concurrency and --turns must be at least 1");
+        }
+        let source = match &agent.sessions {
+            Some(path) => Source::Recorded(read_sessions(path)?),
+            None => Source::Synthetic(Synthetic {
+                seed: args.seed,
+                turns: agent.turns,
+                system_tokens: agent.system_tokens,
+                tool_tokens: agent.tool_tokens,
+            }),
+        };
+        Ok(Self {
+            source,
+            concurrency: agent.concurrency.clone(),
+            assistant: agent.assistant,
+            generation: Generation {
+                ignore_eos: !agent.stop_at_eos,
+                ..generation(args)
+            },
+        })
     }
 
+    async fn run(&self, endpoint: &Endpoint, model: &str, args: &Args) -> Vec<Level> {
+        let mut levels = Vec::with_capacity(self.concurrency.len());
+        for (i, &concurrency) in self.concurrency.iter().enumerate() {
+            let sessions = self
+                .source
+                .sessions(concurrency, &format!("{}-{i}", args.seed));
+            eprintln!(
+                "[llmman-bench] {model}: {} session(s), {concurrency} at a time...",
+                sessions.len()
+            );
+            let level = run_level(
+                endpoint,
+                model,
+                sessions,
+                concurrency,
+                &self.generation,
+                self.assistant,
+            )
+            .await;
+            if level.warm_start {
+                eprintln!(
+                    "[llmman-bench] WARNING: the server already had these prompts cached; \
+                     restart it or change --seed for a comparable run."
+                );
+            }
+            levels.push(level);
+        }
+        levels
+    }
+
+    fn json(&self, results: &[(String, Vec<Level>)]) -> Value {
+        let source = match &self.source {
+            Source::Synthetic(synthetic) => json!({"synthetic": synthetic}),
+            Source::Recorded(sessions) => json!({"recorded": {"sessions": sessions.len()}}),
+        };
+        json!({
+            "workload": "agent",
+            "source": source,
+            "assistant": self.assistant,
+            "generation": self.generation,
+            "results": results
+                .iter()
+                .map(|(model, levels)| json!({"model": model, "levels": levels}))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Runs every timed epoch for one model, retrying a short
+/// response as described on `Args::max_tokens`. Returns one `Sample`
+/// per timed epoch (not yet averaged — see `Sample::mean`).
+async fn bench_one_model(
+    endpoint: &Endpoint,
+    model: &str,
+    args: &Args,
+) -> anyhow::Result<Vec<Sample>> {
+    eprintln!("[llmman-bench] {model}: {} timed epoch(s)...", args.epochs);
     let mut samples = Vec::with_capacity(args.epochs as usize);
     let mut short_count = 0u32;
     for epoch in 0..args.epochs {
@@ -234,8 +436,9 @@ fn bench_one_model(
             // attempt*1000`, which repeats once epoch reaches 1000).
             let variant = epoch as i64 * (MAX_SHORT_RESPONSE_RETRIES as i64 + 1) + attempt as i64;
             let prompt = build_prompt(&args.prompt, args.prompt_tokens, variant);
-            let sample = rt.block_on(one_request(client, model, &prompt, args))?;
-            let short = args.max_tokens > 0 && sample.completion_tokens < args.max_tokens;
+            let sample = one_request(endpoint, model, &prompt, args).await?;
+            let short =
+                args.max_tokens > 0 && sample.completion_tokens < u64::from(args.max_tokens);
             if short && attempt < MAX_SHORT_RESPONSE_RETRIES {
                 eprintln!(
                     "[llmman-bench]   epoch {}/{}: short response ({}/{} tokens), retrying \
@@ -373,249 +576,33 @@ fn synthetic_prompt(target_tokens: u32, variant: i64) -> String {
 // One timed request
 // ---------------------------------------------------------------------------
 
-/// One epoch's measurements. `ttft` (time to first streamed token) is
-/// treated as prefill time — the two are inseparable from a plain HTTP
-/// client's view, matching how `ollama-bench` and most black-box LLM
-/// benchmarks approximate the same split.
-#[derive(Debug, Clone, Copy)]
-struct Sample {
-    ttft: Duration,
-    total: Duration,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-}
-
-impl Sample {
-    fn prefill_toks_per_sec(&self) -> f64 {
-        let secs = self.ttft.as_secs_f64();
-        if secs <= 0.0 {
-            0.0
-        } else {
-            self.prompt_tokens as f64 / secs
-        }
-    }
-
-    /// Excludes the one token already counted within `ttft`.
-    fn decode_toks_per_sec(&self) -> f64 {
-        let decode_tokens = self.completion_tokens.saturating_sub(1);
-        let secs = (self.total - self.ttft.min(self.total)).as_secs_f64();
-        if decode_tokens == 0 || secs <= 0.0 {
-            0.0
-        } else {
-            decode_tokens as f64 / secs
-        }
-    }
-
-    /// Averages every field across `samples`. Panics on an empty slice
-    /// (every call site here always has at least one epoch).
-    fn mean(samples: &[Sample]) -> Sample {
-        let n = samples.len().max(1) as u32;
-        let sum = samples.iter().fold(
-            Sample {
-                ttft: Duration::ZERO,
-                total: Duration::ZERO,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            },
-            |acc, s| Sample {
-                ttft: acc.ttft + s.ttft,
-                total: acc.total + s.total,
-                prompt_tokens: acc.prompt_tokens + s.prompt_tokens,
-                completion_tokens: acc.completion_tokens + s.completion_tokens,
-            },
-        );
-        Sample {
-            ttft: sum.ttft / n,
-            total: sum.total / n,
-            prompt_tokens: sum.prompt_tokens / n,
-            completion_tokens: sum.completion_tokens / n,
-        }
+fn generation(args: &Args) -> Generation {
+    Generation {
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        seed: (args.seed > 0).then_some(args.seed),
+        ignore_eos: false,
     }
 }
 
-#[derive(Serialize)]
-struct BenchRequest<'a> {
-    model: &'a str,
-    messages: [BenchMessage; 1],
-    stream: bool,
-    temperature: f32,
-    max_tokens: u32,
-    /// Only present when `--seed` is non-zero.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seed: Option<u64>,
-    stream_options: StreamOptions,
-}
-
-#[derive(Serialize)]
-struct BenchMessage {
-    role: &'static str,
-    content: String,
-}
-
-/// Asks llama-server's OpenAI-compatible streaming endpoint to append a
-/// final chunk carrying real `prompt_tokens`/`completion_tokens` counts.
-#[derive(Serialize)]
-struct StreamOptions {
-    include_usage: bool,
-}
-
-#[derive(Deserialize, Default)]
-struct BenchChunk {
-    #[serde(default)]
-    choices: Vec<BenchChoice>,
-    #[serde(default)]
-    usage: Option<Usage>,
-}
-
-#[derive(Deserialize, Default)]
-struct BenchChoice {
-    #[serde(default)]
-    delta: BenchDelta,
-}
-
-#[derive(Deserialize, Default)]
-struct BenchDelta {
-    #[serde(default)]
-    content: Option<String>,
-    // A thinking-capable model streams reasoning under one of these two
-    // field names instead of `content`, sometimes for its entire token
-    // budget — TTFT has to count the first token of any kind, or a
-    // thinking-heavy response would misreport generation as prefill.
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    thinking: Option<String>,
-}
-
-impl BenchDelta {
-    fn has_any_token(&self) -> bool {
-        [&self.content, &self.reasoning_content, &self.thinking]
-            .into_iter()
-            .any(|f| f.as_deref().is_some_and(|s| !s.is_empty()))
-    }
-
-    /// Every non-empty token field, for `--debug`'s raw echo.
-    fn tokens(&self) -> impl Iterator<Item = &str> {
-        [&self.content, &self.reasoning_content, &self.thinking]
-            .into_iter()
-            .filter_map(|f| f.as_deref())
-            .filter(|s| !s.is_empty())
-    }
-}
-
-#[derive(Deserialize, Default, Clone, Copy)]
-struct Usage {
-    #[serde(default)]
-    prompt_tokens: u32,
-    #[serde(default)]
-    completion_tokens: u32,
-}
-
-/// Sends one streamed chat completion and measures it — see `Sample`.
+/// Sends one prompt and measures it — see `Sample`.
 async fn one_request(
-    client: &Client,
+    endpoint: &Endpoint,
     model: &str,
     prompt: &str,
     args: &Args,
 ) -> anyhow::Result<Sample> {
-    let start = Instant::now();
-    let resp = client
-        .post(format!("{}/v1/chat/completions", daemon::server()))
-        .json(&BenchRequest {
-            model,
-            messages: [BenchMessage {
-                role: "user",
-                content: prompt.to_string(),
-            }],
-            stream: true,
-            temperature: args.temperature,
-            max_tokens: args.max_tokens,
-            seed: (args.seed > 0).then_some(args.seed),
-            stream_options: StreamOptions {
-                include_usage: true,
-            },
-        })
-        .send()
-        .await
-        .context("connect to llmman serve")?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("{model}: server returned {status}: {body}");
-    }
-
-    let byte_stream = resp.bytes_stream().map_err(std::io::Error::other);
-    let mut lines =
-        tokio::io::BufReader::new(tokio_util::io::StreamReader::new(byte_stream)).lines();
-
-    let mut ttft: Option<Duration> = None;
-    let mut usage: Option<Usage> = None;
-    // Set only by the `[DONE]` sentinel, not by the loop simply running
-    // out of lines (a connection dropped mid-response does that too) —
-    // so a truncated stream errors instead of reporting a silently
-    // partial/zeroed-out Sample.
-    let mut saw_done = false;
-    while let Some(line) = lines.next_line().await.context("read response stream")? {
-        let Some(payload) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        if payload == "[DONE]" {
-            saw_done = true;
-            break;
+    let messages = [json!({"role": "user", "content": prompt})];
+    let reply = chat(endpoint, model, &messages, &[], &generation(args), |text| {
+        if args.debug {
+            eprint!("{text}");
         }
-        let Ok(chunk) = serde_json::from_str::<BenchChunk>(payload) else {
-            continue;
-        };
-        if let Some(u) = chunk.usage {
-            usage = Some(u);
-        }
-        if let Some(choice) = chunk.choices.first() {
-            if args.debug {
-                for token in choice.delta.tokens() {
-                    eprint!("{token}");
-                }
-            }
-            if ttft.is_none() && choice.delta.has_any_token() {
-                ttft = Some(start.elapsed());
-            }
-        }
-    }
+    })
+    .await;
     if args.debug {
         eprintln!();
     }
-    let total = start.elapsed();
-
-    if !saw_done {
-        anyhow::bail!(
-            "{model}: stream ended without a [DONE] terminator (connection dropped mid-response?)"
-        );
-    }
-    let usage = usage.ok_or_else(|| {
-        anyhow::anyhow!(
-            "{model}: stream completed without a usage summary — backend may not support \
-             stream_options.include_usage"
-        )
-    })?;
-
-    Ok(Sample {
-        ttft: ttft.unwrap_or(total),
-        total,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
-    })
-}
-
-/// Unloads `model` via the same `keep_alive: 0` + empty-prompt signal
-/// Ollama's `/api/generate` treats as an explicit unload request.
-/// Best-effort and fire-and-forget, like `ollama-bench`'s own
-/// `unloadModel` — a failed unload shouldn't fail the whole run.
-async fn unload_model(client: &Client, model: &str) {
-    let _ = client
-        .post(format!("{}/api/generate", daemon::server()))
-        .json(&serde_json::json!({ "model": model, "keep_alive": 0 }))
-        .send()
-        .await;
+    Ok(reply?.sample)
 }
 
 // ---------------------------------------------------------------------------
@@ -679,35 +666,230 @@ fn print_csv(w: &mut dyn Write, results: &[(String, Sample)]) -> anyhow::Result<
     Ok(())
 }
 
+fn print_json(w: &mut dyn Write, value: &Value) -> anyhow::Result<()> {
+    writeln!(w, "{}", serde_json::to_string_pretty(value)?)?;
+    Ok(())
+}
+
+/// The CSV's columns, under the same names.
+fn prompt_json(results: &[(String, Sample)]) -> Value {
+    let rows: Vec<Value> = results
+        .iter()
+        .map(|(model, s)| {
+            json!({
+                "model": model,
+                "prefill_toks_per_sec": s.prefill_toks_per_sec(),
+                "decode_toks_per_sec": s.decode_toks_per_sec(),
+                "ttft_ms": s.ttft.as_millis() as u64,
+                "total_ms": s.total.as_millis() as u64,
+                "prompt_tokens": s.prompt_tokens,
+                "completion_tokens": s.completion_tokens,
+            })
+        })
+        .collect();
+    json!({"workload": "prompt", "results": rows})
+}
+
+/// `>=` when only some requests reported a count.
+fn cached(level: &Level) -> String {
+    match level.cached_prompt_tokens {
+        None => "unknown".to_string(),
+        Some(n) if level.cached_unknown_requests > 0 => format!(">={n}"),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn print_agent_table(w: &mut dyn Write, results: &[(String, Vec<Level>)]) -> anyhow::Result<()> {
+    let header = [
+        "MODEL",
+        "SESSIONS",
+        "TTFT p50",
+        "TTFT p95",
+        "DECODE tok/s",
+        "OUTPUT tok/s",
+        "WALL",
+        "REQUESTS",
+        "ERRORS",
+        "OUTPUT tok",
+        "PROMPT tok",
+        "LONGEST",
+        "CACHED tok",
+    ];
+    let mut rows = vec![header.map(String::from).to_vec()];
+    let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
+    let secs = |ms: f64| format!("{:.2}s", ms / 1e3);
+    for (model, levels) in results {
+        rows.extend(levels.iter().map(|l| {
+            vec![
+                model.clone(),
+                l.concurrency.to_string(),
+                or_dash(l.ttft_p50_ms.map(secs)),
+                or_dash(l.ttft_p95_ms.map(secs)),
+                or_dash(l.decode_p50_toks_per_sec.map(|v| format!("{v:.1}"))),
+                format!("{:.1}", l.output_toks_per_sec),
+                secs(l.wall_ms),
+                format!("{}/{}", l.completed, l.requests),
+                l.errors.to_string(),
+                l.output_tokens.to_string(),
+                l.prompt_tokens.to_string(),
+                l.max_prompt_tokens.to_string(),
+                cached(l),
+            ]
+        }));
+    }
+    write!(w, "{}", columns(&rows, 2))?;
+    Ok(())
+}
+
+fn print_agent_csv(w: &mut dyn Write, results: &[(String, Vec<Level>)]) -> anyhow::Result<()> {
+    writeln!(
+        w,
+        "model,concurrency,sessions,requests,completed,errors,wall_ms,ttft_p50_ms,ttft_p95_ms,\
+         decode_p50_toks_per_sec,output_toks_per_sec,output_tokens,prompt_tokens,\
+         max_prompt_tokens,cached_prompt_tokens,cached_unknown_requests,warm_start"
+    )?;
+    let number = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_default();
+    for (model, levels) in results {
+        for l in levels {
+            let cached = l
+                .cached_prompt_tokens
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            writeln!(
+                w,
+                "{model},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{},{},{cached},{},{}",
+                l.concurrency,
+                l.sessions,
+                l.requests,
+                l.completed,
+                l.errors,
+                l.wall_ms,
+                number(l.ttft_p50_ms),
+                number(l.ttft_p95_ms),
+                number(l.decode_p50_toks_per_sec),
+                l.output_toks_per_sec,
+                l.output_tokens,
+                l.prompt_tokens,
+                l.max_prompt_tokens,
+                l.cached_unknown_requests,
+                l.warm_start,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample(ttft_ms: u64, total_ms: u64, prompt_tokens: u32, completion_tokens: u32) -> Sample {
-        Sample {
-            ttft: Duration::from_millis(ttft_ms),
-            total: Duration::from_millis(total_ms),
-            prompt_tokens,
-            completion_tokens,
+    fn args(model: &str, format: &str, epochs: u32) -> Args {
+        let epochs = epochs.to_string();
+        Args::parse_from([
+            "llmman-bench",
+            "--model",
+            model,
+            "--format",
+            format,
+            "--epochs",
+            &epochs,
+        ])
+    }
+
+    fn level() -> Level {
+        Level {
+            concurrency: 4,
+            sessions: 4,
+            requests: 32,
+            completed: 31,
+            errors: 1,
+            first_error: Some("boom".into()),
+            wall_ms: 12_345.678,
+            ttft_p50_ms: Some(250.0),
+            ttft_p95_ms: Some(1500.0),
+            decode_p50_toks_per_sec: Some(41.26),
+            output_toks_per_sec: 99.5,
+            output_tokens: 1228,
+            prompt_tokens: 200_000,
+            max_prompt_tokens: 9000,
+            cached_prompt_tokens: Some(150_000),
+            cached_unknown_requests: 0,
+            warm_start: false,
         }
     }
 
-    fn args(model: &str, format: &str, epochs: u32) -> Args {
-        Args {
-            model: vec![model.to_string()],
-            prompt: DEFAULT_PROMPT.to_string(),
-            prompt_tokens: 0,
-            max_tokens: 200,
-            epochs,
-            warmup: 0,
-            temperature: 0.0,
-            seed: 0,
-            timeout: 300,
-            format: format.to_string(),
-            output: None,
-            verbose: false,
-            debug: false,
-        }
+    fn printed(
+        print: impl Fn(&mut dyn Write, &[(String, Vec<Level>)]) -> anyhow::Result<()>,
+        level: Level,
+    ) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        print(&mut out, &[("m".to_string(), vec![level])]).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                line.split([',', ' '])
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_level_is_one_row() {
+        let row = printed(print_agent_table, level()).remove(1);
+        let expected = "m 4 0.25s 1.50s 41.3 99.5 12.35s 31/32 1 1228 200000 9000 150000";
+        assert_eq!(row.join(" "), expected);
+
+        let csv = printed(print_agent_csv, level());
+        assert_eq!(csv[0].len(), csv[1].len());
+        let expected =
+            "m 4 4 32 31 1 12345.68 250.00 1500.00 41.26 99.50 1228 200000 9000 150000 0 false";
+        assert_eq!(csv[1].join(" "), expected);
+    }
+
+    #[test]
+    fn an_absent_cache_count_is_unknown_and_a_partial_one_a_lower_bound() {
+        let with = |cached_prompt_tokens, cached_unknown_requests| Level {
+            cached_prompt_tokens,
+            cached_unknown_requests,
+            ..level()
+        };
+        assert_eq!(cached(&with(None, 31)), "unknown");
+        assert_eq!(cached(&with(Some(0), 0)), "0");
+        assert_eq!(cached(&with(Some(70), 2)), ">=70");
+        let csv = printed(print_agent_csv, with(None, 31)).remove(1);
+        assert_eq!(csv[14], "unknown");
+    }
+
+    #[test]
+    fn agent_json_carries_the_workload_and_every_level() {
+        let args = Args::parse_from(["llmman-bench", "-m", "m", "--workload", "agent"]);
+        let agent = Agent::new(&args).unwrap();
+        assert_eq!(agent.concurrency, [1, 4, 8, 32]);
+        let unknown = Level {
+            cached_prompt_tokens: None,
+            ..level()
+        };
+        let value = agent.json(&[("m".to_string(), vec![unknown])]);
+        assert_eq!(value["source"]["synthetic"]["turns"], 8);
+        assert_eq!(value["assistant"], "recorded");
+        assert_eq!(value["generation"]["ignore_eos"], true);
+        let row = &value["results"][0]["levels"][0];
+        assert_eq!(row["ttft_p95_ms"], 1500.0);
+        assert!(row["cached_prompt_tokens"].is_null());
+    }
+
+    #[test]
+    fn run_rejects_agent_flags_that_cannot_work_before_touching_the_network() {
+        let error = |extra: &[&str]| {
+            let args = ["llmman-bench", "-m", "m"].iter().chain(extra);
+            run(&Args::parse_from(args)).unwrap_err().to_string()
+        };
+        assert!(error(&["--sessions", "f"]).contains("--workload agent"));
+        assert!(error(&["--workload", "agent", "--concurrency", "1,0"]).contains("at least 1"));
+        assert!(error(&["--workload", "agent", "--turns", "0"]).contains("at least 1"));
+        assert!(error(&["--url", "localhost:1"]).contains("http://"));
     }
 
     #[test]
@@ -720,52 +902,6 @@ mod tests {
     fn run_rejects_an_unknown_format_before_touching_the_network() {
         let err = run(&args("unused-model", "yaml", 1)).unwrap_err();
         assert!(err.to_string().contains("--format must be"));
-    }
-
-    #[test]
-    fn prefill_toks_per_sec_divides_prompt_tokens_by_ttft() {
-        let s = sample(1000, 5000, 512, 200);
-        assert!((s.prefill_toks_per_sec() - 512.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn decode_toks_per_sec_excludes_the_first_token_already_counted_in_ttft() {
-        let s = sample(1000, 5000, 512, 200);
-        assert!((s.decode_toks_per_sec() - 49.75).abs() < 0.01);
-    }
-
-    #[test]
-    fn decode_toks_per_sec_is_zero_for_a_single_completion_token() {
-        let s = sample(1000, 1000, 512, 1);
-        assert_eq!(s.decode_toks_per_sec(), 0.0);
-    }
-
-    #[test]
-    fn zero_duration_denominators_report_zero_instead_of_dividing_by_zero() {
-        let s = sample(0, 0, 512, 200);
-        assert_eq!(s.prefill_toks_per_sec(), 0.0);
-        assert_eq!(s.decode_toks_per_sec(), 0.0);
-    }
-
-    #[test]
-    fn mean_averages_every_field_across_samples() {
-        let a = sample(1000, 3000, 100, 50);
-        let b = sample(2000, 5000, 200, 150);
-        let m = Sample::mean(&[a, b]);
-        assert_eq!(m.ttft, Duration::from_millis(1500));
-        assert_eq!(m.total, Duration::from_millis(4000));
-        assert_eq!(m.prompt_tokens, 150);
-        assert_eq!(m.completion_tokens, 100);
-    }
-
-    #[test]
-    fn mean_of_a_single_sample_is_itself() {
-        let a = sample(1234, 5678, 111, 222);
-        let m = Sample::mean(&[a]);
-        assert_eq!(m.ttft, a.ttft);
-        assert_eq!(m.total, a.total);
-        assert_eq!(m.prompt_tokens, a.prompt_tokens);
-        assert_eq!(m.completion_tokens, a.completion_tokens);
     }
 
     #[test]
