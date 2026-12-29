@@ -71,13 +71,13 @@ fn openclaw_cost(cost: Option<crate::daemon::ModelCost>) -> serde_json::Value {
     })
 }
 
-/// One row as an openclaw model: the routed name as its id, the plain label as its name, and only
+/// One row as an openclaw model: the routed name as its id, the shown name as its name, and only
 /// what is known (an absent key is left to openclaw). The window is both what it holds and
 /// `contextTokens`, which openclaw otherwise caps at 32k for a local model.
 fn openclaw_model(entry: &ModelEntry) -> serde_json::Value {
     let mut model = serde_json::json!({
         "id": entry.reference,
-        "name": entry.label(),
+        "name": entry.shown(),
         "input": if entry.vision { vec!["text", "image"] } else { vec!["text"] },
         "cost": openclaw_cost(entry.cost),
     });
@@ -382,7 +382,7 @@ mod tests {
         let rows = provider["models"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["id"], "llmman.provider/anthropic/claude-x");
-        assert_eq!(rows[0]["name"], "anthropic/claude-x");
+        assert_eq!(rows[0]["name"], "hosted: anthropic/claude-x");
         assert_eq!(rows[0]["contextWindow"], 200_000);
         assert_eq!(rows[0]["contextTokens"], 200_000);
         assert_eq!(rows[1]["name"], "qwen3.5:0.8b");

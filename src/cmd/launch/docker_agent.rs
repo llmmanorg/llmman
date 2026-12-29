@@ -116,9 +116,8 @@ pub(super) fn docker_agent_config_dir() -> anyhow::Result<PathBuf> {
 /// on. `provider: openai` picks the API client, not the destination —
 /// `base_url` is what aims it here.
 ///
-/// A key is the row's plain id, told apart where two rows share one, and
-/// what `/model` shows. YAML would keep only the last of two equal keys, so
-/// they are made unique first.
+/// A key is what `/model` shows, so it is the row's shown name. YAML would
+/// keep only the last of two equal keys, so they are made unique first.
 ///
 /// `root` gets the `shell` and `filesystem` toolsets — the two
 /// docker-agent's own guidance calls the ones most agents need. It asks
@@ -131,8 +130,7 @@ pub(super) fn docker_agent_config_dir() -> anyhow::Result<PathBuf> {
 /// agent that reaches the model carries one leading system message
 /// whatever the template accepts.
 fn docker_agent_document(models: &ModelList, base_url: &str) -> anyhow::Result<String> {
-    let name = models.display_namer();
-    let keys = models.unique_keys(&name);
+    let keys = models.unique_keys(ModelEntry::shown);
     let start = keys
         .first()
         .context("docker-agent needs a model to start on")?;
@@ -290,12 +288,15 @@ mod tests {
     #[test]
     fn docker_agent_document_routes_an_openai_provider_model_at_the_daemon() {
         let (document, doc) = document_of(vec![hosted("alpha", "m")]);
-        let entry = &doc["models"]["m"];
+        let entry = &doc["models"]["hosted: alpha/m"];
         assert_eq!(entry["provider"], "openai", "{document}");
         assert_eq!(entry["model"], "llmman.provider/alpha/m", "{document}");
         assert_eq!(entry["base_url"], "http://127.0.0.1:17434/v1", "{document}");
         // The agent selects the entry by the key the model map gives it.
-        assert_eq!(doc["agents"]["root"]["model"], "m", "{document}");
+        assert_eq!(
+            doc["agents"]["root"]["model"], "hosted: alpha/m",
+            "{document}"
+        );
     }
 
     /// Every row is a model docker-agent can switch to, the starting one
@@ -310,13 +311,18 @@ mod tests {
         let (document, doc) = document_of(entries.clone());
         let models = doc["models"].as_object().unwrap();
         assert_eq!(models.len(), 3);
-        for (entry, key) in entries.iter().zip(["qwen3.5:0.8b", "a", "b"]) {
+        for (entry, key) in
+            entries
+                .iter()
+                .zip(["qwen3.5:0.8b", "hosted: alpha/a", "hosted: beta/b"])
+        {
             assert_eq!(models[key]["model"], entry.reference.as_str(), "{key}");
         }
         // Written in list order, whatever order the parser keeps them in.
         let at = |key: &str| document.find(&format!("\"{key}\":")).unwrap();
         assert!(
-            at("qwen3.5:0.8b") < at("a") && at("a") < at("b"),
+            at("qwen3.5:0.8b") < at("hosted: alpha/a")
+                && at("hosted: alpha/a") < at("hosted: beta/b"),
             "{document}"
         );
         assert_eq!(doc["agents"]["root"]["model"], "qwen3.5:0.8b");
@@ -343,10 +349,10 @@ mod tests {
             assert_eq!(found, 1, "{}: {document}", entry.reference);
         }
         // The same id of a provider and of a stored model: told apart too.
-        assert!(models.contains_key("alpha/gpt"), "{document}");
-        assert!(models.contains_key("beta/gpt"), "{document}");
+        assert!(models.contains_key("hosted: alpha/gpt"), "{document}");
+        assert!(models.contains_key("hosted: beta/gpt"), "{document}");
         assert!(models.contains_key("gpt"), "{document}");
-        assert_eq!(doc["agents"]["root"]["model"], "alpha/gpt");
+        assert_eq!(doc["agents"]["root"]["model"], "hosted: alpha/gpt");
     }
 
     /// An id that two rows of one provider share (a list can repeat) is
@@ -369,11 +375,11 @@ mod tests {
         };
         let (document, doc) = document_of(vec![seeing, hosted("alpha", "blind")]);
         assert_eq!(
-            doc["models"]["eyes"]["capabilities"]["image"], true,
+            doc["models"]["hosted: alpha/eyes"]["capabilities"]["image"], true,
             "{document}"
         );
         assert_eq!(
-            doc["models"]["blind"]["capabilities"]["image"], false,
+            doc["models"]["hosted: alpha/blind"]["capabilities"]["image"], false,
             "{document}"
         );
         assert_eq!(doc["version"], DOCKER_AGENT_CAPABILITIES_VERSION);
@@ -401,7 +407,7 @@ mod tests {
         let (document, doc) = document_of(vec![hosted("alpha", "blind"), seeing]);
         assert_eq!(doc["version"], "11", "{document}");
         assert_eq!(
-            doc["models"]["eyes"]["capabilities"]["image"], true,
+            doc["models"]["hosted: alpha/eyes"]["capabilities"]["image"], true,
             "{document}"
         );
     }

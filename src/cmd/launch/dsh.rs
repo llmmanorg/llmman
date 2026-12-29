@@ -200,11 +200,10 @@ fn dsh_sections(model: &str, effort: Option<&Effort>, models: &ModelList) -> Dsh
     let reasoning = effort.map_or_else(String::new, |e| {
         format!("  reasoningEffort: {}\n", e.default)
     });
-    let name = models.display_namer();
     let entries: String = models
         .entries()
         .iter()
-        .map(|entry| dsh_model(entry, &name(entry)))
+        .map(|entry| dsh_model(entry, &entry.shown()))
         .collect();
     let listed = if entries.is_empty() {
         " []\n".to_string()
@@ -385,14 +384,22 @@ mod tests {
             .collect();
         let references: Vec<&str> = entries.iter().map(|e| e.reference.as_str()).collect();
         assert_eq!(ids, references);
-        // Two providers' `m` are told apart; the rest keep the plain id.
+        // Two providers' `m` are told apart; a stored model keeps its id.
         let names: Vec<&str> = route["models"]
             .as_array()
             .unwrap()
             .iter()
             .map(|m| m["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["qwen3.5:0.8b", "alpha/m", "beta/m", "other"]);
+        assert_eq!(
+            names,
+            [
+                "qwen3.5:0.8b",
+                "hosted: alpha/m",
+                "hosted: beta/m",
+                "hosted: beta/other"
+            ]
+        );
     }
 
     /// What the catalog says of a model reaches dsh's record of it, and

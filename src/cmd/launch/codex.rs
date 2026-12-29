@@ -324,7 +324,7 @@ fn supports_verbosity(entry: &ModelEntry) -> bool {
     crate::reasoning::accepts_verbosity(entry.provider_id(), &entry.id)
 }
 
-/// One model's catalog entry: its plain id as `display_name`, its window,
+/// One model's catalog entry: its shown name as `display_name`, its window,
 /// its image input, its reasoning levels as presets and whether it takes a
 /// verbosity.
 fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
@@ -341,7 +341,7 @@ fn codex_model_entry(entry: &ModelEntry) -> serde_json::Value {
         .collect();
     let mut model = serde_json::json!({
         "slug": entry.reference,
-        "display_name": entry.id,
+        "display_name": entry.shown(),
         // The catalog cannot omit the field, so codex guesses where every other
         // integration stays quiet.
         "context_window": entry.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
@@ -703,7 +703,7 @@ model = \"gpt-5\"
     }
 
     #[test]
-    fn the_catalog_has_every_row_with_its_plain_id_window_image_input_and_levels() {
+    fn the_catalog_has_every_row_with_its_name_window_image_input_and_levels() {
         let models = ModelList::of(vec![
             row("docker.io/ai/m", Some(32768), true, &["none", "thinking"]),
             row(
@@ -739,7 +739,7 @@ model = \"gpt-5\"
         assert_eq!(entry["default_reasoning_level"], "medium");
         // `max` is not a codex level; no window is codex's fallback.
         assert_eq!(efforts(&rows[1]), ["low", "high"]);
-        assert_eq!(rows[1]["display_name"], "gpt");
+        assert_eq!(rows[1]["display_name"], "hosted: p/gpt");
         assert_eq!(rows[1]["context_window"], UNKNOWN_CONTEXT_WINDOW);
         assert_eq!(rows[1]["input_modalities"], serde_json::json!(["text"]));
         assert!(efforts(&rows[2]).is_empty());

@@ -168,7 +168,6 @@ fn encoded_len(text: &str, windows: bool) -> usize {
 /// daemon routes. Muse Code drops a row whose profile is not its session's,
 /// `tbh`.
 fn muse_catalog(models: &ModelList) -> serde_json::Value {
-    let label = models.display_namer();
     let rows: Vec<serde_json::Value> = models
         .entries()
         .iter()
@@ -178,7 +177,7 @@ fn muse_catalog(models: &ModelList) -> serde_json::Value {
                 "model_id": entry.reference,
                 "provider_id": "meta",
                 "profile_id": "tbh",
-                "display_label": label(entry),
+                "display_label": entry.shown(),
                 "context_limit": context_limit,
                 "output_limit": entry
                     .max_output

@@ -318,10 +318,9 @@ fn write_cline_models_at(data_dir: &Path, models: &ModelList) -> anyhow::Result<
         .as_object_mut()
         .context("Cline models.json providers.ollama.models is not a JSON object")?;
     registered.retain(|key, _| !key.starts_with(CLINE_MODEL_KEY_PREFIX));
-    let name = models.display_namer();
     let keys = models.unique_keys(|entry| format!("{CLINE_MODEL_KEY_PREFIX}{}", entry.label()));
     for (entry, key) in models.entries().iter().zip(keys) {
-        registered.insert(key, cline_model(entry, &name(entry)));
+        registered.insert(key, cline_model(entry, &entry.shown()));
     }
     write_cline_json(&path, raw.as_deref(), &before, &document)
 }
@@ -557,7 +556,7 @@ mod tests {
         };
         // The id is what Cline sends as the model name: the reference.
         let rich = by_id(&rich.reference);
-        assert_eq!(rich["name"], "rich");
+        assert_eq!(rich["name"], "hosted: alpha/rich");
         assert_eq!(rich["contextWindow"], 200_000);
         assert_eq!(rich["maxTokens"], 8000);
         assert_eq!(rich["supportsVision"], true);
@@ -589,7 +588,7 @@ mod tests {
             .map(|m| m["name"].as_str().unwrap())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, ["alpha/gpt", "beta/gpt", "gpt"]);
+        assert_eq!(names, ["gpt", "hosted: alpha/gpt", "hosted: beta/gpt"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
