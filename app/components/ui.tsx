@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { ReactNode, Ref } from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -92,12 +93,13 @@ export function Field({
         <TextInput
           ref={ref}
           accessibilityLabel={label}
-          accessibilityHint={hint}
+          accessibilityHint={error || hint}
           placeholderTextColor={c.textMuted}
           autoCapitalize="none"
           autoCorrect={false}
           spellCheck={false}
           secureTextEntry={secure && !shown}
+          {...(Platform.OS === "web" && error ? ({ "aria-invalid": true } as object) : {})}
           {...input}
           style={[styles.input, { color: c.text }, style]}
         />
