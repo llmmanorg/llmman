@@ -3515,8 +3515,12 @@ async fn a_file_uploaded_with_the_real_xet_client_is_stored_as_the_blob_a_commit
 async fn ollama_gets_a_gguf_manifest_and_its_blob_from_a_second_origin() {
     let s = start().await;
     let gguf = common::gguf(&[("general.architecture", "llama")], &prng(5, 2048));
-    s.push_model("acme/tiny", "main", &[("tiny-Q4_0.gguf", gguf.clone())])
-        .await;
+    let other_quant = common::gguf(&[("general.architecture", "llama")], &prng(6, 2048));
+    let files = [
+        ("tiny-PQ4_0.gguf", other_quant),
+        ("tiny-Q4_0.gguf", gguf.clone()),
+    ];
+    s.push_model("acme/tiny", "main", &files).await;
     let (st, h, body) = s.get_bytes("/v2/acme/tiny/manifests/Q4_0").await;
     assert_eq!(st, 200);
     assert!(h["content-type"]

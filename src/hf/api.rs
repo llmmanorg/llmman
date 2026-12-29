@@ -573,6 +573,37 @@ fn primary_ggufs(files: &[HfFile]) -> Vec<&HfFile> {
     models
 }
 
+/// How `path` names `quant`, ignoring case and taking `-` as `_`: 0 as a whole token, 1 as the
+/// start of a longer quant (`Q4_K` of `Q4_K_M`), `None` if not at all or only inside a token
+/// (`Q2_0` of `PQ2_0`).
+fn quant_rank(path: &str, quant: &str) -> Option<u8> {
+    let (path, quant) = (path.to_uppercase(), quant.to_uppercase().replace('-', "_"));
+    path.replace('-', "_")
+        .match_indices(&quant)
+        .filter(|&(at, _)| !path[..at].ends_with(char::is_alphanumeric))
+        .filter_map(|(at, m)| match path[at + m.len()..].chars().next() {
+            Some('_') => Some(1),
+            // `Q4-K-M` goes on after `Q4-K`, `Q8_0-mtp` does not after `Q8_0`.
+            Some('-') if path[at..][..m.len()].rsplit('_').next()?.contains('-') => Some(1),
+            Some(c) if c.is_alphanumeric() => None,
+            _ => Some(0),
+        })
+        .min()
+}
+
+/// The first of `files` whose path names `quant` best, see [`quant_rank`].
+pub(crate) fn find_quant<T>(
+    files: impl IntoIterator<Item = T>,
+    path: impl Fn(&T) -> &str,
+    quant: &str,
+) -> Option<T> {
+    files
+        .into_iter()
+        .filter_map(|f| Some((quant_rank(path(&f), quant)?, f)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, f)| f)
+}
+
 /// Picks the best GGUF quant from the file listing, returning every
 /// shard of a multi-part split together. `tag` is the user-supplied
 /// quantization hint (e.g. "Q4_K_M") or empty for auto.
@@ -587,11 +618,7 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     }
 
     if !tag.is_empty() && tag != "latest" {
-        let upper = tag.to_uppercase();
-        if let Some(f) = models
-            .iter()
-            .find(|f| f.path.to_uppercase().contains(&upper))
-        {
+        if let Some(f) = find_quant(&models, |f| &f.path, tag) {
             return gguf_shards(&models, f);
         }
         let list: String = models.iter().map(|f| format!("  {}\n", f.path)).collect();
@@ -599,7 +626,7 @@ pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
     }
 
     for pref in QUANT_PREFERENCE {
-        if let Some(f) = models.iter().find(|f| f.path.to_uppercase().contains(pref)) {
+        if let Some(f) = find_quant(&models, |f| &f.path, pref) {
             return gguf_shards(&models, f);
         }
     }
@@ -811,16 +838,13 @@ pub fn select_diffusion_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>>
         let mut models = primary_ggufs(&files);
         models.retain(|f| matches!(parse_gguf_shard(&f.path), GgufName::Standalone));
         for pref in QUANT_PREFERENCE {
-            let matching: Vec<&&HfFile> = models
+            let distilled = models
                 .iter()
-                .filter(|f| f.path.to_uppercase().contains(pref))
-                .collect();
-            if let Some(f) = matching
-                .iter()
-                .find(|f| f.path.to_lowercase().contains("distilled"))
-                .or(matching.first())
+                .filter(|f| f.path.to_lowercase().contains("distilled"));
+            if let Some(f) = find_quant(distilled, |f| &f.path, pref)
+                .or_else(|| find_quant(&models, |f| &f.path, pref))
             {
-                return Ok(vec![(**f).clone()]);
+                return Ok(vec![(*f).clone()]);
             }
         }
         // An unrecognized quant may still have a usable single-file transformer.
@@ -1440,6 +1464,57 @@ mod tests {
         let files = vec![file("model-Q4_K_M.gguf", 50), file("model-Q8_0.gguf", 100)];
         let got = select_gguf(&files, "Q8_0").unwrap();
         assert_eq!(got[0].path, "model-Q8_0.gguf");
+    }
+
+    #[test]
+    fn a_quant_is_not_matched_inside_a_longer_one() {
+        let files = [
+            file("m-BF16.gguf", 40),
+            file("m-F16.gguf", 40),
+            file("m-PQ2_0.gguf", 10),
+            file("m-Q2_0.gguf", 20),
+        ];
+        for (tag, want) in [("Q2_0", 3), ("q2_0", 3), ("PQ2_0", 2), ("F16", 1)] {
+            let got = select_gguf(&files, tag).unwrap();
+            assert_eq!(got[0].path, files[want].path, "{tag}");
+        }
+        let err = select_gguf(&files[2..3], "Q2_0").unwrap_err().to_string();
+        assert!(err.contains("m-PQ2_0.gguf"), "{err}");
+        // Nor by the default order, which has Q8_0 but no PQ8_0.
+        let files = [file("m-PQ8_0.gguf", 20), file("m-Q2_0.gguf", 10)];
+        for select in [select_gguf, select_diffusion_gguf] {
+            assert_eq!(select(&files, "").unwrap()[0].path, "m-Q2_0.gguf");
+        }
+        let files = [file("m-Q4_K_M_L.gguf", 20), file("m-Q4_K_M.gguf", 10)];
+        for select in [select_gguf, select_diffusion_gguf] {
+            assert_eq!(select(&files, "").unwrap()[0].path, "m-Q4_K_M.gguf");
+        }
+    }
+
+    #[test]
+    fn a_quant_is_a_whole_token_before_the_start_of_a_longer_one() {
+        for (tag, paths, want) in [
+            ("Q4_K", &["m-Q4_K_M.gguf", "m-Q4_K.gguf"][..], 1),
+            (
+                "Q4_K",
+                &["m-IQ4_K.gguf", "m-Q4_K_M.gguf", "m-Q4_K_S.gguf"],
+                1,
+            ),
+            ("Q4_K_XL", &["m-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf"], 1),
+            ("UD-Q4_K_XL", &["m-Q4_K_XL.gguf", "m-UD-Q4_K_XL.gguf"], 1),
+            ("Q8_0", &["m-Q8_0-mtp.gguf", "m-Q8_0.gguf"], 0),
+            ("q4-k-m", &["m-Q4_K_S.gguf", "m-Q4_K_M.gguf"], 1),
+            ("Q4_K", &["m-Q4-K-M.gguf", "m-Q4_K.gguf"], 1),
+            ("Q8_0", &["m.pq8_0.gguf", "m.q8_0.gguf"], 1),
+            ("Q8_0", &["m_PQ8_0.gguf", "m_Q8_0.gguf"], 1),
+            ("F16", &["BF16/m-1-of-1.gguf", "F16/m-1-of-1.gguf"], 1),
+            ("F16", &["m-BF16-1-of-1.gguf", "m-F16-1-of-1.gguf"], 1),
+            ("m-Q8_0.gguf", &["m-PQ8_0.gguf", "m-Q8_0.gguf"], 1),
+        ] {
+            let files: Vec<HfFile> = paths.iter().map(|p| file(p, 10)).collect();
+            let got = select_gguf(&files, tag).unwrap();
+            assert_eq!(got[0].path, paths[want], "{tag}");
+        }
     }
 
     #[test]
