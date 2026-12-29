@@ -66,8 +66,10 @@ repo-root `LLAMA_CPP_RELEASE`, `UV_RELEASE`, `MLX_LM_RELEASE` and
 `PYTHON_RELEASE` files, which CI tests against. Renovate bumps
 `LLAMA_CPP_RELEASE` for each new llama.cpp major release (v1.1.0, v2.0.0, ...)
 to its `server` image tag, from which `packaging/llama-build.sh` finds the
-`b<N>` build with the binaries; the others are by hand. ZONOS3 needs `b12425` or later: ask for it with `--llama-cpp-version`
-under `bin`.
+`b<N>` build with the binaries; the others are by hand. When a model needs
+support that no numbered release has yet, the pin is a daily `b<N>` build,
+which names both the image and the binaries, and Renovate still proposes the
+next numbered release.
 
 If that fetch fails, the daemon still starts: the failure is a warning,
 and the first model load that needs llama.cpp retries it and, failing
@@ -183,6 +185,10 @@ tag alone, and `--llama-cpp-version latest` takes upstream's floating
 latest instead. The option applies only when `serve` starts a new
 daemon: one that is already running keeps its release.
 
+LTX-2 and Nemotron 3.5 Transcribe call `libllama` directly and need `b13733`
+or later; with an older build, also one from `--runtime path`, they fail to
+load with a layout error.
+
 A model whose architecture the pinned llama-server does not recognise fails
 its load with a `500` that names that architecture, instead of the server's
 log.
@@ -193,8 +199,11 @@ llama.cpp's GitHub releases. `LLMMAN_LLM_LIBRARY` overrides the probe; `LLMMAN_D
 shows what it found. On Linux and Windows an NVIDIA host gets the CUDA 13
 build, or CUDA 12 for a CUDA 12 driver, together with the matching `cudart`
 runtime libraries. The Linux CUDA builds need glibc 2.38, and arm64 has CUDA
-13 only; a host that does not fit gets the CPU build. `llmman gpu-discover`
-prints what the probe chose.
+13 only; a host that does not fit gets the CPU build. llama.cpp has published
+no Linux ROCm build since `b13487`, so with the pinned release a Linux ROCm
+host gets the Vulkan build, which runs on the CPU without a Vulkan loader
+(`libvulkan.so.1`) and driver; `--runtime docker` still has ROCm. `llmman
+gpu-discover` prints what the probe chose.
 
 Finding a release uses GitHub's API, which allows 60 requests per hour per IP
 address without a token and 5000 with one. Set `GITHUB_TOKEN` or `GH_TOKEN`
@@ -236,7 +245,8 @@ and their `cudart` companions) that any supported host would pick from that
 release of the selected repo: macOS arm64 and x64; Linux x64 and arm64 (CPU,
 Vulkan), s390x (CPU), x64 ROCm, CUDA 12 and 13 on x64 and CUDA 13 on arm64 (DGX Spark);
 Windows x64 and arm64 (CPU, Vulkan), CUDA 12 and 13 on x64, CUDA 13 on arm64,
-ROCm on x64 and OpenCL (Adreno) on arm64. A mirror job copies exactly that
+ROCm on x64 and OpenCL (Adreno) on arm64. In a release without a Linux ROCm
+build, that host picks the Vulkan one. A mirror job copies exactly that
 list. With `--json` it prints `{"repo", "release", "tag", "assets",
 "missing"}`: `release` is the GitHub tag, `tag` the build tag, and `missing`
 the hosts (`linux-arm64-vulkan`; `<host>/companion` for a missing `cudart`

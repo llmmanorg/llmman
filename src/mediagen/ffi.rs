@@ -312,10 +312,14 @@ pub struct LlamaContextParams {
     pub cb_eval_user_data: *mut c_void,
     pub type_k: u32,
     pub type_v: u32,
+    /// Added mid-struct at b13733.
+    pub type_act: u32,
     /// Added mid-struct at b11669.
     pub moe_cache_size: usize,
     /// Added mid-struct at b12359.
     pub moe_cache_cpu_share: f32,
+    /// Added mid-struct at b13576.
+    pub kv_offload_dir: *const c_char,
     pub abort_callback: *const c_void,
     pub abort_callback_data: *mut c_void,
     pub embeddings: bool,
@@ -608,6 +612,7 @@ pub fn check_context_params(p: &LlamaContextParams) -> Result<()> {
         || p.n_ubatch != 512
         || p.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_AUTO
         || p.type_k != ty::F16
+        || p.type_act != ty::F32
         || !p.offload_kqv
         || !p.op_offload
         || !p.swa_full

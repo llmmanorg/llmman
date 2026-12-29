@@ -4,6 +4,7 @@
 #
 #   v1.0.0-b12359-b1b770d  ->  b12359 (the tag names its build)
 #   v1.1.0                 ->  what that release's nightly-tag.txt names
+#   b13741                 ->  b13741 (a daily build is its own release)
 set -euo pipefail
 
 pin="$(tr -d '[:space:]' <"$(dirname "$0")/../LLAMA_CPP_RELEASE")"

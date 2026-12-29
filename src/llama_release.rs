@@ -607,6 +607,8 @@ fn pattern_version(name: &str, pattern: &str) -> Option<u32> {
 #[derive(Debug)]
 struct AssetQuery {
     must_contain: String,
+    /// The primary of a release that has no `must_contain` one.
+    fallback: Option<String>,
     /// May hold `{tag}`, for a companion named after the release (see
     /// [`AssetQuery::companion`]).
     companion_must_contain: Option<String>,
@@ -627,17 +629,20 @@ impl AssetQuery {
 /// (else the first).
 fn find_primary_asset<'a>(release: &'a Release, query: &AssetQuery) -> Option<&'a Asset> {
     let companion = query.companion(&release.tag_name);
-    release
-        .assets
-        .iter()
-        .filter(|a| {
-            companion
-                .as_ref()
-                .is_none_or(|companion| pattern_version(&a.name, companion).is_none())
-        })
-        .filter_map(|a| Some((pattern_version(&a.name, &query.must_contain)?, a)))
-        .reduce(|best, next| if next.0 > best.0 { next } else { best })
-        .map(|(_, a)| a)
+    let find = |pattern: &str| {
+        release
+            .assets
+            .iter()
+            .filter(|a| {
+                companion
+                    .as_ref()
+                    .is_none_or(|companion| pattern_version(&a.name, companion).is_none())
+            })
+            .filter_map(|a| Some((pattern_version(&a.name, pattern)?, a)))
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })
+            .map(|(_, a)| a)
+    };
+    find(&query.must_contain).or_else(|| find(query.fallback.as_deref()?))
 }
 
 /// The companion of the same `*` version as `primary`, so runtime libraries
@@ -662,6 +667,7 @@ fn cuda_query(major: u32, arch: &str, os: &str, ext: &str, companion: &str) -> A
     AssetQuery {
         companion_must_contain: Some(format!("{companion}{build}")),
         must_contain: build,
+        fallback: None,
         label: format!("cuda-{major}"),
     }
 }
@@ -835,6 +841,7 @@ impl HostDescriptor {
         let arch = self.arch;
         let plain = |must_contain: String| AssetQuery {
             must_contain,
+            fallback: None,
             companion_must_contain: None,
             label: self.accel.name(),
         };
@@ -844,7 +851,12 @@ impl HostDescriptor {
             }
             (HostOs::Linux, Accel::Cpu) => plain(format!("-bin-ubuntu-{arch}.tar.gz")),
             (HostOs::Linux, Accel::Vulkan) => plain(format!("-bin-ubuntu-vulkan-{arch}.tar.gz")),
-            (HostOs::Linux, Accel::Rocm) => plain("-bin-ubuntu-rocm-".into()),
+            // Upstream stopped building this one at b13487 (#35140); Vulkan
+            // drives the same GPUs.
+            (HostOs::Linux, Accel::Rocm) => AssetQuery {
+                fallback: Some(format!("-bin-ubuntu-vulkan-{arch}.tar.gz")),
+                ..plain("-bin-ubuntu-rocm-".into())
+            },
             (HostOs::Linux, Accel::Cuda(major)) => {
                 cuda_query(major, arch, "ubuntu", "tar.gz", "cudart-llama-{tag}")
             }
@@ -1663,6 +1675,13 @@ fn try_ensure_from_network(
                 )
             })?
             .clone();
+        if pattern_version(&asset.name, &query.must_contain).is_none() {
+            eprintln!(
+                "[llmman] {tag} has no {} build: using the Vulkan one, which needs \
+                 libvulkan.so.1 and a Vulkan driver. `--runtime docker` has {0}.",
+                query.label
+            );
+        }
         eprintln!(
             "[llmman] downloading llama-server ({}) {tag}: {}",
             query.label, asset.name
@@ -2084,6 +2103,9 @@ mod tests {
             assert_eq!(build_tag(own), own);
         }
         let pin = default_release();
+        if build_number(pin).is_some() {
+            return;
+        }
         let release = pin.split('-').next().unwrap_or(pin);
         let nums = release.strip_prefix('v').unwrap_or_default().split('.');
         let nums = nums.map(str::parse::<u32>);
@@ -2108,6 +2130,7 @@ mod tests {
         let find = |pattern: &str| {
             let query = AssetQuery {
                 must_contain: pattern.into(),
+                fallback: None,
                 companion_must_contain: None,
                 label: String::new(),
             };
@@ -3786,6 +3809,22 @@ mod tests {
         let listing = list_assets(DEFAULT_REPO, &release);
         assert_eq!(listing.missing, ["linux-arm64-vulkan", "windows-x64-rocm"]);
         assert_eq!(listing.assets.len(), 24);
+    }
+
+    #[test]
+    fn a_linux_rocm_host_gets_the_vulkan_build_only_when_there_is_no_rocm_one() {
+        let query = host_query(HostOs::Linux, "x64", Accel::Rocm);
+        let picked = |release: &Release| find_primary_asset(release, &query).unwrap().name.clone();
+        assert_eq!(
+            picked(&b12359()),
+            "llama-b12359-bin-ubuntu-rocm-10.0-x64.tar.gz"
+        );
+        let without = b12359_without(|n| n.contains("ubuntu-rocm"));
+        assert_eq!(
+            picked(&without),
+            "llama-b12359-bin-ubuntu-vulkan-x64.tar.gz"
+        );
+        assert!(list_assets(DEFAULT_REPO, &without).missing.is_empty());
     }
 
     #[test]

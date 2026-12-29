@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn pin_defaults_to_the_ci_release_and_latest_unpins() {
         let default = crate::llama_release::default_release();
-        assert!(default.starts_with('v'), "{default}");
+        assert!(default.starts_with(['v', 'b']), "{default}");
         assert_eq!(llama_cpp_pin(None), LlamaPin::Default);
         assert_eq!(llama_cpp_pin(None).tag(), Some(default));
         assert_eq!(llama_cpp_pin(Some("latest")), LlamaPin::Latest);
