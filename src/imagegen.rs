@@ -188,21 +188,14 @@ fn b64(path: &PathBuf) -> Result<String> {
 }
 
 /// `llmman run <image model> ["prompt"]`: one-shot when a prompt was
-/// given (or piped), otherwise ollama's `>>> ` loop where every line is
-/// a prompt and `/set` adjusts the options.
+/// given (or piped, see `cmd::run`), otherwise ollama's `>>> ` loop where
+/// every line is a prompt and `/set` adjusts the options.
 pub fn run(model: &str, prompt: &str, interactive: bool, mut opts: ImageOptions) -> Result<()> {
     if !interactive {
-        let p = if prompt.is_empty() {
-            let mut s = String::new();
-            io::stdin().read_line(&mut s)?;
-            s.trim().to_string()
-        } else {
-            prompt.to_string()
-        };
-        if p.is_empty() {
+        if prompt.is_empty() {
             return Ok(());
         }
-        return generate(model, &p, &opts).map(|_| ());
+        return generate(model, prompt, &opts).map(|_| ());
     }
 
     eprintln!(

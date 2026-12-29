@@ -61,7 +61,11 @@ impl HfTokenArgs {
     /// Reads `--hf-token -` from piped stdin now. Whether a pull is needed is
     /// not known yet, and what is left on stdin would be taken as the chat.
     /// A terminal is prompted only when [`Self::for_daemon`] needs the token.
-    fn consume_piped_stdin(&self, stdin: impl Read, terminal: bool) -> anyhow::Result<()> {
+    pub(super) fn consume_piped_stdin(
+        &self,
+        stdin: impl Read,
+        terminal: bool,
+    ) -> anyhow::Result<()> {
         if self.hf_token.as_ref().is_some_and(|t| t.as_str() == "-") && !terminal {
             self.explicit_from(stdin, terminal)?;
         }
