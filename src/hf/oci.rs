@@ -13,7 +13,7 @@
 //! local-directory sources in exactly this format too.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -530,53 +530,102 @@ pub fn write_blob_from_file(
     path: &Path,
     consume: bool,
 ) -> Result<Descriptor> {
-    let dir = layout_dir.join("blobs").join("sha256");
-    std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!("{}-{}.tmp", std::process::id(), next_counter()));
+    if consume {
+        // Owning the file means nobody else is writing it, so hashing it
+        // where it lies and then renaming is safe — and free.
+        let hex = crate::fsutil::sha256_of_file(path)?;
+        return adopt_hashed_file(layout_dir, media_type, path, &hex);
+    }
+    stage_blob_from_file(layout_dir, media_type, path, |_| Ok((Vec::new(), 0)))?.publish()
+}
+
+/// A blob written whole to a temp file of the layout, not yet visible under
+/// its digest. Dropped unpublished, it leaves nothing behind.
+pub struct StagedBlob {
+    tmp: PathBuf,
+    desc: Descriptor,
+    /// Offset and size in the blob of the file it was made from.
+    pub body: (u64, u64),
+}
+
+impl StagedBlob {
+    pub fn descriptor(&self) -> &Descriptor {
+        &self.desc
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Renames the blob to its digest, so readers never see a partial one.
+    pub fn publish(self) -> Result<Descriptor> {
+        // It may have waited for others: to a sweep it is new only now.
+        crate::fsutil::touch(&self.tmp);
+        let dest = self
+            .tmp
+            .with_file_name(&self.desc.digest["sha256:".len()..]);
+        publish_staged_blob(&self.tmp, &dest, self.desc.size as u64)
+            .with_context(|| format!("publish blob {}", self.desc.digest))?;
+        Ok(self.desc.clone())
+    }
+}
+
+impl Drop for StagedBlob {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Stages the file at `path` as a blob, copied and hashed in one pass of
+/// constant memory. `frame` gets the file's size and returns the bytes to put
+/// before it and the number of zero bytes to put after it. A file whose size
+/// changes meanwhile is an error.
+pub fn stage_blob_from_file(
+    layout_dir: &Path,
+    media_type: &str,
+    path: &Path,
+    frame: impl FnOnce(u64) -> Result<(Vec<u8>, u64)>,
+) -> Result<StagedBlob> {
     let mut source =
         std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-
-    // Owning the file means nobody else is writing it, so hashing it
-    // where it lies and then renaming is safe — and free.
-    let ((size, hex), staged) = if consume {
-        let hashed = crate::fsutil::copy_hashing(&mut source, &mut std::io::sink())
-            .with_context(|| format!("hash {}", path.display()))?;
-        (hashed, path.to_path_buf())
-    } else {
-        let mut out = std::fs::File::create(&tmp)?;
-        let copied = crate::fsutil::copy_hashing(&mut source, &mut out)
-            .with_context(|| format!("copy {} into the blob store", path.display()));
-        // Closed before the remove below: Windows refuses to delete an
-        // open file.
-        drop(out);
-        match copied {
-            Ok(copied) => (copied, tmp.clone()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        }
+    let len = |file: &std::fs::File| {
+        file.metadata()
+            .map(|m| m.len())
+            .with_context(|| format!("stat {}", path.display()))
     };
-    drop(source);
-    let digest = format!("sha256:{hex}");
-    let dest = dir.join(digest.trim_start_matches("sha256:"));
+    let size = len(&source)?;
+    let (head, zeros) = frame(size)?;
 
-    // Rename, never write `dest` directly, so readers never see a partial blob.
-    if let Err(e) = publish_staged_blob(&staged, &dest, size) {
-        if !consume {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        return Err(e).with_context(|| format!("publish blob for {}", path.display()));
-    }
-    if !consume {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(Descriptor {
+    let dir = layout_dir.join("blobs").join("sha256");
+    std::fs::create_dir_all(&dir)?;
+    let mut staged = StagedBlob {
+        tmp: dir.join(format!("{}-{}.tmp", std::process::id(), next_counter())),
+        desc: Descriptor::default(),
+        body: (head.len() as u64, size),
+    };
+    // Declared after `staged`, so closed before its drop removes the file:
+    // Windows refuses to delete an open one.
+    let mut out = std::fs::File::create(&staged.tmp)?;
+    let mut body = (&mut source).take(size);
+    let mut blob = head
+        .as_slice()
+        .chain(&mut body)
+        .chain(std::io::repeat(0).take(zeros));
+    let (written, hex) = crate::fsutil::copy_hashing(&mut blob, &mut out)
+        .with_context(|| format!("copy {} into the blob store", path.display()))?;
+    let unread = body.limit();
+    anyhow::ensure!(
+        unread == 0 && len(&source)? == size,
+        "{} changed size while it was read",
+        path.display()
+    );
+    staged.desc = Descriptor {
         media_type: media_type.to_string(),
-        digest,
-        size: size as i64,
+        digest: format!("sha256:{hex}"),
+        size: written as i64,
         ..Default::default()
-    })
+    };
+    Ok(staged)
 }
 
 /// Renames the already-hashed staged file `path` (`hex` is its sha256) into
@@ -920,6 +969,34 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stage_blob_from_file_refuses_a_file_that_changes_size_or_is_gone() {
+        let dir = tempfile();
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("shard.bin");
+        for changed in [&b"weights and more"[..], b"weig", b""] {
+            std::fs::write(&src, b"weights").unwrap();
+            // Runs once the size is known and before the file is read.
+            let staged = stage_blob_from_file(&dir, "", &src, |size| {
+                assert_eq!(size, 7);
+                std::fs::write(&src, changed)?;
+                Ok((vec![1], 1))
+            });
+            let err = staged.err().expect("a changed file must be refused");
+            assert!(err.to_string().contains("changed size"), "{err:#}");
+        }
+        std::fs::remove_file(&src).unwrap();
+        assert!(stage_blob_from_file(&dir, "", &src, |_| Ok((Vec::new(), 0))).is_err());
+
+        assert_eq!(
+            std::fs::read_dir(dir.join("blobs").join("sha256"))
+                .unwrap()
+                .count(),
+            0
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
