@@ -7,7 +7,7 @@ reference; this is the one-line summary of each subcommand.
 |---------|-------------|
 | `serve`   | Start an inference server (Ollama / OpenAI / Anthropic APIs) |
 | `launch`  | Launch an integration (Claude Code, OpenCode, …) with every model and variant available inside it (Gemini CLI takes one model; only claude, codex, opencode, hermes and openclaw read their own last model for a launch with neither flag); `--model`/`--provider` choose the one it starts on (see [providers.md](providers.md#every-model-inside-the-agent)); `--optimizer tk` compacts the output of the agent's shell commands `--optimizer cvmn` asks for terse replies and `--optimizer hdrm` compresses what the agent sends the model (see [optimizers.md](optimizers.md)) |
-| `run`     | Run a model interactively or with a one-shot prompt; piped input is part of the prompt (see [Piped input](#piped-input)) |
+| `run`     | Run a model interactively or with a one-shot prompt; piped input is part of the prompt (see [Piped input](#piped-input) and [The interactive prompt](#the-interactive-prompt)); `--format json\|SCHEMA` sets the format of the reply, `--verbose` prints its timings to stderr, `--hidethinking` leaves the thinking out |
 | `pull`    | Pull a model from a registry or HuggingFace, or from another machine that runs llmman over ssh (`llmman pull user@host:gemma4`; `--as NAME`, `--dry-run`, see [ssh.md](ssh.md)); `--hf-token`/`--hf-token-file` give this pull a token for a gated or private repository ([configuration.md](configuration.md#hugging-face-token)); `run`, `launch` and `transfer` take them too |
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
@@ -52,6 +52,34 @@ llmman run gemma4 < question.txt                    # the whole file is the prom
 * Input must be UTF-8 and at most 16 MiB; anything else is an error, and nothing is sent.
 * With a prompt, image paths are looked for in the prompt only, not in the piped text.
 * A decision model (`--ask`) takes its text from stdin only when none is on the command line.
+
+## The interactive prompt
+
+Without a prompt, in a terminal, `llmman run` opens a chat. The usual editing keys work: the arrows, Home and
+End, Ctrl-W to delete a word, Up and Ctrl-R for earlier messages. Ctrl-J starts a new line, and `"""` starts
+and ends a text of several lines. Ctrl-C drops the line, or stops the reply; Ctrl-D leaves.
+
+| Command | |
+|---------|---|
+| `/set system TEXT` | Set the system message |
+| `/set think VALUE` | `true`, `false`, a variant (see `llmman show`) or `default` |
+| `/set parameter NAME VALUE` | Set an option of the request: `temperature`, `top_p`, `min_p`, `top_k`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop` (text, or a JSON array of texts), `num_predict`, `num_ctx`, `num_thread` |
+| `/set format json\|SCHEMA` | Set the format of the replies: `json`, or a JSON schema |
+| `/set verbose true\|false` | Print the timings each reply carries |
+| `/show` | Show the model and the settings |
+| `/clear` | Forget the conversation, not the settings |
+| `/bye`, `/exit` | Leave |
+| `/help`, `/?` | List the commands |
+
+* `/set system`, `/set parameter NAME` and `/set format` without a value go back to the default. A setting
+  lasts until the chat ends and is sent as a field of each request; what the engine cannot do is its error.
+* A message can start with a path: if the first word has a second `/`, as in `/etc/hosts`, it is a message.
+  For any other message that starts with `/`, type a space first. An unknown command is an error and is not
+  sent.
+* What you type is stored in `run_history.jsonl` beside the store (`~/.local/share/llmman` by default),
+  readable by you alone. Past 1 MiB the older half goes; an input over 64 KiB is not stored.
+  `LLMMAN_NOHISTORY=1` turns this off; delete the file to clear it. `serve` keeps
+  [a log of its own](configuration.md).
 
 ## Raw usage exports
 

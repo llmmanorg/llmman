@@ -1,17 +1,7 @@
 //! `llmman run` — interactive chat or one-shot prompt.
 //!
-//! Interactive mode uses a raw-mode readline ported directly from ollama's
-//! readline package (readline/readline.go, readline/term.go). Paste
-//! detection mirrors ollama exactly:
-//!
-//!   // ollama (Go)
-//!   if i.Terminal.reader.Buffered() > 0 { draining = true }
-//!
-//!   // llmman (Rust)
-//!   if !reader.buffer().is_empty() { draining = true; }
-//!
-//! While draining a paste, '\n' submits the line like Enter; otherwise
-//! it's Ctrl-J multiline, same as ollama.
+//! The interactive prompt is in `prompt`, its history in `history` and what
+//! the flags and `/set` share in `settings`.
 //!
 //! Streamed responses are ported from ollama's `cmd/cmd.go`
 //! (`generate`/`chat`, `displayResponse`, `thinkingOutputOpeningText`/
@@ -19,11 +9,8 @@
 //! in dim grey/bold ANSI, sent over an async reqwest client racing
 //! `tokio::signal::ctrl_c()` so Ctrl-C cancels only the in-flight turn
 //! (mirrors ollama's `context.WithCancel` + `signal.Notify`) instead of
-//! killing the process. In the interactive REPL, raw mode is released
-//! for the duration of each response and re-entered before the next
-//! prompt — mirrors `readline.Instance.Readline()`'s own enter/`defer`
-//! restore — which is why Ctrl-C while typing is read as byte 3 (ISIG
-//! off) but Ctrl-C during a response is a real SIGINT (ISIG back on).
+//! killing the process. The terminal is in raw mode only while a line is
+//! edited, so Ctrl-C during a response is a real SIGINT.
 //!
 //! Image attachments are ported from ollama's `cmd/interactive.go`: when
 //! `/api/show` reports `vision`, image/audio paths in the prompt are
@@ -33,6 +20,7 @@
 use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Context;
 use base64::Engine as _;
@@ -44,9 +32,15 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
 
 use crate::daemon;
+use crate::wire::types::OllamaMetrics;
 
 mod decide;
+mod history;
 mod piped;
+mod prompt;
+mod settings;
+
+use settings::Settings;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -177,12 +171,17 @@ pub struct RunArgs {
     /// Decision models only: `--ask`, with `--choice` and `--level`.
     #[command(flatten)]
     pub ask: decide::Asked,
-    /// Decision models only: `json` prints the whole response.
-    #[arg(long, value_name = "FORMAT", value_parser = ["json"])]
-    pub format: Option<String>,
-    /// Decision models only: show what the answers cost.
+    /// The format of the reply: `json`, or a JSON schema it must match.
+    /// Sent as `format`. For a decision model, `json` prints the whole
+    /// response.
+    #[arg(long, value_name = "json|SCHEMA", value_parser = settings::parse_format)]
+    pub format: Option<serde_json::Value>,
+    /// Print the timings the reply carries to stderr.
     #[arg(long)]
     pub verbose: bool,
+    /// Do not print the model's thinking; it still thinks (see --think).
+    #[arg(long)]
+    pub hidethinking: bool,
     #[arg(
         value_name = "PROMPT",
         trailing_var_arg = true,
@@ -203,30 +202,39 @@ pub(crate) fn variant_parser() -> clap::builder::PossibleValuesParser {
 }
 
 /// Ollama's `think`: a switch or a reasoning level.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
-enum Think<'a> {
+enum Think {
     Switch(bool),
-    Level(&'a str),
+    Level(String),
 }
 
-impl<'a> Think<'a> {
+impl Think {
     /// `--variant`, else `--think`; clap rejects both.
-    fn from_args(args: &'a RunArgs) -> Option<Self> {
+    fn from_args(args: &RunArgs) -> Option<Self> {
         match args.variant.as_deref() {
-            Some("none") => Some(Think::Switch(false)),
-            Some("thinking") => Some(Think::Switch(true)),
-            Some(level) => Some(Think::Level(level)),
+            Some(variant) => Some(Self::from_variant(variant)),
             None => args.think.map(Think::Switch),
+        }
+    }
+
+    /// One of [`variants`].
+    fn from_variant(variant: &str) -> Self {
+        match variant {
+            "none" => Think::Switch(false),
+            "thinking" => Think::Switch(true),
+            level => Think::Level(level.to_string()),
         }
     }
 }
 
-/// Per-request knobs threaded through unchanged from `RunArgs`.
-#[derive(Debug, Clone, Copy)]
+/// What every request of a run is sent and shown with.
+#[derive(Debug, Clone)]
 struct ChatOptions<'a> {
-    think: Option<Think<'a>>,
-    num_predict: Option<u32>,
+    /// What `/set` can change.
+    settings: Settings,
+    /// `--hidethinking`.
+    hide_thinking: bool,
     /// Inverse of `RunArgs::nowordwrap`, matching ollama's
     /// `runOptions.WordWrap` (defaults `true`).
     word_wrap: bool,
@@ -239,19 +247,6 @@ struct ChatOptions<'a> {
     multimodal: bool,
     /// `--keepalive`.
     keep_alive: Option<&'a str>,
-}
-
-impl Default for ChatOptions<'_> {
-    fn default() -> Self {
-        Self {
-            think: None,
-            num_predict: None,
-            word_wrap: true,
-            api_key: None,
-            multimodal: false,
-            keep_alive: None,
-        }
-    }
 }
 
 pub fn run(args: &RunArgs) -> anyhow::Result<()> {
@@ -332,6 +327,11 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
             // is a picture (ollama's `CapabilityImage` branch of
             // RunHandler, before it dropped image generation).
             if info.image() {
+                anyhow::ensure!(
+                    args.format.is_none() && !args.verbose,
+                    "{} generates images, so --format and --verbose don't apply to it",
+                    args.model
+                );
                 let opts = crate::imagegen::ImageOptions {
                     media: if args.video {
                         crate::imagegen::Media::Video
@@ -391,8 +391,8 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     };
 
     let opts = ChatOptions {
-        think: Think::from_args(args),
-        num_predict: args.num_predict,
+        settings: Settings::from_args(args),
+        hide_thinking: args.hidethinking,
         word_wrap: !args.nowordwrap,
         api_key: api_key.as_deref(),
         multimodal,
@@ -400,7 +400,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     };
 
     if interactive {
-        run_interactive_tty(&mut Chat::new(&model, opts)?)
+        prompt::run(&model, &mut Chat::new(&model, opts)?)
     } else {
         let piped = piped::text(!prompt.is_empty())?;
         // Without a prompt, what is piped is the prompt.
@@ -416,7 +416,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
             // `tokio::select!` in `chat_submit` — see that fn's doc comment.
             let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
             let client = chat_client(opts.api_key)?;
-            chat_submit(&rt, &client, &model, &mut Vec::new(), &piped, prompt, opts)?;
+            chat_submit(&rt, &client, &model, &mut Vec::new(), &piped, prompt, &opts)?;
         }
         Ok(())
     }
@@ -541,20 +541,16 @@ fn chat_client(api_key: Option<&str>) -> anyhow::Result<Client> {
 #[derive(Serialize)]
 struct ChatReq<'a> {
     model: &'a str,
-    messages: &'a [Msg],
+    messages: Vec<&'a Msg>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     keep_alive: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    think: Option<Think<'a>>,
+    think: Option<&'a Think>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    options: Option<ChatReqOptions>,
-}
-
-#[derive(Serialize)]
-struct ChatReqOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    num_predict: Option<u32>,
+    format: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    options: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -859,6 +855,41 @@ fn wrap_write(content: &str, wrap: bool, state: &mut WrapState) {
     io::stdout().flush().ok();
 }
 
+/// `--verbose`: a line for each metric the reply carried, none for the rest.
+fn timing_text(metrics: &OllamaMetrics) -> String {
+    let time = |ns: Option<u64>| ns.map(|ns| format!("{:?}", Duration::from_nanos(ns)));
+    let count = |n: Option<u64>| n.map(|n| format!("{n} token(s)"));
+    let rate = |n: Option<u64>, ns: Option<u64>| {
+        let (n, ns) = (n?, ns.filter(|&ns| ns > 0)?);
+        Some(format!("{:.2} tokens/s", n as f64 * 1e9 / ns as f64))
+    };
+    let cached = metrics.prompt_eval_cached_count;
+    // Cached tokens are in the count, but took none of the time.
+    let evaluated = metrics
+        .prompt_eval_count
+        .map(|n| n.saturating_sub(cached.unwrap_or(0)));
+    [
+        ("total duration:", time(metrics.total_duration)),
+        ("load duration:", time(metrics.load_duration)),
+        ("prompt eval count:", count(metrics.prompt_eval_count)),
+        ("prompt cached count:", count(cached)),
+        ("prompt eval duration:", time(metrics.prompt_eval_duration)),
+        (
+            "prompt eval rate:",
+            rate(evaluated, metrics.prompt_eval_duration),
+        ),
+        ("eval count:", count(metrics.eval_count)),
+        ("eval duration:", time(metrics.eval_duration)),
+        (
+            "eval rate:",
+            rate(metrics.eval_count, metrics.eval_duration),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some(format!("{name:<22}{}\n", value?)))
+    .collect()
+}
+
 /// Mirrors ollama's `progress.NewSpinner("")` (`chat`/`generate` in
 /// cmd.go): a braille spinner shown until the first streamed response
 /// object arrives, same glyphs and 100ms tick. Unlike ollama, only shown
@@ -894,21 +925,22 @@ impl Drop for SpinnerGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Interactive — TTY path
+// Interactive
 // ---------------------------------------------------------------------------
 
 /// What the interactive loop does with what is typed: a chat turn, or for a
 /// decision model (see [`decide`]) a text or questions about it. The loop
-/// owns reading, paste handling, `"""` blocks and `/` commands.
+/// ([`prompt::run`]) owns reading, `"""` blocks and `/` commands.
 trait Turns {
     /// Whether an image path is a file to attach, not an unknown `/` command.
-    #[cfg_attr(not(unix), allow(dead_code))]
     fn multimodal(&self) -> bool;
-    /// One submitted message, with the terminal out of raw mode so Ctrl-C
-    /// reaches the request.
+    /// One submitted message. An error is of this turn, not the end of the
+    /// session.
     fn submit(&mut self, content: String) -> anyhow::Result<()>;
     /// `/clear`.
     fn clear(&mut self);
+    /// What `/set` changes, or `None` if there is nothing to set.
+    fn settings(&mut self) -> Option<&mut Settings>;
 }
 
 /// A conversation with a chat model over `/api/chat`.
@@ -939,168 +971,31 @@ impl Turns for Chat<'_> {
     }
 
     fn submit(&mut self, content: String) -> anyhow::Result<()> {
-        chat_submit(
+        let before = self.messages.len();
+        let result = chat_submit(
             &self.rt,
             &self.client,
             self.model,
             &mut self.messages,
             "",
             content,
-            self.opts,
-        )
+            &self.opts,
+        );
+        if result.is_err() {
+            // What the server refused must not go out with the next turn.
+            self.messages.truncate(before);
+        }
+        result
     }
 
     fn clear(&mut self) {
         self.messages.clear();
         eprintln!("Conversation cleared.");
     }
-}
 
-fn run_interactive_tty(turns: &mut dyn Turns) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        run_interactive_unix(turns)
+    fn settings(&mut self) -> Option<&mut Settings> {
+        Some(&mut self.opts.settings)
     }
-    #[cfg(not(unix))]
-    {
-        // Windows fallback: basic cooked-mode loop
-        run_interactive_cooked(turns)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Interactive — Unix raw-mode readline (ported from ollama readline package)
-// ---------------------------------------------------------------------------
-
-#[cfg(unix)]
-fn run_interactive_unix(turns: &mut dyn Turns) -> anyhow::Result<()> {
-    use unix_readline::Readline;
-
-    let mut rl = Readline::new()?;
-    let mut multiline: Option<String> = None; // Some while inside """
-                                              // Accumulates lines while rl.pasting, mirrors ollama's `sb`.
-    let mut paste_sb = String::new();
-
-    loop {
-        // ". " is ollama's AltPrompt: shown both inside a """ block
-        // and while a bracketed paste is still accumulating.
-        let prompt = if multiline.is_some() || !paste_sb.is_empty() {
-            ". "
-        } else {
-            "> "
-        };
-
-        let line = match rl.readline(prompt) {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(unix_readline::ReadlineError::Interrupted) => {
-                multiline = None;
-                paste_sb.clear();
-                continue;
-            }
-        };
-
-        // ── Bracketed paste accumulation ────────────────────────────────────
-        // Mirrors `case scanner.Pasting: fmt.Fprintln(&sb, line); continue`
-        // rl.pasting is true while between \x1b[200~ and \x1b[201~.
-        // While pasting, ACCUMULATE into paste_sb WITHOUT submitting.
-        // When pasting ends, the final line falls through to normal handling
-        // with paste_sb prepended — same as ollama's `default: sb.WriteString`.
-        if rl.pasting {
-            paste_sb.push_str(&line);
-            paste_sb.push('\n');
-            continue;
-        }
-
-        // Not pasting: prepend any accumulated paste content to this line.
-        // (ollama: `default: sb.WriteString(line)` then submit if sb.Len()>0)
-        let line = if !paste_sb.is_empty() {
-            let mut full = std::mem::take(&mut paste_sb);
-            full.push_str(&line);
-            full
-        } else {
-            line
-        };
-
-        // ── """ multiline mode ───────────────────────────────────────────────
-        if let Some(ref mut buf) = multiline {
-            if let Some(content) = line.strip_suffix("\"\"\"") {
-                buf.push_str(content);
-                let full = std::mem::take(buf).trim_end_matches('\n').to_string();
-                multiline = None;
-                if !full.trim().is_empty() {
-                    submit_turn(&mut rl, turns, full)?;
-                }
-            } else {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-            continue;
-        }
-
-        // ── Slash commands ───────────────────────────────────────────────────
-        match line.trim() {
-            "" => continue,
-            "/bye" | "/exit" => break,
-            "/clear" => {
-                turns.clear();
-                continue;
-            }
-            s if s.starts_with('/') => {
-                // Ollama: a line starting with an image path is a prompt,
-                // not an unknown command, when the model is multimodal.
-                let first_word = s.split_whitespace().next().unwrap_or(s);
-                let is_file = turns.multimodal()
-                    && extract_file_names(s)
-                        .iter()
-                        .any(|f| f.starts_with(first_word));
-                if !is_file {
-                    eprintln!("Unknown command '{first_word}'.");
-                    eprintln!("Commands: /bye  /clear  \"\"\" (multiline)");
-                    continue;
-                }
-            }
-            _ => {}
-        }
-
-        // ── Triple-quote multiline opener ────────────────────────────────────
-        if line.trim_start().starts_with("\"\"\"") {
-            let inner = line.trim_start().trim_start_matches("\"\"\"");
-            if let Some(closed) = inner.strip_suffix("\"\"\"") {
-                let content = closed.to_string();
-                if !content.trim().is_empty() {
-                    submit_turn(&mut rl, turns, content)?;
-                }
-            } else {
-                multiline = Some(inner.to_string() + "\n");
-            }
-            continue;
-        }
-
-        if !line.trim().is_empty() {
-            submit_turn(&mut rl, turns, line)?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Wraps `chat_submit` with the raw-mode toggle that lets Ctrl-C actually
-/// interrupt a streaming response — mirrors ollama's
-/// `readline.Instance.Readline()`, which holds raw mode only around
-/// reading one line. Without this, raw mode (ISIG off) would stay active
-/// through the response too, so Ctrl-C would just sit as an unread byte 3
-/// until the next `rl.readline()` call instead of interrupting now.
-#[cfg(unix)]
-fn submit_turn(
-    rl: &mut unix_readline::Readline,
-    turns: &mut dyn Turns,
-    content: String,
-) -> anyhow::Result<()> {
-    rl.leave_raw();
-    let result = turns.submit(content);
-    rl.enter_raw();
-    result
 }
 
 /// Sends one chat turn and streams the response, racing it against
@@ -1119,7 +1014,7 @@ fn chat_submit(
     messages: &mut Vec<Msg>,
     piped: &str,
     content: String,
-    opts: ChatOptions<'_>,
+    opts: &ChatOptions<'_>,
 ) -> anyhow::Result<()> {
     let user = user_message(piped, content, opts.multimodal)?;
     rt.block_on(chat_submit_async(client, model, messages, user, opts))
@@ -1147,9 +1042,14 @@ async fn chat_submit_async(
     model: &str,
     messages: &mut Vec<Msg>,
     user: Msg,
-    opts: ChatOptions<'_>,
+    opts: &ChatOptions<'_>,
 ) -> anyhow::Result<()> {
     messages.push(user);
+    let settings = &opts.settings;
+    let system = settings
+        .system
+        .clone()
+        .map(|text| Msg::text("system", text));
 
     // Mirrors ollama's `progress.NewSpinner("")`: ticks on stderr until
     // the first token/thinking chunk arrives, so `llmman run` doesn't sit
@@ -1170,13 +1070,12 @@ async fn chat_submit_async(
         .post(format!("{}/api/chat", daemon::server()))
         .json(&ChatReq {
             model,
-            messages,
+            messages: system.iter().chain(messages.iter()).collect(),
             stream: true,
             keep_alive: opts.keep_alive,
-            think: opts.think,
-            options: opts.num_predict.map(|n| ChatReqOptions {
-                num_predict: Some(n),
-            }),
+            think: settings.think.as_ref(),
+            format: settings.format.as_ref(),
+            options: &settings.options,
         })
         .send();
 
@@ -1209,6 +1108,7 @@ async fn chat_submit_async(
     let mut thinking_closed = false;
     let mut wrap = WrapState::default();
     let mut interrupted = false;
+    let mut timing = String::new();
 
     loop {
         let line = tokio::select! {
@@ -1220,9 +1120,16 @@ async fn chat_submit_async(
         if line.is_empty() {
             continue;
         }
-        let Ok(chunk) = serde_json::from_str::<ChatChunk>(&line) else {
+        let Ok(mut chunk) = serde_json::from_str::<ChatChunk>(&line) else {
             continue;
         };
+        if let Some(msg) = chunk.message.as_mut().filter(|_| opts.hide_thinking) {
+            msg.thinking = None;
+            // The spinner goes on until there is something to show.
+            if msg.content.is_empty() && !chunk.done {
+                continue;
+            }
+        }
         // Cleared on the first decoded response object, like ollama's
         // own `fn` callback.
         spinner.stop();
@@ -1248,352 +1155,40 @@ async fn chat_submit_async(
                 wrap = WrapState::default();
             }
             if !msg.content.is_empty() {
-                wrap_write(&msg.content, opts.word_wrap, &mut wrap);
+                // A line break in a JSON string would make it invalid.
+                let word_wrap = opts.word_wrap && settings.format.is_none();
+                wrap_write(&msg.content, word_wrap, &mut wrap);
                 full.push_str(&msg.content);
             }
         }
         if chunk.done {
+            if settings.verbose {
+                // Apart from the chunk, so that an odd metric costs no reply.
+                timing = serde_json::from_str(&line)
+                    .map(|metrics| timing_text(&metrics))
+                    .unwrap_or_default();
+            }
             break;
         }
     }
 
     if interrupted {
+        // The next prompt needs a line of its own, and its colour back.
+        if !plain_text {
+            println!("{COLOR_DEFAULT}");
+        }
         return Ok(());
     }
 
     println!("\n");
+    eprint!("{timing}");
     messages.push(Msg::text("assistant", full));
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Unix raw-mode readline — direct port of ollama readline/readline.go
-// ---------------------------------------------------------------------------
-
-#[cfg(unix)]
-mod unix_readline {
-    use std::io::{BufReader, Read, Stdin, Write};
-    use std::os::unix::io::AsRawFd;
-
-    // Character codes — identical to ollama readline/types.go
-    const CHAR_INTERRUPT: u8 = 3; // Ctrl-C
-    const CHAR_EOF: u8 = 4; // Ctrl-D
-    const CHAR_CTRL_J: u8 = 10; // \n  line feed / pasted newline
-    const CHAR_ENTER: u8 = 13; // \r  keyboard Enter
-    const CHAR_ESC: u8 = 27;
-    const CHAR_ESCAPE_EX: u8 = 91; // '[' — second byte of ESC[
-    const CHAR_BACKSPACE: u8 = 127;
-
-    pub enum ReadlineError {
-        Interrupted,
-    }
-
-    // CharBracketedPaste = 50 ('2') — third byte of ESC[ sequence;
-    // reading 3 more bytes gives "00~" (paste start) or "01~" (paste end).
-    // Mirrors ollama readline/types.go: CharBracketedPaste/Start/End.
-    const CHAR_BRACKETED_PASTE: u8 = 50; // '2'
-    const PASTE_START: &[u8; 3] = b"00~";
-    const PASTE_END: &[u8; 3] = b"01~";
-
-    pub struct Readline {
-        reader: BufReader<Stdin>,
-        orig: libc::termios,
-        fd: std::os::unix::io::RawFd,
-        pub pasting: bool, // true while inside \x1b[200~...\x1b[201~
-    }
-
-    impl Readline {
-        /// Enable raw mode + bracketed paste (mirrors ollama SetRawMode + StartBracketedPaste).
-        pub fn new() -> anyhow::Result<Self> {
-            let stdin = std::io::stdin();
-            let fd = stdin.as_raw_fd();
-
-            let orig = unsafe {
-                let mut t: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(fd, &mut t) < 0 {
-                    anyhow::bail!("tcgetattr failed");
-                }
-                t
-            };
-
-            let rl = Self {
-                reader: BufReader::new(stdin),
-                orig,
-                fd,
-                pasting: false,
-            };
-            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &rl.raw_termios()) } < 0 {
-                anyhow::bail!("tcsetattr failed");
-            }
-
-            // Enable bracketed paste for the whole session (toggled off
-            // once, in Drop) — mirrors ollama's own start/end pair
-            // wrapping the entire REPL loop, not each `Readline()` call.
-            print!("\x1b[?2004h");
-            std::io::stdout().flush().ok();
-
-            Ok(rl)
-        }
-
-        /// Raw-mode termios derived from `orig`, mirrors `SetRawMode`.
-        fn raw_termios(&self) -> libc::termios {
-            let mut raw = self.orig;
-            raw.c_iflag &= !(libc::IGNBRK
-                | libc::BRKINT
-                | libc::PARMRK
-                | libc::ISTRIP
-                | libc::INLCR
-                | libc::IGNCR
-                | libc::ICRNL
-                | libc::IXON);
-            raw.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
-            raw.c_cflag &= !(libc::CSIZE | libc::PARENB);
-            raw.c_cflag |= libc::CS8;
-            raw.c_cc[libc::VMIN] = 1;
-            raw.c_cc[libc::VTIME] = 0;
-            raw
-        }
-
-        /// (Re-)enters raw mode — used by `new()` and by `run::submit_turn`
-        /// to undo `leave_raw` before the next `readline()` call.
-        pub fn enter_raw(&self) {
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.raw_termios());
-            }
-        }
-
-        /// Restores cooked (ISIG-enabled) mode for the duration of a
-        /// streamed response, so a real SIGINT reaches `chat_submit`'s
-        /// `ctrl_c()` instead of raw mode swallowing it as a plain byte 3.
-        pub fn leave_raw(&self) {
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-            }
-        }
-
-        /// Read one logical line from the terminal.
-        ///
-        /// Paste detection mirrors ollama readline/readline.go exactly:
-        ///   - After each read, check reader.buffer() (≡ reader.Buffered() in Go)
-        ///   - If non-empty → draining (we are consuming a paste)
-        ///   - CharCtrlJ (\n) while draining → submit (same as Enter)
-        ///   - CharCtrlJ while NOT draining → Ctrl-J multiline continuation
-        ///   - CharEnter (\r) → always submit
-        pub fn readline(&mut self, prompt: &str) -> Result<Option<String>, ReadlineError> {
-            print!("{prompt}");
-            std::io::stdout().flush().ok();
-
-            let mut buf: Vec<u8> = Vec::new();
-            let mut pasted_lines: Vec<String> = Vec::new();
-            let mut draining = false;
-            let mut stop_draining = false;
-            let mut esc = false;
-            let mut esc_ex = false;
-
-            loop {
-                // Apply deferred state from previous iteration (ollama lines 130-134)
-                if stop_draining {
-                    draining = false;
-                    stop_draining = false;
-                }
-
-                // Read exactly one byte
-                let mut b = [0u8; 1];
-                match self.reader.read_exact(&mut b) {
-                    Ok(_) => {}
-                    Err(_) => return Ok(None),
-                }
-                let r = b[0];
-
-                // Paste detection: mirrors `if i.Terminal.reader.Buffered() > 0`
-                if !self.reader.buffer().is_empty() {
-                    draining = true;
-                } else if draining {
-                    stop_draining = true;
-                }
-
-                // ESC sequence handling — mirrors ollama readline.go escex block.
-                // Key addition: CharBracketedPaste ('2') reads 3 more bytes to
-                // detect "00~" (paste start) or "01~" (paste end).
-                if esc_ex {
-                    esc_ex = false;
-                    match r {
-                        CHAR_BRACKETED_PASTE => {
-                            // Read 3 more bytes: "00~" or "01~"
-                            let mut code = [0u8; 3];
-                            if self.reader.read_exact(&mut code).is_ok() {
-                                if &code == PASTE_START {
-                                    self.pasting = true;
-                                } else if &code == PASTE_END {
-                                    self.pasting = false;
-                                }
-                                // Update draining after reading extra bytes
-                                if !self.reader.buffer().is_empty() {
-                                    draining = true;
-                                }
-                            }
-                        }
-                        // Consume the '~' for delete/other 2-byte sequences
-                        51 | 53 | 54 => {
-                            let mut tilde = [0u8; 1];
-                            let _ = self.reader.read_exact(&mut tilde);
-                        }
-                        _ => {} // arrow keys etc. — just skip
-                    }
-                    continue;
-                } else if esc {
-                    esc = false;
-                    if r == CHAR_ESCAPE_EX {
-                        esc_ex = true;
-                    }
-                    continue;
-                }
-
-                match r {
-                    CHAR_INTERRUPT => {
-                        pasted_lines.clear();
-                        buf.clear();
-                        println!();
-                        return Err(ReadlineError::Interrupted);
-                    }
-                    CHAR_EOF => {
-                        // Mirrors ollama's `case CharDelete`: only checks
-                        // the current line's own buffer, so Ctrl-D on a
-                        // fresh empty continuation line exits the whole
-                        // REPL even mid-multiline-entry.
-                        if buf.is_empty() {
-                            println!();
-                            return Ok(None);
-                        }
-                    }
-                    CHAR_ESC => {
-                        esc = true;
-                    }
-                    CHAR_BACKSPACE => {
-                        if !buf.is_empty() {
-                            // Remove last complete UTF-8 codepoint
-                            loop {
-                                match buf.pop() {
-                                    None => break,
-                                    Some(b) if (b & 0xC0) != 0x80 => break, // lead byte
-                                    Some(_) => {} // continuation byte, keep going
-                                }
-                            }
-                            print!("\x08 \x08");
-                            std::io::stdout().flush().ok();
-                        } else if !pasted_lines.is_empty() {
-                            let prev = pasted_lines.pop().unwrap();
-                            print!("\r\x1b[K\x1b[A\r\x1b[K{prompt}{prev}");
-                            std::io::stdout().flush().ok();
-                            buf = prev.into_bytes();
-                        }
-                    }
-                    CHAR_CTRL_J => {
-                        // \n: pasted newline (draining) or Ctrl-J multiline (not draining)
-                        // Mirrors ollama case CharCtrlJ
-                        if !draining {
-                            // Not draining → multiline continuation (Ctrl-J typed)
-                            pasted_lines.push(String::from_utf8_lossy(&buf).to_string());
-                            buf.clear();
-                            println!();
-                            print!(". ");
-                            std::io::stdout().flush().ok();
-                        } else {
-                            // Draining → submit (pasted \n acts like Enter)
-                            return Ok(Some(Self::assemble(&mut buf, &mut pasted_lines)));
-                        }
-                    }
-                    CHAR_ENTER => {
-                        // \r: keyboard Enter → always submit
-                        return Ok(Some(Self::assemble(&mut buf, &mut pasted_lines)));
-                    }
-                    c => {
-                        // Printable ASCII, tab, or UTF-8 bytes
-                        if c >= 32 || c == 9 || c >= 0x80 {
-                            buf.push(c);
-                            let _ = std::io::stdout().write_all(&[c]);
-                            std::io::stdout().flush().ok();
-                        }
-                    }
-                }
-            }
-        }
-
-        fn assemble(buf: &mut Vec<u8>, pasted_lines: &mut Vec<String>) -> String {
-            let last = String::from_utf8_lossy(buf).to_string();
-            buf.clear();
-            println!();
-            if pasted_lines.is_empty() {
-                last
-            } else {
-                let prefix = pasted_lines.join("\n");
-                pasted_lines.clear();
-                format!("{prefix}\n{last}")
-            }
-        }
-    }
-
-    impl Drop for Readline {
-        fn drop(&mut self) {
-            // Disable bracketed paste, restore terminal — mirrors ollama's defer
-            print!("\x1b[?2004l");
-            std::io::stdout().flush().ok();
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Windows / non-TTY fallback (cooked mode)
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-fn run_interactive_cooked(turns: &mut dyn Turns) -> anyhow::Result<()> {
-    use std::io::BufRead;
-    let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
-
-    loop {
-        print!("> ");
-        io::stdout().flush().ok();
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let line = line
-            .trim_end_matches('\n')
-            .trim_end_matches('\r')
-            .to_string();
-        match line.trim() {
-            "" => continue,
-            "/bye" | "/exit" => break,
-            "/clear" => {
-                turns.clear();
-                continue;
-            }
-            _ => {}
-        }
-        if !line.trim().is_empty() {
-            turns.submit(line)?;
-        }
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn chat_options_default_matches_ollamas_own_wordwrap_true_default() {
-        let opts = ChatOptions::default();
-        assert_eq!(opts.think, None);
-        assert_eq!(opts.num_predict, None);
-        assert!(opts.word_wrap);
-        assert!(!opts.multimodal);
-    }
 
     fn parse(argv: &[&str]) -> Result<RunArgs, clap::Error> {
         #[derive(clap::Parser)]
@@ -1633,7 +1228,7 @@ mod tests {
         ])
         .unwrap();
         assert!(!args.ask.is_empty());
-        assert_eq!(args.format.as_deref(), Some("json"));
+        assert_eq!(args.format, Some("json".into()));
         assert_eq!(args.prompt, ["Win", "a", "cruise"]);
 
         let args = parse(&["Win a cruise", "--ask", "Is it spam?"]).unwrap();
@@ -1646,14 +1241,16 @@ mod tests {
     /// `--keepalive` rides on the chat request, and takes negative values.
     #[test]
     fn keepalive_rides_on_the_chat_request() {
+        let options = serde_json::Map::new();
         let body = |keep_alive| {
             serde_json::to_value(ChatReq {
                 model: "m",
-                messages: &[],
+                messages: Vec::new(),
                 stream: true,
                 keep_alive,
                 think: None,
-                options: None,
+                format: None,
+                options: &options,
             })
             .unwrap()
         };
@@ -1663,6 +1260,32 @@ mod tests {
             let args = parse(&["--keepalive", value]).unwrap();
             assert_eq!(args.keepalive.as_deref(), Some(value));
         }
+    }
+
+    /// Only what the reply carried; cached tokens are not in the rate.
+    #[test]
+    fn timing_has_a_line_for_each_metric_there_is() {
+        let text = |json: &str| timing_text(&serde_json::from_str(json).unwrap());
+        assert_eq!(text(r#"{"done": true}"#), "");
+        assert_eq!(
+            text(r#"{"eval_count": 7, "eval_duration": 0}"#),
+            "eval count:           7 token(s)\neval duration:        0ns\n"
+        );
+        assert_eq!(
+            text(
+                r#"{"total_duration": 1500000000, "prompt_eval_count": 30,
+                "prompt_eval_cached_count": 10, "prompt_eval_duration": 500000000,
+                "eval_count": 5, "eval_duration": 1000000000}"#
+            ),
+            "total duration:       1.5s\n\
+             prompt eval count:    30 token(s)\n\
+             prompt cached count:  10 token(s)\n\
+             prompt eval duration: 500ms\n\
+             prompt eval rate:     40.00 tokens/s\n\
+             eval count:           5 token(s)\n\
+             eval duration:        1s\n\
+             eval rate:            5.00 tokens/s\n"
+        );
     }
 
     #[test]

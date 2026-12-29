@@ -143,6 +143,9 @@ tower-http = { version = "0.7", features = ["cors"], optional = true }
 # ConPTY, and its default program is already "the user's login shell".
 portable-pty = { version = "0.9", optional = true }
 libc       = { version = "0.2", optional = true }
+# The interactive prompt of `llmman run` (src/cmd/run/prompt.rs). `buffer-redux`
+# keeps what was typed ahead from one prompt to the next.
+rustyline  = { version = "19", default-features = false, features = ["custom-bindings", "buffer-redux"], optional = true }
 # `llmman pair` draws its QR code in the terminal; no image support.
 qrcode     = { version = "0.14", default-features = false, optional = true }
 tokio-util = { version = "0.7", features = ["io"], optional = true }
@@ -241,6 +244,7 @@ daemon = [
 	"dep:sha2",
 	"dep:hex",
 	"dep:regex",
+	"dep:rustyline",
 	"dep:walkdir",
 	"dep:dunce",
 	"dep:chrono",
