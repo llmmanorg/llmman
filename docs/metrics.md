@@ -25,7 +25,7 @@ scrape_configs:
 
 ## Metric families
 
-Eighteen metric families:
+llmman's own, eighteen:
 
 | Metric | Type | Labels | What it tells you |
 |--------|------|--------|-------------------|
@@ -58,8 +58,41 @@ llmman only notices a dead backend when a request arrives for it, so
 `sum by (instance) (llmman_models_loaded) - sum by (instance) (llmman_model_up)`
 is how many dead backends it has not noticed yet.
 
-Per-token counters are deliberately absent: `llama-server` already
-publishes them on its own `/metrics` when started with `--metrics`.
+## The engine's own metrics
+
+llmman counts no tokens and does not measure an engine's queue or KV cache:
+the engine does. While exactly one model is loaded, the scrape ends with that
+engine's own families, read from its `/metrics` at that moment, with its names,
+labels and values unchanged:
+
+| Engine | Families |
+|--------|----------|
+| vLLM | `vllm:*` |
+| vLLM-Omni | `vllm:*`, `vllm_omni:*` |
+| SGLang | `sglang:*` |
+| llama-server | `llamacpp:*` |
+| `mlx_lm.server`, ds4, speech, image and video workers | none |
+
+* With no model loaded, or more than one, there are no engine families: engines
+  do not all label a series with its model, so two would repeat each other's.
+  `llmman_models_loaded` says which case it is.
+* An engine that does not answer within five seconds is left out of that
+  scrape; llmman's own families are still served.
+* The engine's other families (`process_*`, `python_*`, `http_*`) are left out:
+  under llmman's target they would read as llmman's.
+* `LLMMAN_METRICS` also starts `llama-server` with `--metrics` and SGLang with
+  `--enable-metrics`; vLLM reports by default.
+
+An endpoint picker such as llm-d's reads a pod's queue length, running requests
+and KV-cache use from these:
+
+| | vLLM | SGLang | llama-server |
+|---|---|---|---|
+| Queued | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` | `llamacpp:requests_deferred` |
+| Running | `vllm:num_requests_running` | `sglang:num_running_reqs` | `llamacpp:requests_processing` |
+| KV-cache use | `vllm:kv_cache_usage_perc` | `sglang:token_usage` | not reported |
+
+See [kubernetes.md](kubernetes.md#generating-manifests) for such a pod.
 
 See [configuration.md](configuration.md) for `LLMMAN_METRICS` alongside
 the other daemon settings.

@@ -599,6 +599,18 @@ impl Engine {
             _ => "/health",
         }
     }
+
+    /// The name prefixes of the metric families this engine serves on its own
+    /// `/metrics`; empty for one that has no such route.
+    fn metric_prefixes(self) -> &'static [&'static str] {
+        match self {
+            Engine::LlamaServer => &["llamacpp:"],
+            Engine::Vllm => &["vllm:"],
+            Engine::VllmOmni => &["vllm:", "vllm_omni:"],
+            Engine::Sglang => &["sglang:"],
+            Engine::Mlx | Engine::Ds4 | Engine::Speech => &[],
+        }
+    }
 }
 
 /// A running inference backend: either a local `llama-server`/`vllm`/
@@ -2976,7 +2988,7 @@ async fn resolve_target(
     let mut split_mode_relaxed = false;
     let mut process;
     let mut port = find_free_port()?;
-    let llama_extra_args = backend::extra_args_from_env(backend::LLAMA_ARGS_VAR);
+    let llama_extra_args = backend::llama_extra_args_from_env();
     loop {
         eprintln!("[llmman] loading {model_ref} on port {port}");
         // See backend_ctx_size's doc comment — the value actually
@@ -5015,11 +5027,17 @@ impl Drop for ResponseBodyTimer {
 }
 
 /// Prometheus scrape target. See `crate::metrics`'s module doc comment
-/// for what this exposes, and for why per-token counters are llama-server's
-/// own `/metrics` to serve rather than llmman's.
+/// for what this exposes. The loaded engine's own families follow llmman's
+/// while exactly one model is loaded: engines do not all label a series with
+/// its model, so two would repeat each other's, and an endpoint picker reads
+/// one model per pod.
 async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let (models_loaded, models_loading, models) = {
+    let (models_loaded, models_loading, models, only) = {
         let mut mgr = state.0.manager.lock().await;
+        let only = match mgr.running.values().collect::<Vec<_>>()[..] {
+            [m] => Some((m.process.engine(), m.port)),
+            _ => None,
+        };
         let models = mgr
             .running
             .iter_mut()
@@ -5036,7 +5054,12 @@ async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
                     .map(|slots| u64::from(m.in_flight.saturating_sub(slots))),
             })
             .collect();
-        (mgr.running.len() as u64, mgr.pending_loads as u64, models)
+        (
+            mgr.running.len() as u64,
+            mgr.pending_loads as u64,
+            models,
+            only,
+        )
     };
     let snapshot = metrics::Snapshot {
         version: env!("LLMMAN_VERSION").to_string(),
@@ -5049,10 +5072,54 @@ async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
         models_loading,
         models,
     };
+    let mut body = metrics::render(&snapshot);
+    if let Some((engine, port)) = only {
+        body.push_str(&engine_metrics(&state.0.client, engine, port).await);
+    }
     (
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-        metrics::render(&snapshot),
+        body,
     )
+}
+
+/// How long an engine has to answer its `/metrics`: under Prometheus' default
+/// scrape timeout, so a hung engine costs a scrape its families, not llmman's.
+const ENGINE_METRICS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Largest engine `/metrics` body read.
+const ENGINE_METRICS_LIMIT: usize = 8 << 20;
+
+/// `engine`'s own metric families, read from its `/metrics` on `port`; empty
+/// if it has none or does not answer.
+async fn engine_metrics(client: &Client, engine: Engine, port: u16) -> String {
+    let prefixes = engine.metric_prefixes();
+    if prefixes.is_empty() {
+        return String::new();
+    }
+    let read = async {
+        let mut response = client
+            .get(Target::Local(port).url("/metrics"))
+            .timeout(ENGINE_METRICS_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                body.len() + chunk.len() <= ENGINE_METRICS_LIMIT,
+                "larger than {ENGINE_METRICS_LIMIT} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        anyhow::Ok(String::from_utf8(body)?)
+    };
+    match read.await {
+        Ok(body) => metrics::engine_families(prefixes, &body),
+        Err(e) => {
+            crate::debug_log!("{} /metrics: {e:#}", engine.label());
+            String::new()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

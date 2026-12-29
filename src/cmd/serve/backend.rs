@@ -530,6 +530,16 @@ pub(super) fn extra_args_from_env(var: &str) -> Vec<String> {
     split_quoted_args(std::env::var(var).ok().as_deref()).unwrap_or_default()
 }
 
+/// `LLMMAN_LLAMA_ARGS`, and `--metrics` under `LLMMAN_METRICS`: off unless
+/// asked for, unlike vLLM's.
+pub(super) fn llama_extra_args_from_env() -> Vec<String> {
+    let mut args = extra_args_from_env(LLAMA_ARGS_VAR);
+    if super::metrics_enabled_from_env() && !llama_sets(&args, "--metrics", None) {
+        args.push("--metrics".into());
+    }
+    args
+}
+
 /// Whether the user set llama-server's `flag`: in `extra` (a split
 /// `LLMMAN_LLAMA_ARGS`), or as `env` when llama-server inherits it.
 pub(super) fn llama_sets(extra: &[String], flag: &str, env: Option<&str>) -> bool {
@@ -895,8 +905,8 @@ pub(super) fn sglang_serve_args(
     args
 }
 
-/// [`sglang_serve_args`] plus `LLMMAN_SGLANG_ARGS`, `--port` and `--host`
-/// (see [`append_extra_args`]).
+/// [`sglang_serve_args`] plus `--enable-metrics` under `LLMMAN_METRICS`,
+/// `LLMMAN_SGLANG_ARGS`, `--port` and `--host` (see [`append_extra_args`]).
 pub(super) fn sglang_serve_args_from_env(
     model_dir: &str,
     host: &str,
@@ -905,6 +915,9 @@ pub(super) fn sglang_serve_args_from_env(
     context_length: Option<u32>,
 ) -> Vec<String> {
     let mut args = sglang_serve_args(model_dir, model_name, context_length);
+    if super::metrics_enabled_from_env() {
+        args.push("--enable-metrics".into());
+    }
     append_extra_args(&mut args, extra_args_from_env(SGLANG_ARGS_VAR), host, port);
     args
 }
@@ -1984,6 +1997,27 @@ mod tests {
             )),
             expected
         );
+    }
+
+    /// Once each, and only when llmman's own endpoint is on.
+    #[test]
+    fn llama_server_and_sglang_report_metrics_when_llmman_does() {
+        let _env = EXTRA_ARGS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sglang = || sglang_serve_args_from_env("/m", "127.0.0.1", 41234, "m", None);
+        let count = |args: Vec<String>, flag: &str| args.iter().filter(|a| *a == flag).count();
+        for (enabled, llama_args, expected) in [
+            ("0", "--cache-ram 1", 0),
+            ("1", "--cache-ram 1", 1),
+            ("1", "--metrics", 1),
+        ] {
+            let _metrics = EnvVar::set("LLMMAN_METRICS", enabled);
+            let _llama = EnvVar::set(LLAMA_ARGS_VAR, llama_args);
+            assert_eq!(count(llama_extra_args_from_env(), "--metrics"), expected);
+            let sglang_expected = usize::from(enabled == "1");
+            assert_eq!(count(sglang(), "--enable-metrics"), sglang_expected);
+        }
     }
 
     #[test]

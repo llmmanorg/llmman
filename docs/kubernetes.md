@@ -121,6 +121,67 @@ claim a volume rather than declare one:
 [`deploy/examples/persistent-volume.yaml`](../deploy/examples/persistent-volume.yaml).
 There is no dynamic provisioning: you create the PersistentVolume.
 
+### Generating manifests
+
+`llmman k8s MODEL` prints manifests that serve a model from an `llmman-csi`
+volume. It applies nothing and contacts no cluster:
+
+```console
+$ llmman k8s qwen3.8:27b-nvfp4 --replicas 2 --gpus 1 -n models | kubectl apply -f -
+```
+
+| `--target` | Prints | Example |
+|---|---|---|
+| `deployment` (default) | `llmman serve` in a Deployment, and a Service ([below](#serving-a-mounted-model-with-llmman-serve)) | [`llmman-serve-vllm.yaml`](../deploy/examples/llmman-serve-vllm.yaml) |
+| `kserve` | A KServe `LLMInferenceService` | [`kserve-llminferenceservice.yaml`](../deploy/examples/kserve-llminferenceservice.yaml) |
+| `llm-d` | llm-d's router over `llmman serve` pods | [`llm-d-router.yaml`](../deploy/examples/llm-d-router.yaml) |
+
+The examples are the output for `qwen3.8:27b-nvfp4`, kept in step by a test.
+
+`--engine` is `vllm` (default), `sglang` (not for `kserve`) or `llama-server`
+(`deployment` only); vLLM and SGLang need a safetensors model, llama-server a
+GGUF. `--gpus` is per pod (`nvidia.com/gpu`; edit it for another vendor) and
+sets the tensor parallel size of vLLM and SGLang. `--name`, `--namespace`, `--replicas`
+and `--image` (the engine's) are the rest. Short names and aliases are resolved
+here, so the cluster needs none of your configuration. Credentials are never
+printed: keys come from a Secret, registry credentials from the
+[driver](#registry-authentication).
+
+llmman has no controller, autoscaler or prefill/decode split of its own: those
+are KServe's and llm-d's to configure.
+
+**KServe** (v0.21.0). KServe's own template runs vLLM behind KServe's router.
+Only the model differs: the volume replaces the storage initializer
+(`storageInitializer.enabled: false`), so each node pulls the model once.
+`spec.model.uri` is required but nothing fetches it. Arguments for vLLM, such as
+a tool-call parser, go in the `VLLM_ADDITIONAL_ARGS` environment variable.
+
+**llm-d** (v1.1.0, with Gateway API v1.7.0 and Gateway API Inference Extension
+v1.6.2). The output has the model servers, an `InferencePool`, the endpoint
+picker with the default plugins of llm-d's router chart, and an `HTTPRoute` from
+the Gateway llm-d's guides call `llm-d-inference-gateway`. Install the CRDs and
+that Gateway as the guides describe; the picker needs Kubernetes 1.30. The
+picker scores pods by the
+[engine's own metrics](metrics.md#the-engines-own-metrics), which `llmman serve`
+passes through.
+
+* The picker cannot send an API key, so these pods require none
+  (`LLMMAN_AUTH=off`). Anyone who reaches one can use llmman's whole API, so the
+  `NetworkPolicy` admits only pods of the same namespace: your cluster's network
+  plugin must enforce it, and a gateway whose proxy runs elsewhere must be added
+  to it. The route forwards only `/v1`, and `LLMMAN_VERIFY=enforce` without a
+  trusted key keeps a request from pulling another model. Authenticate clients
+  at the Gateway.
+* The route takes all of the Gateway's `/v1` and does not look at the request's
+  `model`. To serve a second model on that Gateway, give each `HTTPRoute` its own
+  `hostnames`; otherwise the older route gets every request.
+* Prometheus cannot read the picker's own metrics (port 9090) until its service
+  account may create `tokenreviews` and `subjectaccessreviews`, which takes the
+  ClusterRole of llm-d's chart.
+* To tune the router (prefix-cache affinity, flow control), install llm-d's
+  chart for it and apply only the model server and `NetworkPolicy` from here;
+  set the chart's `router.modelServers` to their label and port.
+
 ### Serving a mounted model with llmman serve
 
 `llmman serve` can serve the mounted directory where it is, with llmman's API
@@ -131,14 +192,13 @@ imported into llmman's store or copied
 details).
 
 [`deploy/examples/llmman-serve-vllm.yaml`](../deploy/examples/llmman-serve-vllm.yaml)
-is a Deployment and a Service for a safetensors model. To run it:
+is a Deployment and a Service for a safetensors model; `llmman k8s` prints it
+for yours. To run it:
 
 1. Create the API key Secret the file's header names: a pod binds every
    address, and the daemon refuses to start without keys.
-2. Edit `LLMMAN_MODEL_DIRS` and the volume's `reference`, and the vLLM image
-   if you want another build.
-3. Pin the init container's image to a release that has `LLMMAN_MODEL_DIRS`
-   (`docker.io/ai/llmman:server-<version>`).
+2. Pin the init container's image to a release
+   (`docker.io/ai/llmman:server-<version>`), your `llmman`'s version or newer.
 
 The vLLM image must be Linux with glibc 2.28 or newer (Debian, Ubuntu and Red
 Hat family images; not Alpine) and have `vllm` on its `PATH`, as the
@@ -147,32 +207,34 @@ container copies the `llmman` binary out of an `ai/llmman` image into an
 `emptyDir`, and `llmman serve` with `LLMMAN_RUNTIME=path` starts the image's
 own `vllm`.
 
-Pitfalls:
+What the manifest does and why:
 
-* The image's entrypoint is `vllm serve`, so the manifest sets `command`;
-  `args` alone would pass `serve` to vllm.
+* The image's entrypoint is `vllm serve`, so it sets `command`; `args` alone
+  would pass `serve` to vllm.
 * A vLLM image has no `LLMMAN_RUNTIME=path` or `LLMMAN_HOST=0.0.0.0:17434`,
   which the `ai/llmman` images preset; a loopback bind is unreachable through
   the Service.
-* Set `LLMMAN_MODELS` to a writable directory (the example uses the
-  `emptyDir`): without a writable `$HOME`, `llmman serve` exits at start with
-  only `Permission denied` or `Read-only file system`.
+* `LLMMAN_MODELS` is a writable directory on the `emptyDir`: without a writable
+  `$HOME`, `llmman serve` exits at start with only `Permission denied` or
+  `Read-only file system`.
 * The kubelet mounts volumes before it starts init containers, so a first
   start waits in `Init:0/1` for the model pull. That can exceed the
-  Deployment's default progress deadline of ten minutes, which the example
-  raises.
-* The model loads on the first request, which can take many minutes
-  (`LLMMAN_LOAD_TIMEOUT`, 20 minutes). The example sets
-  `LLMMAN_KEEP_ALIVE=-1` so that the dedicated pod never unloads it.
+  Deployment's default progress deadline of ten minutes, which it raises.
+* The model is named on the command line, so it loads at start and is never
+  unloaded (`LLMMAN_KEEP_ALIVE=-1` keeps a later reload too). That can take many
+  minutes (`LLMMAN_LOAD_TIMEOUT`, 20 minutes). The pod is not ready until it has
+  loaded; if it has not within 25 minutes, the pod is restarted.
+* A rollout replaces one pod at a time, stopping the old one first: the new one
+  needs its GPUs.
 * vLLM needs `/dev/shm` larger than a pod's default 64 MiB.
 * A mounted model cannot be pulled, pushed, copied or removed (the daemon
   answers 400, and `llmman rm` says why) and is not checked against
   `[verify]`; the driver applied that policy when it mounted the volume.
 
-A GGUF volume is served the same way by an image that has `llama-server`, such
-as an `ai/llmman:server-*` image: drop the init container and set
-`command: ["llmman", "serve"]`. A Diffusers pipeline or a speech model is
-refused; those run from the store.
+A GGUF volume is served the same way by an image that has `llama-server`
+(`--engine llama-server`: an `ai/llmman:server-*` image, with no init
+container). A Diffusers pipeline or a speech model is refused; those run from
+the store.
 
 ### Volume attributes
 
@@ -360,7 +422,15 @@ the `[verify]` policy refusing an unsigned artifact; and llama.cpp's
 `llama-server` loading a GGUF from the volume and answering a completion. A
 pod whose `volumeMount` is not `readOnly` cannot write.
 
+`llmman k8s` output for every target passes a server-side dry run on Kubernetes
+1.36 with the CRDs of KServe v0.21.0, Gateway API v1.7.0 and Gateway API
+Inference Extension v1.6.2. KServe v0.21.0's controller accepts the
+`LLMInferenceService` and builds its vLLM Deployment on the volume. llm-d
+v1.1.0's endpoint picker, run from the `llm-d` output with llm-d's vLLM
+simulator in place of vLLM, reads each pod's queue through `llmman serve`; the
+`NetworkPolicy` keeps other namespaces out and the pods refuse other models.
+
 Not verified: vLLM and SGLang pods (they need GPU nodes; the examples are the
-documented way to point them at the volume), SELinux-enforcing nodes (label the
-store directory `container_file_t`, as for any hostPath shared with pods), and
-nodes other than x86_64.
+documented way to point them at the volume), requests through a Gateway,
+SELinux-enforcing nodes (label the store directory `container_file_t`, as for
+any hostPath shared with pods), and nodes other than x86_64.

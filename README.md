@@ -293,7 +293,9 @@ volumes:
         model.csi.modelpack.org/reference: "registry.example.com/models/qwen3-0.6b:latest"
 ```
 
-See [docs/kubernetes.md](docs/kubernetes.md) for the Helm chart, registry
+`llmman k8s MODEL` prints manifests that serve a model from such a volume: a
+Deployment, a KServe `LLMInferenceService`, or llm-d's router over `llmman serve`
+pods. See [docs/kubernetes.md](docs/kubernetes.md) for the Helm chart, registry
 credentials and what it does not do.
 
 ### Compared with Ollama

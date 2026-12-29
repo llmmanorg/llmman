@@ -90,6 +90,13 @@ enum Commands {
     Show(cmd::show::ShowArgs),
     /// Start an inference server (Ollama, OpenAI, Anthropic compatible APIs)
     Serve(cmd::serve::ServeArgs),
+    /// Print Kubernetes manifests that serve a model, for `kubectl apply`
+    ///
+    /// The model is mounted from an llmman-csi volume. Nothing is applied and
+    /// no cluster is contacted.
+    ///
+    /// Example: llmman k8s qwen3.8:27b-nvfp4 --target llm-d --replicas 2
+    K8s(cmd::k8s::K8sArgs),
     /// Run and operate llmman-hub, a deduplicating OCI and Hugging Face
     /// compatible model registry over an llmman store
     ///
@@ -241,6 +248,7 @@ fn main() {
         Commands::Pair(a) => cmd::pair::run(a),
         Commands::Show(a) => cmd::show::run(a),
         Commands::Serve(a) => cmd::serve::run(a),
+        Commands::K8s(a) => cmd::k8s::run(a),
         #[cfg(feature = "hub")]
         Commands::Hub(a) => cmd::hub::run(a),
         Commands::StoreServe(a) => cmd::sshxfer::store_serve(a),

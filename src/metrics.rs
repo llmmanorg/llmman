@@ -5,16 +5,11 @@
 //! Kept in its own module so the exposition format is a pure function
 //! over an owned snapshot, testable without a running daemon.
 //!
-//! Scope is deliberately daemon-level: request flow, queue admission and
-//! model lifecycle — what only llmman knows. Per-token counters (prompt
-//! and eval totals, KV-cache usage) are *not* here, because llmman does
-//! not run inference itself. llama-server does, and it already publishes
-//! exactly those on its own `/metrics` behind `--metrics`. Re-deriving
-//! them here would mean either scraping every backend on every scrape,
-//! or keeping a second copy of numbers the engine already owns and
-//! watching it drift. Ollama's server *is* its runner, so counters like
-//! `ollama_eval_total` belong in the process that produced them; llmman
-//! is not that process.
+//! The families kept here are daemon-level: request flow, queue admission
+//! and model lifecycle — what only llmman knows. What the engine knows
+//! (token counters, its queue, KV-cache usage) is never re-derived: the
+//! route appends the engine's own families as the engine wrote them, through
+//! [`engine_families`].
 //!
 //! Per-provider tokens and cost are in `crate::usage`'s ledger instead: a
 //! bill is asked of history, which counters reset by a restart can't
@@ -735,6 +730,25 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
     out
 }
 
+/// The lines of `body`, an engine's `/metrics` text, whose family name starts
+/// with one of `prefixes`, unchanged. The rest describes the engine's process
+/// or web framework (`process_*`, `python_*`, `http_*`), which under llmman's
+/// target would read as llmman's own.
+pub(crate) fn engine_families(prefixes: &[&str], body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let name = ["# HELP ", "# TYPE "]
+            .iter()
+            .find_map(|comment| line.strip_prefix(comment))
+            .unwrap_or(line);
+        if prefixes.iter().any(|p| name.starts_with(p)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Renders one scrape body from this process's own metrics.
 ///
 /// Copies the store under its lock, then formats without it: a scrape
@@ -1080,6 +1094,32 @@ mod tests {
             );
             assert_eq!(value_of(&rendered, &series), n, "{rendered}");
         }
+    }
+
+    /// Only the engine's families, byte for byte: labels, `le` buckets and
+    /// counter suffixes included.
+    #[test]
+    fn engine_families_are_kept_as_written_and_the_rest_dropped() {
+        let kept = "\
+# HELP vllm:num_requests_waiting Number of requests waiting.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine=\"0\",model_name=\"a:1\"} 3.0
+# TYPE vllm:e2e_request_latency_seconds histogram
+vllm:e2e_request_latency_seconds_bucket{le=\"0.3\"} 1.0
+";
+        let body = format!(
+            "# HELP python_info Python platform information.\n\
+             python_info{{version=\"3.12\"}} 1.0\n{kept}\
+             process_open_fds 31.0\nllmman_models_loaded 9\nvllm_other 1\n# EOF"
+        );
+        assert_eq!(engine_families(&["vllm:"], &body), kept);
+        assert_eq!(
+            engine_families(&["vllm:"], &kept.replace('\n', "\r\n")),
+            kept
+        );
+        assert_eq!(engine_families(&["sglang:"], &body), "");
+        assert_eq!(engine_families(&[], &body), "");
+        assert_eq!(engine_families(&["vllm:"], "<html>vllm: down</html>"), "");
     }
 
     /// The format's three escape sequences, and the one control character

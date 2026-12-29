@@ -6149,6 +6149,70 @@ async fn the_metrics_route_label_is_the_template_not_the_request_path() {
     assert!(!rendered.contains("abc123"), "{rendered}");
 }
 
+/// `GET /metrics` of `state`, as text.
+async fn scrape(state: &AppState) -> String {
+    let resp = handle_metrics(State(state.clone())).await.into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// An engine whose `/metrics` answers `status` with `body`; its port.
+async fn fake_metrics_engine(status: StatusCode, body: &'static str) -> u16 {
+    let app = Router::new().route("/metrics", get(move || async move { (status, body) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// One loaded model's engine families are in the scrape; a second model of
+/// any engine takes them out, and unloading it brings them back.
+#[tokio::test]
+async fn the_scrape_carries_the_engines_families_while_one_model_is_loaded() {
+    const VLLM: &str = "# TYPE vllm:num_requests_waiting gauge\n\
+                        vllm:num_requests_waiting{engine=\"0\"} 2.0\n";
+    let state = test_state();
+    assert!(!scrape(&state).await.contains("vllm:"));
+
+    let vllm = fake_metrics_engine(StatusCode::OK, VLLM).await;
+    mark_loaded(&state, "a:latest", Engine::Vllm, vllm).await;
+    let one = scrape(&state).await;
+    assert!(one.ends_with(VLLM), "{one}");
+    assert!(one.contains("llmman_models_loaded 1\n"), "{one}");
+
+    mark_loaded(&state, "b:latest", Engine::Vllm, vllm).await;
+    let two = scrape(&state).await;
+    assert!(!two.contains("vllm:"), "{two}");
+    assert!(two.contains("llmman_models_loaded 2\n"), "{two}");
+
+    let key = running_key(&state, "b:latest");
+    state.0.manager.lock().await.running.remove(&key);
+    assert_eq!(scrape(&state).await.matches(VLLM).count(), 1);
+}
+
+/// A scrape is not use: it must not keep an idle model loaded.
+#[tokio::test]
+async fn an_engine_that_does_not_report_leaves_llmmans_own_families() {
+    for (engine, status) in [
+        // llama-server without --metrics.
+        (Engine::LlamaServer, StatusCode::NOT_IMPLEMENTED),
+        // No such route: never asked.
+        (Engine::Mlx, StatusCode::OK),
+    ] {
+        let state = test_state();
+        let port = fake_metrics_engine(status, "llamacpp:requests_deferred 1\n").await;
+        mark_loaded(&state, "a:latest", engine, port).await;
+        let last_active = |mgr: &ModelManager| mgr.running.values().next().unwrap().last_active;
+        let before = last_active(&*state.0.manager.lock().await);
+        let scrape = scrape(&state).await;
+        assert!(!scrape.contains("llamacpp:"), "{scrape}");
+        assert!(scrape.contains("llmman_models_loaded 1\n"), "{scrape}");
+        assert_eq!(last_active(&*state.0.manager.lock().await), before);
+    }
+}
+
 /// Three in flight on one slot means two are queued.
 #[tokio::test]
 async fn the_scrape_shows_requests_queued_behind_the_parallel_slots() {

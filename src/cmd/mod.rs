@@ -5,6 +5,7 @@ pub mod gpu_discover;
 pub mod hf_token;
 #[cfg(feature = "hub")]
 pub mod hub;
+pub mod k8s;
 pub mod launch;
 pub mod list;
 pub mod llama_cpp_assets;
