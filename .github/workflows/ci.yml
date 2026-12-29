@@ -92,6 +92,10 @@ env:
   # means new SHA-256s in "Install Pool (e2e)"; the release's
   # checksums.txt lists them.
   POOL_CLI_VERSION: "1.0.16"
+  # Rust toolchain of every job. Pinned: clippy runs with -D warnings, so a
+  # new stable's lints failed main with no change of ours (1.101.0 did, on
+  # 2026-12-24). Bump deliberately, with the fixes for its new lints.
+  RUST_VERSION: "1.101.0"
 
 jobs:
   # --------------------------------------------------------------------------
@@ -195,6 +199,9 @@ jobs:
             runner: macos-15
             go-os: darwin
             binary: llmman
+            cache-workspaces: |
+              .
+              desktop
 
           # ── Windows x86_64 ────────────────────────────────────────────────
           # No linker override; build.rs repacks the Go archive and strips
@@ -239,6 +246,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
           components: clippy
 
@@ -249,6 +257,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+          workspaces: ${{ matrix.cache-workspaces || '.' }}
 
       # ── Windows: set up MSVC with the correct target architecture ─────────
       # msvc-arch is explicit in the matrix so the ARM64 runner gets the ARM64
@@ -309,14 +318,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
             -e HOME=/p -e CARGO_TARGET_DIR=/p/target -e GOTOOLCHAIN=local -e GOARCH="$goarch" \
-            -e CARGO_BUILD_JOBS -e LLMMAN_GIT_DESCRIBE -e LLMMAN_LLAMA_IMAGE_DIGESTS "$image" bash -euxc '
+            -e CARGO_BUILD_JOBS -e RUST_VERSION -e LLMMAN_GIT_DESCRIBE -e LLMMAN_LLAMA_IMAGE_DIGESTS "$image" bash -euxc '
               go=go$(awk "\$1 == \"go\" { print \$2; exit }" go-shim/go.mod)
               url=https://dl.google.com/go/$go.linux-$GOARCH.tar.gz
               curl -fsSL --retry 5 -o /p/go.tgz "$url"
               echo "$(curl -fsSL --retry 5 "$url.sha256")  /p/go.tgz" | sha256sum -c -
               tar -C /p -xzf /p/go.tgz
               curl --proto "=https" --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs |
-                sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+                sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
               PATH=/p/go/bin:/p/.cargo/bin:$PATH cargo build --release'
           cp "$RUNNER_TEMP/portable/target/release/${{ matrix.binary }}" "dist-docker/${{ matrix.binary }}"
           max="$(objdump -T dist-docker/llmman | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
@@ -438,6 +447,66 @@ jobs:
       - name: cargo test --doc
         run: cargo test ${{ env.PROFILE_FLAG }} --target ${{ matrix.target }} --doc
 
+      # ── llmman-desktop for macOS ──────────────────────────────────────────
+      # Built here, not in a `desktop` leg and a .dmg job of their own: GitHub
+      # fails a job that gets no macOS runner in 15 minutes, two in five of
+      # them in late December 2026, so a run asks for as few as it can.
+      - name: llmman-desktop clippy, test and build (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        working-directory: desktop
+        run: |
+          cargo clippy ${{ env.PROFILE_FLAG }} --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo test ${{ env.PROFILE_FLAG }} --locked --target ${{ matrix.target }}
+          cargo build ${{ env.PROFILE_FLAG }} --locked --target ${{ matrix.target }}
+          out="$("target/${{ matrix.target }}/${{ github.event_name != 'pull_request' && 'release' || 'debug' }}/llmman-desktop" --version)"
+          echo "$out"
+          [ "$out" = "llmman-desktop $(../packaging/version.sh)" ] || { echo "::error::reports \"$out\""; exit 1; }
+
+      # llmman.app in a .dmg (packaging/desktop-dmg.sh), ad-hoc signed.
+      - name: Build the .dmg (macOS)
+        if: matrix.target == 'aarch64-apple-darwin' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          packaging/desktop-dmg.sh desktop/target/${{ matrix.target }}/release/llmman-desktop dist-docker/llmman \
+            "$(packaging/version.sh)" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
+
+      - name: Inspect the .dmg (macOS)
+        if: matrix.target == 'aarch64-apple-darwin' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(packaging/version.sh)"
+          mnt="$RUNNER_TEMP/dmg"
+          mkdir -p "$mnt"
+          # attach sometimes fails with "Resource temporarily unavailable"
+          packaging/retry.sh -n 4 -d 5 -- hdiutil attach -nobrowse -readonly -mountpoint "$mnt" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
+          trap 'hdiutil detach -force "$mnt" || true' EXIT
+          app="$mnt/llmman.app"
+          [ -L "$mnt/Applications" ] || { echo "::error::no /Applications symlink"; exit 1; }
+          [ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true ] || { echo "::error::LSUIElement is not true"; exit 1; }
+          [ -s "$app/Contents/Resources/llmman.icns" ] || { echo "::error::no icon"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          lipo "$app/Contents/MacOS/llmman-desktop" -verify_arch arm64
+          lipo "$app/Contents/MacOS/llmman" -verify_arch arm64
+          out="$("$app/Contents/MacOS/llmman-desktop" --version)"
+          echo "$out"
+          [ "$out" = "llmman-desktop $version" ] || { echo "::error::reports \"$out\""; exit 1; }
+          out="$("$app/Contents/MacOS/llmman" --version)"
+          echo "$out"
+          case "$out" in
+          "llmman $version ("*")") ;;
+          *) echo "::error::llmman reports \"$out\""; exit 1 ;;
+          esac
+
+      - name: Upload .dmg (macOS)
+        if: matrix.target == 'aarch64-apple-darwin' && github.event_name != 'pull_request'
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: llmman-desktop-dmg
+          path: dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
+
       # main only: caches the dev profile's dependencies for PRs.
       - name: Warm the dev profile for PRs
         if: github.event_name != 'pull_request'
@@ -525,6 +594,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: riscv64gc-unknown-linux-gnu
 
       # The runner image is in the key: rust-cache's own key has no OS
@@ -613,6 +683,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Rust build artefacts
@@ -644,7 +715,7 @@ jobs:
   # in manylinux_2_28, like `build`). Only --version runs headless. Windows
   # legs upload an exe for desktop-msix under a name `release` skips; the
   # others upload the release asset. aarch64 Windows is main-only, as in
-  # build-windows-arm.
+  # build-windows-arm; macOS is built in `build`.
   # --------------------------------------------------------------------------
   desktop:
     name: Desktop (${{ matrix.target }})
@@ -665,10 +736,6 @@ jobs:
             runner: ubuntu-24.04-arm
             binary: llmman-desktop
             staged: llmman-desktop-aarch64-unknown-linux-gnu
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            binary: llmman-desktop
-            staged: llmman-desktop-aarch64-apple-darwin
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
             binary: llmman-desktop.exe
@@ -688,6 +755,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
           components: clippy, rustfmt
 
@@ -728,9 +796,9 @@ jobs:
           packaging/pull.sh "$image"
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
-            -e HOME=/p -e CARGO_TARGET_DIR=/p/target "$image" bash -euxc '
+            -e HOME=/p -e CARGO_TARGET_DIR=/p/target -e RUST_VERSION "$image" bash -euxc '
               curl --proto "=https" --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs |
-                sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+                sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
               PATH=/p/.cargo/bin:$PATH cargo build --release --locked --manifest-path desktop/Cargo.toml'
           bin="$RUNNER_TEMP/portable/target/release/llmman-desktop"
           max="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
@@ -776,76 +844,6 @@ jobs:
             staged: llmman-desktop.exe
             artifact: desktop-exe-aarch64-pc-windows-msvc
     steps: *desktop-steps
-
-  # --------------------------------------------------------------------------
-  # llmman.app in a .dmg (packaging/desktop-dmg.sh), ad-hoc signed. Main
-  # only: only main uploads the binaries it bundles.
-  # --------------------------------------------------------------------------
-  desktop-dmg:
-    name: Desktop (macOS .dmg)
-    needs: [build, desktop]
-    if: github.event_name != 'pull_request'
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Trailing `*`: a retried upload is `<name>-retry`.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: in
-          pattern: llmman-desktop-aarch64-apple-darwin*
-          merge-multiple: true
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: in
-          pattern: llmman-docker-aarch64-apple-darwin*
-          merge-multiple: true
-
-      - name: Build the .dmg
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist-desktop
-          packaging/desktop-dmg.sh in/llmman-desktop-aarch64-apple-darwin in/llmman \
-            "$(packaging/version.sh)" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
-
-      - name: Inspect the .dmg
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(packaging/version.sh)"
-          mnt="$RUNNER_TEMP/dmg"
-          mkdir -p "$mnt"
-          # attach sometimes fails with "Resource temporarily unavailable"
-          packaging/retry.sh -n 4 -d 5 -- hdiutil attach -nobrowse -readonly -mountpoint "$mnt" dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
-          trap 'hdiutil detach -force "$mnt" || true' EXIT
-          app="$mnt/llmman.app"
-          [ -L "$mnt/Applications" ] || { echo "::error::no /Applications symlink"; exit 1; }
-          [ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true ] || { echo "::error::LSUIElement is not true"; exit 1; }
-          [ -s "$app/Contents/Resources/llmman.icns" ] || { echo "::error::no icon"; exit 1; }
-          codesign --verify --deep --strict --verbose=2 "$app"
-          lipo "$app/Contents/MacOS/llmman-desktop" -verify_arch arm64
-          lipo "$app/Contents/MacOS/llmman" -verify_arch arm64
-          out="$("$app/Contents/MacOS/llmman-desktop" --version)"
-          echo "$out"
-          [ "$out" = "llmman-desktop $version" ] || { echo "::error::reports \"$out\""; exit 1; }
-          out="$("$app/Contents/MacOS/llmman" --version)"
-          echo "$out"
-          case "$out" in
-          "llmman $version ("*")") ;;
-          *) echo "::error::llmman reports \"$out\""; exit 1 ;;
-          esac
-
-      - name: Upload .dmg
-        uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: llmman-desktop-dmg
-          path: dist-desktop/llmman-desktop-aarch64-apple-darwin.dmg
 
   # --------------------------------------------------------------------------
   # llmman-desktop.msixbundle (packaging/desktop-msix.ps1): x64 and ARM64
@@ -991,6 +989,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy, rustfmt
 
       - name: Cache Rust build artefacts
@@ -1042,6 +1041,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -1147,6 +1148,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-linux-android
 
       - name: Cache Rust build artefacts
@@ -1176,7 +1178,9 @@ jobs:
         run: |
           set -euo pipefail
           yes 2>/dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ANDROID_NDK_VERSION" "platforms;android-35" "build-tools;35.0.0"
+          # a cut-off download fails with "Error reading Zip content"
+          packaging/retry.sh -n 4 -d 10 -- "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$ANDROID_NDK_VERSION" "platforms;android-35" "build-tools;35.0.0"
 
       # The signing key reaches only the push-to-main run that releases:
       # a same-repository PR runs the PR's own Gradle scripts, which would
@@ -1314,6 +1318,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       # MAJOR.MINOR from Cargo.toml (PATCH must stay 0), PATCH = commit
       # count; --apply must leave each Cargo.toml and Cargo.lock agreeing.
@@ -1929,7 +1935,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # It once hung here until GitHub's 6 h limit. retry.yml re-runs a job
+      # this step's timeout fails, by the step's name.
       - name: Set up Go
+        timeout-minutes: 15
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go-shim/go.mod
@@ -1941,6 +1950,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artefacts
@@ -3165,7 +3175,7 @@ jobs:
     # this job fires on, so this never waits on a run that will not happen.
     # build-riscv64 is best effort: its continue-on-error makes it count as
     # a success here, so it only orders this job after its upload.
-    needs: [tag, build, build-riscv64, build-windows-arm, desktop, desktop-windows-arm, desktop-dmg, desktop-msix, android, lint-packaging, lint-rust, csi, webui, e2e]
+    needs: [tag, build, build-riscv64, build-windows-arm, desktop, desktop-windows-arm, desktop-msix, android, lint-packaging, lint-rust, csi, webui, e2e]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -3225,14 +3235,11 @@ jobs:
           pattern: llmman-desktop-*
           merge-multiple: true
 
-      # macOS users get llmman.app (the .dmg, and the cask that installs it);
-      # the bare binary was only the .dmg job's input and is not a release asset.
       - name: Rename binaries for release
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          rm -f llmman-desktop-aarch64-apple-darwin
           for dir in llmman-docker-*/; do
             target="${dir%/}"          # e.g. llmman-docker-x86_64-unknown-linux-gnu[-retry]
             triple="${target#llmman-docker-}"
@@ -3337,6 +3344,9 @@ jobs:
           name: ${{ steps.version.outputs.tag_name }}
           body_path: release-notes.md
           prerelease: false
+          # by version, not by who publishes last: retry.yml can finish an
+          # older commit's release after a newer one
+          make_latest: legacy
           files: |
             dist/llmman-*
             dist/checksums.txt
@@ -3610,6 +3620,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       - name: Install build dependencies
         uses: ./.github/actions/apt-install
@@ -3667,6 +3679,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       - name: Vendor and upload
         env:

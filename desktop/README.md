@@ -54,7 +54,8 @@ cargo test
 cargo build --release
 ```
 
-CI (the `desktop*` jobs in `.github/workflows/ci.yml`) sets the version with
+CI (`.github/workflows/ci.yml`: the `build` job on macOS, the `desktop*` jobs
+elsewhere) sets the version with
 `packaging/version.sh --apply`, then builds and packages the `.dmg`
 (`packaging/desktop-dmg.sh`) and `.msixbundle` (`packaging/desktop-msix.ps1`).
 The manifest `Publisher` is the repository variable `MSIX_PUBLISHER` (default
