@@ -302,11 +302,20 @@ export function ChatScreen({
   // does when Settings says so, as in the web UI.
   const onKeyPress = (
     e: NativeSyntheticEvent<
-      TextInputKeyPressEvent["nativeEvent"] & { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
+      TextInputKeyPressEvent["nativeEvent"] & {
+        shiftKey?: boolean;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        isComposing?: boolean;
+        keyCode?: number;
+      }
     >,
   ) => {
     const k = e.nativeEvent;
     if (Platform.OS !== "web" || k.key !== "Enter") return;
+    // This Enter accepts an input method's word. Safari reports it after the
+    // composition has ended, with keyCode 229.
+    if (k.isComposing || k.keyCode === 229) return;
     const mod = !!(k.metaKey || k.ctrlKey);
     if (prefs.sendWith === "mod-enter" ? !mod : k.shiftKey) return;
     e.preventDefault();
