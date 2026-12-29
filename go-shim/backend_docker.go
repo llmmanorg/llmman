@@ -247,14 +247,19 @@ func isDockerOAuthSecret(store credentials.Store, secret string) bool {
 }
 
 func newResolver(ctx context.Context) remotes.Resolver {
-	return resolverOver(registryHosts(ctx))
+	return commitResolver{resolverOver(registryHostsWith(ctx, waitForCommit))}
 }
 
 // registryHosts is the host configuration one operation uses, mirrors included.
 // Lookups are memoized so the operation shares one connection pool and token.
 func registryHosts(ctx context.Context) docker.RegistryHosts {
+	return registryHostsWith(ctx, nil)
+}
+
+func registryHostsWith(ctx context.Context, update dockerconfig.UpdateClientFunc) docker.RegistryHosts {
 	hosts := withRedirectPolicy(dockerconfig.ConfigureHosts(ctx, dockerconfig.HostOptions{
-		Credentials: dockerCredentials,
+		Credentials:  dockerCredentials,
+		UpdateClient: update,
 	}))
 	if !mirrorsDisabled(ctx) {
 		hosts = mirroredHosts(hosts)
@@ -420,6 +425,7 @@ type pushAttempt struct {
 	cancel context.CancelFunc
 	ctx    context.Context
 	cw     content.Writer
+	pusher remotes.Pusher
 }
 
 // close releases the writer, then the context, so an in-flight Commit
@@ -450,7 +456,7 @@ func beginPush(ctx context.Context, pusher remotes.Pusher, desc ocispec.Descript
 		}
 		return nil, false, describeErr(err)
 	}
-	return &pushAttempt{cancel: cancel, ctx: attemptCtx, cw: cw}, false, nil
+	return &pushAttempt{cancel: cancel, ctx: attemptCtx, cw: cw, pusher: pusher}, false, nil
 }
 
 // copy uploads desc's content from the reader open returns, plus a
@@ -499,7 +505,12 @@ func (a *pushAttempt) copy(
 		}
 	}
 
-	if copyErr := describeErr(content.Copy(a.ctx, sw, r, desc.Size, desc.Digest)); copyErr != nil {
+	copyErr := describeErr(content.Copy(a.ctx, sw, r, desc.Size, desc.Digest))
+	sw.stop()
+	if isUnanswered(copyErr) && a.storedAnyway(desc) {
+		copyErr = nil
+	}
+	if copyErr != nil {
 		// A real failure partway through: the bar (if any) was already
 		// incremented some amount short of its total, and never will be
 		// any further — abort it explicitly so it doesn't likewise leave

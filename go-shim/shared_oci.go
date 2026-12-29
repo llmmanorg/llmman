@@ -190,6 +190,26 @@ const (
 	dlStallTimeout = 60 * time.Second
 )
 
+// commitWait is how long a registry may take to answer the request that
+// finishes a blob upload: it may read the whole blob back before it replies.
+// Variables so tests need not wait.
+var commitWait = struct {
+	headers   time.Duration // for any request; containerd's own default
+	largeBlob int64         // below this size only headers applies
+	rate      int64         // bytes per second a registry verifies at, at worst
+	pollFor   time.Duration // longest time to look for a blob whose upload got no answer
+	pollPause time.Duration // first pause between looks; doubles up to pollMax
+	pollMax   time.Duration
+}{30 * time.Second, 100e6, 100e6, 10 * time.Minute, 2 * time.Second, 30 * time.Second}
+
+// commitTimeout is how long to wait for the answer to a finished upload of size bytes.
+func commitTimeout(size int64) time.Duration {
+	if size < commitWait.largeBlob {
+		return commitWait.headers
+	}
+	return commitWait.headers + time.Duration(size/commitWait.rate)*time.Second
+}
+
 // retryDelay returns the backoff delay before retry attempt i (1-indexed:
 // i=1 is the delay before the 2nd overall attempt), doubling each time
 // from dlRetryBase and randomized by ±25% so several transfers that all
@@ -227,6 +247,9 @@ func (sr *stallReader) Read(p []byte) (int, error) {
 	n, err := sr.r.Read(p)
 	if n > 0 {
 		sr.timer.Reset(dlStallTimeout) // bytes arrived, reset stall clock
+	}
+	if err != nil {
+		sr.stop() // nothing left to wait for, though the upload may still be finishing
 	}
 	return n, err
 }
@@ -283,6 +306,14 @@ func (sw *stallWriter) Write(p []byte) (int, error) {
 		sw.timer.Reset(dlStallTimeout) // bytes accepted, reset stall clock
 	}
 	return n, err
+}
+
+// Commit allows the registry commitTimeout to answer. The extra
+// dlStallTimeout lets the transport's own timeout fire first.
+func (sw *stallWriter) Commit(ctx context.Context, size int64, expected digest.Digest, opts ...content.Opt) error {
+	sw.timer.Reset(commitTimeout(size) + dlStallTimeout)
+	defer sw.timer.Reset(dlStallTimeout) // content.Copy may write again after ErrReset
+	return sw.Writer.Commit(ctx, size, expected, opts...)
 }
 
 func (sw *stallWriter) stop() { sw.timer.Stop() }
