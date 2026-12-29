@@ -18,7 +18,13 @@ fn catalog() -> crate::providers::Catalog {
         let models: serde_json::Map<_, _> = models.as_object().unwrap().iter().fold(
             serde_json::Map::new(),
             |mut all, (id, cost)| {
-                all.insert(id.clone(), json!({ "cost": cost }));
+                let mode = |multiple: f64| {
+                    let rate = |name: &str| cost[name].as_f64().unwrap() * multiple;
+                    json!({ "cost": { "input": rate("input"), "output": rate("output") } })
+                };
+                let modes = json!({ "fast": mode(2.0), "flex": mode(0.5) });
+                let model = json!({ "cost": cost, "experimental": { "modes": modes } });
+                all.insert(id.clone(), model);
                 all
             },
         );
@@ -78,6 +84,8 @@ struct Case {
     tokens: (u64, u64),
     /// The streamed usage comes twice.
     twice: bool,
+    /// The `service_tier` beside the usage.
+    tier: &'static str,
 }
 
 /// A Messages `usage`: plain input, cache read, written for 5 minutes and
@@ -114,6 +122,7 @@ fn cases() -> Vec<Case> {
         want: Some(want),
         tokens,
         twice: false,
+        tier: "default",
     };
     const OPUS: &str = "anthropic/claude-opus-5-6";
     const HAIKU: &str = "anthropic/claude-haiku-5-5";
@@ -223,6 +232,54 @@ fn cases() -> Vec<Case> {
             0.902,
             (203_000, 4_500),
         ),
+        anthropic(
+            "A14-fast",
+            OPUS,
+            with(messages(1_000, 0, 0, 0, 5_000), json!({ "speed": "fast" })),
+            0.208,
+            (1_000, 5_000),
+        ),
+        anthropic(
+            "A15-us",
+            OPUS,
+            with(
+                messages(1_000, 0, 0, 0, 5_000),
+                json!({ "speed": "standard", "inference_geo": "us", "service_tier": "priority" }),
+            ),
+            0.1144,
+            (1_000, 5_000),
+        ),
+        Case {
+            tier: "fast",
+            ..openai(
+                "O10-fast",
+                SOL,
+                chat(1_000, 0, 5_000, 6_000, None),
+                0.104,
+                (1_000, 5_000),
+            )
+        },
+        Case {
+            tier: "priority",
+            ..openai(
+                "O11-priority",
+                "openai/gpt-6-luna",
+                chat(1_000, 0, 5_000, 6_000, None),
+                0.0052,
+                (1_000, 5_000),
+            )
+        },
+        Case {
+            tier: "flex",
+            ..case(
+                "O12-flex",
+                SOL,
+                Api::Responses,
+                json!({ "input_tokens": 1_000, "output_tokens": 5_000, "total_tokens": 6_000 }),
+                0.026,
+                (1_000, 5_000),
+            )
+        },
         // The tier is picked by the longest prompt sent, not by their sum.
         anthropic(
             "A21-short-passes",
@@ -479,14 +536,15 @@ async fn provider(uri: axum::http::Uri, Json(request): Json<Value>) -> Response 
     }
     let usage = &case.usage;
     let stream = request["stream"] == true;
+    let tier = case.tier;
     let whole = match api {
         Api::Messages => json!({ "id": "m", "type": "message", "role": "assistant", "model": "up",
             "content": [{ "type": "text", "text": "ok" }], "stop_reason": "end_turn", "usage": usage }),
         Api::Chat => json!({ "id": "c", "object": "chat.completion", "model": "up", "usage": usage,
-            "choices": [{ "index": 0, "finish_reason": "stop",
+            "service_tier": tier, "choices": [{ "index": 0, "finish_reason": "stop",
                           "message": { "role": "assistant", "content": "ok" } }] }),
         Api::Responses => json!({ "id": "r", "object": "response", "status": "completed",
-            "model": "up", "output": [], "usage": usage }),
+            "model": "up", "output": [], "usage": usage, "service_tier": tier }),
     };
     if !stream {
         return Json(whole).into_response();
@@ -517,7 +575,8 @@ async fn provider(uri: axum::http::Uri, Json(request): Json<Value>) -> Response 
         }
         Api::Chat => {
             assert_eq!(request["stream_options"]["include_usage"], true, "{name}");
-            let chunk = |choices: Value| json!({ "id": "c", "model": "up", "choices": choices });
+            let head = json!({ "id": "c", "model": "up", "service_tier": tier });
+            let chunk = |choices: Value| with(head.clone(), json!({ "choices": choices }));
             let text = chunk(json!([{ "index": 0, "delta": { "content": "ok" } }]));
             let stop = chunk(json!([{ "index": 0, "delta": {}, "finish_reason": "stop" }]));
             let counts = with(chunk(json!([])), json!({ "usage": usage }));
@@ -655,6 +714,9 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
         let of_label = |e: &&Entry| e.client.as_deref() == Some(&label);
         let entry = entries.iter().find(of_label).unwrap();
         assert_eq!((entry.tokens.input, entry.tokens.output), tokens, "{label}");
+        // DeepSeek's price is the one at the hour this runs.
+        let peak = label.starts_with("D01") && usage::is_peak(&entry.time);
+        let want = want.map(|want| if peak { want * 2.0 } else { want });
         match (entry.cost, want) {
             (Some(cost), Some(want)) => {
                 assert!((cost - want).abs() < 1e-9, "{label}: ${cost}, not ${want}");
