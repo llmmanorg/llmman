@@ -38,6 +38,7 @@
     "expo-system-ui": "~58.0.7",
     "expo-task-manager": "~58.0.15",
     "expo-video": "~58.0.14",
+    "is-fullwidth-code-point": "^3.0.0",
     "qrcode-generator": "^2.0.4",
     "react": "19.3.0",
     "react-dom": "19.3.0",
