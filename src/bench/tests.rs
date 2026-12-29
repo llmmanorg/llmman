@@ -191,6 +191,28 @@ async fn a_failed_or_cut_reply_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_refused_request_reports_the_servers_own_message() {
+    for (body, expected) in [
+        (
+            r#"{"error":{"message":"too long","type":"invalid_request_error"}}"#,
+            "m: too long",
+        ),
+        (r#"{"error":"too long"}"#, "m: too long"),
+        (
+            "<h1>Bad Request</h1>",
+            "m: server returned 400 Bad Request: <h1>Bad Request</h1>",
+        ),
+    ] {
+        let server = server();
+        server.fake.on_text(PATH, vec![(400, body.to_string())]);
+        let error = chat(&endpoint(&server), "m", &[], &[], &GENERATION, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), expected);
+    }
+}
+
+#[tokio::test]
 async fn each_turn_sends_the_whole_recorded_history() {
     let server = server();
     server.fake.on_text(
