@@ -805,14 +805,13 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     }
 }
 
-/// Fails, before anything is started or pulled, when `name`'s program is
-/// not there to run, looked up as its launcher will look for it (so an
-/// image-based `--sandbox`, prepared just before, counts as there). Cline
-/// installs itself on demand, and an unknown name is left to the
-/// launcher's own error.
+/// Fails, before anything is started or pulled, when `name` is no
+/// integration or its program is not there to run, looked up as its
+/// launcher will look for it (so an image-based `--sandbox`, prepared just
+/// before, counts as there). Cline installs itself on demand.
 fn check_installed(name: &str) -> anyhow::Result<()> {
     let Some(i) = integration(name) else {
-        return Ok(());
+        return Err(unknown_integration(name));
     };
     if i.name == "cline" || find_integration_binary(i).is_some() {
         return Ok(());
@@ -1103,9 +1102,24 @@ fn check_variant(model: &str, thinking: Option<&Thinking>, variant: &str) -> any
 }
 
 fn unknown_integration(name: &str) -> anyhow::Error {
+    let hint = closest_integration(name)
+        .map(|close| format!(". Did you mean {close:?}?"))
+        .unwrap_or_default();
     anyhow::anyhow!(
-        "unknown integration {name:?}\nRun 'llmman launch' without arguments to list supported integrations."
+        "unknown integration {name:?}{hint}\nRun 'llmman launch' without arguments to list supported integrations."
     )
+}
+
+/// The integration `name` is most likely a slip for, allowing about one
+/// edit per three characters, as provider suggestions do.
+fn closest_integration(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    INTEGRATIONS
+        .iter()
+        .map(|i| (crate::providers::edit_distance(&name, i.name), i.name))
+        .filter(|(d, id)| d * 3 <= name.len().max(id.len()))
+        .min()
+        .map(|(_, id)| id)
 }
 
 /// Integrations whose launcher writes their configuration to files
@@ -1519,12 +1533,33 @@ fn server() -> String {
 mod tests {
     use super::*;
 
-    /// Cline installs itself, and a name launch does not know is left to
-    /// its own error, so neither is refused here whatever is on PATH.
+    /// Cline installs itself, so it is not refused here whatever is on PATH.
     #[test]
-    fn check_installed_leaves_cline_and_unknown_names_alone() {
+    fn check_installed_leaves_cline_alone() {
         assert!(check_installed("cline").is_ok());
-        assert!(check_installed("not-an-integration").is_ok());
+    }
+
+    /// A mistyped name is refused here, before the daemon starts and a model
+    /// is pulled, with the name it is closest to.
+    #[test]
+    fn check_installed_refuses_an_unknown_name_and_suggests_the_closest() {
+        let err = |name: &str| check_installed(name).unwrap_err().to_string();
+        for (typo, meant) in [
+            ("claud", "claude"),
+            ("opencod", "opencode"),
+            ("CLUADE", "claude"),
+        ] {
+            assert!(
+                err(typo).starts_with(&format!(
+                    "unknown integration {typo:?}. Did you mean {meant:?}?\n"
+                )),
+                "{}",
+                err(typo)
+            );
+        }
+        assert!(
+            err("not-an-integration").starts_with("unknown integration \"not-an-integration\"\n")
+        );
     }
 
     #[test]
