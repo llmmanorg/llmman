@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use super::apierror::Checked;
 use super::AppError;
 use crate::cmd::search::{self, Hit, ModelCard, DEFAULT_LIMIT, MAX_LIMIT};
 
@@ -42,7 +43,7 @@ pub(super) struct SearchResponse {
 /// A registry that cannot be reached is the daemon's upstream failing,
 /// so both registries failing is a 502, not a 500.
 pub(super) async fn handle_search(
-    Query(params): Query<SearchParams>,
+    Checked(Query(params)): Checked<Query<SearchParams>>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let query = params.q.trim();
     if query.is_empty() {
@@ -72,7 +73,7 @@ pub(super) struct PopularParams {
 /// `GET /llmman/search/popular[?limit=<n>][&fit=1]`: what to show before
 /// a search, the same row shape as `/llmman/search`.
 pub(super) async fn handle_popular(
-    Query(params): Query<PopularParams>,
+    Checked(Query(params)): Checked<Query<PopularParams>>,
 ) -> Result<Json<SearchResponse>, AppError> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let mut models = search::popular(limit)
@@ -97,7 +98,7 @@ pub(super) struct NameParam {
 /// `GET /llmman/search/model?name=<a search row's name>[&fit=1]`: its tags
 /// with their sizes, and the repo's facts, for the Models page's card.
 pub(super) async fn handle_model(
-    Query(params): Query<NameParam>,
+    Checked(Query(params)): Checked<Query<NameParam>>,
 ) -> Result<Json<ModelCard>, AppError> {
     let name = params.name.trim();
     if name.is_empty() {
@@ -123,7 +124,7 @@ const AVATARS_KEPT: usize = 4096;
 
 /// `GET /llmman/search/avatar?name=<a search row's name>`: a redirect to
 /// the owner's avatar image, or 404 for none (the page draws initials).
-pub(super) async fn handle_avatar(Query(params): Query<NameParam>) -> Response {
+pub(super) async fn handle_avatar(Checked(Query(params)): Checked<Query<NameParam>>) -> Response {
     // The row's name less the repo: `hf.co/<owner>`, `docker.io/<owner>`,
     // so the same owner name on two registries is two entries.
     let key = params

@@ -713,12 +713,14 @@ impl OciStore {
             }
         }
         let Some(i) = matching_index(&refs, reference) else {
-            return Err(anyhow!("image not found: {}", reference));
+            return Err(NotFound(reference.to_string()).into());
         };
         let Some(name) = stored_ref_name(&refs[i]) else {
-            return Err(anyhow!("image not found: {}", reference));
+            return Err(NotFound(reference.to_string()).into());
         };
-        anyhow::ensure!(self.remove_ref(name)?, "image not found: {reference}");
+        if !self.remove_ref(name)? {
+            return Err(NotFound(reference.to_string()).into());
+        }
         Ok(name.to_owned())
     }
 

@@ -5,10 +5,10 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine as _;
 use futures::StreamExt;
 
+use super::apierror::{Checked, Json};
 use super::hybrid::send_with_hybrid_fallback;
 use super::sched::{begin_activity, ActivityGuard};
 use super::stream::bytes_to_lines;
@@ -42,7 +42,7 @@ pub(super) fn routed_model(pinned: String, path_model: &str) -> String {
 /// the session is intentionally pinned to that model.
 pub(super) async fn handle_pinned_gemini(
     State(state): State<AppState>,
-    UrlPath((encoded_model, gemini_path)): UrlPath<(String, String)>,
+    Checked(UrlPath((encoded_model, gemini_path))): Checked<UrlPath<(String, String)>>,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Response, AppError> {

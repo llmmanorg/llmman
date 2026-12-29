@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame as BackendCloseFrame;
 use tokio_tungstenite::tungstenite::Message as BackendMessage;
 use tokio_tungstenite::Connector;
 
+use super::apierror::Checked;
 use super::backend::load_timeout_from_env;
 use super::openai::{provider_refusal, route_model, LocalRoute};
 use super::sched::ActivityGuard;
@@ -53,8 +54,8 @@ const REALTIME_PROTOCOL: &str = "realtime";
 pub(super) async fn handle_realtime(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<Vec<(String, String)>>,
-    ws: WebSocketUpgrade,
+    Checked(Query(query)): Checked<Query<Vec<(String, String)>>>,
+    Checked(ws): Checked<WebSocketUpgrade>,
 ) -> Result<Response, AppError> {
     if foreign_origin(&headers) {
         return Err(cross_site_refused());

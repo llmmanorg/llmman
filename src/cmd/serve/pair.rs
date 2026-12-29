@@ -25,10 +25,11 @@ use anyhow::Context;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::Extension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::apierror::{Checked, Json};
 use super::auth::Caller;
 use super::{AppError, AppState};
 
@@ -406,7 +407,7 @@ pub(super) async fn handle_mint(
 pub(super) async fn handle_void(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    UrlPath(code): UrlPath<String>,
+    Checked(UrlPath(code)): Checked<UrlPath<String>>,
 ) -> Result<Response, AppError> {
     operator_only(&caller)?;
     if state.0.devices.void(&code) {
@@ -470,7 +471,7 @@ pub(super) async fn handle_list(
 pub(super) async fn handle_revoke(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
 ) -> Result<Response, AppError> {
     operator_only(&caller)?;
     if state.0.devices.revoke(&id)? {

@@ -912,7 +912,7 @@ async fn a_page_of_another_site_cannot_search() {
     headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
     assert!(available(&state, &headers).is_none());
     let body = Bytes::from_static(br#"{"query":"q"}"#);
-    let Err(refused) = handle_web_search(State(state), headers, body).await else {
+    let Err(refused) = handle_web_search(State(state), headers, Checked(body)).await else {
         panic!("searched");
     };
     assert_eq!(refused.1, StatusCode::FORBIDDEN);

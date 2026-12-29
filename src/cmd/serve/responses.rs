@@ -26,6 +26,7 @@ use axum::response::Response;
 use reqwest::Client;
 use serde_json::Value;
 
+use super::apierror::Checked;
 use super::openai::{proxy_openai_generation, proxy_openai_passthrough};
 use super::relay::{
     convert_upstream, relay, relay_chat_upstream, relay_rewriting_model,
@@ -64,7 +65,7 @@ fn falls_back_for(target: &Target, status: StatusCode) -> bool {
 pub(super) async fn handle_openai_responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_generation(&state, &headers, body, RESPONSES_ROUTE).await
 }
@@ -252,7 +253,7 @@ pub(super) async fn relay_translated(
 pub(super) async fn handle_openai_responses_input_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     // A token-counting call, not a generation request — repeat_penalty has
     // nothing to apply to here.

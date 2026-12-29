@@ -17,7 +17,7 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use chrono::{Datelike, Timelike};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
@@ -27,7 +27,7 @@ use crate::providers::Cost;
 use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Rate, Tokens};
 
 use super::spend::Bill;
-use super::{aggregation, inference, now_rfc3339, AppState, ChatBody, Target};
+use super::{aggregation, inference, now_rfc3339, AppError, AppState, ChatBody, Target};
 
 tokio::task_local! {
     static CAPTURE: Arc<Mutex<Capture>>;
@@ -376,9 +376,8 @@ pub(super) async fn record_usage(
             }
             Err(e) => {
                 pending.ended(false);
-                parts.status = StatusCode::BAD_GATEWAY;
-                parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-                Response::from_parts(parts, Body::from(format!("reading the reply: {e}")))
+                AppError::status(StatusCode::BAD_GATEWAY, format!("reading the reply: {e}"))
+                    .into_response()
             }
         };
     }

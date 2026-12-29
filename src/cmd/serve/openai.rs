@@ -12,6 +12,7 @@ use axum::Json;
 use futures::StreamExt;
 use tokio::time::{sleep, Duration, Instant};
 
+use super::apierror::Checked;
 use super::backend::{
     backend_json, extra_args_from_env, gguf_engine_from_env, llama_sets_slot_context,
     would_use_mlx, LLAMA_ARGS_VAR,
@@ -54,7 +55,7 @@ pub(super) async fn handle_openai_models(
 /// `GET /v1/models/{model}`: the row `/v1/models` lists for `model`.
 pub(super) async fn handle_openai_model(
     State(state): State<AppState>,
-    Path(model): Path<String>,
+    Checked(Path(model)): Checked<Path<String>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
     let not_found =
@@ -936,7 +937,7 @@ fn mlx_embeddings_unsupported_response(canonical_model: &str) -> Response {
 pub(super) async fn handle_openai_chat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_generation(&state, &headers, body, "/v1/chat/completions").await
 }
@@ -944,7 +945,7 @@ pub(super) async fn handle_openai_chat(
 pub(super) async fn handle_openai_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_generation(&state, &headers, body, "/v1/completions").await
 }
@@ -952,7 +953,7 @@ pub(super) async fn handle_openai_completions(
 pub(super) async fn handle_openai_embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_passthrough(&state, &headers, body, "/v1/embeddings").await
 }
@@ -979,7 +980,7 @@ fn raw_member(value: &impl serde::Serialize) -> Result<Box<serde_json::value::Ra
 pub(super) async fn handle_openai_systemone(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     let mut req: Members = serde_json::from_slice(&body).map_err(|e| {
         AppError::status(
@@ -1056,7 +1057,7 @@ fn with_model(raw: &Bytes, model: &str) -> Bytes {
 pub(super) async fn handle_openai_images(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     handle_openai_media(&state, &headers, body, "/v1/images/generations").await
 }
@@ -1064,7 +1065,7 @@ pub(super) async fn handle_openai_images(
 pub(super) async fn handle_openai_videos(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     handle_openai_media(&state, &headers, body, "/v1/videos").await
 }
@@ -1450,7 +1451,7 @@ pub(super) async fn handle_openai_video_get(
 pub(super) async fn handle_openai_speech(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_passthrough(&state, &headers, body, "/v1/audio/speech").await
 }
@@ -1596,7 +1597,7 @@ async fn with_default_transcription_prompt(
 pub(super) async fn handle_openai_transcriptions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_multipart(
         &state,
@@ -1617,7 +1618,7 @@ pub(super) async fn handle_openai_transcriptions(
 pub(super) async fn handle_openai_translations(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     const ROUTE: LocalRoute = LocalRoute {
         path: "/v1/audio/translations",
@@ -1640,7 +1641,10 @@ pub(super) async fn handle_openai_translations(
     let peer = matches!(target, Target::Peer(_));
     if !peer && local_engine(&state, &target).await != Some(Engine::Speech) {
         guard.release_idle();
-        return Ok(StatusCode::NOT_FOUND.into_response());
+        return Err(AppError::status(
+            StatusCode::NOT_FOUND,
+            format!("{model} does not translate speech"),
+        ));
     }
     let activity = begin_activity(guard, None).await;
     proxy(
@@ -1674,7 +1678,7 @@ pub(super) struct LocalRoute {
 pub(super) async fn handle_tts(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     const TTS: LocalRoute = LocalRoute {
         path: "/tts",

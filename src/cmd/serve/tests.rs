@@ -1981,7 +1981,7 @@ async fn a_multipart_tts_request_needs_a_local_model() {
         (None, "missing a required \"model\" form field"),
         (Some(HOSTED), "does not route /tts to a provider"),
     ] {
-        let response = handle_tts(State(test_state()), headers.clone(), form(model))
+        let response = handle_tts(State(test_state()), headers.clone(), Checked(form(model)))
             .await
             .unwrap_or_else(IntoResponse::into_response);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2000,7 +2000,7 @@ async fn a_multipart_tts_request_needs_a_local_model() {
 async fn a_json_tts_request_for_a_provider_model_is_a_400() {
     let headers = headers_with(&[("content-type", "application/json")]);
     let body = Bytes::from(format!(r#"{{"model":"{HOSTED}","input":"hello"}}"#));
-    let response = handle_tts(State(test_state()), headers, body)
+    let response = handle_tts(State(test_state()), headers, Checked(body))
         .await
         .unwrap_or_else(IntoResponse::into_response);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2034,7 +2034,7 @@ async fn a_cross_site_upload_is_refused() {
 #[tokio::test]
 async fn a_malformed_tts_body_is_a_400() {
     let headers = headers_with(&[("content-type", "application/json")]);
-    let response = handle_tts(State(test_state()), headers, Bytes::from("{"))
+    let response = handle_tts(State(test_state()), headers, Checked(Bytes::from("{")))
         .await
         .unwrap_or_else(IntoResponse::into_response);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -4835,7 +4835,7 @@ async fn blob_upload_stores_a_body_that_matches_its_digest() {
     let cache = tempfile::tempdir().unwrap();
     let resp = handle_blob_upload(
         State(blob_upload_state(cache.path())),
-        UrlPath(ABC_DIGEST.to_string()),
+        Checked(UrlPath(ABC_DIGEST.to_string())),
         chunked_body(&["a", "bc"]),
     )
     .await
@@ -4852,7 +4852,7 @@ async fn blob_upload_refuses_a_body_that_does_not_match_and_keeps_nothing() {
     let cache = tempfile::tempdir().unwrap();
     let resp = handle_blob_upload(
         State(blob_upload_state(cache.path())),
-        UrlPath(format!("sha256:{}", "0".repeat(64))),
+        Checked(UrlPath(format!("sha256:{}", "0".repeat(64)))),
         chunked_body(&["a", "bc"]),
     )
     .await
@@ -4882,7 +4882,7 @@ async fn create_rejects_invalid_split_gguf_and_leaves_store_clean() {
 
     let up = handle_blob_upload(
         State(state.clone()),
-        UrlPath(digest.clone()),
+        Checked(UrlPath(digest.clone())),
         Body::from(bytes),
     )
     .await
@@ -7039,10 +7039,11 @@ async fn a_keyed_daemon_refuses_everything_but_its_own_page_without_the_key() {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(r.headers()["www-authenticate"], "Bearer realm=\"llmman\"");
         let body: serde_json::Value = r.json().await.unwrap();
-        assert!(
-            body["error"].as_str().unwrap().contains("API key"),
-            "{body}"
-        );
+        let error = match path.starts_with("/v1/") {
+            true => &body["error"]["message"],
+            false => &body["error"],
+        };
+        assert!(error.as_str().unwrap().contains("API key"), "{body}");
 
         let wrong = client
             .get(format!("{url}{path}"))
@@ -9725,7 +9726,7 @@ async fn systemone_leaves_keep_alive_for_a_peer() {
     let resp = handle_openai_systemone(
         State(state),
         HeaderMap::new(),
-        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        Checked(Bytes::from(serde_json::to_vec(&body).unwrap())),
     )
     .await
     .unwrap();
@@ -9789,7 +9790,7 @@ async fn systemone_explains_a_text_that_does_not_fit_one_batch() {
     .await;
     let resp = systemone(&base, body.clone()).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let error = resp.json::<serde_json::Value>().await.unwrap()["error"]
+    let error = resp.json::<serde_json::Value>().await.unwrap()["error"]["message"]
         .as_str()
         .unwrap()
         .to_string();
@@ -10398,6 +10399,8 @@ async fn a_translation_reaches_a_peer_and_a_local_text_model_gets_a_404() {
     let base = serve_router(state).await;
     let resp = post_translation(&base, "text").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "not_found_error", "{body}");
 }
 
 /// A loaded Canary model's realtime target is its worker: the relay dials
@@ -11095,7 +11098,7 @@ async fn v1_models_retrieves_one_models_row() {
         let (status, body) = get_json(&base, &format!("/v1/models/{model}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{model}");
         assert_eq!(
-            body["error"],
+            body["error"]["message"],
             format!("model '{model}' not found"),
             "{model}"
         );
@@ -11812,6 +11815,7 @@ async fn a_mounted_model_cannot_be_pulled_pushed_removed_copied_or_created_over(
         Json(ollama::OllamaPullRequest {
             model: "qwen".into(),
             name: String::new(),
+            stream: None,
             hf_token: None,
         }),
     )
@@ -11824,6 +11828,7 @@ async fn a_mounted_model_cannot_be_pulled_pushed_removed_copied_or_created_over(
         Json(ollama::OllamaPushRequest {
             model: "docker.io/ai/qwen:latest".into(),
             name: String::new(),
+            stream: None,
         }),
     )
     .await

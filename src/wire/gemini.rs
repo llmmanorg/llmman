@@ -514,7 +514,11 @@ where
     }
     let Some(finish_reason) = finish_reason else {
         return Err(serde_json::json!({
-            "error": {"message": "upstream stream ended before completion"}
+            "error": {
+                "code": 502,
+                "message": "upstream stream ended before completion",
+                "status": "UNAVAILABLE",
+            }
         }));
     };
     let parts = gemini_parts(Some(&thought), &text, function_calls);
@@ -1112,6 +1116,8 @@ mod tests {
             error["error"]["message"],
             "upstream stream ended before completion"
         );
+        assert_eq!(error["error"]["code"], 502);
+        assert_eq!(error["error"]["status"], "UNAVAILABLE");
     }
 
     /// `[DONE]` closes the framing, not the reply: text then `[DONE]` with no

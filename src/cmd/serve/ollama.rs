@@ -11,12 +11,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, Duration, Instant};
 
+use super::apierror::{Checked, Json};
 use super::backend::*;
 use super::hybrid::send_with_hybrid_fallback;
 use super::mounted::{MountedModel, MountedModels};
@@ -27,8 +27,8 @@ use super::stream::*;
 use super::types::*;
 use super::{
     aggregation, backend_wire_model, ensure_model_for, forward_ollama, inference, model_lock,
-    now_rfc3339, pull_serialized, release_model_lock, remote_status, unload_everywhere, AppError,
-    AppState, LoadOptions, Target, Task,
+    now_rfc3339, pull_failure, pull_serialized, release_model_lock, remote_status,
+    unload_everywhere, AppError, AppState, LoadOptions, Target, Task,
 };
 use crate::fsutil::HashingWriter;
 use crate::hybrid::Reply;
@@ -637,17 +637,21 @@ async fn query_context_length(client: &Client, port: u16) -> Option<u64> {
         .as_u64()
 }
 
+/// The model a request names: `model` and its older spelling `name`, in the
+/// order the route prefers them.
+fn named<'a>(first: &'a str, second: &'a str) -> Result<&'a str, AppError> {
+    [first, second]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .ok_or_else(|| AppError::status(StatusCode::BAD_REQUEST, "model is required"))
+}
+
 pub(super) async fn handle_show(
     State(state): State<AppState>,
     Json(req): Json<OllamaShowRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    // ollama sends either {"name":"..."} or {"model":"..."} depending on call site;
-    // filter out empty strings so we always fall back to whichever field is populated.
-    let model_ref = req
-        .name
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&req.model);
+    // ollama sends either {"name":"..."} or {"model":"..."} depending on call site.
+    let model_ref = named(req.name.as_deref().unwrap_or_default(), &req.model)?;
     // A provider-routed model is served by someone else and is never in
     // the local store, so the lookup below would report it missing and
     // send every caller that treats a 404 here as "needs pulling" — most
@@ -870,6 +874,9 @@ pub(super) struct OllamaPullRequest {
     // already do.
     #[serde(default)]
     pub(super) name: String,
+    /// `false` asks for one object at the end; absent or null streams.
+    #[serde(default)]
+    pub(super) stream: Option<bool>,
     /// A Hugging Face token for this pull only, used before the daemon's own.
     #[serde(default)]
     pub(super) hf_token: Option<crate::hf::RequestToken>,
@@ -879,17 +886,7 @@ pub(super) async fn handle_pull(
     State(state): State<AppState>,
     Json(req): Json<OllamaPullRequest>,
 ) -> Result<Response, AppError> {
-    let model_ref = if req.model.is_empty() {
-        req.name.as_str()
-    } else {
-        req.model.as_str()
-    };
-    if model_ref.is_empty() {
-        return Err(AppError::status(
-            StatusCode::BAD_REQUEST,
-            "model is required",
-        ));
-    }
+    let model_ref = named(&req.model, &req.name)?;
     refuse_mounted(&state, model_ref, "pulled")?;
     let model = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
     eprintln!("[llmman] /api/pull model={model:?}");
@@ -915,6 +912,9 @@ pub(super) async fn handle_pull(
         )
     });
 
+    if req.stream == Some(false) {
+        return transfer_outcome(&model, "pull", pull_task, |e| pull_failure(&model, e)).await;
+    }
     Ok(stream_ffi_progress(
         model,
         "pull",
@@ -938,18 +938,17 @@ pub(super) struct OllamaPushRequest {
     // `Name`-falls-back-to-`Model` shape as real Ollama's PushRequest.
     #[serde(default)]
     pub(super) name: String,
+    /// See `OllamaPullRequest::stream`.
+    #[serde(default)]
+    pub(super) stream: Option<bool>,
 }
 
 pub(super) async fn handle_push(
     State(state): State<AppState>,
     Json(req): Json<OllamaPushRequest>,
 ) -> Result<Response, AppError> {
-    let model_ref = if req.model.is_empty() {
-        req.name.as_str()
-    } else {
-        req.model.as_str()
-    };
-    push_impl(state, model_ref, "/api/push").await
+    let model_ref = named(&req.model, &req.name)?;
+    push_impl(state, model_ref, req.stream != Some(false)).await
 }
 
 /// The push both `/api/push` and `cmd::push` reach.
@@ -962,20 +961,10 @@ pub(super) async fn handle_push(
 /// way to tell that caller apart. Instead the digest that was pushed is
 /// reported back and `cmd::push` signs it itself, which is also what
 /// `cmd::transfer` already does. Nothing the daemon holds is delegable.
-async fn push_impl(
-    state: AppState,
-    model_ref: &str,
-    route: &'static str,
-) -> Result<Response, AppError> {
-    if model_ref.is_empty() {
-        return Err(AppError::status(
-            StatusCode::BAD_REQUEST,
-            "model is required",
-        ));
-    }
+async fn push_impl(state: AppState, model_ref: &str, stream: bool) -> Result<Response, AppError> {
     refuse_mounted(&state, model_ref, "pushed")?;
     let model = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
-    eprintln!("[llmman] {route} model={model:?}");
+    eprintln!("[llmman] /api/push model={model:?}");
     let store_path = state.0.store_path.clone();
 
     // Unlike pull, there's nothing sensible to do if the model isn't
@@ -1015,6 +1004,9 @@ async fn push_impl(
         result
     });
 
+    if !stream {
+        return transfer_outcome(&model, "push", push_task, AppError::from).await;
+    }
     Ok(stream_ffi_progress(
         model,
         "push",
@@ -1035,17 +1027,32 @@ struct PushOutcome {
 /// `stream_ffi_progress` serves either.
 trait StreamedOutcome {
     fn into_lines(self) -> Vec<serde_json::Value>;
+
+    /// What the one object of a `"stream": false` reply says of it.
+    fn into_reply(self) -> serde_json::Value;
 }
 
 impl StreamedOutcome for Vec<String> {
     fn into_lines(self) -> Vec<serde_json::Value> {
         self.into_iter().map(notice_line).collect()
     }
+
+    fn into_reply(self) -> serde_json::Value {
+        let mut reply = serde_json::json!({"status": "success"});
+        if !self.is_empty() {
+            reply["notices"] = self.into();
+        }
+        reply
+    }
 }
 
 impl StreamedOutcome for PushOutcome {
     fn into_lines(self) -> Vec<serde_json::Value> {
         vec![serde_json::json!({"digest": self.digest})]
+    }
+
+    fn into_reply(self) -> serde_json::Value {
+        serde_json::json!({"status": "success"})
     }
 }
 
@@ -1089,6 +1096,24 @@ fn poll_output(notices: Vec<String>, line: Option<serde_json::Value>) -> String 
         .chain(line)
         .map(|l| l.to_string() + "\n")
         .collect()
+}
+
+/// The `"stream": false` reply to a pull or push: one object once `task` is
+/// done, a failure with `failure`'s status.
+async fn transfer_outcome<T: StreamedOutcome>(
+    model: &str,
+    verb: &str,
+    task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    failure: impl FnOnce(anyhow::Error) -> AppError,
+) -> Result<Response, AppError> {
+    let result = task.await;
+    // Only news of retries; undrained, the entry would stay behind.
+    crate::hf::progress::take_notices(model);
+    match result {
+        Ok(Ok(outcome)) => Ok(Json(outcome.into_reply()).into_response()),
+        Ok(Err(e)) => Err(failure(e)),
+        Err(e) => Err(anyhow!("{verb} task panicked: {e}").into()),
+    }
 }
 
 /// Runs `task` (a blocking FFI call already dispatched via spawn_blocking)
@@ -1179,17 +1204,19 @@ pub(super) async fn handle_delete(
     State(state): State<AppState>,
     Json(req): Json<OllamaDeleteRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let model_ref = req
-        .name
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&req.model);
-    refuse_mounted(&state, model_ref, "removed")?;
+    let requested = named(req.name.as_deref().unwrap_or_default(), &req.model)?;
+    refuse_mounted(&state, requested, "removed")?;
     // See handle_show: resolve the same way handle_pull stored it.
-    let model_ref = crate::shortnames::resolve(model_ref).map_err(AppError::bad_request)?;
+    let model_ref = crate::shortnames::resolve(requested).map_err(AppError::bad_request)?;
     let store = OciStore::open(&state.0.store_path)?;
-    store.remove(&model_ref)?;
-    Ok(StatusCode::OK)
+    match store.remove(&model_ref) {
+        Ok(_) => Ok(StatusCode::OK),
+        Err(e) if e.is::<crate::storage::oci::NotFound>() => Err(AppError::status(
+            StatusCode::NOT_FOUND,
+            format!("model '{requested}' not found"),
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // -- Ollama /api/copy ---------------------------------------------------------
@@ -1306,7 +1333,7 @@ fn staged_blob_path(state: &AppState, digest: &str) -> Result<PathBuf, AppError>
 /// `HEAD /api/blobs/:digest` — mirrors `ollama.HeadBlobHandler`.
 pub(super) async fn handle_blob_head(
     State(state): State<AppState>,
-    UrlPath(digest): UrlPath<String>,
+    Checked(UrlPath(digest)): Checked<UrlPath<String>>,
 ) -> Result<StatusCode, AppError> {
     let path = staged_blob_path(&state, &digest)?;
     Ok(if path.is_file() {
@@ -1320,7 +1347,7 @@ pub(super) async fn handle_blob_head(
 /// it hashes to `digest`. Mirrors `ollama.CreateBlobHandler`.
 pub(super) async fn handle_blob_upload(
     State(state): State<AppState>,
-    UrlPath(digest): UrlPath<String>,
+    Checked(UrlPath(digest)): Checked<UrlPath<String>>,
     body: Body,
 ) -> Result<StatusCode, AppError> {
     use tokio::io::AsyncWriteExt as _;
@@ -1372,17 +1399,7 @@ pub(super) async fn handle_create(
     State(state): State<AppState>,
     Json(req): Json<OllamaCreateRequest>,
 ) -> Result<Response, AppError> {
-    let model = if req.model.is_empty() {
-        req.name.as_str()
-    } else {
-        req.model.as_str()
-    };
-    if model.is_empty() {
-        return Err(AppError::status(
-            StatusCode::BAD_REQUEST,
-            "model is required",
-        ));
-    }
+    let model = named(&req.model, &req.name)?;
     let refused: Vec<&str> = req
         .unsupported
         .iter()
@@ -2426,6 +2443,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_pull_that_is_not_streamed_keeps_its_verification_notices() {
+        for (notices, expected) in [
+            (vec![], serde_json::json!({"status": "success"})),
+            (
+                vec!["unsigned".to_string()],
+                serde_json::json!({"status": "success", "notices": ["unsigned"]}),
+            ),
+        ] {
+            let task = tokio::spawn(async move { anyhow::Ok(notices) });
+            let reply = transfer_outcome("m", "pull", task, AppError::from).await;
+            let body = reply
+                .unwrap_or_else(IntoResponse::into_response)
+                .into_body();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, expected);
+        }
+    }
+
     /// /api/push validates the client ref before resolving it: an invalid
     /// ref returns a 400, matching /api/pull's early rejection.
     #[tokio::test]
@@ -2434,6 +2471,7 @@ mod tests {
         let req = OllamaPushRequest {
             model: "hf.co/../x".to_string(),
             name: String::new(),
+            stream: None,
         };
         let resp = handle_push(State(state), Json(req)).await.into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2448,6 +2486,7 @@ mod tests {
         let req = OllamaPushRequest {
             model: "hf.co/does-not-exist/nowhere".to_string(),
             name: String::new(),
+            stream: None,
         };
         let resp = handle_push(State(state), Json(req)).await.into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);

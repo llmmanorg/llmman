@@ -475,7 +475,7 @@ async fn requests_that_never_reach_a_model_keep_its_name_out_of_the_labels() {
     }
 }
 
-fn store_unloadable(state: &AppState, reference: &str) {
+pub(super) fn store_unloadable(state: &AppState, reference: &str) {
     let store = OciStore::open(&state.0.store_path).unwrap();
     let layer = store.write_blob("text/plain", b"not a model").unwrap();
     let config = store

@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use reqwest::Client;
 
+use super::apierror::Checked;
 use super::hybrid::send_with_hybrid_fallback;
 use super::openai::apply_default_repeat_penalty;
 use super::relay::{convert_upstream, relay_rewriting_model, relay_stream_rewriting_model};
@@ -39,7 +40,7 @@ use crate::wire::{messages, Dialect};
 pub(super) async fn handle_anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     let raw: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         AppError(

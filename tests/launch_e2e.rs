@@ -6047,7 +6047,10 @@ fn speech_daemon_routes_the_fixture() {
             let reply: serde_json::Value = resp.json().expect("a JSON reply");
             eprintln!("== {route}: {status}: {reply}");
             assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{route}: {reply}");
-            let message = reply["error"].as_str().unwrap_or_default();
+            // Text on `/api/*`, an object on `/v1/*`.
+            let error = &reply["error"];
+            let message = error["message"].as_str().or(error.as_str());
+            let message = message.unwrap_or_default();
             assert!(message.contains("is a speech model"), "{route}: {reply}");
             assert!(
                 message.contains("/v1/audio/transcriptions"),
