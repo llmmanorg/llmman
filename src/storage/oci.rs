@@ -93,6 +93,20 @@ pub struct Descriptor {
     pub annotations: Option<std::collections::HashMap<String, String>>,
 }
 
+impl TryFrom<crate::hf::oci::Descriptor> for Descriptor {
+    type Error = anyhow::Error;
+
+    /// Without annotations: a blob just written has none.
+    fn try_from(desc: crate::hf::oci::Descriptor) -> anyhow::Result<Self> {
+        Ok(Descriptor {
+            media_type: desc.media_type,
+            digest: desc.digest,
+            size: u64::try_from(desc.size).context("blob size is negative")?,
+            annotations: None,
+        })
+    }
+}
+
 impl Descriptor {
     /// True when this descriptor refers to an OCI image index or Docker
     /// manifest list (multi-manifest wrapper without `config`/`layers`).
@@ -460,13 +474,7 @@ impl OciStore {
     /// Delegates to [`crate::hf::oci::write_blob`] so store writes share the
     /// same regular-file reuse check and unique temp-file atomic rename.
     pub fn write_blob(&self, media_type: &str, data: &[u8]) -> anyhow::Result<Descriptor> {
-        let desc = crate::hf::oci::write_blob(&self.root, media_type, data)?;
-        Ok(Descriptor {
-            media_type: desc.media_type,
-            digest: desc.digest,
-            size: u64::try_from(desc.size).context("blob size is negative")?,
-            annotations: None,
-        })
+        crate::hf::oci::write_blob(&self.root, media_type, data)?.try_into()
     }
 
     /// Write a large file as a blob, streaming to avoid buffering the whole file.
@@ -480,14 +488,8 @@ impl OciStore {
         media_type: &str,
         path: impl AsRef<Path>,
     ) -> anyhow::Result<Descriptor> {
-        let desc =
-            crate::hf::oci::write_blob_from_file(&self.root, media_type, path.as_ref(), false)?;
-        Ok(Descriptor {
-            media_type: desc.media_type,
-            digest: desc.digest,
-            size: u64::try_from(desc.size).context("blob size is negative")?,
-            annotations: None,
-        })
+        crate::hf::oci::write_blob_from_file(&self.root, media_type, path.as_ref(), false)?
+            .try_into()
     }
 
     /// Read a blob's raw bytes, refusing non-regular entries without blocking.
@@ -886,6 +888,10 @@ impl OciStore {
                 .map(str::to_string)
                 .collect();
 
+        // Held back until every file is read and checked, so a failed build
+        // leaves no layer behind.
+        let mut staged_layers = Vec::new();
+        let mut refreshed = std::time::Instant::now();
         let mut layers: Vec<Descriptor> = Vec::new();
         let mut rel_paths: Vec<String> = Vec::new();
         let mut gguf_shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, bool)> =
@@ -903,21 +909,25 @@ impl OciStore {
                 classify_model_layer(&rel)
             };
 
-            let (mut desc, tar_entry) = if raw {
-                (self.write_blob_file(media_type, &canonical_entry)?, None)
-            } else {
-                // Build a minimal tar with a single entry
-                let file_data = fs::read(&canonical_entry)
-                    .with_context(|| format!("read {}", canonical_entry.display()))?;
-                let tar_data = make_single_file_tar(&file_data, &rel)?;
-                (self.write_blob(media_type, &tar_data)?, Some(file_data))
-            };
+            let staged = crate::hf::oci::stage_blob_from_file(
+                &self.root,
+                media_type,
+                &canonical_entry,
+                |size| {
+                    if raw {
+                        Ok((Vec::new(), 0))
+                    } else {
+                        single_file_tar_frame(&rel, size)
+                    }
+                },
+            )?;
+            let mut desc = Descriptor::try_from(staged.descriptor().clone())?;
             rel_paths.push(rel.clone());
             let mut annotations = std::collections::HashMap::new();
             annotations.insert("org.cncf.model.filepath".into(), rel.clone());
             annotations.insert("org.opencontainers.image.title".into(), rel.clone());
             if crate::modelpack::is_gguf_filename(&rel) {
-                let info = self.read_stored_gguf_info(&desc, tar_entry.as_deref());
+                let info = read_staged_gguf_info(&staged, &rel);
                 let is_projector = info.as_ref().is_ok_and(crate::gguf::Info::is_projector);
                 if is_projector {
                     annotations.insert(
@@ -930,6 +940,19 @@ impl OciStore {
             }
             desc.annotations = Some(annotations);
             layers.push(desc);
+            if crate::hf::oci::blob_exists(&self.root, staged.descriptor()) {
+                // Already stored: frees the copy before the next file.
+                staged.publish()?;
+            } else {
+                staged_layers.push(staged);
+            }
+            // Startup repair removes a temp file untouched for an hour.
+            if refreshed.elapsed() >= std::time::Duration::from_secs(60) {
+                for waiting in &staged_layers {
+                    crate::fsutil::touch(waiting.path());
+                }
+                refreshed = std::time::Instant::now();
+            }
         }
 
         if layers.is_empty() {
@@ -978,32 +1001,23 @@ impl OciStore {
             annotations: manifest_annotations,
         };
         let manifest_desc = self.write_manifest(&manifest)?;
+        for staged in staged_layers {
+            staged.publish()?;
+        }
         self.tag(manifest_desc.clone(), reference)?;
         Ok(manifest_desc)
     }
+}
 
-    /// Reads a GGUF layer's header from the exact bytes stored in the layer
-    /// (`tar_entry` for single-file tar layers, or the content-addressed blob
-    /// at `desc.digest` for raw layers) without re-reading the source path.
-    fn read_stored_gguf_info(
-        &self,
-        desc: &Descriptor,
-        tar_entry: Option<&[u8]>,
-    ) -> anyhow::Result<crate::gguf::Info> {
-        match tar_entry {
-            Some(bytes) => crate::gguf::read_info_bytes(bytes),
-            None => self
-                .blob_path(&desc.digest)
-                .and_then(|p| crate::gguf::read_info(&p)),
-        }
-    }
-
-    /// Classifies a GGUF layer from the exact bytes stored in the layer.
-    #[cfg(test)]
-    fn stored_gguf_is_projector(&self, desc: &Descriptor, tar_entry: Option<&[u8]>) -> bool {
-        self.read_stored_gguf_info(desc, tar_entry)
-            .is_ok_and(|info| info.is_projector())
-    }
+/// Reads a GGUF layer's header from the exact bytes stored in the layer,
+/// without re-reading the source path.
+fn read_staged_gguf_info(
+    staged: &crate::hf::oci::StagedBlob,
+    name: &str,
+) -> anyhow::Result<crate::gguf::Info> {
+    let (offset, size) = staged.body;
+    let mut blob = crate::verify::open_regular_blob(staged.path())?;
+    crate::modelpack::read_gguf_info_at(&mut blob, offset, size, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,20 +1552,19 @@ fn parse_source_date_epoch(
     Ok(Some(secs))
 }
 
-/// Build an in-memory uncompressed tar archive containing a single file's bytes.
-fn make_single_file_tar(file_data: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    {
-        let mut archive = tar::Builder::new(&mut buf);
-        let mut header = tar::Header::new_gnu();
-        header.set_path(name)?;
-        header.set_size(file_data.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        archive.append(&header, file_data)?;
-        archive.finish()?;
-    }
-    Ok(buf)
+/// What makes a file of `size` bytes an uncompressed tar holding only it: the
+/// header, and how many zero bytes follow the file (the rest of its last
+/// 512-byte block and the two blocks that end an archive).
+fn single_file_tar_frame(name: &str, size: u64) -> anyhow::Result<(Vec<u8>, u64)> {
+    let mut header = tar::Header::new_gnu();
+    header.set_path(name)?;
+    header.set_size(size);
+    header.set_mode(0o644);
+    header.set_cksum();
+    Ok((
+        header.as_bytes().to_vec(),
+        size.next_multiple_of(512) - size + 2 * 512,
+    ))
 }
 
 #[cfg(test)]
@@ -2278,36 +2291,25 @@ mod tests {
         fs::remove_file(&proj_path).ok();
         fs::remove_file(&model_path).ok();
 
-        // Store a text model (raw + tar), then overwrite the source path with a projector.
-        fs::write(&src, &model_bytes).unwrap();
-        let raw_model_desc = store
-            .write_blob_file(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &src)
-            .unwrap();
-        let tar_model_entry = fs::read(&src).unwrap();
-        let tar_model_desc = store
-            .write_blob(
-                WEIGHT_TAR_MEDIA_TYPE,
-                &make_single_file_tar(&tar_model_entry, "model.gguf").unwrap(),
-            )
-            .unwrap();
-        fs::write(&src, &proj_bytes).unwrap();
-        assert!(!store.stored_gguf_is_projector(&raw_model_desc, None));
-        assert!(!store.stored_gguf_is_projector(&tar_model_desc, Some(&tar_model_entry)));
-
-        // Store a projector (raw + tar), then overwrite the source path with a text model.
-        let raw_proj_desc = store
-            .write_blob_file(crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &src)
-            .unwrap();
-        let tar_proj_entry = fs::read(&src).unwrap();
-        let tar_proj_desc = store
-            .write_blob(
-                WEIGHT_TAR_MEDIA_TYPE,
-                &make_single_file_tar(&tar_proj_entry, "model.gguf").unwrap(),
-            )
-            .unwrap();
-        fs::write(&src, &model_bytes).unwrap();
-        assert!(store.stored_gguf_is_projector(&raw_proj_desc, None));
-        assert!(store.stored_gguf_is_projector(&tar_proj_desc, Some(&tar_proj_entry)));
+        for tar in [false, true] {
+            for (stored, later, projector) in [
+                (&model_bytes, &proj_bytes, false),
+                (&proj_bytes, &model_bytes, true),
+            ] {
+                fs::write(&src, stored).unwrap();
+                let staged = crate::hf::oci::stage_blob_from_file(store.root(), "", &src, |size| {
+                    if tar {
+                        single_file_tar_frame("model.gguf", size)
+                    } else {
+                        Ok((Vec::new(), 0))
+                    }
+                })
+                .unwrap();
+                fs::write(&src, later).unwrap();
+                let info = read_staged_gguf_info(&staged, "model.gguf").unwrap();
+                assert_eq!(info.is_projector(), projector, "tar={tar}");
+            }
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -2638,6 +2640,208 @@ mod tests {
                 "raw={raw}: config digest varied across identical builds: {config_digests:?}"
             );
         }
+    }
+
+    fn blob_names(store: &OciStore) -> Vec<std::ffi::OsString> {
+        fs::read_dir(store.root().join("blobs").join("sha256"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    /// Neither the files read before the bad one nor the bad one stay.
+    #[test]
+    fn a_failed_build_leaves_no_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        for (case, name, bytes) in [
+            ("name", "n".repeat(101), b"x".to_vec()),
+            (
+                "split",
+                "only-part.gguf".to_string(),
+                crate::gguf::test_split_gguf_bytes(0, 2),
+            ),
+        ] {
+            let context = dir.path().join(case);
+            fs::create_dir_all(&context).unwrap();
+            fs::write(context.join("a.json"), b"{}").unwrap();
+            fs::write(context.join(name), bytes).unwrap();
+            store
+                .build(
+                    &context,
+                    "example.invalid/failed:v1",
+                    &std::collections::HashMap::new(),
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(blob_names(&store), [""; 0], "{case}");
+        }
+    }
+
+    /// Seen by its renewed mtime, though a later file fails the build.
+    #[test]
+    fn a_build_reuses_a_stored_layer_before_it_reads_the_next_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let context = dir.path().join("context");
+        fs::create_dir_all(&context).unwrap();
+        fs::write(context.join("a.json"), b"{}").unwrap();
+        let build = || {
+            store.build(
+                &context,
+                "example.invalid/reused:v1",
+                &std::collections::HashMap::new(),
+                false,
+            )
+        };
+        let manifest = store.read_manifest(&build().unwrap().digest).unwrap();
+        let layer = store.blob_path(&manifest.layers[0].digest).unwrap();
+        crate::fsutil::backdate_mtime(&layer);
+
+        fs::write(context.join("n".repeat(101)), b"x").unwrap();
+        build().unwrap_err();
+        let hour = std::time::Duration::from_secs(60 * 60);
+        assert!(!crate::fsutil::is_older_than(&layer, hour));
+        assert_eq!(blob_names(&store).len(), 3);
+    }
+
+    #[test]
+    fn a_sweep_keeps_a_staged_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let src = dir.path().join("model.bin");
+        fs::write(&src, b"weights").unwrap();
+        let staged = crate::hf::oci::stage_blob_from_file(store.root(), "", &src, |size| {
+            single_file_tar_frame("model.bin", size)
+        })
+        .unwrap();
+
+        crate::storage::gc::prune_blobs_and_cache(
+            store.root(),
+            &dir.path().join("cache"),
+            &HashSet::new(),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+
+        let desc = staged.publish().unwrap();
+        assert_eq!(
+            blob_names(&store),
+            [desc.digest.trim_start_matches("sha256:")]
+        );
+    }
+
+    #[test]
+    fn concurrent_builds_of_the_same_file_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let context = dir.path().join("context");
+        fs::create_dir_all(&context).unwrap();
+        fs::write(context.join("model.bin"), vec![7u8; 3 << 20]).unwrap();
+        let epoch = parse_source_date_epoch(Some("0")).unwrap().unwrap();
+
+        let start = std::sync::Barrier::new(4);
+        let digests: HashSet<String> = std::thread::scope(|scope| {
+            let builds: Vec<_> = (0..4)
+                .map(|n| {
+                    let (store, context, start) = (&store, &context, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        store
+                            .build_at(
+                                context,
+                                &format!("example.invalid/same:v{n}"),
+                                &std::collections::HashMap::new(),
+                                false,
+                                epoch,
+                            )
+                            .unwrap()
+                            .digest
+                    })
+                })
+                .collect();
+            builds.into_iter().map(|b| b.join().unwrap()).collect()
+        });
+
+        assert_eq!(digests.len(), 1, "{digests:?}");
+        // The layer, the config and the manifest.
+        assert_eq!(blob_names(&store).len(), 3);
+        let manifest = store.read_manifest(digests.iter().next().unwrap()).unwrap();
+        let layer = &manifest.layers[0];
+        let stored = store.read_blob(&layer.digest).unwrap();
+        assert_eq!(
+            layer.digest,
+            format!("sha256:{}", hex::encode(Sha256::digest(&stored)))
+        );
+    }
+
+    /// Digests taken from the builder that held each tar in memory: a tar
+    /// layer, and so the manifest, must not change for the same input.
+    #[test]
+    fn tar_layers_keep_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let context = dir.path().join("context");
+        fs::create_dir_all(&context).unwrap();
+        // The longest name a header holds.
+        let long = format!("{}.bin", "n".repeat(96));
+        for (name, bytes) in [
+            ("a-small.txt", b"hello".to_vec()),
+            ("b-empty.txt", Vec::new()),
+            ("c-blocks.bin", (0..1024u32).map(|i| i as u8).collect()),
+            (&long, b"long name".to_vec()),
+        ] {
+            fs::write(context.join(name), bytes).unwrap();
+        }
+        let build = || {
+            let epoch = parse_source_date_epoch(Some("1700000000"))
+                .unwrap()
+                .unwrap();
+            store.build_at(
+                &context,
+                "example.invalid/pinned:v1",
+                &std::collections::HashMap::new(),
+                false,
+                epoch,
+            )
+        };
+
+        let desc = build().unwrap();
+        let layers: Vec<(String, u64)> = store
+            .read_manifest(&desc.digest)
+            .unwrap()
+            .layers
+            .into_iter()
+            .map(|l| (l.digest, l.size))
+            .collect();
+        let pinned = [
+            (
+                "sha256:c3a4d47faa13d50883fb268c82c036e5282c196149555aef12e43ba2445c330a",
+                2048,
+            ),
+            (
+                "sha256:eda2ffc5b7a84919b4719edfc55c571515d82a381bc6850478b0720a66175243",
+                1536,
+            ),
+            (
+                "sha256:3055b362500db72ee02617857ee1879c341063bf87273c2f5ddfc7b3346b37f2",
+                2560,
+            ),
+            (
+                "sha256:3d6c538a0ed1fea2a4849ecb6307fedd03e3d80ad86e337c54b4633e28cc06f1",
+                2048,
+            ),
+        ];
+        assert_eq!(layers, pinned.map(|(d, size)| (d.to_string(), size)));
+        assert_eq!(
+            desc.digest,
+            "sha256:719971f830c5e5aead175caa0a606ca42a849f8430656ec87fa8c2d7a7ce4b37"
+        );
+
+        // A longer name does not fit the header and has always been refused.
+        fs::write(context.join(format!("n{long}")), b"x").unwrap();
+        let err = build().unwrap_err();
+        assert!(format!("{err:#}").contains("too long"), "{err:#}");
     }
 
     #[test]

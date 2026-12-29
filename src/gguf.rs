@@ -457,7 +457,8 @@ pub fn read_info_full(path: &Path) -> anyhow::Result<Info> {
 }
 
 /// Reads a GGUF header from an in-memory byte slice, identically to [`read_info`].
-pub fn read_info_bytes(bytes: &[u8]) -> anyhow::Result<Info> {
+#[cfg(test)]
+pub(crate) fn read_info_bytes(bytes: &[u8]) -> anyhow::Result<Info> {
     read_info_reader(std::io::Cursor::new(bytes), bytes.len() as u64, "<bytes>")
 }
 

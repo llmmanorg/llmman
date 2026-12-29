@@ -1035,8 +1035,23 @@ fn read_tar_gguf_info<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     gguf: &TarGguf,
 ) -> anyhow::Result<crate::gguf::Info> {
-    let slice = ReadSlice::new(reader, gguf.offset, gguf.size)?;
-    crate::gguf::read_info_reader(slice, gguf.size, &gguf.path.display().to_string())
+    read_gguf_info_at(
+        reader,
+        gguf.offset,
+        gguf.size,
+        &gguf.path.display().to_string(),
+    )
+}
+
+/// The header of the GGUF that is the `size` bytes at `offset` of `reader`.
+pub(crate) fn read_gguf_info_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    label: &str,
+) -> anyhow::Result<crate::gguf::Info> {
+    let slice = ReadSlice::new(reader, offset, size)?;
+    crate::gguf::read_info_reader(slice, size, label)
 }
 
 fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
