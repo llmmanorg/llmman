@@ -708,3 +708,8 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
 | [docs/web-search.md](docs/web-search.md) | Web search for agents on local models, through a search service you choose |
 | [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |
+
+## Contributing
+
+Contributors are welcome, whether you bring code, docs, bug reports or testing on your hardware.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers where to start, how to build and test, and how to send a change.
