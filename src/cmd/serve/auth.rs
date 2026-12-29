@@ -17,10 +17,9 @@ use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use sha2::{Digest, Sha256};
 
-use super::AppState;
+use super::{AppError, AppState};
 
 /// The configured keys as SHA-256 digests, so comparison is over fixed
 /// lengths and the keys themselves are not around to be `Debug`-printed.
@@ -215,18 +214,13 @@ fn is_ui_asset(req: &Request) -> bool {
             && super::webui::is_page(req.method(), path, req.headers()))
 }
 
-/// The 401, in the daemon's usual `{"error": ...}` shape.
 fn refused() -> Response {
-    let body = serde_json::json!({
-        "error": "this llmman serve requires an API key: send it as `Authorization: Bearer <key>` \
-                  or `x-api-key: <key>` or `x-goog-api-key: <key>` (for the CLI, set LLMMAN_API_KEY)"
-    });
-    (
+    let error = AppError::status(
         StatusCode::UNAUTHORIZED,
-        [(WWW_AUTHENTICATE, "Bearer realm=\"llmman\"")],
-        Json(body),
-    )
-        .into_response()
+        "this llmman serve requires an API key: send it as `Authorization: Bearer <key>` \
+         or `x-api-key: <key>` or `x-goog-api-key: <key>` (for the CLI, set LLMMAN_API_KEY)",
+    );
+    ([(WWW_AUTHENTICATE, "Bearer realm=\"llmman\"")], error).into_response()
 }
 
 #[cfg(test)]

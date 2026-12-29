@@ -10,6 +10,7 @@ use axum::Extension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::apierror::Checked;
 use super::auth::Caller;
 use super::{
     anyhow, daemon_key_usable, provider_catalog, provider_key_write_refusal, AppError, AppState,
@@ -90,7 +91,7 @@ async fn known_provider(id: &str) -> Result<std::sync::Arc<crate::providers::Cat
 /// `GET /llmman/providers/:id/login`.
 pub(super) async fn handle_methods(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Extension(caller): Extension<Caller>,
@@ -228,7 +229,7 @@ async fn provider_json(state: &AppState, id: &str) -> Result<Value, AppError> {
 /// `POST /llmman/providers/:id/login`.
 pub(super) async fn handle_start(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Extension(caller): Extension<Caller>,
@@ -328,7 +329,7 @@ fn no_such_flow() -> AppError {
 /// `GET /llmman/logins/:flow`.
 pub(super) async fn handle_flow(
     State(state): State<AppState>,
-    UrlPath(flow): UrlPath<String>,
+    Checked(UrlPath(flow)): Checked<UrlPath<String>>,
 ) -> Result<Json<Value>, AppError> {
     let snap = state.0.logins.status(&flow).ok_or_else(no_such_flow)?;
     Ok(Json(snapshot_json(&snap)))
@@ -338,7 +339,7 @@ pub(super) async fn handle_flow(
 /// stopped when this answers.
 pub(super) async fn handle_cancel(
     State(state): State<AppState>,
-    UrlPath(flow): UrlPath<String>,
+    Checked(UrlPath(flow)): Checked<UrlPath<String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     if let Some(reason) = provider_key_write_refusal(&state, &headers) {
@@ -355,7 +356,7 @@ pub(super) async fn handle_cancel(
 /// environment or `llmman.conf` outlives it.
 pub(super) async fn handle_logout(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     if let Some(reason) = provider_key_write_refusal(&state, &headers) {

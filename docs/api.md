@@ -106,19 +106,46 @@ via `/api/blobs/{digest}`, as `ollama create` does). Modelfile fields such
 as `system` or `quantize` are refused with a 400: the GGUF's own chat
 template applies.
 
+`/api/pull` and `/api/push` stream their progress, a failed transfer being the
+last line of a `200`. With `"stream": false` they answer once, when they are
+done: `{"status": "success"}`, with a pull's verification warnings in `notices`
+if there are any, or `{"error": ...}` with a `404` for a model that is not there
+and a `500` for any other failure. Either way, what is refused before the
+transfer starts has its own status: a `400` for a missing or invalid name, a
+`404` for a push of a model that is not in the store.
+
 ### Pulling a gated Hugging Face model
 
 `/api/pull` takes an optional `hf_token` beside `model`: a Hugging Face access
 token for that pull's Hub calls, used in place of the daemon's `HF_TOKEN` and
 `llmman login hf.co` token. It is not stored, logged or echoed, and is ignored
 for a model that is not on Hugging Face. A 401 or 403 from the Hub comes back
-in the stream's `{"error"}` line, saying whether a token was sent. Send it
-only over https or loopback.
+in the `{"error"}`, saying whether a token was sent. Send it only over https or
+loopback.
 
 ## Errors
 
+An error the daemon makes itself has the shape its route's clients read:
+
+| Route | Body |
+| --- | --- |
+| `/api/*`, `/llmman/*`, `/tts`, `/props` | `{"error": "text"}` |
+| `/v1/*`, `/audio/*` | `{"error": {"message", "type", "param", "code"}}` |
+| `/v1/messages` | `{"type": "error", "error": {"type", "message"}}` |
+| `/gemini/*` | `{"error": {"code", "message", "status"}}` |
+
+An unknown `/llmman/*` route, or a session to close that is not open, is a `404`
+with no body.
+
+An error from a provider or an engine is relayed as it came, unless the request
+had to be translated for it: then its answer is the text of an error in the
+route's own shape. `/v1/responses` relays a `4xx`, and any error of a local
+engine, as it came even then.
+
 These are not `500`s:
 
+- Where a route takes JSON, a body that is not, or that lacks a field the route
+  needs, is a `400`.
 - A model that is neither in the store nor on its registry (or Hugging Face)
   is a `404` naming it, on every route that loads one. Docker Hub and Hugging
   Face answer an anonymous request for a missing repository as for a private
@@ -671,7 +698,8 @@ x-api-key: <key>                 # Anthropic clients
 
 A paired device's token ([pairing devices](#pairing-devices)) is
 presented the same way. Anything else is a `401` with `WWW-Authenticate:
-Bearer realm="llmman"` and the daemon's usual `{"error": ...}` body.
+Bearer realm="llmman"` and an error body in the route's
+[own shape](#errors).
 `POST /llmman/pair` is exempt, since a phone redeeming a code has no
 credential yet, and so are `GET`/`HEAD` of `/`, `/ui/*` and the web UI's
 own routes (an unrouted path, outside the API prefixes, from a client

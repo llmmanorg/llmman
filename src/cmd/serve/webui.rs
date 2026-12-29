@@ -15,6 +15,7 @@ use axum::extract::Path as UrlPath;
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 
+use super::AppError;
 use crate::webui::{self, content_type, Asset};
 
 /// `LLMMAN_WEBUI_DIR`, canonicalized, if set to an existing directory.
@@ -52,7 +53,15 @@ pub(super) async fn handle_root(headers: HeaderMap) -> Response {
 /// there; a 404 for everything else.
 pub(super) async fn handle_page(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     if !is_page(&method, uri.path(), &headers) {
-        return StatusCode::NOT_FOUND.into_response();
+        // `/llmman/*` stays empty: that is how a client tells a route an
+        // older daemon lacks from an answer of the route itself.
+        return match first_segment(uri.path()) {
+            "api" | "v1" | "audio" | "gemini" => {
+                AppError::status(StatusCode::NOT_FOUND, format!("no route {}", uri.path()))
+                    .into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        };
     }
     serve_index(&headers).await
 }
@@ -71,11 +80,14 @@ const API_SEGMENTS: &[&str] = &[
 /// with `//`: a browser reads `//host/…` as another site, and no route of
 /// the UI starts with an empty segment.
 pub(super) fn is_page(method: &Method, path: &str, headers: &HeaderMap) -> bool {
-    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
     matches!(*method, Method::GET | Method::HEAD)
         && wants_html(headers)
         && !path.starts_with("//")
-        && !API_SEGMENTS.contains(&first)
+        && !API_SEGMENTS.contains(&first_segment(path))
+}
+
+fn first_segment(path: &str) -> &str {
+    path.trim_start_matches('/').split('/').next().unwrap_or("")
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {

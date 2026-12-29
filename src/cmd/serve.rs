@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Router};
 use clap::Args;
 use futures::StreamExt;
 use reqwest::Client;
@@ -38,6 +38,7 @@ use crate::wire::anthropic as upstream_anthropic;
 
 mod aggregation;
 mod anthropic;
+mod apierror;
 mod auth;
 mod backend;
 mod config;
@@ -70,6 +71,7 @@ mod websearch;
 mod webui;
 
 use crate::wire::gemini::gemini_method;
+use apierror::{Checked, Json};
 use backend::{
     backend_json, ds4_context_length, find_free_port, gguf_arm, gguf_engine_from_env,
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
@@ -806,8 +808,10 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let body = serde_json::json!({ "error": format!("{:#}", self.0) });
-        (self.1, Json(body)).into_response()
+        let message = format!("{:#}", self.0);
+        let body = Json(serde_json::json!({ "error": message }));
+        // `apierror::shape` rewrites the body where another API is served.
+        (self.1, Extension(apierror::Own(message)), body).into_response()
     }
 }
 
@@ -4046,7 +4050,7 @@ const PROPS_TIMEOUT: Duration = Duration::from_secs(5);
 /// page could send.
 async fn handle_props(
     State(state): State<AppState>,
-    Query(query): Query<PropsQuery>,
+    Checked(Query(query)): Checked<Query<PropsQuery>>,
 ) -> Result<Response, AppError> {
     let Some(model) = query
         .model
@@ -4437,8 +4441,8 @@ async fn handle_llmman_providers(
 /// ([`configured_provider_models`]).
 async fn handle_llmman_provider(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<ProviderQuery>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
+    Checked(Query(query)): Checked<Query<ProviderQuery>>,
 ) -> Result<impl IntoResponse, AppError> {
     let catalog = match query.model() {
         Some(model) => provider_catalog_listing(&id, model).await?,
@@ -4627,7 +4631,7 @@ struct ProviderKeyResponse {
 /// spends it from the next request on.
 async fn handle_set_provider_key(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
     headers: HeaderMap,
     Json(body): Json<ProviderKeyBody>,
 ) -> Result<Json<ProviderKeyResponse>, AppError> {
@@ -4646,7 +4650,7 @@ async fn handle_set_provider_key(
 /// which `key_usable` shows.
 async fn handle_delete_provider_key(
     State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
+    Checked(UrlPath(id)): Checked<UrlPath<String>>,
     headers: HeaderMap,
 ) -> Result<Json<ProviderKeyResponse>, AppError> {
     store_provider_key(state, headers, id, None).await
@@ -4990,7 +4994,7 @@ async fn record_prompt(State(state): State<AppState>, req: Request, next: Next) 
     };
     let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
         Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => return apierror::rejected(rejection).await.into_response(),
     };
     let client = parts
         .headers
@@ -5757,6 +5761,9 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
                 .route("/api/generate", post(handle_ollama_generate))
                 .layer(middleware::from_fn(accept_any_content_type)),
         );
+    // Before the layers, which then count and check it like any other reply.
+    let app = app.method_not_allowed_fallback(method_not_allowed);
+    let generation = generation.method_not_allowed_fallback(method_not_allowed);
     // Outside logging: record_prompt reads the body before the handler.
     let app = log_requests(app)
         .merge(log_requests(generation).layer(DefaultBodyLimit::max(GENERATION_BODY_LIMIT_BYTES)));
@@ -5772,9 +5779,15 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
     // scrape router is merged outside CORS, so it gets its own copy.
     let require_key = || middleware::from_fn_with_state(app_state.clone(), auth::require_key);
     app.layer(require_key())
+        // Outside the key check, whose 401 it shapes too.
+        .layer(middleware::from_fn(apierror::shape))
         .layer(cors_layer())
         .merge(metrics_router(metrics).layer(require_key()))
         .with_state(app_state)
+}
+
+async fn method_not_allowed() -> AppError {
+    AppError::status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
 }
 
 /// The Ollama-compatible surface; its own router so
@@ -6573,6 +6586,8 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
 
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod error_tests;
 #[cfg(test)]
 mod hybrid_tests;
 

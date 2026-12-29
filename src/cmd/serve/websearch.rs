@@ -22,6 +22,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use super::apierror::Checked;
 use super::relay::{folded, sse};
 use super::sched::ActivityGuard;
 use super::stream::bytes_to_lines;
@@ -57,7 +58,7 @@ struct FetchRequest {
 pub(super) async fn handle_web_search(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Json<Value>, AppError> {
     let request: SearchRequest = parse(&body)?;
     let text = request.query.trim().to_string();
@@ -93,7 +94,7 @@ pub(super) async fn handle_web_search(
 pub(super) async fn handle_web_fetch(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    Checked(body): Checked<Bytes>,
 ) -> Result<Json<Page>, AppError> {
     let request: FetchRequest = parse(&body)?;
     if request.url.trim().is_empty() {

@@ -77,6 +77,7 @@ pub(super) struct OllamaRunningModelInfo {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct OllamaShowRequest {
+    #[serde(default)]
     pub(super) model: String,
     pub(super) name: Option<String>,
 }
@@ -100,6 +101,7 @@ pub(super) struct OllamaShowResponse {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct OllamaDeleteRequest {
+    #[serde(default)]
     pub(super) model: String,
     pub(super) name: Option<String>,
 }
