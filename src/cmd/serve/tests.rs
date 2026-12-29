@@ -112,6 +112,39 @@ fn defer_runtime_parses_stays_hidden_and_excludes_what_needs_the_runtime() {
     assert!(!help.contains("defer-runtime"), "{help}");
 }
 
+/// `llmman serve --help` lists the environment variables users set most,
+/// as docs/configuration.md documents them.
+#[test]
+fn help_lists_the_documented_environment_variables() {
+    use clap::{Args, Command};
+    let help = ServeArgs::augment_args(Command::new("serve"))
+        .render_long_help()
+        .to_string();
+    let listed: Vec<&str> = help
+        .lines()
+        .skip_while(|line| *line != "Environment Variables:")
+        .filter(|line| line.starts_with("      "))
+        .flat_map(|line| line.trim_start().split("  ").next())
+        .flat_map(|names| names.split(" / "))
+        .collect();
+    for name in [
+        "LLMMAN_MODEL_DIRS",
+        "LLMMAN_RANGE_STREAMS",
+        "LLMMAN_SEARCH_PROVIDER",
+        "LLMMAN_TORRENT_LISTEN",
+        "LLMMAN_TORRENT_SEED",
+        "LLMMAN_TORRENT_DHT",
+        "LLMMAN_VERIFY",
+        "LLMMAN_VERIFY_SOURCES",
+        "LLMMAN_VERIFY_LAYERS",
+        "LLMMAN_PULL_PICKLE",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ] {
+        assert!(listed.contains(&name), "{name} is missing from {help}");
+    }
+}
+
 /// `LLMMAN_NO_HARDENED` reads like `LLMMAN_NOHISTORY` (`yes` is set,
 /// `off` and a blank are not), and either it or the flag turns the
 /// hardening off. The value is injected: no process environment.
