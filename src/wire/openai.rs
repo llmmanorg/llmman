@@ -226,6 +226,42 @@ pub fn strip_llama_fields(req: &mut serde_json::Value) {
     }
 }
 
+/// The output tokens a `usage` object bills, and the thinking among them.
+///
+/// Google and xAI leave thinking out of the output count, so it shows only in
+/// the total (xAI also itemises it); everyone else counts it in, and their
+/// total is input plus output. Itemised thinking is added only when the total
+/// has room for all of it, so it is never counted twice.
+pub(crate) fn billed_output(
+    input: u64,
+    output: u64,
+    reasoning: Option<u64>,
+    total: u64,
+) -> (u64, Option<u64>) {
+    let unexplained = total.saturating_sub(input).saturating_sub(output);
+    let outside = match reasoning {
+        Some(reasoning) if reasoning > unexplained => 0,
+        Some(reasoning) => reasoning,
+        None => unexplained,
+    };
+    (
+        output.saturating_add(outside),
+        reasoning.or((outside > 0).then_some(outside)),
+    )
+}
+
+/// [`billed_output`] of a chat completion's `usage`.
+pub(super) fn chat_output(usage: &Value) -> (u64, u64) {
+    let n = |ptr: &str| usage.pointer(ptr).and_then(Value::as_u64);
+    let (output, reasoning) = billed_output(
+        n("/prompt_tokens").unwrap_or(0),
+        n("/completion_tokens").unwrap_or(0),
+        n("/completion_tokens_details/reasoning_tokens"),
+        n("/total_tokens").unwrap_or(0),
+    );
+    (output, reasoning.unwrap_or(0))
+}
+
 /// The field a provider takes the output limit in: `max_completion_tokens` for
 /// OpenAI, whose reasoning models refuse `max_tokens`; `max_tokens` elsewhere.
 pub fn output_limit_field(provider: &str) -> &'static str {
@@ -307,6 +343,33 @@ pub fn provider_compat(req: &mut Value, upstream: &Upstream<'_>, facts: &Facts) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_is_counted_once_wherever_it_is_reported() {
+        for (input, output, reasoning, total, want) in [
+            // Inside the output: OpenAI, DeepSeek, Groq, Kimi.
+            (1_000, 5_000, Some(4_500), 6_000, (5_000, Some(4_500))),
+            // Beside it: Google by the total alone, Vertex and xAI itemised.
+            (11, 4, None, 33, (22, Some(18))),
+            (1_000, 43, Some(431), 1_474, (474, Some(431))),
+            (32, 9, Some(94), 135, (103, Some(94))),
+            // A total with room for a part of the itemised thinking has
+            // something else in it.
+            (100, 50, Some(40), 170, (50, Some(40))),
+            (100, 50, Some(0), 170, (50, Some(0))),
+            // No total, or one below its parts.
+            (100, 50, Some(40), 0, (50, Some(40))),
+            (100, 50, None, 90, (50, None)),
+            (100, 50, None, 150, (50, None)),
+            (0, 1, None, u64::MAX, (u64::MAX, Some(u64::MAX - 1))),
+        ] {
+            assert_eq!(
+                billed_output(input, output, reasoning, total),
+                want,
+                "{input}/{output}/{reasoning:?}/{total}"
+            );
+        }
+    }
 
     #[test]
     fn only_openai_takes_max_completion_tokens() {

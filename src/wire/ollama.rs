@@ -158,7 +158,7 @@ impl OllamaLineDecoder {
             prompt_eval_duration: timings.map(|t| ns(t.prompt_ms)),
             eval_count: timings
                 .map(|t| t.predicted_n)
-                .or(usage.map(|u| u.completion_tokens)),
+                .or(usage.map(|u| u.output().0)),
             // Only the backend can time generation apart from the prompt.
             eval_duration: timings.map(|t| ns(t.predicted_ms)),
         }

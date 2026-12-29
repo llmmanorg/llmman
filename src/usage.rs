@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::providers::Cost;
+use crate::wire::openai::billed_output;
 
 pub const FILE: &str = "usage.jsonl";
 
@@ -236,7 +237,8 @@ pub struct LedgerEntry<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
     pub tokens: T,
-    /// The price at the time; absent (not zero) where there is none.
+    /// The price at the time; absent (not zero) where there is none, or
+    /// where `cost` is what the provider said it charged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<Rate>,
     /// US dollars.
@@ -342,6 +344,16 @@ impl Presence {
         cache_write_1h: false,
         reasoning: false,
     };
+
+    /// Also those `other` names.
+    fn add(&mut self, other: Self) {
+        self.input |= other.input;
+        self.output |= other.output;
+        self.cache_read |= other.cache_read;
+        self.cache_write |= other.cache_write;
+        self.cache_write_1h |= other.cache_write_1h;
+        self.reasoning |= other.reasoning;
+    }
 }
 
 /// What a reply said about its own cost in tokens, and how far to trust it.
@@ -424,6 +436,32 @@ pub const BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Longer lines can't be the usage chunk, so `Strip` doesn't hold them.
 const STRIP_LINE_LIMIT: usize = 64 * 1024;
 
+/// Reads what a provider says it charged off its `usage` object, in US dollars.
+type Charge = fn(&Value) -> Option<f64>;
+
+/// The [`Charge`] of a provider known to report one. A zero is not taken for
+/// one, so the catalog decides whether a model is free.
+fn charge_of(provider: &str) -> Option<Charge> {
+    fn amount(u: &Value, ptr: &str) -> Option<f64> {
+        let amount = u.pointer(ptr)?.as_f64()?;
+        (amount.is_finite() && amount >= 0.0).then_some(amount)
+    }
+    let charge: Charge = match provider {
+        // With the caller's own key behind it, `cost` is OpenRouter's fee
+        // alone and the provider behind it bills the rest.
+        "openrouter" => |u| {
+            let cost = amount(u, "/cost")?;
+            if u["is_byok"] == true {
+                return Some(cost + amount(u, "/cost_details/upstream_inference_cost")?);
+            }
+            Some(cost)
+        },
+        "xai" => |u| Some(amount(u, "/cost_in_usd_ticks")? / 1e10),
+        _ => return None,
+    };
+    Some(charge)
+}
+
 /// Counts as the dialect reported them.
 #[derive(Clone, Copy, Debug, Default)]
 struct Counts {
@@ -432,10 +470,13 @@ struct Counts {
     cache_write: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
-    /// The Messages API's cache writes by lifetime, which replace the
-    /// aggregate in `cache_write` when they say anything.
+    /// The cache writes by lifetime, which replace the aggregate in
+    /// `cache_write` when they say anything: 5 minutes and 1 hour in the
+    /// Messages API, 30 minutes and 12 hours in OpenAI's.
     write_5m: Option<u64>,
     write_1h: Option<u64>,
+    /// US dollars, where the provider says ([`charge_of`]).
+    charge: Option<f64>,
 }
 
 impl Counts {
@@ -458,6 +499,84 @@ impl Counts {
                 .unwrap_or(0)
                 .saturating_add(self.write_1h.unwrap_or(0))
         })
+    }
+
+    fn tokens(&self, dialect: Dialect) -> Tokens {
+        let (written, written_1h) = self.writes();
+        let read = self.cache_read.unwrap_or(0);
+        let write = written.unwrap_or(0);
+        let mut input = self.input.unwrap_or(0);
+        if dialect == Dialect::Anthropic {
+            input = input.saturating_add(read).saturating_add(write);
+        }
+        Tokens::new(input, read, write, self.output.unwrap_or(0))
+            .with_cache_write_1h(written_1h.unwrap_or(0))
+            .with_reasoning(self.reasoning.unwrap_or(0))
+    }
+
+    fn presence(&self) -> Presence {
+        let (written, written_1h) = self.writes();
+        Presence {
+            input: self.input.is_some(),
+            output: self.output.is_some(),
+            cache_read: self.cache_read.is_some(),
+            cache_write: written.is_some(),
+            cache_write_1h: written_1h.is_some(),
+            reasoning: self.reasoning.is_some(),
+        }
+    }
+
+    /// Takes the counts a Messages `usage` object names over those in hand.
+    fn read_messages(&mut self, u: &Value, placeholder_output: bool) {
+        let set = |field: &mut Option<u64>, key: &str| {
+            if let Some(value) = u.get(key).and_then(Value::as_u64) {
+                *field = Some(value);
+            }
+        };
+        let written_before = self.cache_write;
+        set(&mut self.input, "input_tokens");
+        set(&mut self.cache_read, "cache_read_input_tokens");
+        set(&mut self.cache_write, "cache_creation_input_tokens");
+        if !placeholder_output {
+            set(&mut self.output, "output_tokens");
+        }
+        if let Some(by_lifetime) = u.get("cache_creation").filter(|b| b.is_object()) {
+            self.write_5m = count(by_lifetime, "/ephemeral_5m_input_tokens");
+            self.write_1h = count(by_lifetime, "/ephemeral_1h_input_tokens");
+        } else if self.cache_write != written_before {
+            // A changed aggregate with no breakdown of its own
+            // supersedes the breakdown an earlier event gave.
+            (self.write_5m, self.write_1h) = (None, None);
+        }
+    }
+}
+
+/// A Messages reply billed as several runs of the model: one that compacted
+/// its context leaves that run out of the top-level counts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Passes {
+    total: Tokens,
+    /// The counters any run named.
+    presence: Presence,
+    /// The longest prompt of any run, which picks the price tier.
+    longest: u64,
+}
+
+impl Passes {
+    /// The sum of `usage.iterations`, if every one of them can be read.
+    fn of(u: &Value) -> Option<Self> {
+        let iterations = u.get("iterations")?.as_array()?;
+        let mut passes = Self::default();
+        for iteration in iterations {
+            let mut counts = Counts::default();
+            counts.read_messages(iteration, false);
+            counts.input.and(counts.output)?;
+            let tokens = counts.tokens(Dialect::Anthropic);
+            passes.longest = passes.longest.max(tokens.input);
+            passes.total.add(&tokens);
+            passes.presence.add(counts.presence());
+        }
+        (!iterations.is_empty()).then_some(passes)
     }
 }
 
@@ -517,13 +636,28 @@ fn openai_counts(u: &Value, dialect: Dialect, lenient: bool) -> Option<Counts> {
             &["/completion_tokens_details/reasoning_tokens"],
         ),
     };
+    let reasoning = first(reasoning);
+    let (billed, reasoning) = billed_output(
+        input.unwrap_or(0),
+        output.unwrap_or(0),
+        reasoning,
+        // Without the input, the rest of a total is not all output.
+        input.and(n("/total_tokens")).unwrap_or(0),
+    );
+    let cache_write = first(write);
+    let write_1h = first(&[
+        "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
+        "/prompt_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
+    ]);
     Some(Counts {
         input,
-        output,
+        output: (output.is_some() || billed > 0).then_some(billed),
         cache_read: first(read),
-        cache_write: first(write),
-        reasoning: first(reasoning),
-        ..Counts::default()
+        cache_write,
+        write_5m: write_1h.map(|long| cache_write.unwrap_or(0).saturating_sub(long)),
+        write_1h,
+        reasoning,
+        charge: None,
     })
 }
 
@@ -544,6 +678,9 @@ pub struct Decoder {
     skipping: bool,
     finished: bool,
     counts: Counts,
+    /// Set, these replace the tokens in `counts` and their presence.
+    passes: Option<Passes>,
+    charge: Option<Charge>,
     strip: Option<Strip>,
     metered: bool,
     line_limit: usize,
@@ -617,6 +754,8 @@ impl Decoder {
             skipping: false,
             finished: false,
             counts: Counts::default(),
+            passes: None,
+            charge: None,
             // Whatever the content type says: a mislabelled stream still
             // carries the chunk, and a document has no `data:` lines.
             strip: strip.then(Strip::default),
@@ -650,6 +789,13 @@ impl Decoder {
     pub fn choices(mut self, count: u64) -> Self {
         self.finishes = ChoiceFinishes::new(count);
         self.several_choices = count > 1;
+        self
+    }
+
+    /// Reads the reply of `provider` itself, so what it says it charged can
+    /// be taken for the cost ([`Decoder::price`]).
+    pub fn provider(mut self, provider: &str) -> Self {
+        self.charge = charge_of(provider);
         self
     }
 
@@ -707,6 +853,21 @@ impl Decoder {
         self.evidence().map(|evidence| evidence.tokens)
     }
 
+    /// What the reply cost in US dollars, and the rate that explains it: what
+    /// the provider said it charged, with no rate, else what `catalog` makes
+    /// of its tokens.
+    pub fn price(&self, catalog: Option<&Cost>) -> (Option<Rate>, Option<f64>) {
+        let Some(tokens) = self.tokens() else {
+            return (None, None);
+        };
+        if self.counts.charge.is_some() {
+            return (None, self.counts.charge);
+        }
+        let prompt = self.passes.map_or(tokens.input, |passes| passes.longest);
+        let rate = catalog.map(|cost| Rate::of(cost, prompt));
+        (rate, rate.map(|rate| rate.cost(&tokens)))
+    }
+
     /// What the reply reported, which counters it named, and whether it is
     /// final, if it reported anything.
     pub fn evidence(&self) -> Option<Evidence> {
@@ -718,30 +879,17 @@ impl Decoder {
         if self.metered && self.lines && self.dialect == Dialect::Anthropic && !self.delta_output {
             return None;
         }
-        let (written, written_1h) = c.writes();
-        let read = c.cache_read.unwrap_or(0);
-        let write = written.unwrap_or(0);
-        let mut input = c.input.unwrap_or(0);
-        if self.dialect == Dialect::Anthropic {
-            input = input.saturating_add(read).saturating_add(write);
-        }
-        let tokens = Tokens::new(input, read, write, c.output.unwrap_or(0))
-            .with_cache_write_1h(written_1h.unwrap_or(0))
-            .with_reasoning(c.reasoning.unwrap_or(0));
+        let (tokens, presence) = self.passes.map_or_else(
+            || (c.tokens(self.dialect), c.presence()),
+            |passes| (passes.total, passes.presence),
+        );
         let complete = match (self.dialect, self.lines) {
             (Dialect::Anthropic, true) => self.stopped,
             _ => self.complete,
         };
         Some(Evidence {
             tokens,
-            presence: Presence {
-                input: c.input.is_some(),
-                output: c.output.is_some(),
-                cache_read: c.cache_read.is_some(),
-                cache_write: written.is_some(),
-                cache_write_1h: written_1h.is_some(),
-                reasoning: c.reasoning.is_some(),
-            },
+            presence,
             complete,
         })
     }
@@ -858,6 +1006,17 @@ impl Decoder {
         }
     }
 
+    /// The counts of an OpenAI `usage` object, and the charge beside them.
+    fn openai(&self, u: &Value) -> Option<Counts> {
+        Some(Counts {
+            charge: self
+                .charge
+                .and_then(|charge| charge(u))
+                .filter(|c| *c > 0.0),
+            ..openai_counts(u, self.dialect, self.metered)?
+        })
+    }
+
     fn read(&mut self, v: &Value) {
         match self.dialect {
             Dialect::OpenAi => {
@@ -873,10 +1032,7 @@ impl Decoder {
                             self.finishes.observe(choices)
                         }
                     });
-                let counts = v
-                    .get("usage")
-                    .and_then(|u| openai_counts(u, self.dialect, self.metered));
-                if let Some(counts) = counts {
+                if let Some(counts) = v.get("usage").and_then(|u| self.openai(u)) {
                     self.counts = counts;
                     self.reported = true;
                     self.complete = terminal;
@@ -913,7 +1069,7 @@ impl Decoder {
                     [v.get("usage"), v.pointer("/response/usage")]
                 };
                 for u in sources.into_iter().flatten() {
-                    if let Some(counts) = openai_counts(u, self.dialect, self.metered) {
+                    if let Some(counts) = self.openai(u) {
                         self.counts = counts;
                         self.complete = end;
                     }
@@ -933,28 +1089,12 @@ impl Decoder {
                     (true, _) => return,
                     (false, _) => ([v.get("usage"), v.pointer("/message/usage")], false),
                 };
-                let c = &mut self.counts;
                 let mut delta_output = false;
                 for u in sources.into_iter().flatten() {
-                    let set = |field: &mut Option<u64>, key: &str| {
-                        if let Some(value) = u.get(key).and_then(Value::as_u64) {
-                            *field = Some(value);
-                        }
-                    };
-                    let written_before = c.cache_write;
-                    set(&mut c.input, "input_tokens");
-                    set(&mut c.cache_read, "cache_read_input_tokens");
-                    set(&mut c.cache_write, "cache_creation_input_tokens");
-                    if !placeholder_output {
-                        set(&mut c.output, "output_tokens");
-                    }
-                    if let Some(by_lifetime) = u.get("cache_creation").filter(|b| b.is_object()) {
-                        c.write_5m = count(by_lifetime, "/ephemeral_5m_input_tokens");
-                        c.write_1h = count(by_lifetime, "/ephemeral_1h_input_tokens");
-                    } else if c.cache_write != written_before {
-                        // A changed aggregate with no breakdown of its own
-                        // supersedes the breakdown an earlier event gave.
-                        (c.write_5m, c.write_1h) = (None, None);
+                    self.counts.read_messages(u, placeholder_output);
+                    // The opening event's are not final.
+                    if kind != Some("message_start") {
+                        self.passes = Passes::of(u).or(self.passes);
                     }
                     delta_output |=
                         kind == Some("message_delta") && count(u, "/output_tokens").is_some();
@@ -1465,6 +1605,103 @@ mod tests {
         assert!(lines[1].get("rate").is_none() && lines[1].get("cost").is_none());
         assert_eq!(lines[0]["rate"]["cache_read"], 0.3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn priced(provider: &str, usage: &str) -> (Option<Rate>, Option<f64>) {
+        let mut decoder = Decoder::document(Dialect::OpenAi).provider(provider);
+        decoder.observe(format!(r#"{{"choices":[],"usage":{usage}}}"#).as_bytes());
+        decoder.finish();
+        decoder.price(Some(&Cost::flat(2.0, 10.0)))
+    }
+
+    /// A charge that is not a positive amount leaves the catalog price, which
+    /// is 0.007 here.
+    #[test]
+    fn a_reported_charge_wins_where_it_is_one() {
+        for (provider, charge, want) in [
+            ("openrouter", r#""cost":0.5"#, 0.5),
+            ("openrouter", r#""cost":0"#, 0.007),
+            ("openrouter", r#""cost":-0.5"#, 0.007),
+            ("openrouter", r#""cost":"0.5""#, 0.007),
+            ("openrouter", r#""cost":null"#, 0.007),
+            ("openrouter", r#""cost_in_usd_ticks":5000000000"#, 0.007),
+            ("xai", r#""cost_in_usd_ticks":5000000000"#, 0.5),
+            ("xai", r#""cost_in_usd_ticks":0"#, 0.007),
+            ("xai", r#""cost":0.5"#, 0.007),
+            (
+                "groq",
+                r#""cost":0.5,"cost_in_usd_ticks":5000000000"#,
+                0.007,
+            ),
+            // The caller's own key: the fee, which can be waived, and the
+            // bill of the provider behind.
+            (
+                "openrouter",
+                r#""cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":0.4}"#,
+                0.4,
+            ),
+            ("openrouter", r#""cost":0.02,"is_byok":true"#, 0.007),
+        ] {
+            let usage = format!(r#"{{"prompt_tokens":1000,"completion_tokens":500,{charge}}}"#);
+            let (rate, cost) = priced(provider, &usage);
+            assert!((cost.unwrap() - want).abs() < 1e-12, "{provider} {charge}");
+            assert_eq!(rate.is_none(), want != 0.007, "{provider} {charge}");
+        }
+        assert_eq!(priced("openrouter", r#"{"cost":0.5}"#), (None, None));
+    }
+
+    /// Fields a newer daemon adds, and a cost with no rate, are read; so is a
+    /// line from before `cache_write_1h`.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn ledger_lines_of_other_versions_are_read() {
+        let line = r#"{"id":"a","time":"2026-09-10T14:02:11Z","route":"/v1/messages","model":"m",
+            "provider":"openrouter","new":{},"cost":0.5,
+            "tokens":{"input":5,"cache_read":1,"cache_write":1,"output":2,"reasoning":0,"new":1}}"#;
+        let entry: Entry = serde_json::from_str(line).unwrap();
+        assert_eq!((entry.rate, entry.cost), (None, Some(0.5)));
+        assert_eq!(entry.tokens, Tokens::new(5, 1, 1, 2));
+        let old = line.replace(
+            r#""new":{}"#,
+            r#""rate":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25,"reasoning":2,"new":1}"#,
+        );
+        let entry: LedgerLine = serde_json::from_str(&old).unwrap();
+        assert_eq!(entry.entry.rate.unwrap().cache_write_1h, None);
+    }
+
+    /// Passes that cannot all be read leave the top-level counts.
+    #[test]
+    fn iterations_replace_the_top_level_counts_only_when_all_are_readable() {
+        let read = |iterations: &str| {
+            let body = format!(
+                r#"{{"usage":{{"input_tokens":5,"output_tokens":2,"iterations":{iterations}}}}}"#
+            );
+            let evidence = whole(Dialect::Anthropic, &body).unwrap();
+            (evidence.tokens, evidence.presence)
+        };
+        let pass = r#"{"input_tokens":5,"output_tokens":2}"#;
+        let compaction = r#"{"type":"compaction","input_tokens":90,"output_tokens":8,
+            "cache_read_input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":4}}"#;
+        let top = (Tokens::new(5, 0, 0, 2), Presence::INPUT_OUTPUT);
+        assert_eq!(read(&format!("[{pass}]")), top);
+        let named = Presence {
+            cache_read: true,
+            cache_write: true,
+            cache_write_1h: true,
+            ..Presence::INPUT_OUTPUT
+        };
+        assert_eq!(
+            read(&format!("[{compaction},{pass}]")),
+            (Tokens::new(102, 3, 4, 10).with_cache_write_1h(4), named)
+        );
+        for unread in [
+            "[]",
+            "null",
+            "[{}]",
+            &format!(r#"[{pass},{{"type":"new"}}]"#),
+        ] {
+            assert_eq!(read(unread), top, "{unread}");
+        }
     }
 
     fn metered_stream(dialect: Dialect, events: &[&str]) -> Option<Evidence> {

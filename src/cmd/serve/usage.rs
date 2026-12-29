@@ -1,23 +1,27 @@
 //! [`record_usage`] reads token usage off each generation reply on its
-//! way to the client and appends it to `crate::usage`'s ledger. The reply
-//! cannot say where the request went (a provider's names its own model
-//! id, a hybrid pair's neither half), so `ensure_model` reports that via
-//! [`note_target`] through a task-local scoped around the handler.
+//! way to the client and appends it to `crate::usage`'s ledger. A provider's
+//! reply bound for a client of another dialect is read before it is
+//! translated ([`read_reply`]), since a translation drops what the client's
+//! dialect has no field for. The reply cannot say where the request went (a
+//! provider's names its own model id, a hybrid pair's neither half), so
+//! `ensure_model` reports that via [`note_target`] through a task-local
+//! scoped around the handler.
 
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, HttpBody as _};
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 
 use crate::providers::Cost;
 use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine};
 
-use super::{aggregation, now_rfc3339, AppState, Target};
+use super::{aggregation, now_rfc3339, AppState, ChatBody, Target};
 
 tokio::task_local! {
     static CAPTURE: Arc<Mutex<Capture>>;
@@ -26,6 +30,8 @@ tokio::task_local! {
 #[derive(Default)]
 struct Capture {
     routed: Option<Routed>,
+    /// Reads the provider's own reply ([`read_reply`]).
+    upstream: Option<Arc<Mutex<Decoder>>>,
     /// [`ask_for_stream_usage`] asked for a chunk the client did not.
     strip_usage_chunk: bool,
 }
@@ -36,8 +42,8 @@ struct Routed {
     cost: Option<Cost>,
 }
 
-fn lock(capture: &Mutex<Capture>) -> std::sync::MutexGuard<'_, Capture> {
-    capture.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Records that the current request went to `target` as `model`; the
@@ -48,12 +54,36 @@ pub(super) fn note_target(model: &str, target: &Target) {
             Target::Remote(remote) => (Some(remote.provider.clone()), remote.cost.clone()),
             Target::Local(_) | Target::Peer(_) => (None, None),
         };
-        lock(capture).routed = Some(Routed {
+        let mut capture = lock(capture);
+        capture.routed = Some(Routed {
             model: model.to_string(),
             provider,
             cost,
         });
+        capture.upstream = None;
     });
+}
+
+/// `body`, the reply of `provider` in `dialect` with its `headers`, read for
+/// the ledger as it is relayed, in place of the translation the client gets.
+pub(super) fn read_reply(
+    provider: &str,
+    dialect: Dialect,
+    headers: &HeaderMap,
+    body: ChatBody,
+) -> ChatBody {
+    let reply = Decoder::new(dialect, content_type(headers), false).provider(provider);
+    let reply = Arc::new(Mutex::new(reply));
+    let noted = CAPTURE.try_with(|capture| lock(capture).upstream = Some(reply.clone()));
+    if noted.is_err() {
+        return body;
+    }
+    body.inspect_ok(move |chunk| lock(&reply).observe(chunk))
+        .boxed()
+}
+
+fn content_type(headers: &HeaderMap) -> Option<&str> {
+    headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
 }
 
 /// Sets `stream_options.include_usage` on a streamed OpenAI request so
@@ -122,6 +152,7 @@ pub(super) async fn record_usage(
     let response = CAPTURE.scope(capture.clone(), next.run(req)).await;
     let Capture {
         routed,
+        upstream,
         strip_usage_chunk,
     } = std::mem::take(&mut *lock(&capture));
     let routed =
@@ -129,10 +160,10 @@ pub(super) async fn record_usage(
     let Some(routed) = routed else {
         return response;
     };
-    let content_type = response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
+    let mut decoder = Decoder::new(dialect, content_type(response.headers()), strip_usage_chunk);
+    if let Some(provider) = &routed.provider {
+        decoder = decoder.provider(provider);
+    }
     let mut pending = Pending {
         log,
         id,
@@ -140,7 +171,8 @@ pub(super) async fn record_usage(
         route,
         client,
         routed,
-        decoder: Decoder::new(dialect, content_type, strip_usage_chunk),
+        decoder,
+        upstream,
     };
 
     let (mut parts, body) = response.into_parts();
@@ -200,10 +232,15 @@ struct Pending {
     client: Option<String>,
     routed: Routed,
     decoder: Decoder,
+    /// Reads the provider's own reply, where the client gets a translation.
+    upstream: Option<Arc<Mutex<Decoder>>>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        if let Some(upstream) = self.upstream.take() {
+            std::mem::swap(&mut self.decoder, &mut lock(&upstream));
+        }
         self.decoder.finish();
         let tokens = self.decoder.tokens();
         let overflowed = self.decoder.overflowed();
@@ -214,7 +251,8 @@ impl Drop for Pending {
             .id
             .take()
             .unwrap_or_else(|| crate::promptlog::new_id(&self.time, &self.route, b""));
-        let mut entry = LedgerEntry {
+        let (rate, cost) = self.decoder.price(self.routed.cost.as_ref());
+        let entry = LedgerEntry {
             id,
             time: std::mem::take(&mut self.time),
             route: std::mem::take(&mut self.route),
@@ -222,12 +260,9 @@ impl Drop for Pending {
             provider: self.routed.provider.take(),
             client: self.client.take(),
             tokens,
-            rate: None,
-            cost: None,
+            rate,
+            cost,
         };
-        if let Some(cost) = &self.routed.cost {
-            entry.price(cost);
-        }
         let line = LedgerLine { entry, overflowed };
         if let Err(e) = line.append(&self.log) {
             eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
@@ -257,6 +292,7 @@ mod tests {
                     cost: Some(Cost::flat(1.0, 2.0)),
                 },
                 decoder: Decoder::stream(Dialect::OpenAi).line_limit(usage.len()),
+                upstream: None,
             };
             pending.decoder.observe(body.as_bytes());
         };

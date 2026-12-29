@@ -875,7 +875,7 @@ fn usage_of(usage: &Value) -> Value {
         .min(prompt - cached);
     json!({
         "input_tokens": prompt - cached - written,
-        "output_tokens": usage["completion_tokens"].as_u64().unwrap_or(0),
+        "output_tokens": super::openai::chat_output(usage).0,
         "cache_creation_input_tokens": written,
         "cache_read_input_tokens": cached,
     })

@@ -364,6 +364,20 @@ pub struct OAIUsage {
     pub completion_tokens_details: OAICompletionTokensDetails,
 }
 
+impl OAIUsage {
+    /// The output billed and the thinking among it
+    /// ([`super::openai::billed_output`]).
+    pub(super) fn output(&self) -> (u64, u64) {
+        let (output, reasoning) = super::openai::billed_output(
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.completion_tokens_details.reasoning_tokens,
+            self.total_tokens,
+        );
+        (output, reasoning.unwrap_or(0))
+    }
+}
+
 /// A field that may be absent or `null`, either of which is the default:
 /// `#[serde(default)]` alone takes only the absent one.
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>

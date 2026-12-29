@@ -13,7 +13,8 @@ use super::log::{clean, patterns, window};
 use crate::usage::{LedgerLine, Tokens};
 
 const AFTER_HELP: &str = "\
-COST is US dollars at the catalog price when each request was made. `-`
+COST is US dollars at the catalog price when each request was made, or what
+the provider says it charged where it does (OpenRouter, xAI). `-`
 means no request in the row had a price (a local model, a peer, a catalog
 gap), which is not free; a trailing `+` means only some did, so the
 figure is a floor. Written by `llmman serve` unless LLMMAN_NOUSAGE is set.";

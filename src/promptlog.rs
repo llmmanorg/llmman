@@ -160,8 +160,11 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
 /// Appends one JSON value (this log's entry or `crate::usage`'s) as one
 /// line, to a file only its owner can read. A tail left unterminated by
 /// a crash mid-write gets its newline first, so it costs only itself.
+/// One append at a time: another's half-written line looks like such a tail.
 pub fn append_line<T: Serialize>(path: &Path, entry: &T) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
+    static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _appending = APPENDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -200,6 +203,27 @@ pub fn read_lines<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An append that read another's half-written line as a torn one put a
+    /// blank line in the log.
+    #[test]
+    fn appends_at_the_same_moment_leave_whole_lines_and_no_blank_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let text = "x".repeat(20_000);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    for _ in 0..50 {
+                        append_line(&path, &text).unwrap();
+                    }
+                });
+            }
+        });
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.lines().count(), 400);
+        assert_eq!(read_lines::<String>(&path).unwrap(), vec![text; 400]);
+    }
 
     fn prompt(body: &str) -> String {
         prompt_of(&serde_json::from_str(body).unwrap())

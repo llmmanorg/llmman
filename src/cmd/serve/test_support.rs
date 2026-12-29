@@ -375,6 +375,19 @@ pub(super) async fn multipart_parts(
     parts
 }
 
+/// The ledger once it holds `n` entries: a stream's is written when hyper
+/// drops the body, which can be after the client read the last byte.
+pub(super) async fn ledger_of(path: &std::path::Path, n: usize) -> Vec<crate::usage::Entry> {
+    for _ in 0..1000 {
+        let entries = crate::usage::read(path).unwrap();
+        if entries.len() >= n {
+            return entries;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    crate::usage::read(path).unwrap()
+}
+
 /// Binds `build_router(state, false)` on a free loopback port.
 pub(super) async fn serve_router(state: AppState) -> String {
     serve_router_with(state, false).await

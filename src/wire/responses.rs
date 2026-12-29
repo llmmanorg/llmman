@@ -2002,7 +2002,7 @@ fn part_json(kind: PartKind, text: &str) -> Value {
 fn usage_of(usage: &Value) -> Value {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
     let input = n(usage.get("prompt_tokens"));
-    let output = n(usage.get("completion_tokens"));
+    let (output, reasoning) = super::openai::chat_output(usage);
     let mut out = json!({
         "input_tokens": input,
         "output_tokens": output,
@@ -2011,7 +2011,7 @@ fn usage_of(usage: &Value) -> Value {
             "cached_tokens": n(usage.pointer("/prompt_tokens_details/cached_tokens")),
         },
         "output_tokens_details": {
-            "reasoning_tokens": n(usage.pointer("/completion_tokens_details/reasoning_tokens")),
+            "reasoning_tokens": reasoning,
         },
     });
     // Not OpenAI's field, but cache writes are billed above input.
@@ -3010,10 +3010,16 @@ mod tests {
         assert!(response["error"].is_null());
     }
 
+    /// What the upstream's total has beyond the two is thinking.
     #[test]
     fn usage_totals_are_the_sum_as_ollamas_are() {
         let usage =
             usage_of(&json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 99 }));
+        assert_eq!(usage["output_tokens"], 92);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 87);
+        assert_eq!(usage["total_tokens"], 99);
+        let usage =
+            usage_of(&json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 0 }));
         assert_eq!(usage["total_tokens"], 12);
         assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
     }

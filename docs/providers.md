@@ -82,7 +82,10 @@ cannot carry a token: they use the daemon's own keys.
 
 The daemon also records each reply's tokens, priced at the catalog's
 rates (cache, reasoning and long-context included); `llmman usage` sums them. See
-`LLMMAN_NOUSAGE` in [configuration.md](configuration.md).
+`LLMMAN_NOUSAGE` in [configuration.md](configuration.md). OpenRouter and xAI
+report what they charged, which is recorded instead. Elsewhere the price leaves
+out web searches, DeepSeek's peak hours, service tiers and fast modes, US-only
+inference and the higher rate for audio input.
 
 ## The catalog
 
