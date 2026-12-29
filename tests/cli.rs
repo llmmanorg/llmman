@@ -1368,6 +1368,46 @@ fn llama_cpp_assets_rejects_a_bad_repo_and_latest_from_a_mirror() {
     }
 }
 
+/// `llmman list` with nothing to show says why on stderr, keeps stdout
+/// empty, and says nothing at all with `--format`.
+#[test]
+fn list_says_why_there_is_nothing_to_show() {
+    let home = tempfile::tempdir().unwrap();
+    let store = home.path().join("store");
+    let check = |args: &[&str], expected: &str| {
+        let out = llmman_with_store(home.path(), &store)
+            .args(args)
+            .output()
+            .expect("spawn llmman");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(stderr.trim_end(), expected, "{args:?}");
+    };
+
+    let empty = "No models yet. Find one with `llmman search QUERY`, then `llmman pull MODEL`.";
+    check(&["list"], empty);
+    check(&["list", "nosuchmodel"], empty);
+    check(&["list", "--format", "{{.ID}}"], "");
+
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    llmman::storage::OciStore::open(&store)
+        .unwrap()
+        .build(
+            src.path(),
+            "docker.io/test/one:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    check(
+        &["list", "nosuchmodel"],
+        "No stored model matches docker.io/ai/nosuchmodel. `llmman list` shows all of them.",
+    );
+    check(&["list", "nosuchmodel", "--format", "{{.ID}}"], "");
+}
+
 #[cfg(unix)]
 #[test]
 fn clients_reach_a_serve_on_port_0_while_it_holds_its_record() {
