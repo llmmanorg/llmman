@@ -87,8 +87,18 @@ pub fn run(args: &LogArgs) -> anyhow::Result<()> {
     }
     let mut entries = crate::promptlog::read(&path)
         .with_context(|| format!("read prompt log {}", path.display()))?;
+    let was_empty = entries.is_empty();
 
     entries.retain(matches);
+    if entries.is_empty() {
+        if was_empty {
+            eprintln!(
+                "No prompts recorded yet. `llmman serve` records them unless LLMMAN_NOHISTORY is set."
+            );
+        } else {
+            eprintln!("No recorded prompt matches.");
+        }
+    }
 
     let color = io::stdout().is_terminal();
     let out = render(

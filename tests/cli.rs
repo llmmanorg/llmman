@@ -2242,3 +2242,111 @@ fn the_prompt_edits_a_line_takes_commands_and_keeps_a_history() {
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
 }
+
+#[test]
+fn log_explains_when_empty_or_no_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+
+    let empty = llmman_with_store(dir.path(), &store)
+        .args(["log", "--no-pager"])
+        .output()
+        .unwrap();
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(empty.stdout.is_empty());
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains(
+            "No prompts recorded yet. `llmman serve` records them unless LLMMAN_NOHISTORY is set."
+        ),
+        "stderr: {empty_err}"
+    );
+
+    let entry = llmman::promptlog::Entry {
+        id: "one".into(),
+        model: "alpha".into(),
+        prompt: "hello".into(),
+        time: "2026-10-06T12:00:00Z".into(),
+        route: "/api/chat".into(),
+        client: None,
+    };
+    llmman::promptlog::append(&dir.path().join("prompts.jsonl"), &entry).unwrap();
+
+    let miss = llmman_with_store(dir.path(), &store)
+        .args(["log", "--no-pager", "--model", "nonexistent"])
+        .output()
+        .unwrap();
+    assert!(miss.status.success(), "{miss:?}");
+    assert!(miss.stdout.is_empty());
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_err.contains("No recorded prompt matches."),
+        "stderr: {miss_err}"
+    );
+}
+
+#[test]
+fn usage_explains_when_empty_or_no_match_and_stays_quiet_for_json_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+
+    let empty = llmman_with_store(dir.path(), &store)
+        .arg("usage")
+        .output()
+        .unwrap();
+    assert!(empty.status.success(), "{empty:?}");
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains(
+            "No usage recorded yet. `llmman serve` records it unless LLMMAN_NOUSAGE is set."
+        ),
+        "stderr: {empty_err}"
+    );
+
+    for flag in ["--json", "--raw"] {
+        let out = llmman_with_store(dir.path(), &store)
+            .args(["usage", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "flag={flag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let line = serde_json::json!({
+        "id": "one",
+        "model": "alpha",
+        "route": "/api/chat",
+        "time": "2026-10-06T12:00:00Z",
+        "client": "cli/1.0",
+        "tokens": llmman::usage::Tokens::new(5, 0, 0, 2),
+    });
+    llmman::promptlog::append_line(&dir.path().join("usage.jsonl"), &line).unwrap();
+
+    let miss = llmman_with_store(dir.path(), &store)
+        .args(["usage", "--model", "nonexistent"])
+        .output()
+        .unwrap();
+    assert!(miss.status.success(), "{miss:?}");
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_err.contains("No recorded usage to show."),
+        "stderr: {miss_err}"
+    );
+
+    for flag in ["--json", "--raw"] {
+        let out = llmman_with_store(dir.path(), &store)
+            .args(["usage", "--model", "nonexistent", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "flag={flag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
