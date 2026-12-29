@@ -636,8 +636,9 @@ pub struct Cost {
     /// `None` where models.dev publishes none, which is not free.
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
-    /// What a cache write of the longer lifetime some providers offer costs;
-    /// models.dev publishes none, so it is a caller's overlay.
+    /// What a cache write of the longer lifetime some providers offer costs.
+    /// models.dev publishes none: it is filled in for Anthropic and OpenAI,
+    /// and a caller's overlay for the rest.
     pub cache_write_1h: Option<f64>,
     pub reasoning: Option<f64>,
     /// Rates for a prompt past a context size, ascending by `above`.
@@ -1188,6 +1189,29 @@ fn thinking_levels_of(raw: &RawModel, wire: Wire, max_output: Option<u32>) -> Op
     (raw.reasoning.as_ref().and_then(serde_json::Value::as_bool) == Some(false)).then(Vec::new)
 }
 
+/// What a cache write of the longer lifetime costs, in input prices, at the
+/// providers whose price pages say; models.dev has no such rate.
+/// <https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing>
+/// <https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime>
+fn long_write_multiple(provider: &str) -> Option<f64> {
+    match provider {
+        "anthropic" => Some(2.0),
+        "openai" => Some(2.5),
+        _ => None,
+    }
+}
+
+/// Prices the longer-lived cache writes of a model that charges for writes,
+/// in every tier.
+fn price_long_writes(cost: &mut Cost, multiple: f64) {
+    if cost.cache_write.is_some() {
+        cost.cache_write_1h.get_or_insert(cost.input * multiple);
+    }
+    for tier in &mut cost.tiers {
+        price_long_writes(&mut tier.price, multiple);
+    }
+}
+
 /// A models.dev `cost` object as a [`Cost`], or `None` unless both
 /// `input` and `output` are there and sane — half a price misleads worse
 /// than none. Tiers come from `tiers` (which names the real size, e.g.
@@ -1416,6 +1440,13 @@ fn routable(id: &str, raw: RawProvider, sources: &Sources<'_>) -> Option<Provide
         }
     };
 
+    let mut models = models_of(raw.models, wire, |_| true);
+    if let Some(multiple) = long_write_multiple(id) {
+        for cost in models.iter_mut().filter_map(|m| m.cost.as_mut()) {
+            price_long_writes(cost, multiple);
+        }
+    }
+
     Some(Provider {
         id: id.to_string(),
         name: raw.name,
@@ -1424,7 +1455,7 @@ fn routable(id: &str, raw: RawProvider, sources: &Sources<'_>) -> Option<Provide
         wire,
         key_optional: false,
         // Sorted by id, since `models` came out of a BTreeMap.
-        models: models_of(raw.models, wire, |_| true),
+        models,
         auth: builtin_auth(id),
     })
 }
@@ -2900,6 +2931,35 @@ mod tests {
                 "context_over_200k": {"input": 6, "output": 22.5}}"#,
         );
         assert_eq!(unusable.tiers[0].above, 200_000);
+    }
+
+    /// Only where the provider's own price page gives the multiple, in every
+    /// tier, and only for a model that charges for cache writes.
+    #[test]
+    fn a_long_lived_cache_write_is_priced_for_the_providers_that_say() {
+        let models = r#"{
+            "tiered": { "cost": { "input": 2, "output": 10, "cache_write": 2.5, "tiers": [
+                { "input": 4, "output": 15, "cache_write": 5, "tier": { "type": "context", "size": 9 } }
+            ] } },
+            "unwritten": { "cost": { "input": 2, "output": 10 } }
+        }"#;
+        let entry = |id: &str| {
+            format!(
+                r#""{id}": {{ "api": "https://{id}.invalid/v1", "npm": "@ai-sdk/openai-compatible",
+                    "env": ["K"], "models": {models} }}"#
+            )
+        };
+        let ids = ["anthropic", "openai", "openrouter"];
+        let catalog = catalog_from(&format!("{{{}}}", ids.map(entry).join(",")));
+        let long = |id: &str, model: &str| {
+            let cost = catalog.model(id, model).unwrap().cost.clone().unwrap();
+            let tier = cost.tiers.first().and_then(|t| t.price.cache_write_1h);
+            (cost.cache_write_1h, tier)
+        };
+        assert_eq!(long("anthropic", "tiered"), (Some(4.0), Some(8.0)));
+        assert_eq!(long("openai", "tiered"), (Some(5.0), Some(10.0)));
+        assert_eq!(long("openrouter", "tiered"), (None, None));
+        assert_eq!(long("anthropic", "unwritten"), (None, None));
     }
 
     /// The reason `cost` is untyped: a shape llmman doesn't know costs

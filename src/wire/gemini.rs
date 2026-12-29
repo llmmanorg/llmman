@@ -581,16 +581,13 @@ impl StreamConverter {
 /// reasoning is `thoughtsTokenCount`, outside `candidatesTokenCount`.
 pub fn gemini_usage_metadata(payload: &str) -> Option<serde_json::Value> {
     let usage = serde_json::from_str::<OAIChunk>(payload).ok()?.usage?;
-    let thoughts = usage
-        .completion_tokens_details
-        .reasoning_tokens
-        .unwrap_or(0)
-        .min(usage.completion_tokens);
+    let (output, thoughts) = usage.output();
+    let thoughts = thoughts.min(output);
     let mut metadata = serde_json::json!({
         "promptTokenCount": usage.prompt_tokens,
-        "candidatesTokenCount": usage.completion_tokens - thoughts,
+        "candidatesTokenCount": output - thoughts,
         "totalTokenCount": if usage.total_tokens == 0 {
-            usage.prompt_tokens + usage.completion_tokens
+            usage.prompt_tokens + output
         } else {
             usage.total_tokens
         },

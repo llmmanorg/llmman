@@ -3712,7 +3712,14 @@ async fn send_chat_completion<T: Serialize + ?Sized>(
             .send(target.authorize(client.post(target.url(CHAT_COMPLETIONS_ROUTE)).json(&req)))
             .await
             .with_context(|| format!("send to {}", target.describe()))?;
-        return Ok(ChatUpstream::relay(resp));
+        let mut upstream = ChatUpstream::relay(resp);
+        upstream.body = usage::read_reply(
+            &remote.provider,
+            crate::usage::Dialect::OpenAi,
+            &upstream.headers,
+            upstream.body,
+        );
+        return Ok(upstream);
     }
 
     let messages_req = upstream_anthropic::upstream_request(&req, remote.max_output)
@@ -3732,9 +3739,20 @@ async fn send_chat_completion<T: Serialize + ?Sized>(
     }
 
     let mut converter = messages_req.converter(response_model);
+    let content_type = if streaming {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let headers = ChatUpstream::translated(&resp, content_type);
+    let body = usage::read_reply(
+        &remote.provider,
+        crate::usage::Dialect::Anthropic,
+        &resp.headers().clone(),
+        resp.bytes_stream().boxed(),
+    );
     if !streaming {
-        let headers = ChatUpstream::translated(&resp, "application/json");
-        let lines: Vec<String> = bytes_to_lines(resp.bytes_stream()).collect().await;
+        let lines: Vec<String> = bytes_to_lines(body).collect().await;
         for line in &lines {
             converter.line(line);
         }
@@ -3765,8 +3783,7 @@ async fn send_chat_completion<T: Serialize + ?Sized>(
 
     // A trailing `None` lets the converter close a stream the provider
     // ended without `message_stop`.
-    let headers = ChatUpstream::translated(&resp, "text/event-stream");
-    let body = bytes_to_lines(resp.bytes_stream())
+    let body = bytes_to_lines(body)
         .map(Some)
         .chain(futures::stream::once(futures::future::ready(None)))
         .map(move |line| {
@@ -6383,3 +6400,5 @@ mod test_support;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod usage_tests;

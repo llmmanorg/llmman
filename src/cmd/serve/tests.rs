@@ -12,10 +12,11 @@ use super::stream::stream_ollama;
 #[cfg(unix)]
 use super::test_support::running_container_fixture;
 use super::test_support::{
-    claim_running, headers_with, mock_peer, multipart_parts, multipart_upload, node, remote_target,
-    remote_target_on, rendered_registry, running_model_fixture, running_model_fixture_with_engine,
-    serve_router, serve_router_with, shell_token_protocol, test_inner, test_state, test_state_at,
-    test_state_with_budget, ws_upgrade, HOSTED, PAIR, SHELL_TOKEN,
+    claim_running, headers_with, ledger_of, mock_peer, multipart_parts, multipart_upload, node,
+    remote_target, remote_target_on, rendered_registry, running_model_fixture,
+    running_model_fixture_with_engine, serve_router, serve_router_with, shell_token_protocol,
+    test_inner, test_state, test_state_at, test_state_with_budget, ws_upgrade, HOSTED, PAIR,
+    SHELL_TOKEN,
 };
 use super::*;
 use crate::reasoning::EFFORT_BUDGET_MESSAGE;
@@ -7553,19 +7554,6 @@ fn temp_log(label: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_file(&path);
     path
-}
-
-/// The ledger once it holds `n` entries: a stream's is written when hyper
-/// drops the body, which can be after the client read the last byte.
-async fn ledger_of(path: &std::path::Path, n: usize) -> Vec<crate::usage::Entry> {
-    for _ in 0..100 {
-        let entries = crate::usage::read(path).unwrap();
-        if entries.len() >= n {
-            return entries;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-    crate::usage::read(path).unwrap()
 }
 
 /// A peer with `docker.io/ai/m:latest` loaded that streams as llama-server
