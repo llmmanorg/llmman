@@ -7,7 +7,7 @@ reference; this is the one-line summary of each subcommand.
 |---------|-------------|
 | `serve`   | Start an inference server (Ollama / OpenAI / Anthropic APIs) |
 | `launch`  | Launch an integration (Claude Code, OpenCode, …) with every model and variant available inside it (Gemini CLI takes one model; only claude, codex, opencode, hermes and openclaw read their own last model for a launch with neither flag); `--model`/`--provider` choose the one it starts on (see [providers.md](providers.md#every-model-inside-the-agent)); `--optimizer tk` compacts the output of the agent's shell commands `--optimizer cvmn` asks for terse replies and `--optimizer hdrm` compresses what the agent sends the model (see [optimizers.md](optimizers.md)) |
-| `run`     | Run a model interactively or with a one-shot prompt |
+| `run`     | Run a model interactively or with a one-shot prompt; piped input is part of the prompt (see [Piped input](#piped-input)) |
 | `pull`    | Pull a model from a registry or HuggingFace, or from another machine that runs llmman over ssh (`llmman pull user@host:gemma4`; `--as NAME`, `--dry-run`, see [ssh.md](ssh.md)); `--hf-token`/`--hf-token-file` give this pull a token for a gated or private repository ([configuration.md](configuration.md#hugging-face-token)); `run`, `launch` and `transfer` take them too |
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
@@ -30,6 +30,28 @@ reference; this is the one-line summary of each subcommand.
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`, `--search`) a hosted provider or web search service |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
+
+## Piped input
+
+`llmman run` reads all of stdin when it is not a terminal:
+
+```sh
+git diff | llmman run gemma4 "Review this change"   # the diff, a newline, the prompt
+llmman run gemma4 < question.txt                    # the whole file is the prompt
+```
+
+* Empty or blank input counts as none.
+* With a prompt, a run waits 5 seconds for the first byte, then warns and sends the prompt alone. An
+  open pipe that nobody writes to (ssh without a terminal, a parent process that keeps the pipe) cannot
+  be told from a slow writer. Once a byte has arrived, it reads to the end. Under cron and
+  systemd stdin is empty and ends at once. `< /dev/null` skips the wait. For a command that is slow to
+  start, save its output first and use `< file`.
+* Without a prompt, a run waits until stdin is closed.
+* In a `while read` loop, or a script that is itself read from stdin, give `run` `< /dev/null`, or it
+  takes the rest of that input.
+* Input must be UTF-8 and at most 16 MiB; anything else is an error, and nothing is sent.
+* With a prompt, image paths are looked for in the prompt only, not in the piped text.
+* A decision model (`--ask`) takes its text from stdin only when none is on the command line.
 
 ## Raw usage exports
 

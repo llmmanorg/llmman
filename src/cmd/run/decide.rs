@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -449,7 +449,7 @@ pub(super) fn run(
 
     let mut text = args.prompt.join(" ");
     if text.is_empty() {
-        io::stdin().read_to_string(&mut text)?;
+        text = super::piped::read_all(io::stdin())?;
     }
     let input = session.input(&text)?;
     if session.questions.is_empty() || input.is_empty() {

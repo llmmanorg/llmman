@@ -4,7 +4,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{llmman, llmman_with_store};
+use common::{llmman, llmman_with_store, text};
 
 /// A bare `llmman` prints help and exits 0 (clap's default for a missing
 /// subcommand is 2, which package validators flag as a broken install).
@@ -733,6 +733,17 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                     {
                         ("404 Not Found", "{\"error\":\"model not found\"}\n".to_string())
                     }
+                    ("POST", "/api/show") if body.contains("\"painter\"") => {
+                        ("200 OK", "{\"capabilities\":[\"image\"]}\n".to_string())
+                    }
+                    ("GET", path) if path.starts_with("/llmman/providers/") => (
+                        "200 OK",
+                        concat!(
+                            r#"{"id":"hosted","name":"Hosted","base_url":"https://example.com","#,
+                            r#""key_set":false,"key_optional":true,"models":[]}"#,
+                        )
+                        .to_string(),
+                    ),
                     ("POST", "/api/show") => ("200 OK", "{\"capabilities\":[\"completion\"]}\n".to_string()),
                     ("POST", "/api/chat") => (
                         "200 OK",
@@ -1027,6 +1038,86 @@ fn run_uses_the_model_name_as_typed_with_an_ollama_at_llmman_host() {
             .any(|r| r.starts_with("POST /api/chat ") && r.contains("\"smollm2:135m\"")),
         "{seen:?}"
     );
+}
+
+/// One `run ARGS` with `input` piped in, the pipe left open for the whole run
+/// when it is `None`; its output, and the body of its last request.
+fn run_piped(args: &[&str], input: Option<&[u8]>) -> (std::process::Output, serde_json::Value) {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let (addr, seen) = fake_ollama();
+    let mut child = llmman_at(&addr, home.path())
+        .arg("run")
+        .args(args)
+        .current_dir(home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn llmman");
+    let mut stdin = child.stdin.take().unwrap();
+    let still_open = match input {
+        Some(input) => {
+            stdin.write_all(input).unwrap();
+            drop(stdin);
+            None
+        }
+        None => Some(stdin),
+    };
+    let out = child.wait_with_output().unwrap();
+    drop(still_open);
+    let last = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    let body = last.splitn(3, ' ').nth(2).unwrap_or_default();
+    (out, serde_json::from_str(body).unwrap_or_default())
+}
+
+/// What the chat model was sent, for a run that succeeds.
+fn chatted(args: &[&str], input: Option<&[u8]>) -> String {
+    let (out, body) = run_piped(args, input);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1, "{body}");
+    body["messages"][0]["content"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn run_sends_all_of_stdin_before_the_prompt() {
+    let input = Some(&b"  first\nsecond\n\nthird\n"[..]);
+    assert_eq!(
+        chatted(&["m", "which", "one?"], input),
+        "  first\nsecond\n\nthird\nwhich one?"
+    );
+    assert_eq!(chatted(&["m"], input), "  first\nsecond\n\nthird");
+    assert_eq!(chatted(&["m", "say hi"], Some(b"")), "say hi");
+}
+
+/// An image model's prompt is put together the same way.
+#[test]
+fn run_sends_all_of_stdin_to_an_image_model() {
+    let input = Some(&b"a cat\na dog\n"[..]);
+    let (_, body) = run_piped(&["painter", "in oil"], input);
+    assert_eq!(body["prompt"], "a cat\na dog\nin oil");
+    let (_, body) = run_piped(&["painter"], input);
+    assert_eq!(body["prompt"], "a cat\na dog");
+}
+
+/// The writer never writes and never closes; the run ends all the same.
+#[test]
+fn run_with_a_prompt_does_not_wait_for_a_silent_stdin() {
+    assert_eq!(chatted(&["m", "say hi"], None), "say hi");
+}
+
+#[test]
+fn run_refuses_stdin_that_is_not_text() {
+    let (out, _) = run_piped(&["m", "what is this?"], Some(b"\x89PNG\r\n"));
+    assert!(!out.status.success());
+    assert!(text(&out).contains("stdin is not UTF-8"), "{}", text(&out));
+}
+
+/// `--provider` pulls nothing, so nothing else reads the token off stdin.
+#[test]
+fn run_never_sends_a_piped_hugging_face_token_as_the_prompt() {
+    let args = ["--provider", "hosted", "--hf-token", "-", "m", "say hi"];
+    assert_eq!(chatted(&args, Some(b"hf_secret\n")), "say hi");
 }
 
 /// Commands that resolve a reference themselves name what it resolved to.

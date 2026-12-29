@@ -46,6 +46,7 @@ use tokio::io::AsyncBufReadExt;
 use crate::daemon;
 
 mod decide;
+mod piped;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -299,6 +300,9 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     let (model, api_key, multimodal) = match route {
         Route::Provider(provider) => {
             decide::reject_questions(args)?;
+            // No pull takes the token here, and it must not become the chat.
+            args.hf_token
+                .consume_piped_stdin(io::stdin(), io::stdin().is_terminal())?;
             let (model, key) = provider_model(provider, &args.model)?;
             // /api/show has no capabilities for a provider-routed model.
             (model, key, false)
@@ -361,6 +365,12 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
                             view: args.action_view.clone(),
                         }),
                 };
+                let prompt = if interactive {
+                    prompt
+                } else {
+                    let piped = piped::text(!prompt.is_empty())?;
+                    piped::join(&piped, prompt)
+                };
                 return crate::imagegen::run(&model, &prompt, interactive, opts);
             }
             let multimodal = info.multimodal();
@@ -392,21 +402,21 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     if interactive {
         run_interactive_tty(&mut Chat::new(&model, opts)?)
     } else {
-        let p = if prompt.is_empty() {
-            let mut s = String::new();
-            io::stdin().read_line(&mut s)?;
-            s.trim().to_string()
+        let piped = piped::text(!prompt.is_empty())?;
+        // Without a prompt, what is piped is the prompt.
+        let (piped, prompt) = if prompt.is_empty() {
+            (String::new(), piped)
         } else {
-            prompt
+            (piped, prompt)
         };
-        if !p.is_empty() {
+        if !prompt.is_empty() {
             // One-shot "conversation" over /api/chat, same helper as
             // interactive mode. A fresh tokio runtime, not
             // reqwest::blocking, so Ctrl-C can race the response via
             // `tokio::select!` in `chat_submit` — see that fn's doc comment.
             let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
             let client = chat_client(opts.api_key)?;
-            chat_submit(&rt, &client, &model, &mut Vec::new(), p, opts)?;
+            chat_submit(&rt, &client, &model, &mut Vec::new(), &piped, prompt, opts)?;
         }
         Ok(())
     }
@@ -634,7 +644,18 @@ fn extract_files(input: &str) -> anyhow::Result<(String, Vec<MediaFile>)> {
         let nfp = normalize_file_path(fp);
         let data = match get_image_data(&nfp) {
             Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // The last two: text that cannot be a path, such as a long line
+            // of a piped page.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                continue
+            }
             Err(e) => {
                 eprintln!("Couldn't process file: {:?}", e.to_string());
                 return Err(e.into());
@@ -923,6 +944,7 @@ impl Turns for Chat<'_> {
             &self.client,
             self.model,
             &mut self.messages,
+            "",
             content,
             self.opts,
         )
@@ -1095,29 +1117,38 @@ fn chat_submit(
     client: &Client,
     model: &str,
     messages: &mut Vec<Msg>,
+    piped: &str,
     content: String,
     opts: ChatOptions<'_>,
 ) -> anyhow::Result<()> {
-    rt.block_on(chat_submit_async(client, model, messages, content, opts))
+    let user = user_message(piped, content, opts.multimodal)?;
+    rt.block_on(chat_submit_async(client, model, messages, user, opts))
 }
 
-async fn chat_submit_async(
-    client: &Client,
-    model: &str,
-    messages: &mut Vec<Msg>,
-    content: String,
-    opts: ChatOptions<'_>,
-) -> anyhow::Result<()> {
+/// The user's turn: `piped` text, then `content`. Only `content` is scanned
+/// for image paths; a path in a piped log or page is data, not a request.
+fn user_message(piped: &str, content: String, multimodal: bool) -> anyhow::Result<Msg> {
     // Ollama: `if opts.MultiModal { ... extractFileData(opts.Prompt) }`.
     // A non-vision model gets the path as plain text, as there.
     let mut user = Msg::text("user", content);
-    if opts.multimodal {
+    if multimodal {
         let (text, images) = extract_file_data(&user.content)?;
         user.content = text;
         if !images.is_empty() {
             user.images = Some(images);
         }
     }
+    user.content = piped::join(piped, user.content);
+    Ok(user)
+}
+
+async fn chat_submit_async(
+    client: &Client,
+    model: &str,
+    messages: &mut Vec<Msg>,
+    user: Msg,
+    opts: ChatOptions<'_>,
+) -> anyhow::Result<()> {
     messages.push(user);
 
     // Mirrors ollama's `progress.NewSpinner("")`: ticks on stderr until
@@ -1802,6 +1833,26 @@ d:\\path with\\spaces\\thirteen.WEBP some ending\n";
         let (cleaned, imgs) = extract_file_data(input).unwrap();
         assert!(imgs.is_empty());
         assert_eq!(cleaned, input);
+    }
+
+    #[test]
+    fn extract_file_data_leaves_text_that_cannot_be_a_path() {
+        let too_long = format!("<a href=/x>{}.png", "long ".repeat(2000));
+        // Characters Windows forbids in a name.
+        for input in [too_long.as_str(), r#"<img src=/no-such"?*|<x>.png"#] {
+            let (cleaned, imgs) = extract_file_data(input).unwrap();
+            assert!(imgs.is_empty());
+            assert_eq!(cleaned, input);
+        }
+    }
+
+    #[test]
+    fn images_come_from_the_prompt_and_not_from_piped_text() {
+        let path = temp_file("img.jpg", &jpeg_bytes());
+        let (log, prompt) = (format!("GET {0}\n{0}", path.display()), path.display());
+        let msg = user_message(&log, format!("compare {prompt}"), true).unwrap();
+        assert_eq!(msg.content, format!("{log}\ncompare"));
+        assert_eq!(msg.images.unwrap().len(), 1);
     }
 
     #[test]
