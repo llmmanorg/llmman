@@ -10775,6 +10775,85 @@ fn listed<'a>(v: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
         .unwrap_or_else(|| panic!("{name} not listed: {v}"))
 }
 
+/// `/api/ps` splits a model's memory as its engine logged it, and claims no
+/// GPU memory for one that logged nothing or runs on the CPU.
+#[tokio::test]
+async fn ps_reports_the_memory_the_engine_logged() {
+    const FULL: &str = "\
+0.06.239.259 I load_tensors: offloaded 25/25 layers to GPU
+0.06.239.267 I load_tensors:        CUDA0 model buffer size =   497.50 MiB
+0.06.239.268 I load_tensors:    CUDA_Host model buffer size =   198.00 MiB
+0.07.192.982 I llama_kv_cache:      CUDA0 KV buffer size =    48.00 MiB
+0.07.321.749 I sched_reserve:      CUDA0 compute buffer size =    48.50 MiB
+0.07.324.919 I sched_reserve:  CUDA_Host compute buffer size =    12.00 MiB";
+    const PARTIAL: &str = "\
+load_tensors: offloaded 10/25 layers to GPU
+load_tensors:   CPU_Mapped model buffer size =   300.00 MiB
+load_tensors:        CUDA0 model buffer size =   200.00 MiB";
+    const CPU: &str = "\
+load_tensors: offloaded 0/25 layers to GPU
+load_tensors:   CPU_Mapped model buffer size =   500.00 MiB
+llama_kv_cache:        CPU KV buffer size =    48.00 MiB
+sched_reserve:        CPU compute buffer size =    52.00 MiB";
+    const TWO_GPUS: &str = "\
+load_tensors:        CUDA0 model buffer size =   300.00 MiB
+load_tensors:        CUDA1 model buffer size =   200.00 MiB";
+    const METAL: &str = "\
+load_tensors:  MTL0_Mapped model buffer size =   400.00 MiB
+load_tensors:   CPU_Mapped model buffer size =   100.00 MiB";
+    const MIB: u64 = 1 << 20;
+    const STORED: u64 = 7;
+    let engine = "llama-server (local)";
+    // log -> (size, size_vram, processor)
+    let cases = [
+        ("full", FULL, 804 * MIB, 594 * MIB, ", 74% GPU"),
+        ("partial", PARTIAL, 500 * MIB, 200 * MIB, ", 40% GPU"),
+        ("cpu", CPU, 600 * MIB, 0, ", 0% GPU"),
+        ("gpus", TWO_GPUS, 500 * MIB, 500 * MIB, ", 100% GPU"),
+        ("metal", METAL, 500 * MIB, 400 * MIB, ", 80% GPU"),
+        ("silent", "server is listening", STORED, 0, ""),
+    ];
+
+    let model = ("stored", GGUF_V3, "model.gguf", gguf_bytes(&[]));
+    let (state, base, dir) = serve_store("psmemory", &[model]).await;
+    let (_, tags) = get_json(&base, "/api/tags").await;
+    let stored = &tags["models"][0];
+    let load = |log: &str, digest: &str| {
+        let mut loaded = running_model_fixture(None, Duration::ZERO, 0);
+        let output = OutputTail::default();
+        log.lines().for_each(|line| output.push(line.to_string()));
+        loaded.output = Some(output);
+        loaded.size = STORED;
+        loaded.digest = digest.to_string();
+        loaded
+    };
+    {
+        let mut manager = state.0.manager.lock().await;
+        for (name, log, ..) in cases {
+            let loaded = load(log, stored["digest"].as_str().unwrap());
+            manager.running.insert(name.into(), loaded);
+        }
+        let gone = load("", "sha256:gone");
+        manager.running.insert("gone".into(), gone);
+    }
+    let (status, ps) = get_json(&base, "/api/ps").await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status, StatusCode::OK);
+    let row = |name: &str| {
+        let mut rows = ps["models"].as_array().unwrap().iter();
+        rows.find(|m| m["name"] == name).unwrap()
+    };
+    for (name, _, size, size_vram, share) in cases {
+        let row = row(name);
+        assert_eq!(row["size"], size, "{name}");
+        assert_eq!(row["size_vram"], size_vram, "{name}");
+        assert_eq!(row["processor"], format!("{engine}{share}"), "{name}");
+        assert_eq!(row["details"]["format"], "gguf", "{name}");
+        assert_eq!(row["details"], stored["details"], "{name}");
+    }
+    assert_eq!(row("gone").get("details"), None);
+}
+
 /// Before anything is loaded, which is when a client discovers models, the
 /// trained context comes from the GGUF header and a text model says what it
 /// reads. No header means no context; a model that does not generate text

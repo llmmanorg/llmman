@@ -59,12 +59,20 @@ pub(super) struct OllamaRunningModelInfo {
     /// convention, and is exactly how `handle_show`/etc. already spell
     /// "not applicable" elsewhere in this module.
     pub(super) expires_at: Option<String>,
-    // Real Ollama /api/ps shape ends here (see api.ProcessModelResponse in
-    // ollama/api/types.go); the fields below are llmman-specific additions
-    // for `llmman ps` — safe for any other Ollama-API client to ignore.
     pub(super) digest: String,
+    /// The memory the model takes as its engine reported it, else the size
+    /// it is stored at.
     pub(super) size: u64,
+    /// The part of `size` in GPU memory; 0 also where the engine reports
+    /// nothing. Not `null`, which an older peer cannot read.
     pub(super) size_vram: u64,
+    /// Absent where it is not known, and from an older peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) details: Option<OllamaModelDetails>,
+    // Real Ollama /api/ps shape ends here (see api.ProcessModelResponse in
+    // ollama/api/types.go), but for `context_length`; the fields below are
+    // llmman-specific additions for `llmman ps` — safe for any other
+    // Ollama-API client to ignore.
     pub(super) pid: Option<u32>,
     pub(super) port: u16,
     pub(super) processor: String,

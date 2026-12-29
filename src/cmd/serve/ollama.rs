@@ -547,6 +547,7 @@ struct PsEntry {
     name: String,
     digest: String,
     size: u64,
+    memory: Option<crate::metrics::ModelMemory>,
     port: u16,
     pid: Option<u32>,
     processor: String,
@@ -569,6 +570,7 @@ pub(super) async fn handle_ps(
                 name: name.clone(),
                 digest: m.digest.clone(),
                 size: m.size,
+                memory: m.memory(),
                 port: m.port,
                 pid: m.pid(),
                 processor: m.processor(),
@@ -582,8 +584,9 @@ pub(super) async fn handle_ps(
             .collect()
     };
 
+    let details = loaded_details(&state, &entries).await;
     let mut models = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (entry, details) in entries.into_iter().zip(details) {
         // The live figure first; failing that, the window this daemon
         // gave the load. vLLM and MLX expose no `/props`, and a caller
         // reading this back (see `local_context_window` in cmd::launch)
@@ -596,8 +599,9 @@ pub(super) async fn handle_ps(
             name: entry.name.clone(),
             model: entry.name,
             digest: entry.digest,
-            size: entry.size,
-            size_vram: 0, // not tracked — see RunningModel::processor's doc comment
+            size: entry.memory.map_or(entry.size, |memory| memory.total()),
+            size_vram: entry.memory.map_or(0, |memory| memory.gpu),
+            details,
             pid: entry.pid,
             port: entry.port,
             processor: entry.processor,
@@ -619,6 +623,44 @@ pub(super) async fn handle_ps(
         }
     }
     Json(OllamaPsResponse { models })
+}
+
+/// The `details` of each loaded model, as `/api/tags` has them. By digest:
+/// the tag may be gone or name other content since the load.
+async fn loaded_details(state: &AppState, entries: &[PsEntry]) -> Vec<Option<OllamaModelDetails>> {
+    let (store_path, cache_path) = (state.0.store_path.clone(), state.0.cache_path.clone());
+    let mounted = state.0.mounted.clone();
+    let loaded: Vec<_> = entries
+        .iter()
+        .map(|entry| crate::storage::oci::ImageSummary {
+            reference: entry.name.clone(),
+            digest: entry.digest.clone(),
+            media_type: String::new(),
+            size: entry.size,
+            modified_at: None,
+        })
+        .collect();
+    let count = loaded.len();
+    // Off the worker: an uncached header is blocking reads.
+    tokio::task::spawn_blocking(move || {
+        let store = OciStore::open(&store_path).ok();
+        let facts = |img: &crate::storage::oci::ImageSummary| match mounted.find(&img.reference) {
+            Some(mount) => Some(mounted_facts(mount)),
+            None => {
+                let img = std::slice::from_ref(img);
+                listed_model_facts(store.as_ref()?, &store_path, &cache_path, img, false).pop()
+            }
+        };
+        loaded
+            .iter()
+            .map(|img| {
+                let details = facts(img)?.details();
+                (!details.format.is_empty()).then_some(details)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| (0..count).map(|_| None).collect())
 }
 
 /// Best-effort live context-length lookup via the running llama-server's own

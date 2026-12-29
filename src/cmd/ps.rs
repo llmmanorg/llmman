@@ -44,11 +44,10 @@ struct PsModel {
 }
 
 /// `llmman ps` — list models currently loaded by a running `llmman serve`,
-/// mirroring `ollama ps`'s NAME/ID/SIZE/UNTIL table. Unlike `ollama ps`,
-/// there is no PROCESSOR "N%/N% CPU/GPU" split (llmman's local engines
-/// don't report VRAM usage back to llmman — see
-/// cmd::serve::RunningModel::processor's doc comment) — PROCESSOR instead
-/// shows which engine loaded the model. STARTED (how long ago a model
+/// mirroring `ollama ps`'s NAME/ID/SIZE/UNTIL table. PROCESSOR shows which
+/// engine loaded the model, and the share of its memory on the GPU only
+/// where that engine reports it (see
+/// cmd::serve::RunningModel::processor). STARTED (how long ago a model
 /// loaded) is also kept alongside UNTIL (when it'll be auto-unloaded),
 /// since `ollama ps` has no equivalent of the former. A NODE column
 /// appears only when a model is loaded on an aggregation peer.

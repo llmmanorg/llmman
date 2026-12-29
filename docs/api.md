@@ -39,6 +39,44 @@ Ollama; per-request, or daemon-wide via `LLMMAN_KEEP_ALIVE`);
 least-recently-used idle one. `llmman stop <model>` (or `keep_alive: 0`
 on `/api/generate`) unloads immediately.
 
+### Memory in `/api/ps`
+
+`size` is the memory the engine reported for a loaded model on this machine,
+`size_vram` the part of it in GPU memory. Both are read while it loads and are
+the source of [`llmman_model_memory_bytes`](metrics.md#metric-families);
+llmman does not measure or estimate them.
+
+| Case | `size_vram` | `size` | `processor` ends in |
+|------|-------------|--------|---------------------|
+| The engine reports nothing | 0 | what the model is stored at | nothing added |
+| CPU only | 0 | the engine's total | `, 0% GPU` |
+| Partly offloaded | the GPU part | the engine's total | `, 60% GPU` |
+| Several GPUs | their sum | the engine's total | as above |
+| Memory shared by CPU and GPU (DGX Spark, Apple) | what the engine allocated for the GPU | the engine's total | as above |
+
+A `size_vram` of 0 alone therefore does not mean the model runs on the CPU,
+though some clients print it as `100% CPU`; `processor` tells the two apart.
+`llama-server` reports by default, and so does vLLM in a container (on a CPU,
+the weights only). A local vLLM, SGLang, MLX, ds4 and speech models report
+nothing.
+
+`llama-server` logs its memory only at log level 4, so llmman sets
+`LLAMA_ARG_LOG_VERBOSITY=4` for it and leaves the lines that level adds out
+of the log. Of its info lines only the usual ones of a start and of each
+request are shown; any other, also one a later version adds, is hidden.
+Warnings and errors are always shown. With a log option of your own
+(`--log-*`, `-lv`, `-v` in `LLMMAN_LLAMA_ARGS`, or `LLAMA_ARG_LOG_*` in the
+environment of a local `llama-server`) llmman does neither: every line is
+shown, and below level 4 current builds report nothing.
+
+With all layers on the GPU the share can still be below 100%: `llama-server`
+keeps some buffers in CPU memory.
+
+`details` is as in `/api/tags`, absent when it is not known, for example
+because the model is gone from the store.
+
+### Unloading
+
 Whichever way a model is unloaded, and when the daemon exits on SIGINT or
 SIGTERM, its backend is stopped with it; a container backend is stopped
 and removed by name, so none keeps running (or holding GPU memory) once
