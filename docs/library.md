@@ -12,6 +12,10 @@ included, so the library layer is the same code in both builds. `client` adds
 `reqwest` and the request types of `authscheme` and `credentials`; `sigv4`
 adds the AWS signing crates and the `sigv4` module. Both are in `daemon`.
 
+Every build turns on `serde_json`'s `preserve_order`, and Cargo shares a
+crate's features across a program: your `serde_json::Map`s keep the order
+their members were added in too, and `Map::remove` moves the last one up.
+
 ## What is light and what is the daemon
 
 | | `gateway` (the library layer) | `daemon` only |

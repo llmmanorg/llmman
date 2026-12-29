@@ -112,7 +112,8 @@ impl ImageOptions {
     fn video_request(&self, model: &str, prompt: &str) -> Result<serde_json::Value> {
         let mut req = self.request(model, prompt);
         req["stream"] = false.into();
-        req.as_object_mut().map(|o| o.remove("response_format"));
+        req.as_object_mut()
+            .map(|o| o.shift_remove("response_format"));
         if self.seconds > 0.0 {
             req["seconds"] = self.seconds.into();
         }

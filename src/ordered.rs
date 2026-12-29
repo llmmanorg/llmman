@@ -1,13 +1,12 @@
-//! A JSON object that keeps its members in order, which serde_json's own
-//! map does not. `/v1/systemone` needs it end to end: questions are read in
-//! the order written and answers come back in it.
+//! A JSON object of typed members, or raw ones that pass through byte for
+//! byte, in the order written. `/v1/systemone` needs it end to end:
+//! questions are read in that order and answers come back in it.
 
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
-/// An object's members, in order; with `Box<RawValue>` they pass through
-/// byte for byte.
+/// An object's members, in order; raw when `T` is `Box<RawValue>`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ordered<T>(pub Vec<(String, T)>);
 

@@ -578,7 +578,7 @@ pub fn merge_signatures(existing: &[u8], incoming: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    Ok(serde_json::to_vec(&base)?)
+    Ok(crate::storage::oci::sorted_json(base)?)
 }
 
 pub struct Committed {
@@ -898,6 +898,13 @@ mod tests {
             .map(|l| l["digest"].as_str().unwrap())
             .collect();
         assert_eq!(ds, ["sha256:aa", "sha256:bb"]);
+        // As earlier versions wrote it, whatever order it arrives in.
+        let shuffled =
+            br#"{"schemaVersion":2,"layers":[{"size":1,"digest":"sha256:aa"}],"config":{}}"#;
+        assert_eq!(
+            String::from_utf8(merge_signatures(shuffled, a).unwrap()).unwrap(),
+            r#"{"config":{},"layers":[{"digest":"sha256:aa","size":1}],"schemaVersion":2}"#
+        );
         let sig = |s: &str| {
             format!(
                 r#"{{"schemaVersion":2,"layers":[{{"digest":"sha256:aa","size":1,"annotations":{{"{}":"{s}"}}}}]}}"#,

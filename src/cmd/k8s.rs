@@ -236,12 +236,13 @@ fn write_yaml(out: &mut String, value: &Value, indent: usize) {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<_> = map.iter().collect();
-            // As people write them; the rest in order.
-            entries.sort_by_key(|(key, _)| {
-                ["apiVersion", "kind", "metadata", "name"]
+            // As people write them; the rest sorted.
+            entries.sort_by_key(|&(key, _)| {
+                let first = ["apiVersion", "kind", "metadata", "name"]
                     .iter()
                     .position(|first| first == key)
-                    .unwrap_or(usize::MAX)
+                    .unwrap_or(usize::MAX);
+                (first, key)
             });
             for (key, value) in entries {
                 out.push_str(&format!("{pad}{}:", yaml_string(key)));

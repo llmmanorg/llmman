@@ -365,7 +365,7 @@ fn qwen_settings_merged(
     model_cfg.insert("name".into(), selected.into());
     model_cfg.insert("baseUrl".into(), base_url.into());
     if reset_effort {
-        model_cfg.remove("reasoningEffort");
+        model_cfg.shift_remove("reasoningEffort");
     }
     serde_json::Value::Object(doc)
 }

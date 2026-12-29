@@ -232,7 +232,7 @@ mod tests {
 
     const SERVER: &str = "http://127.0.0.1:11434";
     const ENDPOINT: &str =
-        r#"endpoint_transport={"auth":"bearer","base_url":"http://127.0.0.1:11434/v1"}"#;
+        r#"endpoint_transport={"base_url":"http://127.0.0.1:11434/v1","auth":"bearer"}"#;
 
     fn args(extra: &[&str]) -> Vec<String> {
         extra.iter().map(|s| s.to_string()).collect()

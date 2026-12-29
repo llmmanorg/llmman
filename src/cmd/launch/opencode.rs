@@ -211,8 +211,7 @@ fn with_users_config(theirs: &Path, catalog: &str) -> Result<String, String> {
             theirs.display()
         ));
     }
-    // Raw values, which keep the order the catalog's variants were written
-    // in; a parsed `Value` would sort them.
+    // Raw values, which keep the catalog's variants as they were written.
     type Raw = std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>;
     let raw = |text: &str| serde_json::from_str::<Raw>(text).expect("checked as an object");
     let mut config = raw(&cleaned);

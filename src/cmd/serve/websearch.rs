@@ -398,7 +398,7 @@ impl Rounds {
                 .flat_map(|(position, fragment)| round.sort(position, fragment, &self.tool))
                 .collect();
             if let Some(delta) = delta.as_object_mut() {
-                delta.remove("tool_calls");
+                delta.shift_remove("tool_calls");
                 if !theirs.is_empty() {
                     delta.insert("tool_calls".to_string(), Value::Array(theirs));
                 }
@@ -602,7 +602,7 @@ impl Rounds {
         };
         if left == 0 {
             for field in ["tools", "tool_choice", "parallel_tool_calls"] {
-                req.remove(field);
+                req.shift_remove(field);
             }
         }
     }
@@ -702,7 +702,7 @@ fn add_numbers(a: Value, b: Value) -> Value {
     match (a, b) {
         (Value::Object(mut a), Value::Object(b)) => {
             for (key, value) in b {
-                let sum = match a.remove(&key) {
+                let sum = match a.get_mut(&key).map(Value::take) {
                     Some(earlier) => add_numbers(earlier, value),
                     None => value,
                 };

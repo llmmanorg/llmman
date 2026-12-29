@@ -179,7 +179,7 @@ fn omp_models_merged(
             serde_json::json!(format!("{}/v1", server.trim_end_matches('/'))),
         );
         provider.insert("api".into(), serde_json::json!("openai-responses"));
-        provider.remove("auth");
+        provider.shift_remove("auth");
         provider.insert(
             "apiKey".into(),
             serde_json::json!(providers::PLACEHOLDER_API_KEY),

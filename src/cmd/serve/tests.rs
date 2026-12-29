@@ -8172,6 +8172,78 @@ async fn openai_replies_name_the_model_the_client_asked_for() {
     );
 }
 
+/// A model fills a schema in the order it is given, so properties reach the
+/// engine in the order the client wrote them.
+#[tokio::test(flavor = "multi_thread")]
+async fn object_members_reach_the_engine_in_the_order_written() {
+    const ANSWER: &str =
+        r#""properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}"#;
+    const PARAMETERS: &str = r#""properties":{"z":{"type":"string"},"a":{"type":"string"}}"#;
+    let schema = format!(r#"{{"type":"object",{ANSWER},"required":["reasoning","answer"]}}"#);
+    let parameters = format!(r#"{{"type":"object",{PARAMETERS},"required":["z","a"]}}"#);
+    let function = format!(r#""name":"f","parameters":{parameters}"#);
+    let messages = r#""messages":[{"role":"user","content":"hi"}]"#;
+
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let engine = {
+        let seen = seen.clone();
+        Router::new().fallback(move |body: String| async move {
+            seen.lock().unwrap().push(body);
+            Json(serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "{}" },
+                    "finish_reason": "stop"
+                }],
+            }))
+        })
+    };
+    let base = serve_over("qwen3.5:0.8b", engine).await;
+    let mut reordered = Vec::new();
+    for (route, rest) in [
+        (
+            "/api/chat",
+            format!(
+                r#"{messages},"format":{schema},"tools":[{{"type":"function","function":{{{function}}}}}]"#
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            format!(
+                r#"{messages},"response_format":{{"type":"json_schema","json_schema":{{"name":"r","schema":{schema}}}}},"tools":[{{"type":"function","function":{{{function}}}}}]"#
+            ),
+        ),
+        (
+            "/v1/responses",
+            format!(
+                r#""input":"hi","text":{{"format":{{"type":"json_schema","name":"r","schema":{schema}}}}},"tools":[{{"type":"function",{function}}}]"#
+            ),
+        ),
+        (
+            "/v1/messages",
+            format!(
+                r#""max_tokens":8,{messages},"output_format":{{"type":"json_schema","schema":{schema}}},"tools":[{{"name":"f","input_schema":{parameters}}}]"#
+            ),
+        ),
+    ] {
+        stand_in_client()
+            .post(format!("{base}{route}"))
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"model":"qwen3.5:0.8b","stream":false,{rest}}}"#
+            ))
+            .send()
+            .await
+            .unwrap();
+        let sent = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(sent.len(), 1, "{route}");
+        if !sent[0].contains(ANSWER) || !sent[0].contains(PARAMETERS) {
+            reordered.push((route, sent));
+        }
+    }
+    assert!(reordered.is_empty(), "{reordered:#?}");
+}
+
 /// A backend dying mid-reply aborts the client's stream rather than
 /// ending it cleanly.
 #[tokio::test(flavor = "multi_thread")]

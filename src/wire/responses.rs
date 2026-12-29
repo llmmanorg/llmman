@@ -640,7 +640,7 @@ pub fn forget_minted_reasoning_ids(request: &mut Map<String, Value>) {
             && item["encrypted_content"].as_str().is_none_or(str::is_empty);
         if minted {
             if let Some(item) = item.as_object_mut() {
-                item.remove("id");
+                item.shift_remove("id");
             }
         }
     }

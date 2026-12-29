@@ -822,6 +822,11 @@ fn usage_adds_up_what_is_billed_and_else_reports_the_last_prompt() {
     };
     let (first, second) = (usage(100, 10, 0), usage(150, 20, 100));
     assert_eq!(
+        add_usage(first.clone(), second.clone(), true).to_string(),
+        usage(250, 30, 100).to_string(),
+        "in the engine's order"
+    );
+    assert_eq!(
         add_usage(first.clone(), second.clone(), true),
         usage(250, 30, 100)
     );
