@@ -16,7 +16,7 @@ import {
   type TextStyle,
 } from "react-native";
 
-import { isSafeUrl, parseInline, parseMarkdown, type Block, type Inline } from "@/lib/markdown";
+import { columnWidths, isSafeUrl, parseInline, parseMarkdown, type Block, type Inline } from "@/lib/markdown";
 import { font, radius, spacing, useTheme, type Palette } from "@/lib/theme";
 import { alert } from "@/lib/alert";
 
@@ -95,7 +95,8 @@ function renderBlock(block: Block, c: Palette, color: string): React.ReactElemen
           ))}
         </View>
       );
-    case "table":
+    case "table": {
+      const widths = columnWidths(block.header, block.rows);
       return (
         <ScrollView horizontal style={[styles.table, { borderColor: c.border }]}>
           <View>
@@ -114,7 +115,11 @@ function renderBlock(block: Block, c: Palette, color: string): React.ReactElemen
                     style={[
                       base,
                       styles.td,
-                      { textAlign: block.aligns[k] || "left", fontWeight: r === 0 ? "700" : "400" },
+                      {
+                        width: widths[k],
+                        textAlign: block.aligns[k] || "left",
+                        fontWeight: r === 0 ? "700" : "400",
+                      },
                     ]}
                   >
                     <Inlines nodes={parseInline(row[k] ?? "")} c={c} />
@@ -125,6 +130,7 @@ function renderBlock(block: Block, c: Palette, color: string): React.ReactElemen
           </View>
         </ScrollView>
       );
+    }
   }
 }
 
@@ -272,7 +278,7 @@ const styles = StyleSheet.create({
   itemBody: { flex: 1, gap: spacing.xs },
   table: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.sm },
   tr: { flexDirection: "row" },
-  td: { minWidth: 90, maxWidth: 260, paddingHorizontal: spacing.sm, paddingVertical: spacing.xs },
+  td: { paddingHorizontal: spacing.sm, paddingVertical: spacing.xs },
   code: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, overflow: "hidden" },
   fade: { position: "absolute", top: 0, bottom: 0, width: 28 },
   codeHead: {

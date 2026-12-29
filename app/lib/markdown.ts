@@ -35,6 +35,25 @@ export function parseMarkdown(source: string): Block[] {
   return parseBlocks(splitLines(source), 0);
 }
 
+/** A shared width for each displayed table column, based on its longest visible cell. */
+export function columnWidths(header: string[], rows: string[][]): number[] {
+  function visibleLength(nodes: Inline[]): number {
+    return nodes.reduce((length, node) => {
+      if (node.type === "text" || node.type === "code") return length + node.text.length;
+      if (node.type === "br") return length + 1;
+      return length + visibleLength(node.children);
+    }, 0);
+  }
+
+  return header.map((cell, column) => {
+    let longest = visibleLength(parseInline(cell));
+    for (const row of rows) {
+      longest = Math.max(longest, visibleLength(parseInline(row[column] ?? "")));
+    }
+    return Math.min(260, Math.max(90, longest * 8 + 16));
+  });
+}
+
 // ---- Block parsing ----------------------------------------------------
 
 const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`\s]*)/;

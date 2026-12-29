@@ -1,4 +1,4 @@
-import { isSafeUrl, MAX_DEPTH, parseInline, parseMarkdown, type Block } from "../markdown";
+import { columnWidths, isSafeUrl, MAX_DEPTH, parseInline, parseMarkdown, type Block } from "../markdown";
 
 const types = (blocks: Block[]) => blocks.map((b) => b.type);
 
@@ -62,6 +62,24 @@ describe("blocks", () => {
     expect(parseMarkdown("<script>alert(1)</script>")).toEqual([
       { type: "paragraph", text: "<script>alert(1)</script>", raw: "<script>alert(1)</script>" },
     ]);
+  });
+});
+
+describe("column widths", () => {
+  it("uses the longest cell, with a minimum and maximum", () => {
+    expect(columnWidths(["a", "b", "c"], [["short", "x".repeat(12), "y".repeat(50)]])).toEqual([
+      90, 112, 260,
+    ]);
+  });
+
+  it("measures visible inline text rather than markdown syntax or link destinations", () => {
+    expect(columnWidths(["A"], [["[**abcdefghijkl**](https://example.com/" + "z".repeat(80) + ")"]])).toEqual(
+      [112],
+    );
+  });
+
+  it("handles short and extra cells without changing the number of columns", () => {
+    expect(columnWidths(["A", "B"], [["short"], ["", "", "x".repeat(100)]])).toEqual([90, 90]);
   });
 });
 
