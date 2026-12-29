@@ -5,7 +5,7 @@
 use serde::Deserialize;
 
 use super::sse::{data_payload, oai_chunk_to_content};
-use super::types::{accumulate_tool_call_deltas, ToolCallAccumulator};
+use super::types::{accumulate_tool_call_deltas, format_to_response_format, ToolCallAccumulator};
 use super::types::{OAIChatRequest, OAIChunk, OAIMessage, OAIToolCall, OAIToolCallFunction};
 use base64::Engine as _;
 
@@ -210,6 +210,10 @@ pub fn gemini_messages(req: &GeminiRequest) -> Result<Vec<OAIMessage>, String> {
 
 /// Normalize protobuf Schema nodes without changing example/default data.
 pub fn normalize_gemini_schema(schema: &mut serde_json::Value) {
+    visit_schemas(schema, &normalize_node);
+}
+
+fn normalize_node(schema: &mut serde_json::Value) {
     if let Some(serde_json::Value::String(kind)) = schema.get_mut("type") {
         match kind.as_str() {
             "STRING" | "NUMBER" | "INTEGER" | "BOOLEAN" | "ARRAY" | "OBJECT" | "NULL" => {
@@ -218,19 +222,65 @@ pub fn normalize_gemini_schema(schema: &mut serde_json::Value) {
             _ => {}
         }
     }
+    // Protobuf's JSON writes a 64-bit integer as a string.
+    for key in [
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+    ] {
+        if let Some(limit) = schema.get_mut(key) {
+            if let Some(number) = limit.as_str().and_then(|text| text.parse::<u64>().ok()) {
+                *limit = number.into();
+            }
+        }
+    }
+}
+
+/// Spells `nullable` as JSON Schema does. Only for a response: a chat template
+/// may read `nullable`, and a `type` that is one string, in a tool's schema.
+fn allow_null(schema: &mut serde_json::Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.get("nullable") != Some(&true.into()) {
+        return;
+    }
+    object.shift_remove("nullable");
+    if let Some(kind) = object.get_mut("type").filter(|kind| kind.is_string()) {
+        *kind = serde_json::json!([kind.take(), "null"]);
+    }
+    for (key, null) in [
+        ("enum", serde_json::Value::Null),
+        ("anyOf", serde_json::json!({"type": "null"})),
+    ] {
+        if let Some(options) = object
+            .get_mut(key)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            options.push(null);
+        }
+    }
+}
+
+/// Runs `visit` on a schema and on every schema inside it.
+fn visit_schemas(schema: &mut serde_json::Value, visit: &impl Fn(&mut serde_json::Value)) {
+    visit(schema);
     for key in ["properties", "$defs", "definitions"] {
         if let Some(map) = schema
             .get_mut(key)
             .and_then(serde_json::Value::as_object_mut)
         {
             for child in map.values_mut() {
-                normalize_gemini_schema(child);
+                visit_schemas(child, visit);
             }
         }
     }
     for key in ["items", "additionalProperties"] {
         if let Some(child) = schema.get_mut(key) {
-            normalize_gemini_schema(child);
+            visit_schemas(child, visit);
         }
     }
     for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
@@ -239,7 +289,7 @@ pub fn normalize_gemini_schema(schema: &mut serde_json::Value) {
             .and_then(serde_json::Value::as_array_mut)
         {
             for variant in variants {
-                normalize_gemini_schema(variant);
+                visit_schemas(variant, visit);
             }
         }
     }
@@ -639,6 +689,33 @@ pub fn gemini_method(path: &str) -> Option<(&str, GeminiMethod)> {
     Some((model, method))
 }
 
+/// `generationConfig`'s structured output as an OpenAI `response_format`.
+/// `responseSchema` may name its types in upper case, as a tool's schema may.
+fn gemini_response_format(config: &serde_json::Value) -> Option<serde_json::Value> {
+    let mime = config
+        .get("responseMimeType")
+        .and_then(serde_json::Value::as_str);
+    // A bare label, which a schema would put in quotes.
+    if mime == Some("text/x.enum") {
+        return None;
+    }
+    let schema = |key: &str| config.get(key).filter(|schema| schema.is_object()).cloned();
+    let format = schema("responseJsonSchema")
+        .or_else(|| {
+            let mut schema = schema("responseSchema")?;
+            normalize_gemini_schema(&mut schema);
+            visit_schemas(&mut schema, &allow_null);
+            Some(schema)
+        })
+        .or_else(|| (mime == Some("application/json")).then(|| "json".into()));
+    let mut format = format_to_response_format(&format)?;
+    // Gemini lets a property be optional, which OpenAI's strict mode refuses.
+    if let Some(json_schema) = format.get_mut("json_schema") {
+        json_schema["strict"] = false.into();
+    }
+    Some(format)
+}
+
 /// Builds the backend chat request for one Gemini request.
 pub fn gemini_oai_request(model: String, req: &GeminiRequest) -> anyhow::Result<OAIChatRequest> {
     let generation = req.generation_config.as_ref();
@@ -668,6 +745,11 @@ pub fn gemini_oai_request(model: String, req: &GeminiRequest) -> anyhow::Result<
             })
         })
         .transpose()?;
+    let tools = gemini_tools(&req.tools, &req.tool_config);
+    // llama-server refuses a `response_format` beside tools.
+    let response_format = generation
+        .filter(|_| tools.is_none())
+        .and_then(gemini_response_format);
     Ok(OAIChatRequest {
         model,
         messages: gemini_messages(req).map_err(|error| anyhow::anyhow!(error))?,
@@ -679,9 +761,10 @@ pub fn gemini_oai_request(model: String, req: &GeminiRequest) -> anyhow::Result<
         // reads, which a provider-bound request turns into `reasoning_effort`.
         chat_template_kwargs: generation
             .and_then(|config| crate::reasoning::Request::from_gemini(config).template_kwargs()),
-        tools: gemini_tools(&req.tools, &req.tool_config),
+        tools,
         tool_choice: gemini_tool_choice(&req.tool_config)
             .map_err(|error| anyhow::anyhow!(error))?,
+        response_format,
         seed,
         stop: field("stopSequences")
             .and_then(serde_json::Value::as_array)
@@ -840,6 +923,169 @@ mod tests {
             assert_eq!(request.presence_penalty, None);
             assert_eq!(request.frequency_penalty, None);
             assert_eq!(request.top_k, None);
+        }
+    }
+
+    fn response_format(
+        generation: serde_json::Value,
+        tools: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let req: GeminiRequest = serde_json::from_value(serde_json::json!({
+            "generationConfig": generation,
+            "tools": tools
+        }))
+        .unwrap();
+        gemini_oai_request("selected-model".into(), &req)
+            .unwrap()
+            .response_format
+    }
+
+    #[test]
+    fn gemini_response_schemas_become_a_json_schema_format() {
+        let upper = serde_json::json!({
+            "type": "OBJECT",
+            "properties": {"tags": {"type": "ARRAY", "items": {"type": "STRING"}}}
+        });
+        let lower = serde_json::json!({
+            "type": "object",
+            "properties": {"tags": {"type": "array", "items": {"type": "string"}}}
+        });
+        let other = serde_json::json!({"type": "integer"});
+        let mime = "application/json";
+        for (generation, schema) in [
+            (
+                serde_json::json!({"responseMimeType": mime, "responseSchema": upper}),
+                &lower,
+            ),
+            (
+                serde_json::json!({"responseMimeType": mime, "responseJsonSchema": other}),
+                &other,
+            ),
+            (
+                serde_json::json!({"responseJsonSchema": other, "responseSchema": upper}),
+                &other,
+            ),
+            (
+                serde_json::json!({"responseJsonSchema": null, "responseSchema": upper}),
+                &lower,
+            ),
+        ] {
+            assert_eq!(
+                response_format(generation.clone(), serde_json::Value::Null),
+                Some(serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "response", "schema": schema, "strict": false}
+                })),
+                "{generation}"
+            );
+        }
+    }
+
+    /// Every other value, and data that only looks like a limit, is unchanged.
+    #[test]
+    fn gemini_response_schema_limits_sent_as_strings_become_numbers() {
+        let schema = |one, two, three| {
+            serde_json::json!({
+                "type": "object", "minProperties": one, "maxProperties": three,
+                "properties": {
+                    "minItems": {"type": "string", "minLength": one, "maxLength": two},
+                    "tags": {
+                        "type": "array", "minItems": one, "maxItems": two,
+                        "items": {"type": "string", "maxLength": three}
+                    },
+                    "odd": {"type": "string", "minLength": "-1", "maxLength": "many", "pattern": "1"}
+                },
+                "default": {"minItems": "1"}, "example": {"maxLength": "2"}
+            })
+        };
+        let strings = schema(
+            serde_json::json!("1"),
+            serde_json::json!("2"),
+            serde_json::json!("3"),
+        );
+        let numbers = schema(1.into(), 2.into(), 3.into());
+        for sent in [&strings, &numbers] {
+            let format = response_format(
+                serde_json::json!({"responseSchema": sent}),
+                serde_json::Value::Null,
+            );
+            assert_eq!(format.unwrap()["json_schema"]["schema"], numbers);
+        }
+    }
+
+    #[test]
+    fn a_nullable_gemini_schema_allows_null_in_a_response_only() {
+        let schema = serde_json::json!({
+            "type": "OBJECT", "nullable": true,
+            "properties": {
+                "size": {"type": "STRING", "nullable": true, "enum": ["s", "m"]},
+                "list": {"type": "ARRAY", "items": {"type": "INTEGER", "nullable": true}},
+                "either": {"nullable": true, "anyOf": [{"type": "STRING"}, {"type": "NUMBER"}]},
+                "always": {"type": "STRING", "nullable": false}
+            },
+            "example": {"nullable": true}
+        });
+        let format = response_format(
+            serde_json::json!({"responseSchema": schema}),
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            format.unwrap()["json_schema"]["schema"],
+            serde_json::json!({
+                "type": ["object", "null"],
+                "properties": {
+                    "size": {"type": ["string", "null"], "enum": ["s", "m", null]},
+                    "list": {"type": "array", "items": {"type": ["integer", "null"]}},
+                    "either": {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "null"}]},
+                    "always": {"type": "string", "nullable": false}
+                },
+                "example": {"nullable": true}
+            })
+        );
+
+        let tools = Some(serde_json::json!([{"functionDeclarations": [
+            {"name": "f", "parameters": {"type": "STRING", "nullable": true}}
+        ]}]));
+        assert_eq!(
+            gemini_tools(&tools, &None).unwrap()[0]["function"]["parameters"],
+            serde_json::json!({"type": "string", "nullable": true})
+        );
+    }
+
+    #[test]
+    fn a_gemini_json_mime_type_alone_becomes_a_json_object_format() {
+        let json = serde_json::json!({"responseMimeType": "application/json"});
+        let object = Some(serde_json::json!({"type": "json_object"}));
+        assert_eq!(
+            response_format(json.clone(), serde_json::Value::Null),
+            object
+        );
+        // A built-in tool is not passed on, so there is nothing to conflict with.
+        let search = serde_json::json!([{"googleSearch": {}}]);
+        assert_eq!(response_format(json, search), object);
+
+        for generation in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"responseMimeType": "text/plain"}),
+            serde_json::json!({
+                "responseMimeType": "text/x.enum",
+                "responseSchema": {"type": "STRING", "enum": ["red", "blue"]}
+            }),
+        ] {
+            assert_eq!(response_format(generation, serde_json::Value::Null), None);
+        }
+    }
+
+    #[test]
+    fn gemini_tools_leave_out_the_response_format() {
+        let tools = serde_json::json!([{"functionDeclarations": [{"name": "inspect"}]}]);
+        for generation in [
+            serde_json::json!({"responseMimeType": "application/json"}),
+            serde_json::json!({"responseSchema": {"type": "OBJECT"}}),
+            serde_json::json!({"responseJsonSchema": {"type": "object"}}),
+        ] {
+            assert_eq!(response_format(generation, tools.clone()), None);
         }
     }
 
