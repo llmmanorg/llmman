@@ -195,7 +195,11 @@ pub async fn chat(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("{model}: server returned {status}: {body}");
+        anyhow::bail!(
+            "{model}: {}",
+            crate::daemon::api_error(&body)
+                .unwrap_or_else(|| format!("server returned {status}: {body}"))
+        );
     }
 
     let mut stream = resp.bytes_stream();
