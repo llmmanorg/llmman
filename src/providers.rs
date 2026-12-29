@@ -643,6 +643,9 @@ pub struct Cost {
     pub reasoning: Option<f64>,
     /// Rates for a prompt past a context size, ascending by `above`.
     pub tiers: Vec<Tier>,
+    /// What every rate is multiplied by for a reply served in the named way:
+    /// `fast`, `flex`, `us` (US-only inference), `peak` (hours).
+    pub modes: Vec<(String, f64)>,
 }
 
 impl Cost {
@@ -656,6 +659,18 @@ impl Cost {
             cache_write_1h: None,
             reasoning: None,
             tiers: Vec::new(),
+            modes: Vec::new(),
+        }
+    }
+
+    /// What a reply served as `mode` costs, in prices of an ordinary one.
+    pub fn multiple(&self, mode: &str) -> f64 {
+        let named = |mode: &str| self.modes.iter().find(|(name, _)| name == mode);
+        match named(mode) {
+            Some((_, multiple)) => *multiple,
+            // The catalog lists OpenAI's `priority` under its newer name.
+            None if mode == "priority" => self.multiple("fast"),
+            None => 1.0,
         }
     }
 }
@@ -1075,6 +1090,9 @@ struct RawModel {
     /// and a listing column is not worth `--provider x` breaking over.
     #[serde(default)]
     cost: Option<serde_json::Value>,
+    /// Untyped for the same reason; `modes` is read.
+    #[serde(default)]
+    experimental: Option<serde_json::Value>,
     /// Untyped for the same reason; `output` and `context` are read.
     #[serde(default)]
     limit: Option<serde_json::Value>,
@@ -1210,6 +1228,33 @@ fn price_long_writes(cost: &mut Cost, multiple: f64) {
     for tier in &mut cost.tiers {
         price_long_writes(&mut tier.price, multiple);
     }
+}
+
+/// The [`Cost::modes`] a provider's price page gives for all its models.
+/// <https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing>
+/// <https://platform.claude.com/docs/en/about-claude/pricing#data-residency-pricing>
+/// <https://api-docs.deepseek.com/quick_start/pricing>
+fn documented_modes(provider: &str) -> &'static [(&'static str, f64)] {
+    match provider {
+        "anthropic" => &[("fast", 2.0), ("us", 1.1)],
+        "deepseek" => &[("peak", 2.0)],
+        _ => &[],
+    }
+}
+
+/// The modes a models.dev entry prices, where one multiple gives both rates.
+fn modes_of(raw: &serde_json::Value, cost: &Cost) -> Vec<(String, f64)> {
+    let modes = raw.get("modes").and_then(serde_json::Value::as_object);
+    modes
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, mode)| {
+            let price = flat_cost_of(mode.get("cost")?)?;
+            let multiple = price.input / cost.input;
+            let whole = (price.output - cost.output * multiple).abs() < 1e-9;
+            (multiple.is_finite() && whole).then(|| (name.clone(), multiple))
+        })
+        .collect()
 }
 
 /// A models.dev `cost` object as a [`Cost`], or `None` unless both
@@ -1447,6 +1492,14 @@ fn routable(id: &str, raw: RawProvider, sources: &Sources<'_>) -> Option<Provide
         }
     }
 
+    for cost in models.iter_mut().filter_map(|m| m.cost.as_mut()) {
+        for (mode, multiple) in documented_modes(id) {
+            if !cost.modes.iter().any(|(name, _)| name == mode) {
+                cost.modes.push((mode.to_string(), *multiple));
+            }
+        }
+    }
+
     Some(Provider {
         id: id.to_string(),
         name: raw.name,
@@ -1472,8 +1525,12 @@ fn models_of(
         .filter(|(id, _)| keep(id))
         .map(|(id, model)| {
             let max_output = model.limit.as_ref().and_then(max_output_of);
+            let mut cost = model.cost.as_ref().and_then(cost_of);
+            if let (Some(cost), Some(raw)) = (&mut cost, &model.experimental) {
+                cost.modes = modes_of(raw, cost);
+            }
             Model {
-                cost: model.cost.as_ref().and_then(cost_of),
+                cost,
                 thinking: thinking_levels_of(&model, wire, max_output),
                 max_context: model.limit.as_ref().and_then(max_context_of),
                 max_output,
@@ -2960,6 +3017,53 @@ mod tests {
         assert_eq!(long("openai", "tiered"), (Some(5.0), Some(10.0)));
         assert_eq!(long("openrouter", "tiered"), (None, None));
         assert_eq!(long("anthropic", "unwritten"), (None, None));
+    }
+
+    /// From the catalog where it has them, else from the provider's page.
+    #[test]
+    fn modes_are_multiples_of_the_ordinary_price() {
+        let models = r#"{ "m": { "cost": { "input": 5, "output": 30 }, "experimental": { "modes": {
+            "flex": { "cost": { "input": 2.5, "output": 15 } },
+            "odd": { "cost": { "input": 10, "output": 30 } },
+            "pro": {}
+        } } } }"#;
+        let entry = |id: &str| {
+            format!(
+                r#""{id}": {{ "api": "https://{id}.invalid/v1", "npm": "@ai-sdk/openai-compatible",
+                    "env": ["K"], "models": {models} }}"#
+            )
+        };
+        let ids = ["anthropic", "openai", "deepseek"];
+        let catalog = catalog_from(&format!("{{{}}}", ids.map(entry).join(",")));
+        let multiple = |id: &str, mode: &str| {
+            let cost = catalog.model(id, "m").unwrap().cost.as_ref().unwrap();
+            cost.multiple(mode)
+        };
+        for id in ids {
+            assert_eq!(multiple(id, "flex"), 0.5, "{id}");
+            assert_eq!(multiple(id, "odd"), 1.0, "{id}");
+            assert_eq!(multiple(id, "pro"), 1.0, "{id}");
+        }
+        assert_eq!(
+            (multiple("anthropic", "fast"), multiple("openai", "fast")),
+            (2.0, 1.0)
+        );
+        assert_eq!(
+            (multiple("anthropic", "us"), multiple("openai", "us")),
+            (1.1, 1.0)
+        );
+        assert_eq!(
+            (multiple("deepseek", "peak"), multiple("openai", "peak")),
+            (2.0, 1.0)
+        );
+        // Fireworks' `priority` is priced as such, OpenAI's as `fast`.
+        for (listed, multiple) in [("priority", 1.25), ("fast", 2.0), ("flex", 1.0)] {
+            let cost = Cost {
+                modes: vec![(listed.to_string(), multiple)],
+                ..Cost::flat(1.0, 1.0)
+            };
+            assert_eq!(cost.multiple("priority"), multiple, "{listed}");
+        }
     }
 
     /// The reason `cost` is untyped: a shape llmman doesn't know costs

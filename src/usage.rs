@@ -163,6 +163,18 @@ impl Rate {
         }
     }
 
+    /// Every rate times `factor`.
+    fn times(self, factor: f64) -> Self {
+        Self {
+            input: self.input * factor,
+            output: self.output * factor,
+            cache_read: self.cache_read * factor,
+            cache_write: self.cache_write * factor,
+            cache_write_1h: self.cache_write_1h.map(|rate| rate * factor),
+            reasoning: self.reasoning * factor,
+        }
+    }
+
     /// US dollars.
     pub fn cost(&self, tokens: &Tokens) -> f64 {
         let long = tokens.cache_write_1h;
@@ -681,6 +693,10 @@ pub struct Decoder {
     /// Set, these replace the tokens in `counts` and their presence.
     passes: Option<Passes>,
     charge: Option<Charge>,
+    /// How the reply says it was served, a name in [`Cost::modes`].
+    mode: Option<String>,
+    /// Served in the US only.
+    us_only: bool,
     strip: Option<Strip>,
     metered: bool,
     line_limit: usize,
@@ -756,6 +772,8 @@ impl Decoder {
             counts: Counts::default(),
             passes: None,
             charge: None,
+            mode: None,
+            us_only: false,
             // Whatever the content type says: a mislabelled stream still
             // carries the chunk, and a document has no `data:` lines.
             strip: strip.then(Strip::default),
@@ -855,8 +873,8 @@ impl Decoder {
 
     /// What the reply cost in US dollars, and the rate that explains it: what
     /// the provider said it charged, with no rate, else what `catalog` makes
-    /// of its tokens.
-    pub fn price(&self, catalog: Option<&Cost>) -> (Option<Rate>, Option<f64>) {
+    /// of its tokens and the way it was served, `peak` hours included.
+    pub fn price(&self, catalog: Option<&Cost>, peak: bool) -> (Option<Rate>, Option<f64>) {
         let Some(tokens) = self.tokens() else {
             return (None, None);
         };
@@ -864,7 +882,15 @@ impl Decoder {
             return (None, self.counts.charge);
         }
         let prompt = self.passes.map_or(tokens.input, |passes| passes.longest);
-        let rate = catalog.map(|cost| Rate::of(cost, prompt));
+        let modes = [
+            self.mode.as_deref(),
+            self.us_only.then_some("us"),
+            peak.then_some("peak"),
+        ];
+        let rate = catalog.map(|cost| {
+            let multiples = modes.into_iter().flatten().map(|mode| cost.multiple(mode));
+            Rate::of(cost, prompt).times(multiples.product())
+        });
         (rate, rate.map(|rate| rate.cost(&tokens)))
     }
 
@@ -1006,6 +1032,13 @@ impl Decoder {
         }
     }
 
+    /// Notes the tier an OpenAI reply, chunk or event was served in.
+    fn read_tier(&mut self, v: &Value) {
+        if let Some(tier) = v.get("service_tier").and_then(Value::as_str) {
+            self.mode = Some(tier.to_string());
+        }
+    }
+
     /// The counts of an OpenAI `usage` object, and the charge beside them.
     fn openai(&self, u: &Value) -> Option<Counts> {
         Some(Counts {
@@ -1020,6 +1053,7 @@ impl Decoder {
     fn read(&mut self, v: &Value) {
         match self.dialect {
             Dialect::OpenAi => {
+                self.read_tier(v);
                 // A chunk with no choices closes the stream, unless some of
                 // several choices have yet to finish.
                 let terminal = v
@@ -1055,6 +1089,7 @@ impl Decoder {
                 }
             }
             Dialect::Responses => {
+                self.read_tier(v.get("response").unwrap_or(v));
                 let end = v
                     .get("type")
                     .and_then(Value::as_str)
@@ -1092,6 +1127,12 @@ impl Decoder {
                 let mut delta_output = false;
                 for u in sources.into_iter().flatten() {
                     self.counts.read_messages(u, placeholder_output);
+                    if let Some(speed) = u.get("speed").and_then(Value::as_str) {
+                        self.mode = Some(speed.to_string());
+                    }
+                    if let Some(geo) = u.get("inference_geo").and_then(Value::as_str) {
+                        self.us_only = geo == "us";
+                    }
                     // The opening event's are not final.
                     if kind != Some("message_start") {
                         self.passes = Passes::of(u).or(self.passes);
@@ -1611,7 +1652,7 @@ mod tests {
         let mut decoder = Decoder::document(Dialect::OpenAi).provider(provider);
         decoder.observe(format!(r#"{{"choices":[],"usage":{usage}}}"#).as_bytes());
         decoder.finish();
-        decoder.price(Some(&Cost::flat(2.0, 10.0)))
+        decoder.price(Some(&Cost::flat(2.0, 10.0)), false)
     }
 
     /// A charge that is not a positive amount leaves the catalog price, which

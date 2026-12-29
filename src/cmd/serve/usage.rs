@@ -15,6 +15,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use chrono::{Datelike, Timelike};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 
@@ -223,6 +224,16 @@ pub(super) async fn record_usage(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
+/// Whether `time` (RFC 3339) is in DeepSeek's peak hours: 01:00 to 04:00 and
+/// 06:00 to 10:00 UTC, Monday to Friday. Chinese public holidays are off-peak
+/// but announced year by year, so they count as peak here.
+pub(super) fn is_peak(time: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(time).is_ok_and(|time| {
+        let time = time.to_utc();
+        time.weekday().number_from_monday() <= 5 && matches!(time.hour(), 1..=3 | 6..=9)
+    })
+}
+
 /// One request's ledger entry, written when dropped.
 struct Pending {
     log: std::path::PathBuf,
@@ -251,7 +262,8 @@ impl Drop for Pending {
             .id
             .take()
             .unwrap_or_else(|| crate::promptlog::new_id(&self.time, &self.route, b""));
-        let (rate, cost) = self.decoder.price(self.routed.cost.as_ref());
+        let peak = is_peak(&self.time);
+        let (rate, cost) = self.decoder.price(self.routed.cost.as_ref(), peak);
         let entry = LedgerEntry {
             id,
             time: std::mem::take(&mut self.time),
@@ -273,6 +285,26 @@ impl Drop for Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_hours_are_weekday_mornings_in_utc() {
+        for (time, peak) in [
+            ("2026-12-28T00:59:59Z", false),
+            ("2026-12-28T01:00:00Z", true),
+            ("2026-12-28T03:59:59Z", true),
+            ("2026-12-28T04:00:00Z", false),
+            ("2026-12-28T06:00:00Z", true),
+            ("2026-12-28T09:59:59Z", true),
+            ("2026-12-28T10:00:00Z", false),
+            ("2026-12-28T09:30:00+08:00", true),
+            ("2026-12-25T02:00:00Z", true),
+            ("2026-12-26T02:00:00Z", false),
+            ("2026-12-27T07:00:00Z", false),
+            ("not a time", false),
+        ] {
+            assert_eq!(is_peak(time), peak, "{time}");
+        }
+    }
 
     #[test]
     fn the_ledger_marks_skipped_lines_even_if_the_only_report_was_skipped() {
