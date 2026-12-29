@@ -27,7 +27,7 @@ pub struct UsageArgs {
     /// YYYY-MM-DD, "yesterday", or "2 hours ago")
     #[arg(long, visible_alias = "after", value_name = "DATE")]
     pub since: Option<String>,
-    /// Count requests older than a specific date
+    /// Count requests older than a specific date (same formats as --since)
     #[arg(long, visible_alias = "before", value_name = "DATE")]
     pub until: Option<String>,
     /// Limit to models matching the pattern (regular expression).

@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write}
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use chrono::{DateTime, Local, Utc};
 use clap::Args;
 
@@ -29,7 +29,7 @@ pub struct LogArgs {
     /// "yesterday", or "2 hours ago")
     #[arg(long, visible_alias = "after", value_name = "DATE")]
     pub since: Option<String>,
-    /// Show prompts older than a specific date
+    /// Show prompts older than a specific date (same formats as --since)
     #[arg(long, visible_alias = "before", value_name = "DATE")]
     pub until: Option<String>,
     /// Limit to prompts sent to a model matching the pattern (regular
@@ -299,7 +299,7 @@ fn parse_date(s: &str, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
     let (n, unit): (i64, &str) = match words[..] {
         ["yesterday"] => (1, "day"),
         [n, unit, "ago"] => (n.parse().ok().unwrap_or(-1), unit.trim_end_matches('s')),
-        _ => bail!("invalid date: {s:?}"),
+        _ => return Err(invalid_date(s)),
     };
     let seconds: i64 = match unit {
         "second" | "sec" => 1,
@@ -309,13 +309,19 @@ fn parse_date(s: &str, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
         "week" => 86400 * 7,
         "month" => 86400 * 30,
         "year" => 86400 * 365,
-        _ => bail!("invalid date: {s:?}"),
+        _ => return Err(invalid_date(s)),
     };
     n.checked_mul(seconds)
         .filter(|_| n >= 0)
         .and_then(chrono::Duration::try_seconds)
         .and_then(|d| now.checked_sub_signed(d))
-        .with_context(|| format!("invalid date: {s:?}"))
+        .ok_or_else(|| invalid_date(s))
+}
+
+fn invalid_date(s: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "invalid date: {s:?} (use YYYY-MM-DD, \"YYYY-MM-DD HH:MM[:SS]\", \"YYYY-MM-DDTHH:MM:SS\", RFC 3339, \"yesterday\", or \"2 hours ago\")"
+    )
 }
 
 fn local_to_utc(t: chrono::NaiveDateTime) -> anyhow::Result<DateTime<Utc>> {
@@ -590,12 +596,20 @@ mod tests {
         assert_eq!(at("30 minutes ago"), "2026-09-06T11:30:00+00:00");
         assert_eq!(at("2026-09-01T00:00:00Z"), "2026-09-01T00:00:00+00:00");
         for bad in [
+            "today",
             "fortnight",
             "3 fortnights ago",
             "-2 days ago",
             "99999999999999 years ago",
         ] {
-            assert!(parse_date(bad, now).is_err(), "{bad}");
+            let err = parse_date(bad, now).unwrap_err().to_string();
+            assert!(
+                err.contains("YYYY-MM-DD")
+                    && err.contains("YYYY-MM-DD HH:MM[:SS]")
+                    && err.contains("YYYY-MM-DDTHH:MM:SS")
+                    && err.contains("yesterday"),
+                "{bad}: {err}"
+            );
         }
     }
 
