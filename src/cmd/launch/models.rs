@@ -136,7 +136,7 @@ fn same_local(a: &str, b: &str) -> bool {
     crate::storage::default_tag(a) == crate::storage::default_tag(b)
 }
 
-/// The most models Grok Build and Muse Code are offered.
+/// The most models Grok Build, Muse Code, Hermes and OpenClaw are offered.
 pub(super) const MODEL_LIST_LIMIT: usize = 300;
 
 /// The models a launch offers, the one it starts on first.
@@ -190,6 +190,17 @@ impl ModelList {
         Self {
             entries: self.entries[..limit].to_vec(),
         }
+    }
+
+    /// The first [`MODEL_LIST_LIMIT`] entries, for an agent that reads its whole
+    /// configuration at every start: the catalog's thousands took hermes from
+    /// 10 seconds to 2 minutes.
+    pub(super) fn for_slow_start(&self, integration: &str) -> Self {
+        self.limited(
+            integration,
+            MODEL_LIST_LIMIT,
+            "it reads the whole list at every start",
+        )
     }
 
     /// This list with an unlisted row for `model` appended, unless `model` is
@@ -1161,6 +1172,17 @@ mod tests {
                 "alpha/alpha-agent"
             ]
         );
+    }
+
+    #[test]
+    fn a_slow_starters_list_is_capped_and_still_leads_with_the_start() {
+        let long: Vec<_> = (0..MODEL_LIST_LIMIT + 5)
+            .map(|i| ModelEntry::unlisted(&format!("llmman.provider/p/m{i}")))
+            .collect();
+        let start = long[0].clone();
+        let list = ModelList::of(long).for_slow_start("x");
+        assert_eq!(list.entries().len(), MODEL_LIST_LIMIT);
+        assert_eq!(list.start(), Some(&start));
     }
 
     #[test]

@@ -1901,29 +1901,49 @@ pub fn unload(reference: &str) -> anyhow::Result<bool> {
 
 /// Loads `reference` and reports the context window the runner actually
 /// got, from `/api/ps` — the post-load `n_ctx`, not the trained context
-/// `/api/show` reports. `None` when the daemon does not report one: a
-/// vLLM- or MLX-backed model, or a load that failed.
+/// `/api/show` reports. `None` when the daemon does not report one (a
+/// vLLM- or MLX-backed model) or could not be asked; a load that failed is an
+/// error ([`load_at`]).
 ///
 /// The load is the point. `ensure_model_pulled` only pulls, and
 /// `ensure_server` preloads only when it spawns, so on a reused daemon
 /// the model is usually still cold — and an OOM retry halves `--ctx-size`
 /// during that load, which is exactly the value a caller needs to read
 /// back rather than predict.
-pub fn loaded_context_length(reference: &str) -> Option<u64> {
+pub fn loaded_context_length(reference: &str) -> anyhow::Result<Option<u64>> {
+    Ok(load_at(&server(), reference)?
+        .then(|| running_context_length(reference))
+        .flatten())
+}
+
+/// Loads `reference` at the daemon at `origin`: whether it did, or the
+/// daemon's reason when the model does not load (its 500). Anything else that
+/// goes wrong, such as a full queue, says nothing about the model.
+fn load_at(origin: &str, reference: &str) -> anyhow::Result<bool> {
     // Ollama's load sentinel: no prompt, and no `keep_alive` of its
     // own, so the daemon's default decides how long the model stays
     // (an absent field never reads as an unload — see
     // `is_explicit_unload` in cmd::serve). This only asks for the load,
-    // so `/api/ps` has something to report.
-    client()
-        .ok()?
-        .post(format!("{}/api/generate", server()))
+    // so `/api/ps` has something to report. A big model takes longer than the
+    // client's default 30 seconds.
+    let client = client_builder()?
+        .timeout(None)
+        .build()
+        .context("build http client")?;
+    let Ok(resp) = client
+        .post(format!("{origin}/api/generate"))
         .json(&serde_json::json!({"model": reference}))
         .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    running_context_length(reference)
+    else {
+        return Ok(false);
+    };
+    if resp.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+        if let Some(why) = api_error(&resp.text().unwrap_or_default()) {
+            anyhow::bail!("{reference} does not load: {why}");
+        }
+        return Ok(false);
+    }
+    Ok(resp.status().is_success())
 }
 
 /// `reference`'s window from `/api/ps`, without loading it: `None` when it
@@ -3075,6 +3095,24 @@ mod tests {
             Some("not a decision model")
         );
         assert_eq!(api_error(r#"{"detail":"nope"}"#), None);
+    }
+
+    #[test]
+    fn a_load_the_daemon_fails_is_an_error_with_its_reason_and_a_refusal_is_not() {
+        let daemon = crate::testserver::server();
+        daemon.fake.on(
+            "/api/generate",
+            vec![
+                (500, serde_json::json!({ "error": "unknown projector 'p'" })),
+                (503, serde_json::json!({ "error": "server busy" })),
+                (200, serde_json::json!({ "done": true })),
+            ],
+        );
+        let load = || load_at(&daemon.origin, "m");
+        let err = load().unwrap_err().to_string();
+        assert_eq!(err, "m does not load: unknown projector 'p'");
+        assert!(!load().unwrap());
+        assert!(load().unwrap());
     }
 
     /// Unset/blank `LLMMAN_HOST` — the common case — resolves to the

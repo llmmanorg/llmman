@@ -529,8 +529,9 @@ says how many. An image `--sandbox` cannot see the file, so Copilot gets the
 one model it starts on through its environment variables.
 
 OpenClaw's first-run onboarding runs with `--auth-choice skip`, which
-registers no model provider and so pulls nothing. The provider and every model
-of the launch, with `/think` choices, are written on every launch.
+registers no model provider and so pulls nothing. The provider and its models,
+with `/think` choices, are written on every launch. With no gateway running, a
+launch without arguments opens OpenClaw's local `chat`.
 
 AGY requires version 1.1.13 or newer for Gemini API-key and custom-endpoint
 support. llmman writes Gemini mode to its own stable settings directory at
