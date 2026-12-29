@@ -707,6 +707,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/hub.md](docs/hub.md) | llmman-hub: the OCI and Hugging Face compatible registry, its on-disk format, protocol coverage, de-duplication, scanning, signing, operations and benchmarks |
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/bench.md](docs/bench.md) | `llmman-bench`: the agent workload, and comparing engines fairly |
+| [docs/tuning.md](docs/tuning.md) | `llmman tune`: the fastest engine settings for a model on this machine, and sharing them |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
 | [docs/web-search.md](docs/web-search.md) | Web search for agents on local models, through a search service you choose |
 | [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |

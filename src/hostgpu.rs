@@ -150,7 +150,7 @@ pub fn memory_bytes(vram_bytes: u64) -> u64 {
     {
         std::fs::read_to_string("/proc/meminfo")
             .ok()
-            .and_then(|s| parse_meminfo_total(&s))
+            .and_then(|s| parse_meminfo(&s, "MemTotal:"))
             .unwrap_or(0)
     }
     #[cfg(target_os = "macos")]
@@ -205,12 +205,11 @@ fn windows_memory_bytes() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_phys)
 }
 
-/// `MemTotal:       16384000 kB` -> bytes.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
+/// `MemTotal:       16384000 kB` -> bytes, for `field` `MemTotal:`.
+pub(crate) fn parse_meminfo(meminfo: &str, field: &str) -> Option<u64> {
     let kib = meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .find_map(|l| l.strip_prefix(field))?
         .trim()
         .strip_suffix("kB")?
         .trim()
@@ -259,13 +258,18 @@ fn spawn_probe_subprocess() -> Option<HostGpu> {
 /// pay for a probe that also reads GPU memory.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn spawn_probe_subprocess_with_vram() -> Option<(HostGpu, u64)> {
+    parse_probe_output_with_vram(&probe_subprocess_stdout()?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn probe_subprocess_stdout() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let output =
         crate::childproc::output(std::process::Command::new(exe).arg(PROBE_SUBPROCESS_ARG)).ok()?;
     if !output.status.success() {
         return None;
     }
-    parse_probe_output_with_vram(&String::from_utf8_lossy(&output.stdout))
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Parses both of [`probe_subprocess_main`]'s output lines — split out,
@@ -279,6 +283,23 @@ fn parse_probe_output_with_vram(stdout: &str) -> Option<(HostGpu, u64)> {
         .and_then(|l| l.trim().parse().ok())
         .unwrap_or(0);
     Some((gpu, vram))
+}
+
+/// The device lines [`probe_subprocess_main`] prints after the first two.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn parse_probe_devices(stdout: &str) -> Vec<GpuDevice> {
+    stdout
+        .lines()
+        .skip(2)
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some(GpuDevice {
+                memory: fields.next()?.parse().ok()?,
+                integrated: fields.next()? == "true",
+                name: fields.next()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Parses [`probe_subprocess_main`]'s first output line (`"none"`,
@@ -306,13 +327,14 @@ fn parse_probe_output(stdout: &str) -> Option<HostGpu> {
 /// [`main()`]'s hidden re-exec target (see [`PROBE_SUBPROCESS_ARG`]) —
 /// runs [`detect_gpu_api_uncontained`] in what is, from the caller's
 /// point of view, a disposable child process, and reports the result as
-/// two stdout lines: kind (`"none"`/`"rocm"`/`"opencl"`/`"vulkan"`/`"cuda:<major>"`)
-/// then total VRAM bytes. Never returns: always exits successfully,
+/// stdout lines: kind (`"none"`/`"rocm"`/`"opencl"`/`"vulkan"`/`"cuda:<major>"`),
+/// total VRAM bytes, then `memory<TAB>integrated<TAB>name` per CUDA or ROCm
+/// device. Never returns: always exits successfully,
 /// regardless of what was detected — only a real crash should produce a
 /// non-zero/abnormal exit here.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn probe_subprocess_main() -> ! {
-    let (gpu, vram) = detect_gpu_api_uncontained();
+    let (gpu, vram, devices) = detect_gpu_api_uncontained();
     let line = match gpu {
         HostGpu::None => "none".to_string(),
         HostGpu::Cuda { major } => format!("cuda:{major}"),
@@ -323,6 +345,9 @@ pub fn probe_subprocess_main() -> ! {
         HostGpu::Metal => "none".to_string(),
     };
     println!("{line}\n{vram}");
+    for d in devices {
+        println!("{}\t{}\t{}", d.memory, d.integrated, d.name);
+    }
     std::process::exit(0);
 }
 
@@ -351,6 +376,45 @@ fn detect_macos() -> HostGpu {
         HostGpu::Metal
     } else {
         HostGpu::None
+    }
+}
+
+/// One GPU of this host. No serial number or UUID on purpose: the tuning
+/// profiles that name it are meant to be shared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// The driver's product name, "" when it reported none.
+    pub name: String,
+    pub memory: u64,
+    /// Shares its memory with the CPU.
+    pub integrated: bool,
+}
+
+/// Every CUDA or ROCm device, or the Apple GPU; empty for the other
+/// accelerators, whose probes report no devices. Spawns the probe.
+pub fn devices() -> Vec<GpuDevice> {
+    #[cfg(target_os = "macos")]
+    {
+        let name = crate::childproc::output(
+            std::process::Command::new("/usr/sbin/sysctl").args(["-n", "machdep.cpu.brand_string"]),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+        vec![GpuDevice {
+            name,
+            memory: apple_unified_memory_bytes().unwrap_or(0),
+            integrated: true,
+        }]
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        probe_subprocess_stdout()
+            .map(|out| parse_probe_devices(&out))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
     }
 }
 
@@ -399,20 +463,21 @@ fn apple_unified_memory_bytes() -> Option<u64> {
 /// [`detect_gpu_api_isolated`]'s doc comment for why every caller outside
 /// this module reaches this only indirectly, via a subprocess.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn detect_gpu_api_uncontained() -> (HostGpu, u64) {
-    if let Some((gpu, vram)) = detect_cuda() {
-        return (gpu, vram);
+fn detect_gpu_api_uncontained() -> (HostGpu, u64, Vec<GpuDevice>) {
+    let total = |devices: &[GpuDevice]| devices.iter().map(|d| d.memory).sum();
+    if let Some((gpu, devices)) = detect_cuda() {
+        return (gpu, total(&devices), devices);
     }
-    if let Some(vram) = detect_rocm() {
-        return (HostGpu::Rocm, vram);
+    if let Some(devices) = detect_rocm() {
+        return (HostGpu::Rocm, total(&devices), devices);
     }
     if let Some(vram) = detect_opencl() {
-        return (HostGpu::Opencl, vram);
+        return (HostGpu::Opencl, vram, Vec::new());
     }
     if let Some(vram) = detect_vulkan() {
-        return (HostGpu::Vulkan, vram);
+        return (HostGpu::Vulkan, vram, Vec::new());
     }
-    (HostGpu::None, 0)
+    (HostGpu::None, 0, Vec::new())
 }
 
 /// One `#[cfg]` for the whole file: none of those four runtimes exists
@@ -431,11 +496,12 @@ mod tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
-    fn parse_meminfo_total_reads_the_kib_line() {
+    fn parse_meminfo_reads_the_kib_line() {
         let meminfo = "MemTotal:        7864320 kB\nMemFree:         1234 kB\n";
-        assert_eq!(parse_meminfo_total(meminfo), Some(7864320 * 1024));
-        assert_eq!(parse_meminfo_total("MemFree: 1 kB\n"), None);
-        assert_eq!(parse_meminfo_total("MemTotal: lots\n"), None);
+        assert_eq!(parse_meminfo(meminfo, "MemTotal:"), Some(7864320 * 1024));
+        assert_eq!(parse_meminfo(meminfo, "MemFree:"), Some(1234 * 1024));
+        assert_eq!(parse_meminfo("MemFree: 1 kB\n", "MemTotal:"), None);
+        assert_eq!(parse_meminfo("MemTotal: lots\n", "MemTotal:"), None);
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -562,6 +628,23 @@ mod tests {
             Some((HostGpu::Rocm, 0))
         );
         assert_eq!(parse_probe_output_with_vram("garbage\n0\n"), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn parse_probe_devices_reads_the_lines_after_the_total() {
+        let out = "cuda:13\n48\n24\tfalse\tNVIDIA RTX A\n24\ttrue\t\ngarbage\n";
+        assert_eq!(parse_probe_output_with_vram(out).unwrap().1, 48);
+        let device = |name: &str, integrated| GpuDevice {
+            name: name.into(),
+            memory: 24,
+            integrated,
+        };
+        assert_eq!(
+            parse_probe_devices(out),
+            [device("NVIDIA RTX A", false), device("", true)]
+        );
+        assert!(parse_probe_devices("none\n0\n").is_empty());
     }
 
     /// A crashing (or otherwise abnormally-exiting) probe subprocess must

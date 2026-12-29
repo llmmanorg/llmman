@@ -396,6 +396,36 @@ pub enum Source {
 }
 
 impl Source {
+    /// A source for one of a run's rounds, fixed by its number: with texts no
+    /// other round has, or the next `most` recorded sessions, starting over
+    /// after the last.
+    pub fn round(&self, round: usize, most: usize) -> Self {
+        match self {
+            Self::Synthetic(synthetic) => Self::Synthetic(Synthetic {
+                seed: synthetic.seed.wrapping_add(round as u64),
+                ..synthetic.clone()
+            }),
+            Self::Recorded(recorded) => Self::Recorded(
+                recorded
+                    .iter()
+                    .cycle()
+                    .skip(round * most % recorded.len().max(1))
+                    .take(most.min(recorded.len()))
+                    .cloned()
+                    .collect(),
+            ),
+        }
+    }
+
+    /// How many rounds [`Self::round`] has other texts for; `None` for any
+    /// number.
+    pub fn distinct_rounds(&self, most: usize) -> Option<usize> {
+        match self {
+            Self::Synthetic(_) => None,
+            Self::Recorded(recorded) => Some(recorded.len() / most.max(1)),
+        }
+    }
+
     /// The sessions of one level: one per concurrent session, or every
     /// recorded one if there are more. `run` marks them, so a level never
     /// finds another's prompts in the cache. Recorded sessions repeat when
@@ -600,6 +630,37 @@ mod tests {
             .unwrap()
             .starts_with("[run 0-1]\n"));
         assert_eq!(a[0].tools, a[1].tools);
+    }
+
+    #[test]
+    fn every_round_has_texts_of_its_own() {
+        let source = Source::Synthetic(Synthetic::default());
+        let task = |round| {
+            let sessions = source.round(round, 8).sessions(1, "r");
+            text(&sessions[0], 1).to_string()
+        };
+        assert_eq!(task(3), task(3));
+        let tasks: std::collections::HashSet<String> = (0..50).map(task).collect();
+        assert_eq!(tasks.len(), 50);
+        assert_eq!(source.distinct_rounds(8), None);
+
+        let lines: Vec<String> = (0..5)
+            .map(|i| format!(r#"{{"messages":[{{"role":"user","content":"{i}"}}]}}"#))
+            .collect();
+        let source = recorded(&lines.join("\n"));
+        let texts = |round, most| -> Vec<String> {
+            let sessions = source.round(round, most).sessions(1, "r");
+            sessions
+                .iter()
+                .map(|s| text(s, 0).replace("[run r]\n", ""))
+                .collect()
+        };
+        assert_eq!(texts(0, 2), ["0", "1"]);
+        assert_eq!(texts(1, 2), ["2", "3"]);
+        assert_eq!(texts(2, 2), ["4", "0"]);
+        assert_eq!(source.distinct_rounds(2), Some(2));
+        assert_eq!(texts(1, 8).len(), 5);
+        assert_eq!(source.distinct_rounds(8), Some(0));
     }
 
     #[test]

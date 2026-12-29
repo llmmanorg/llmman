@@ -85,6 +85,9 @@ pub struct Generation {
     /// Generate `max_tokens` whatever the model says, so engines are compared
     /// over equal output. vLLM and llama-server honor it, Ollama does not.
     pub ignore_eos: bool,
+    /// Let the model call a tool. llama-server fails a reply that holds a
+    /// call it was not to make, and does not take `ignore_eos` with this.
+    pub tool_calls: bool,
 }
 
 /// One request's measurements. `ttft` (time to first streamed token) is
@@ -151,8 +154,9 @@ struct ChatRequest<'a> {
     messages: &'a [Value],
     #[serde(skip_serializing_if = "<[Value]>::is_empty")]
     tools: &'a [Value],
-    /// `none` with `tools`: they stay in the prompt, but the engine holds
-    /// no tokens back to parse a call, which would read as a slow first token.
+    /// `none` with `tools`, unless calls are wanted: they stay in the prompt,
+    /// but the engine holds no tokens back to parse a call, which would read
+    /// as a slow first token.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     stream: bool,
@@ -179,7 +183,7 @@ pub async fn chat(
         model,
         messages,
         tools,
-        tool_choice: (!tools.is_empty()).then_some("none"),
+        tool_choice: (!tools.is_empty() && !generation.tool_calls).then_some("none"),
         stream: true,
         temperature: generation.temperature,
         max_tokens: generation.max_tokens,
@@ -308,6 +312,9 @@ pub struct Level {
     pub wall_ms: f64,
     pub ttft_p50_ms: Option<f64>,
     pub ttft_p95_ms: Option<f64>,
+    /// From sending a request to the end of its reply.
+    pub reply_p50_ms: Option<f64>,
+    pub reply_p95_ms: Option<f64>,
     /// Median over requests of each one's own decode speed.
     pub decode_p50_toks_per_sec: Option<f64>,
     /// Every completed request's output over the wall time.
@@ -398,6 +405,7 @@ fn summarize(concurrency: usize, wall: Duration, mut replays: Vec<Replay>) -> Le
     let samples = || replies.iter().map(|r| r.sample);
     let percentiles = |values: Vec<f64>| (!values.is_empty()).then(|| median_p95(values));
     let ttft = percentiles(samples().map(|s| ms(s.ttft)).collect());
+    let whole = percentiles(samples().map(|s| ms(s.total)).collect());
     let decode = percentiles(
         samples()
             .map(|s| s.decode_toks_per_sec())
@@ -417,6 +425,8 @@ fn summarize(concurrency: usize, wall: Duration, mut replays: Vec<Replay>) -> Le
         wall_ms: ms(wall),
         ttft_p50_ms: ttft.map(|t| t.0),
         ttft_p95_ms: ttft.map(|t| t.1),
+        reply_p50_ms: whole.map(|t| t.0),
+        reply_p95_ms: whole.map(|t| t.1),
         decode_p50_toks_per_sec: decode.map(|d| d.0),
         output_toks_per_sec: if wall.is_zero() {
             0.0

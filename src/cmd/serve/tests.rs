@@ -8783,13 +8783,19 @@ fn fake_llama_server_child() {
     }
 }
 
+#[cfg(unix)]
+const FAKE_LLAMA_VERSION: &str = "version: 1 (fake)";
+
 /// A `llama-server` the daemon can really spawn: a script that logs its
-/// arguments, then becomes [`fake_llama_server_child`].
+/// arguments, then becomes [`fake_llama_server_child`]. It knows no
+/// `--spec-type`, and exits on it as on any unknown flag.
 #[cfg(unix)]
 struct FakeLlamaServer {
     dir: PathBuf,
     bin: PathBuf,
     log: PathBuf,
+    /// Holds what it says to `--version`.
+    version: PathBuf,
 }
 
 #[cfg(unix)]
@@ -8799,14 +8805,19 @@ impl FakeLlamaServer {
         let dir = fresh_store_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
         let (bin, log) = (dir.join("llama-server"), dir.join("args.log"));
+        let version = dir.join("version");
+        std::fs::write(&version, FAKE_LLAMA_VERSION).unwrap();
         // libtest lists tests without the crate name.
         let test = format!(
             "{}::fake_llama_server_child",
             module_path!().split_once("::").unwrap().1
         );
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in --selftest) exit 0;; esac\necho \"$*\" >> '{}'\n\
+            "#!/bin/sh\ncase \"$1\" in --selftest) exit 0;; --version) cat '{}'; exit 0;; esac\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$*\" in *--spec-type*) echo 'error: invalid argument: --spec-type' >&2; exit 1;; esac\n\
              LLMMAN_FAKE_LLAMA_ARGS=\"$(printf '%s\\n' \"$@\")\" exec '{}' --ignored --exact '{test}'\n",
+            version.display(),
             log.display(),
             std::env::current_exe().unwrap().display(),
         );
@@ -8823,7 +8834,12 @@ impl FakeLlamaServer {
                 other => panic!("the fake llama-server will not run: {other:?}"),
             }
         }
-        Self { dir, bin, log }
+        Self {
+            dir,
+            bin,
+            log,
+            version,
+        }
     }
 
     /// A daemon that runs it, over a store holding `docker.io/ai/ctxmodel`.
@@ -8979,6 +8995,129 @@ async fn a_node_with_room_loads_its_own_copy_of_a_busy_model() {
     let (_, target, _) = ensure().await.unwrap();
     assert!(matches!(target, Target::Local(_)), "{target:?}");
     assert_eq!(fake.ctx_sizes(), ["3072"], "the busy copy's window");
+}
+
+/// Loads a model that has a profile with `settings`; returns the arguments of
+/// each start of the engine.
+#[cfg(unix)]
+async fn starts_with_profile(
+    fake: &FakeLlamaServer,
+    state: AppState,
+    settings: crate::tune::Settings,
+) -> Vec<String> {
+    use crate::tune::{tests::profile, Engine, Hardware, Stored};
+    let model = "docker.io/ai/ctxmodel";
+    let mut profile = profile(Engine::LlamaServer, settings);
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    profile.key.model = store.find(model).unwrap().digest;
+    profile.key.version = FAKE_LLAMA_VERSION.into();
+    profile.key.hardware = Hardware::detect().clone();
+    let stored = Stored {
+        model: model.into(),
+        profile,
+        pulled_from: None,
+    };
+    state.0.profiles.save(&stored).unwrap();
+
+    let opts = LoadOptions::default();
+    let (_, target, _) = ensure_model_for(&state, model, None, opts, Task::Other)
+        .await
+        .unwrap_or_else(|e| panic!("{:#}", e.0));
+    assert!(matches!(target, Target::Local(_)), "{target:?}");
+    let log = std::fs::read_to_string(&fake.log).unwrap();
+    log.lines().map(String::from).collect()
+}
+
+#[cfg(unix)]
+fn draft_settings(reference: &str, digest: String) -> crate::tune::Settings {
+    crate::tune::Settings {
+        batch: Some(4096),
+        speculative: Some(crate::tune::Speculative::Draft {
+            reference: reference.into(),
+            digest,
+            tokens: 6,
+        }),
+        ..Default::default()
+    }
+}
+
+/// An engine that does not know a setting of the profile is started again on
+/// its defaults.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_the_engine_refuses_falls_back_to_its_defaults() {
+    let fake = FakeLlamaServer::new("refused-profile");
+    let settings = crate::tune::Settings {
+        speculative: Some(crate::tune::Speculative::Mtp { tokens: 2 }),
+        ..Default::default()
+    };
+    let starts = starts_with_profile(&fake, fake.state(), settings).await;
+    let with_profile: Vec<_> = starts.iter().map(|a| a.contains("--spec-")).collect();
+    assert_eq!(with_profile, [true, false], "{starts:?}");
+}
+
+/// A build that does not say which it is may not be the one measured.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_is_left_out_when_the_engine_names_no_version() {
+    let settings = || crate::tune::Settings {
+        batch: Some(4096),
+        ..Default::default()
+    };
+    for (version, applied) in [(FAKE_LLAMA_VERSION, true), ("usage: llama-server", false)] {
+        let fake = FakeLlamaServer::new("no-version");
+        std::fs::write(&fake.version, version).unwrap();
+        let starts = starts_with_profile(&fake, fake.state(), settings()).await;
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(
+            starts[0].contains("--batch-size 4096"),
+            applied,
+            "{starts:?}"
+        );
+    }
+}
+
+/// None of the profile is used: the rest was measured with the draft.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_is_left_out_when_its_draft_model_is_not_here() {
+    let fake = FakeLlamaServer::new("no-draft");
+    let settings = draft_settings("docker.io/ai/draft", crate::tune::tests::digest('b'));
+    let starts = starts_with_profile(&fake, fake.state(), settings).await;
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    for flag in ["--batch-size 4096", "--spec-", "--model-draft"] {
+        assert!(!starts[0].contains(flag), "{starts:?}");
+    }
+}
+
+/// The engine gets the draft model without a kind, and decides itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_model_of_unknown_kind_is_loaded_without_naming_one() {
+    let fake = FakeLlamaServer::new("new-draft");
+    let state = fake.state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    let bytes = crate::gguf::test_gguf_bytes_raw(
+        &[],
+        &[("general.architecture", "something-new")],
+        &[],
+        &["blk.0.attn_q.weight"],
+    );
+    store_one_model(
+        &store,
+        "draft",
+        "application/vnd.docker.ai.gguf.v3",
+        "model.gguf",
+        &bytes,
+    );
+    let draft = "docker.io/ai/draft";
+    let settings = draft_settings(draft, store.find(draft).unwrap().digest);
+    let starts = starts_with_profile(&fake, state, settings).await;
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    for flag in ["--batch-size 4096", "--spec-draft-n-max 6", "--model-draft"] {
+        assert!(starts[0].contains(flag), "{starts:?}");
+    }
+    assert!(!starts[0].contains("--spec-type"), "{starts:?}");
 }
 
 /// `num_ctx` is the window a model is loaded with (cut to the trained

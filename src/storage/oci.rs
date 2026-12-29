@@ -1256,7 +1256,7 @@ fn dedup_refs(refs: &mut Vec<Descriptor>) {
     });
 }
 
-fn same_ref_name(stored: &str, requested: &str) -> bool {
+pub(crate) fn same_ref_name(stored: &str, requested: &str) -> bool {
     default_tag(stored) == default_tag(requested)
 }
 

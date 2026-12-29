@@ -13,6 +13,7 @@ pub mod log;
 pub mod login;
 pub mod logout;
 pub mod pair;
+pub mod profile;
 pub mod providers;
 pub mod ps;
 pub mod pull;
@@ -28,6 +29,7 @@ pub mod sshxfer;
 pub mod stop;
 pub mod tk;
 pub mod transfer;
+pub mod tune;
 pub mod usage;
 pub mod verify;
 

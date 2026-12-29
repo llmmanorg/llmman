@@ -156,7 +156,7 @@ async fn pull_from_scoped(
                 String::new()
             };
             let plan = diffusion.then(|| api::diffusion_plan(&files, &shards[0].path));
-            let mmproj = if diffusion {
+            let mmproj = if diffusion || api::draft_quant(&tag).is_some() {
                 None
             } else {
                 api::select_mmproj(&files)
@@ -316,9 +316,13 @@ async fn pull_from_scoped(
     oci::write_manifest_ref(layout_dir, reference, manifest_desc)
 }
 
-/// Whether the manifest's primary GGUF is one [`api::select_gguf`] now skips (e.g. a DFlash
-/// draft stored by an older selector). Reads only the local layout, so a cached pull stays offline.
-fn stored_primary_is_skipped(layout_dir: &Path, manifest_digest: &str) -> bool {
+/// Whether the manifest's primary GGUF is one [`api::select_gguf`] now skips for `reference`
+/// (e.g. a DFlash draft stored by an older selector, unless the tag asks for the draft). Reads
+/// only the local layout, so a cached pull stays offline.
+fn stored_primary_is_skipped(layout_dir: &Path, reference: &str, manifest_digest: &str) -> bool {
+    if api::parse_hf_ref(reference).is_ok_and(|r| api::draft_quant(&r.tag).is_some()) {
+        return false;
+    }
     let Ok(data) = oci::read_blob(layout_dir, manifest_digest) else {
         return false;
     };
@@ -340,12 +344,12 @@ fn stored_primary_is_skipped(layout_dir: &Path, manifest_digest: &str) -> bool {
 /// other sources are served as stored.
 pub fn is_stale_stored_model(layout_dir: &Path, model: &str, manifest_digest: &str) -> bool {
     super::is_known_hf_host(model.split('/').next().unwrap_or(model))
-        && stored_primary_is_skipped(layout_dir, manifest_digest)
+        && stored_primary_is_skipped(layout_dir, model, manifest_digest)
 }
 
 fn cached_primary_is_skipped(layout_dir: &Path, reference: &str) -> bool {
     oci::read_manifest_ref(layout_dir, reference)
-        .is_ok_and(|d| stored_primary_is_skipped(layout_dir, &d.digest))
+        .is_ok_and(|d| stored_primary_is_skipped(layout_dir, reference, &d.digest))
 }
 
 /// Fails before anything downloads when `files` won't fit on the store's
@@ -1471,7 +1475,12 @@ mod tests {
                 "{model}"
             );
         }
-        for model in ["docker.io/ai/r:latest", "/models/r", "ms://o/r"] {
+        for model in [
+            "docker.io/ai/r:latest",
+            "/models/r",
+            "ms://o/r",
+            "hf.co/o/r:dflash",
+        ] {
             assert!(
                 !is_stale_stored_model(stale.path(), model, &digest),
                 "{model}"

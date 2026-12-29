@@ -185,6 +185,11 @@ struct AgentArgs {
     /// `ignore_eos`.
     #[arg(long)]
     stop_at_eos: bool,
+
+    /// Let the model call the tools, and end a turn with that. For a model
+    /// that calls them anyway, which llama-server answers with an error.
+    #[arg(long)]
+    tool_calls: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +368,8 @@ impl Agent {
             concurrency: agent.concurrency.clone(),
             assistant: agent.assistant,
             generation: Generation {
-                ignore_eos: !agent.stop_at_eos,
+                ignore_eos: !agent.stop_at_eos && !agent.tool_calls,
+                tool_calls: agent.tool_calls,
                 ..generation(args)
             },
         })
@@ -582,6 +588,7 @@ fn generation(args: &Args) -> Generation {
         temperature: args.temperature,
         seed: (args.seed > 0).then_some(args.seed),
         ignore_eos: false,
+        tool_calls: false,
     }
 }
 
@@ -806,6 +813,8 @@ mod tests {
             wall_ms: 12_345.678,
             ttft_p50_ms: Some(250.0),
             ttft_p95_ms: Some(1500.0),
+            reply_p50_ms: Some(2750.0),
+            reply_p95_ms: Some(6000.0),
             decode_p50_toks_per_sec: Some(41.26),
             output_toks_per_sec: 99.5,
             output_tokens: 1228,

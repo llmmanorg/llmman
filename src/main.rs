@@ -66,6 +66,10 @@ enum Commands {
     List(cmd::list::ListArgs),
     /// List models currently loaded by a running `llmman serve`
     Ps(cmd::ps::PsArgs),
+    /// Find faster engine settings for a model on this machine
+    Tune(cmd::tune::TuneArgs),
+    /// Manage the settings `llmman tune` found
+    Profile(cmd::profile::ProfileArgs),
     /// Show the prompts `llmman serve` has seen, newest first (like `git log`)
     Log(cmd::log::LogArgs),
     /// Show the tokens and cost of what `llmman serve` has served, per model
@@ -237,6 +241,8 @@ fn main() {
         Commands::Scan(a) => cmd::scan::run(a),
         Commands::List(a) => cmd::list::run(a),
         Commands::Ps(a) => cmd::ps::run(a),
+        Commands::Tune(a) => cmd::tune::run(a),
+        Commands::Profile(a) => cmd::profile::run(a),
         Commands::Log(a) => cmd::log::run(a),
         Commands::Usage(a) => cmd::usage::run(a),
         Commands::Providers(a) => cmd::providers::run(a),

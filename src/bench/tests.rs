@@ -10,6 +10,7 @@ const GENERATION: Generation = Generation {
     temperature: 0.0,
     seed: None,
     ignore_eos: true,
+    tool_calls: false,
 };
 
 fn endpoint(server: &Server) -> Endpoint {
@@ -243,6 +244,35 @@ async fn each_turn_sends_the_whole_recorded_history() {
 }
 
 #[tokio::test]
+async fn a_model_that_may_call_tools_is_not_told_otherwise() {
+    let server = server();
+    server
+        .fake
+        .on_text(PATH, vec![(200, stream("call", usage(1, 1, None)))]);
+    let generation = Generation {
+        ignore_eos: false,
+        tool_calls: true,
+        ..GENERATION
+    };
+    let session = session(1);
+    let reply = chat(
+        &endpoint(&server),
+        "m",
+        &session.messages[..2],
+        &session.tools,
+        &generation,
+        |_| {},
+    )
+    .await;
+    assert!(reply.is_ok());
+    let body = &sent(&server)[0];
+    assert_eq!(body["tools"], json!(session.tools));
+    for absent in ["tool_choice", "ignore_eos"] {
+        assert!(body.get(absent).is_none(), "{absent}");
+    }
+}
+
+#[tokio::test]
 async fn generated_answers_replace_the_recorded_text_when_asked() {
     let server = server();
     server.fake.on_text(
@@ -379,6 +409,8 @@ fn a_level_sums_up_its_requests() {
     assert_eq!(level.wall_ms, 10_000.0);
     assert_eq!(level.ttft_p50_ms, Some(500.0));
     assert_eq!(level.ttft_p95_ms, Some(1000.0));
+    assert_eq!(level.reply_p50_ms, Some(1500.0));
+    assert_eq!(level.reply_p95_ms, Some(2000.0));
     assert_eq!(level.decode_p50_toks_per_sec, Some(20.0));
     assert_eq!(level.output_tokens, 63);
     assert_eq!(level.output_toks_per_sec, 6.3);

@@ -189,6 +189,8 @@ pub mod thinking;
 pub mod tk;
 #[cfg(feature = "daemon")]
 pub mod tokensvc;
+#[cfg(feature = "daemon")]
+pub mod tune;
 pub mod usage;
 #[cfg(feature = "daemon")]
 pub mod verify;

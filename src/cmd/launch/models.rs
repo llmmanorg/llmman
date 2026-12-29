@@ -642,17 +642,7 @@ pub(super) fn write_in_private_dir(
 ) -> anyhow::Result<PathBuf> {
     let prefix = format!("llmman-{stem}-");
     sweep_private_dirs(&prefix, stem, ext);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("{prefix}{}-{nanos}", std::process::id()));
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(&dir)
-        .with_context(|| format!("create {}", dir.display()))?;
+    let dir = crate::fsutil::create_private_temp_dir(&prefix)?;
     PRIVATE_DIRS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

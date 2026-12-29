@@ -105,6 +105,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         peers: Vec::new(),
         pool: Default::default(),
         memory: 0,
+        profiles: crate::tune::Profiles::at(store_path.join("profiles")),
         store_path,
         mounted: Default::default(),
         cache_path: {

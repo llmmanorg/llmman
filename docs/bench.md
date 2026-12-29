@@ -53,6 +53,10 @@ back to parse a call, which would look like a slow first token. vLLM and
 llama-server follow both. Ollama reads neither, so compare `OUTPUT tok` before
 you compare speeds with it.
 
+Some models call a tool all the same, and llama-server fails such a reply. Use
+`--tool-calls` for them: the model may call tools and end a turn early, so
+compare `OUTPUT tok` here too.
+
 ### Your own sessions
 
 `--sessions FILE` reads one JSON object per session, each the body of an OpenAI
@@ -80,7 +84,8 @@ Responses requests are not read.
 | `LONGEST` | The longest prompt. A slot's context must hold it plus `--max-tokens`. |
 | `CACHED tok` | Prompt tokens the server took from its prefix cache. `unknown` when it does not say; `>=` when only some replies did. |
 
-`--format csv` and `--format json` have the same numbers. The exit status is 1
+`--format csv` and `--format json` have the same numbers, and JSON the time to
+the end of a reply (`reply_p50_ms`, `reply_p95_ms`). The exit status is 1
 when a request failed: the level then had less load than it says.
 
 vLLM reports cached tokens only with `--enable-prompt-tokens-details`.

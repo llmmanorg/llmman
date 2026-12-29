@@ -66,6 +66,7 @@ mod sessions;
 mod shell;
 mod spend;
 mod stream;
+pub(crate) mod tuned;
 mod types;
 mod usage;
 mod websearch;
@@ -73,9 +74,10 @@ mod webui;
 
 use crate::wire::gemini::gemini_method;
 use apierror::{Checked, Json};
+pub(crate) use backend::find_free_port;
 use backend::{
-    backend_json, ds4_context_length, find_free_port, gguf_arm, gguf_engine_from_env,
-    gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
+    backend_json, ds4_context_length, gguf_arm, gguf_engine_from_env, gguf_goes_to_ds4,
+    llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
     tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args,
@@ -156,6 +158,7 @@ Environment Variables:
       LLMMAN_DS4_ARGS                Extra whitespace-separated arguments ('quote' one to keep its spaces) appended to every ds4-server launch, before llmman's --port/--host (e.g. \"--ssd-streaming\")
       LLMMAN_LLAMA_ARGS              Extra whitespace-separated arguments ('quote' one to keep its spaces) appended to every llama-server launch; --port/--host are refused (e.g. \"--slot-prompt-similarity 0.5\")
       LLMMAN_NOHISTORY               Do not record prompts for `llmman log`; set for `llmman run`, keep no history of its prompt
+      LLMMAN_PROFILES                off: serve every model with the engine's defaults, not the settings `llmman tune` saved for it
       LLMMAN_NOUSAGE                 Do not record token usage and cost for `llmman usage`
       LLMMAN_NOPRUNE                 Do not prune model blobs on startup
       LLMMAN_ORIGINS                 A comma separated list of allowed CORS origins
@@ -372,6 +375,7 @@ struct Inner {
     // See hostgpu::memory_bytes; what `aggregation` weighs this node by.
     memory: u64,
     store_path: PathBuf,
+    profiles: crate::tune::Profiles,
     cache_path: PathBuf,
     // LLMMAN_MODEL_DIRS: model directories served in place.
     mounted: mounted::MountedModels,
@@ -1025,13 +1029,7 @@ async fn pull_unexplained(
     // an in-memory policy lookup, which returns immediately when nothing is
     // configured.
     if let Some((store, desc)) = existing {
-        let notices = if !crate::verify::is_registry_reference(model) {
-            crate::verify::check_source(model)?
-        } else if crate::verify::is_enabled_for(model)? {
-            verify_stored(store_path, model, &desc.digest)?
-        } else {
-            Vec::new()
-        };
+        let notices = check_stored(store_path, model, &desc.digest)?;
         // Unlike the fresh-pull path below (which rolls back what it just
         // wrote), a cached validation failure never removes the existing
         // reference: it may be a locally built/imported copy or fail on a
@@ -1136,6 +1134,22 @@ fn pull_failure(requested: &str, e: anyhow::Error) -> AppError {
         );
     }
     AppError::from(e.context("pull failed"))
+}
+
+/// Applies `[verify]` as it is now to a model already in the store: to its
+/// source, or to the signature of a registry's.
+fn check_stored(
+    store_path: &std::path::Path,
+    model: &str,
+    digest: &str,
+) -> anyhow::Result<Vec<String>> {
+    if !crate::verify::is_registry_reference(model) {
+        crate::verify::check_source(model)
+    } else if crate::verify::is_enabled_for(model)? {
+        verify_stored(store_path, model, digest)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// Re-checks an already-stored model against the current policy, using
@@ -3057,8 +3071,17 @@ async fn resolve_target(
     // retry loop below, whose fallbacks are llama-server flags.
     let mut stderr_tail: Option<OutputTail>;
     let mut port = find_free_port()?;
-    let llama_extra_args = backend::llama_extra_args_from_env();
+    let user_llama_args = backend::llama_extra_args_from_env();
+    let mut llama_extra_args;
+    let tunable = !(ds4 || speech || decision || embedding_ctx.is_some());
+    let mut tuned = match tunable {
+        true => tuned::resolve(state, model_ref, &digest, &model_path).await?,
+        false => None,
+    };
     loop {
+        // Before the user's own, which therefore win.
+        let tuned_args = tuned.as_ref().map_or(&[][..], |t| &t.args);
+        llama_extra_args = [tuned_args, &user_llama_args].concat();
         eprintln!("[llmman] loading {model_ref} on port {port}");
         // See backend_ctx_size's doc comment — the value actually
         // forwarded as --ctx-size, scaled up for num_parallel.
@@ -3087,13 +3110,17 @@ async fn resolve_target(
             threads: opts.threads.or(state.0.threads),
             cpus: state.0.cpu_limit,
             hardened: state.0.hardened,
+            draft: tuned.as_ref().and_then(|t| t.draft()),
             extra_args: &llama_extra_args,
         };
         stderr_tail = None;
         let mut oom_retryable = false;
         let max_model_len = vllm_max_model_len(ctx_size, ctx_explicit);
         // Per load, like use_mlx_for_safetensors, which it gates.
-        let safetensors_engine = safetensors_engine_from_env();
+        let safetensors_engine = match &tuned {
+            Some(t) if t.is_sglang() => SafetensorsEngine::Sglang,
+            _ => safetensors_engine_from_env(),
+        };
         // May fetch llama.cpp if startup could not (runtime::Lazy).
         // Skipped for ds4, which uses neither llama.cpp nor a container.
         // A speech model has its own answer: its container needs no GPU,
@@ -3240,6 +3267,7 @@ async fn resolve_target(
                     ociman,
                     container_engine,
                     dir,
+                    tuned.as_ref().and_then(|t| t.draft()),
                     version,
                     state.0.vllm_image.as_deref(),
                     port,
@@ -3253,6 +3281,7 @@ async fn resolve_target(
                                 port,
                                 model_ref,
                                 max_model_len,
+                                tuned_args,
                             )
                         } else {
                             vllm_serve_args_from_env(
@@ -3261,7 +3290,7 @@ async fn resolve_target(
                                 port,
                                 model_ref,
                                 max_model_len,
-                                &vllm_family_args(dir),
+                                &[&vllm_family_args(dir), tuned_args].concat(),
                             )
                         }
                     },
@@ -3276,6 +3305,7 @@ async fn resolve_target(
                     ociman,
                     crate::container::ContainerEngine::VllmOmni,
                     dir,
+                    None,
                     state.0.vllm_version.as_deref(),
                     None,
                     port,
@@ -3300,7 +3330,7 @@ async fn resolve_target(
                 if safetensors_engine == SafetensorsEngine::Sglang =>
             {
                 let (child, tail) =
-                    spawn_sglang_server(dir, port, model_ref, max_model_len).await?;
+                    spawn_sglang_server(dir, port, model_ref, max_model_len, tuned_args).await?;
                 stderr_tail = Some(tail);
                 let pid = child.id();
                 ModelProcess::Local(Engine::Sglang, child, pid)
@@ -3311,7 +3341,8 @@ async fn resolve_target(
                 ModelProcess::Local(Engine::Mlx, child, pid)
             }
             (ModelPath::SafeTensors(dir), None) => {
-                let child = spawn_vllm_server(dir, port, model_ref, max_model_len).await?;
+                let family = [&vllm_family_args(dir), tuned_args].concat();
+                let child = spawn_vllm_server(dir, port, model_ref, max_model_len, &family).await?;
                 let pid = child.id();
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }
@@ -3322,6 +3353,19 @@ async fn resolve_target(
 
         match wait_for_ready(&state.0.client, port, &mut process, stderr_tail.as_ref()).await {
             Ok(()) => break,
+            // The engine's defaults may load where a profile's settings do not.
+            Err(e) if tuned.as_ref().is_some_and(|t| t.from_profile) => {
+                let _ = process.stop_and_wait().await;
+                eprintln!(
+                    "[llmman] {model_ref} failed to load with its tuning profile, retrying without it: {e:#}"
+                );
+                tuned = None;
+                port = find_free_port()?;
+            }
+            Err(e) if tuned.as_ref().is_some_and(|t| t.is_candidate()) => {
+                let _ = process.stop_and_wait().await;
+                return Err(e.into());
+            }
             Err(e) => {
                 let looks_oom = oom_retryable && looks_like_oom(&e.to_string());
                 if !looks_oom {
@@ -5256,7 +5300,7 @@ const CONTAINER_STOP_WAIT: Duration = crate::container::CLEANUP_BUDGET;
 
 impl ServeArgs {
     /// The child is an ordinary foreground `serve`, never another `--detach`.
-    fn detached_child_args(&self) -> Vec<&str> {
+    pub(crate) fn detached_child_args(&self) -> Vec<&str> {
         let mut args = vec!["--runtime", self.runtime.as_str()];
         if self.no_hardened {
             args.push("--no-hardened");
@@ -6380,6 +6424,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         pool: aggregation::Pool::new(max_replicas),
         memory,
         store_path,
+        profiles: crate::tune::Profiles::open()?,
         cache_path,
         mounted,
         prompt_log: crate::promptlog::enabled_from_env()
@@ -6555,7 +6600,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
 /// loaded models are unloaded deliberately, instead of the whole process
 /// group being torn down mid-write. The handlers are installed on the call,
 /// not when the future is first polled.
-fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+pub(crate) fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     // Installing a handler can fail: that arm then never resolves, rather
     // than shutting down immediately for no reason.
     #[cfg(unix)]
@@ -6594,6 +6639,18 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
         }
         #[cfg(not(unix))]
         recv(&mut ctrl_c).await;
+    }
+}
+
+/// [`stop_signal`], said in the log.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    let stop = stop_signal();
+    let tuner_gone = tuned::tuner_gone();
+    async move {
+        tokio::select! {
+            _ = stop => {}
+            _ = tuner_gone => {}
+        }
         eprintln!("llmman serve shutting down");
     }
 }

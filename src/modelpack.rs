@@ -33,6 +33,7 @@ use layers::{Compression, Encoding};
 const HF_GGUF_MEDIA_TYPE: &str = "application/vnd.docker.ai.gguf.v3";
 
 /// What kind of model did we find in the OCI store?
+#[derive(Clone)]
 pub enum ModelPath {
     /// A GGUF file — serve with llama-server. The second field, when
     /// present, is a companion `--mmproj` projector GGUF (see

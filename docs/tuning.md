@@ -1,0 +1,115 @@
+# Tuning a model for this machine
+
+`llmman tune` measures a few engine settings for one model on this machine and
+saves the fastest as a profile. `llmman serve` applies it from the next load on.
+
+```sh
+llmman tune gemma4                          # one agent and four at once
+llmman tune gemma4 --objective latency      # one agent
+llmman tune gemma4 --objective throughput --concurrency 8 --budget 180
+```
+
+It runs its own private server, and refuses to start while your `llmman serve`
+has a model loaded. Ctrl-C stops it and changes nothing. Run it with the same
+environment as `serve`: variables such as `LLMMAN_CONTEXT_LENGTH` and
+`LLMMAN_LLAMA_ARGS` shape both. Flags you give `serve` go after `--`, or the
+profile is for another engine than yours:
+`llmman tune gemma4 -- --llama-cpp-version b1234`.
+
+## What it tries
+
+One change at a time from the best so far:
+
+| Engine | Settings |
+|--------|----------|
+| llama-server | speculative decoding, parallel slots on a shared KV cache, batch sizes |
+| vLLM | speculative decoding |
+| vLLM, SGLang | the other of the two where it is installed, tensor parallel size over identical GPUs |
+
+Speculative decoding uses the model's own MTP heads, or a
+[draft model](#draft-models) you name. The engine checks every drafted token
+against the model, so it changes the speed and not how likely any reply is. A
+smaller KV cache type can change that: it is tried only with `--lossy-kv`.
+
+Candidates take turns on the [agent workload](bench.md#the-agent-workload), or
+on your own sessions with `--sessions FILE`. Both sides of a round get the same
+texts, and every round has others. If `FILE` has too few sessions for that, they
+repeat, and `tune` says so.
+
+The winner then meets the engine's defaults in six rounds of new texts, at one
+session, at `--concurrency` (4) and at twice that. It is saved only if
+
+- its output for the objective is at least 3% faster, by more than the spread;
+- its output is at none of the three more than 3% slower, spread included;
+- its replies clearly take longer to finish at none of them.
+
+**A tuned setting can make the first token slightly later while whole replies
+get faster.** `tune` prints that when it measures it, and `profile show` has
+both times.
+
+If the rounds differ too much, because the machine is busy or the gain depends
+on the text, or if memory keeps running short, `tune` says so and saves nothing.
+It keeps part of `--budget` for the last check and prints how much; that check
+runs to its end even if it exceeds the budget.
+
+## Draft models
+
+`tune` does not go looking for a draft model. Name it:
+
+```sh
+llmman tune muse-glimmer-1.5 --draft hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:dflash
+```
+
+The tag `dflash`, or `dflash-Q8_0` for one quant, picks the DFlash draft in a
+Hugging Face repository that keeps it beside the model. For vLLM, name the
+repository of the draft model.
+
+`serve` never downloads a draft: where the one measured is missing or has
+changed, the profile is not applied and the log says how to get it.
+
+## Profiles
+
+```sh
+llmman profile list
+llmman profile show gemma4
+llmman profile rm gemma4
+LLMMAN_PROFILES=off llmman serve            # the engines' defaults for every model
+```
+
+A profile applies only to the same model digest, engine version and hardware
+(GPU models, count and memory, number of CPUs, operating system). After an
+engine update, tune again. GPU models are known for CUDA, ROCm and Apple; with
+another accelerator only its kind and memory are compared. `serve` logs the
+profile it applied, or why it did not; `profile list` shows which profiles are
+for other hardware. If the engine does not start with a profile, that load uses
+the defaults.
+
+Your own flag, variable or `llmman.conf` value always wins over the same setting
+in a profile. A profile does not switch between vLLM and SGLang while
+`LLMMAN_VLLM_ARGS` or `LLMMAN_SGLANG_ARGS` is set for the engine it would replace.
+
+## Sharing a profile
+
+```sh
+llmman profile push gemma4 registry.example.com/me/gemma4-profile:gpu --sign-key cosign.key
+llmman profile pull registry.example.com/me/gemma4-profile:gpu
+```
+
+A profile is a small OCI artifact. `pull` follows the same
+[`[verify]` policy](verification.md) as a model. It accepts only the settings in
+the table above, each within a fixed range: never raw arguments, paths or
+variables. It asks for `--lossy-kv` when the profile has a smaller KV cache
+type, and for `--force` before it replaces what this machine measured. A profile
+for other hardware is kept but not applied.
+
+## Limits
+
+- One profile per model and hardware, whatever the objective.
+- MLX, speech and image models are not tuned.
+- Other numbers of sessions and much longer prompts are not measured.
+- If the winner fails the last check nothing is saved, though a slower candidate
+  might have passed.
+- Every turn is a new load: an engine that takes minutes to start needs a larger
+  `--budget`.
+- The built-in texts are synthetic, and how much a draft model helps depends on
+  the text: use `--sessions` when you have real ones.

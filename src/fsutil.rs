@@ -3,12 +3,50 @@
 //! file or of what is written through a writer.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::Context;
 
 /// Distinguishes the temp files of concurrent writers in one process; the
 /// pid does the same across processes.
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A new directory only its owner can enter, in the system's temp directory:
+/// `<prefix><pid>-<nanos>`.
+pub(crate) fn create_private_temp_dir(prefix: &str) -> anyhow::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}{}-{nanos}", std::process::id()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// [`create_private_temp_dir`], removed when dropped.
+pub(crate) struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub fn new(prefix: &str) -> anyhow::Result<Self> {
+        create_private_temp_dir(prefix).map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// Sets `path`'s mtime.
 pub fn set_mtime(path: &Path, when: std::time::SystemTime) -> std::io::Result<()> {
