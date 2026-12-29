@@ -17,9 +17,11 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "LLAMA_CPP_RELEASE: the newest llama.cpp major release with a server image on ghcr.io (v<X.Y.Z>, or v<X.Y.Z>-b<N>-<sha> as upstream sometimes tags it)",
+      "description": "LLAMA_CPP_RELEASE: the newest llama.cpp major release with a server image on ghcr.io (v<X.Y.Z>, or v<X.Y.Z>-b<N>-<sha> as upstream sometimes tags it). A b<N> daily build, pinned by hand, counts as the release it followed (currentValueTemplate): only a newer one replaces it",
       "managerFilePatterns": ["/^LLAMA_CPP_RELEASE$/"],
-      "matchStrings": ["^(?<currentValue>v\\d+\\.\\d+\\.\\d+(?:-b\\d+-[0-9a-f]+)?)\\s*$"],
+      "matchStrings": ["^(?:(?<release>v\\d+\\.\\d+\\.\\d+(?:-b\\d+-[0-9a-f]+)?)|b\\d+)\\s*$"],
+      "currentValueTemplate": "{{#if release}}{{{release}}}{{else}}v1.2.0{{/if}}",
+      "autoReplaceStringTemplate": "{{{newValue}}}\n",
       "depNameTemplate": "ggml-org/llama.cpp",
       "packageNameTemplate": "ghcr.io/ggml-org/llama.cpp",
       "datasourceTemplate": "docker",
