@@ -182,10 +182,10 @@ async fn model_rows(
                         // A window already here, this daemon's or another peer's,
                         // is a prediction, not this peer's load.
                         if let Some(meta) = have["meta"].as_object_mut() {
-                            meta.remove("n_ctx");
+                            meta.shift_remove("n_ctx");
                         }
                         if let Some(have) = have.as_object_mut() {
-                            have.remove("context_length");
+                            have.shift_remove("context_length");
                         }
                         for key in ["status", "meta", "architecture", "context_length"] {
                             if let Some(value) = m.get(key) {
@@ -1126,9 +1126,12 @@ fn omni_image_request(mut req: serde_json::Value) -> Result<(serde_json::Value, 
     let Some(obj) = req.as_object_mut() else {
         return Ok((req, stream));
     };
-    obj.remove("stream");
+    obj.shift_remove("stream");
     let dim = |v: Option<serde_json::Value>| v.and_then(|v| v.as_u64()).filter(|n| *n > 0);
-    let (width, height) = (dim(obj.remove("width")), dim(obj.remove("height")));
+    let (width, height) = (
+        dim(obj.shift_remove("width")),
+        dim(obj.shift_remove("height")),
+    );
     match (width, height) {
         (Some(w), Some(h)) if !obj.contains_key("size") => {
             obj.insert("size".into(), serde_json::json!(format!("{w}x{h}")));
@@ -1142,7 +1145,7 @@ fn omni_image_request(mut req: serde_json::Value) -> Result<(serde_json::Value, 
         ("steps", "num_inference_steps"),
         ("cfg_scale", "guidance_scale"),
     ] {
-        if let Some(v) = obj.remove(llama) {
+        if let Some(v) = obj.shift_remove(llama) {
             if !obj.contains_key(omni) && v.as_f64().is_some_and(|n| n > 0.0) {
                 obj.insert(omni.into(), v);
             }
@@ -1987,6 +1990,17 @@ mod tests {
         });
         let (out, stream) = omni_image_request(req).unwrap();
         assert!(stream);
+        let kept: Vec<_> = out.as_object().unwrap().keys().take(5).collect();
+        assert_eq!(
+            kept,
+            [
+                "model",
+                "prompt",
+                "response_format",
+                "seed",
+                "negative_prompt"
+            ]
+        );
         assert_eq!(
             out,
             serde_json::json!({

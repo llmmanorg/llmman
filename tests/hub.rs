@@ -912,6 +912,9 @@ async fn clean_models_publish_with_a_scan_referrer_and_security_status() {
         .unwrap();
     let idx: Value = r.json().await.unwrap();
     assert_eq!(idx["manifests"].as_array().unwrap().len(), 1, "{idx}");
+    let scan = idx["manifests"][0]["digest"].as_str().unwrap();
+    s.assert_sorted(&format!("/v2/acme/ok/manifests/{scan}"))
+        .await;
     let st: Value =
         s.c.get(s.url("/api/models/acme/ok?securityStatus=true"))
             .send()
@@ -1004,6 +1007,8 @@ async fn every_manifest_is_signed_in_cosign_layout_and_the_key_is_published() {
     let mut trust = llmman::hub::sign::TrustSet::default();
     trust.add_pem("hub", pem).unwrap();
     let tag = llmman::hub::sign::signature_tag(&digest);
+    s.assert_sorted(&format!("/v2/acme/s/manifests/{tag}"))
+        .await;
     let sm: Value =
         s.c.get(s.url(&format!("/v2/acme/s/manifests/{tag}")))
             .send()
@@ -2787,6 +2792,15 @@ impl Srv {
             .unwrap()
     }
 
+    /// The manifest at `path` has its members sorted: its digest does not
+    /// depend on the order the code names them in.
+    async fn assert_sorted(&self, path: &str) {
+        let (_, _, body) = self.get_bytes(path).await;
+        let mut sorted: Value = serde_json::from_slice(&body).unwrap();
+        sorted.sort_all_objects();
+        assert_eq!(String::from_utf8(body).unwrap(), sorted.to_string());
+    }
+
     async fn get_bytes(&self, path: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
         let r = self.c.get(self.url(path)).send().await.unwrap();
         (
@@ -3527,6 +3541,11 @@ async fn ollama_gets_a_gguf_manifest_and_its_blob_from_a_second_origin() {
         .to_str()
         .unwrap()
         .contains("docker.distribution.manifest.v2"));
+    assert_eq!(
+        sha(&body),
+        "6e44bdb8fa6934f3c9fb2fd278ad999fb026fec5c542a33ffdf37728d1a9860b",
+        "a client that has it finds it unchanged"
+    );
     let m: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         m["layers"][0]["mediaType"],

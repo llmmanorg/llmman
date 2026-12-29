@@ -221,7 +221,7 @@ pub const LLAMA_FIELDS: &[&str] = &[
 pub fn strip_llama_fields(req: &mut serde_json::Value) {
     if let Some(o) = req.as_object_mut() {
         for field in LLAMA_FIELDS {
-            o.remove(*field);
+            o.shift_remove(*field);
         }
     }
 }
@@ -305,11 +305,11 @@ pub fn provider_compat(req: &mut Value, upstream: &Upstream<'_>, facts: &Facts) 
         return;
     };
     if upstream.refuses_stream_options {
-        o.remove("stream_options");
+        o.shift_remove("stream_options");
     }
     // Only OpenAI documents it; others reject an unknown field.
     if upstream.provider != "openai" {
-        o.remove("safety_identifier");
+        o.shift_remove("safety_identifier");
     }
     if upstream.wire == Wire::Anthropic {
         sampling_compat(upstream.model, o);
@@ -317,12 +317,12 @@ pub fn provider_compat(req: &mut Value, upstream: &Upstream<'_>, facts: &Facts) 
     if upstream.provider != "openai" || !facts.reasons.unwrap_or(false) {
         return;
     }
-    if let Some(max) = o.remove("max_tokens") {
+    if let Some(max) = o.shift_remove("max_tokens") {
         o.entry(output_limit_field(upstream.provider))
             .or_insert(max);
     }
     if o.get("temperature").and_then(|t| t.as_f64()) != Some(1.0) {
-        o.remove("temperature");
+        o.shift_remove("temperature");
     }
     for field in [
         "top_p",
@@ -331,11 +331,11 @@ pub fn provider_compat(req: &mut Value, upstream: &Upstream<'_>, facts: &Facts) 
         "logprobs",
         "top_logprobs",
     ] {
-        o.remove(field);
+        o.shift_remove(field);
     }
     if upstream.model.contains("gpt-5") || upstream.model.contains("gpt-6") {
         for field in ["stop", "logit_bias", "modalities", "prediction", "audio"] {
-            o.remove(field);
+            o.shift_remove(field);
         }
     }
 }
@@ -397,6 +397,29 @@ mod tests {
             provider_compat(&mut req, &upstream, &Facts::default());
             assert_eq!(req.get("safety_identifier").is_some(), kept, "{provider}");
         }
+    }
+
+    #[test]
+    fn dropped_fields_leave_the_others_in_order() {
+        let mut req = serde_json::from_str(
+            r#"{"top_p":1,"safety_identifier":"u","model":"o3","temperature":0.5,"stream_options":{},"messages":[],"tools":[],"seed":1}"#,
+        )
+        .unwrap();
+        let upstream = Upstream {
+            provider: "openai",
+            model: "o3",
+            wire: Wire::OpenAi,
+            refuses_stream_options: true,
+        };
+        let facts = Facts {
+            reasons: Some(true),
+            ..Default::default()
+        };
+        provider_compat(&mut req, &upstream, &facts);
+        assert_eq!(
+            req.to_string(),
+            r#"{"safety_identifier":"u","model":"o3","messages":[],"tools":[],"seed":1}"#
+        );
     }
 
     /// An agent runner sends one `system` message per toolset, which a

@@ -440,7 +440,7 @@ impl Params {
             }
         }
         for key in &self.unset {
-            object.remove(*key);
+            object.shift_remove(*key);
         }
     }
 
@@ -484,9 +484,9 @@ impl Params {
                 continue;
             }
             if let Some(Value::Object(held)) = object.get_mut(outer) {
-                held.remove(inner);
+                held.shift_remove(inner);
                 if held.is_empty() {
-                    object.remove(outer);
+                    object.shift_remove(outer);
                 }
             }
         }

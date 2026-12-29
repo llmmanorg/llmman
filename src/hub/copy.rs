@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::client::{self, Api, Caps, ClientOpts, Remote, TransferReport};
 use super::image::{is_foreign_layer, is_image_layer, MT_DOCKER_CONFIG, MT_OCI_CONFIG};
 use super::registry::{MT_DOCKER_LIST, MT_DOCKER_MANIFEST, MT_OCI_INDEX, MT_OCI_MANIFEST};
-use crate::storage::oci::split_digest;
+use crate::storage::oci::{sorted_json, split_digest};
 
 const MT_OCI_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 /// Layers at least this large are fetched as parallel ranges when asked for.
@@ -763,18 +763,13 @@ fn copy_manifest<'a>(
                 (bytes.clone(), media_type.clone())
             } else {
                 idx["mediaType"] = json!(MT_OCI_INDEX);
-                (serde_json::to_vec(&idx)?, MT_OCI_INDEX.to_string())
+                (sorted_json(idx)?, MT_OCI_INDEX.to_string())
             }
         } else {
-            copy_image_blobs(ctx, &doc, preserve, report).await.map(
-                |rewritten| match rewritten {
-                    None => (bytes.clone(), media_type.clone()),
-                    Some(v) => (
-                        serde_json::to_vec(&v).unwrap_or_default(),
-                        MT_OCI_MANIFEST.to_string(),
-                    ),
-                },
-            )?
+            match copy_image_blobs(ctx, &doc, preserve, report).await? {
+                None => (bytes.clone(), media_type.clone()),
+                Some(v) => (sorted_json(v)?, MT_OCI_MANIFEST.to_string()),
+            }
         };
         let new_digest = sha256_of(&new_bytes);
         let reference = tag.map_or_else(|| new_digest.clone(), str::to_string);
@@ -956,7 +951,7 @@ async fn copy_image_blobs(
     );
     // A Docker schema 2 manifest has no `artifactType`; an OCI manifest of an image does not need one.
     if doc["mediaType"].as_str() == Some(MT_DOCKER_MANIFEST) {
-        out.as_object_mut().map(|m| m.remove("artifactType"));
+        out.as_object_mut().map(|m| m.shift_remove("artifactType"));
     }
     Ok(Some(out))
 }
@@ -1565,6 +1560,36 @@ mod tests {
                 (StatusCode::OK, payload).into_response()
             }
         })
+    }
+
+    /// Digests earlier versions gave these rewritten manifests: a second copy
+    /// must not push the model again under another one.
+    #[tokio::test]
+    async fn a_rewritten_manifest_keeps_its_digest() {
+        let image = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{MT_DOCKER_MANIFEST}","layers":[],"config":{{}},"artifactType":"x","annotations":{{"z":"1","a":"2"}}}}"#
+        );
+        let digest = sha256_of(image.as_bytes());
+        let index = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{MT_DOCKER_LIST}","manifests":[{{"size":{},"platform":{{"os":"linux","architecture":"arm64"}},"mediaType":"{MT_DOCKER_MANIFEST}","digest":"{digest}"}}]}}"#,
+            image.len()
+        );
+        let (base, handle) = spawn_mock(serving(image.clone().into_bytes())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = mock_ctx(&base, dir.path().to_path_buf(), 1);
+        let mut report = CopyReport::default();
+        copy_manifest(&ctx, index.into(), MT_DOCKER_LIST.into(), None, &mut report)
+            .await
+            .unwrap();
+        let written: Vec<&str> = report.digests.iter().map(|(_, new)| new.as_str()).collect();
+        assert_eq!(
+            written,
+            [
+                "sha256:ca6bd40269921269e1561afe3986d7f312466c1bd6ebed19822090d39169a79f",
+                "sha256:3c03b72c4f6c4da67d613eda8f98394e4cf11b85575149e6ec206b7d05d2d4f5"
+            ]
+        );
+        handle.abort();
     }
 
     #[tokio::test]

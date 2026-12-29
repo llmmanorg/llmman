@@ -103,7 +103,9 @@ required-features = ["daemon"]
 # `env`: `serve --runtime` doubles as LLMMAN_RUNTIME (cmd::serve::runtime).
 clap       = { version = "4", features = ["derive", "env", "wrap_help"], optional = true }
 serde      = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# `preserve_order`: a model fills a schema in the order it is written. Remove
+# from a `Map` with `shift_remove`: `remove` moves the last member up.
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 yaml_serde = { version = "0.10", optional = true }
 sha2       = { version = "0.10", optional = true }
 hex        = { version = "0.4", optional = true }

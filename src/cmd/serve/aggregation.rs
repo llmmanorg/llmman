@@ -508,10 +508,14 @@ fn hash_text(value: &Value, hasher: &mut impl Hasher) {
         Value::Array(parts) => parts.iter().for_each(|p| hash_text(p, hasher)),
         Value::Object(part) => match part.get("text").and_then(Value::as_str) {
             Some(text) => text.hash(hasher),
-            None => part
-                .iter()
-                .filter(|(key, _)| *key != "cache_control")
-                .for_each(|(_, v)| hash_text(v, hasher)),
+            None => {
+                let mut members: Vec<_> = part.iter().collect();
+                members.sort_unstable_by_key(|(key, _)| *key);
+                members
+                    .into_iter()
+                    .filter(|(key, _)| *key != "cache_control")
+                    .for_each(|(_, v)| hash_text(v, hasher))
+            }
         },
         _ => {}
     }
@@ -1261,6 +1265,18 @@ mod tests {
         let short = serde_json::json!({ "input": "fix it" });
         assert_eq!(key(&none, short), known);
         assert_ne!(key(&none, other.clone()), known);
+
+        let image = |part: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{part}]}}]}}"#);
+            key(&none, serde_json::from_str(&body).unwrap())
+        };
+        let written = image(r#"{"type":"image_url","image_url":{"url":"u","detail":"low"}}"#);
+        assert!(written.is_some());
+        assert_eq!(
+            image(r#"{"image_url":{"detail":"low","url":"u"},"type":"image_url"}"#),
+            written,
+            "whatever order its members come in"
+        );
 
         let session = |id: &str| {
             HeaderMap::from_iter([(

@@ -2134,7 +2134,7 @@ mod tests {
         let schema = &chat["response_format"]["json_schema"]["schema"];
         assert_eq!(chat["response_format"]["json_schema"]["strict"], true);
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["either", "name", "tags"]));
+        assert_eq!(schema["required"], json!(["name", "tags", "either"]));
         assert_eq!(
             schema["properties"]["tags"]["items"]["additionalProperties"],
             false

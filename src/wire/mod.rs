@@ -473,7 +473,7 @@ pub fn translate_request(
         chat["stream"] = json!(streaming);
         if !streaming {
             if let Some(object) = chat.as_object_mut() {
-                object.remove("stream_options");
+                object.shift_remove("stream_options");
             }
         }
     }

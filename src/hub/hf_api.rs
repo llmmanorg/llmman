@@ -1635,7 +1635,7 @@ pub fn gguf_manifest(hub: &Hub, repo: &str, quant: &str) -> Option<(Vec<u8>, Str
     if let Some(m) = mmproj {
         doc["mmprojFile"] = entry(m);
     }
-    let bytes = serde_json::to_vec(&doc).ok()?;
+    let bytes = crate::storage::oci::sorted_json(doc).ok()?;
     let digest = sha256_digest(&bytes);
     let _ = hub.link_blob(repo, digest_hex(&config.digest)?);
     Some((bytes, digest))

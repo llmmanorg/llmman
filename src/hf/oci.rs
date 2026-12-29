@@ -399,7 +399,7 @@ pub fn add_license_files(
     manifest.config = write_blob(
         layout_dir,
         MEDIA_TYPE_MODEL_CONFIG,
-        &serde_json::to_vec(&config)?,
+        &crate::storage::oci::sorted_json(config)?,
     )?;
     let desc = write_blob(
         layout_dir,
@@ -1268,6 +1268,45 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains_key(ANNOTATION_REVISION));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Digests earlier versions stored: a pull or build of the same input
+    /// must find the same model.
+    #[test]
+    fn the_same_input_keeps_its_stored_digest() {
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+        let commit = "7ae557604adf67be50417f59c2c2f167def9a775";
+        let digests = || {
+            let (manifest, _) = read_manifest_and_config(&dir, "owner/repo:tag");
+            let stored = read_manifest_ref(&dir, "owner/repo:tag").unwrap();
+            [manifest.config.digest, stored.digest]
+        };
+        manifest_and_config(&dir, commit);
+        let pulled = digests();
+
+        let path = dir.join("LICENSE");
+        std::fs::write(&path, "terms").unwrap();
+        let license = [LicenseFile::read(&path).unwrap()];
+        add_license_files(&dir, "owner/repo:tag", &license).unwrap();
+        let licensed = digests();
+        assert_eq!(
+            [pulled, licensed.clone()],
+            [
+                [
+                    "sha256:453b76090f3e124681d7a3cd5b2cb06087bddc9a948d13e91978bc9cf6b0c1e4",
+                    "sha256:c526d7350b5b7cb8693cbbf6607ba2d95e2f4c85f7f93fc2a42bc68d3593ed80"
+                ],
+                [
+                    "sha256:16ee7f8906c7981ea7b757bdf04dfb87ac32ff0737dd6a3d491dcfb2a1d64a0a",
+                    "sha256:ec7aa89788b75feac58d37c9bee70ac5078371987d278c1b5da8144b0e4e3f41"
+                ],
+            ]
+        );
+
+        let store = crate::storage::oci::OciStore::open(&dir).unwrap();
+        assert_eq!(store.find("owner/repo:tag").unwrap().digest, licensed[1]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

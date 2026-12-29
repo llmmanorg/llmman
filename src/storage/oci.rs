@@ -68,6 +68,13 @@ where
     }
 }
 
+/// The bytes a manifest or config held as a [`serde_json::Value`] is stored
+/// as: members sorted, so that one document has one digest.
+pub(crate) fn sorted_json(mut doc: serde_json::Value) -> serde_json::Result<Vec<u8>> {
+    doc.sort_all_objects();
+    serde_json::to_vec(&doc)
+}
+
 pub const MEDIA_TYPE_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const MEDIA_TYPE_DOCKER_MANIFEST_LIST: &str =
     "application/vnd.docker.distribution.manifest.list.v2+json";

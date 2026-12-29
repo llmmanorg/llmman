@@ -196,8 +196,8 @@ pub fn from_chat_request(req: &Value, default_max_tokens: u32) -> anyhow::Result
         .is_some_and(|t| t != "disabled" && t != "between_tools")
     {
         if let Some(o) = out.as_object_mut() {
-            o.remove("temperature");
-            o.remove("top_p");
+            o.shift_remove("temperature");
+            o.shift_remove("top_p");
         }
     }
 
@@ -266,10 +266,10 @@ pub fn sampling_compat(model: &str, req: &mut serde_json::Map<String, Value>) {
     let fixed = fixed_sampling(model);
     let temperature = req.get("temperature").and_then(Value::as_f64);
     if fixed || temperature.is_some() {
-        req.remove("top_p");
+        req.shift_remove("top_p");
     }
     if fixed && temperature != Some(1.0) {
-        req.remove("temperature");
+        req.shift_remove("temperature");
     }
 }
 

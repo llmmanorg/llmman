@@ -244,7 +244,7 @@ fn write_cline_settings_at(
     settings
         .entry("timeout")
         .or_insert_with(|| serde_json::json!(CLINE_RESPONSE_START_TIMEOUT_MS));
-    settings.remove("apiKey");
+    settings.shift_remove("apiKey");
     ollama.insert("tokenSource".to_string(), serde_json::json!("manual"));
     if route_changed {
         ollama.insert("updatedAt".to_string(), serde_json::json!(now));

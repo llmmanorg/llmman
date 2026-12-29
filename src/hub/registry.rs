@@ -18,7 +18,7 @@ use super::store::{
 };
 use crate::fsutil::is_older_than;
 use crate::storage::gc::ignore_not_found;
-use crate::storage::oci::Descriptor;
+use crate::storage::oci::{sorted_json, Descriptor};
 
 pub const MT_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const MT_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -1715,7 +1715,7 @@ impl Hub {
             return Ok(());
         }
         let findings: Vec<&super::scan::ScanRecord> = results.iter().collect();
-        let doc = serde_json::to_vec(&serde_json::json!({
+        let doc = sorted_json(serde_json::json!({
             "subject": digest,
             "scanner": super::scan::current_scanner(),
             "files": findings,
@@ -1732,7 +1732,7 @@ impl Hub {
             "subject": { "mediaType": info.media_type, "digest": digest, "size": info.size },
             "annotations": { "org.opencontainers.image.created": results[0].scanned_at },
         });
-        let body = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+        let body = sorted_json(manifest).map_err(|e| e.to_string())?;
         let m = self.store.put_small(&body).map_err(|e| e.to_string())?;
         for d in [&empty.digest, &blob.digest] {
             self.link_blob(repo, digest_hex(d).unwrap())
@@ -1880,7 +1880,7 @@ impl Hub {
             "config": { "mediaType": sign::EMPTY_CONFIG_MEDIA_TYPE, "digest": config.digest, "size": config.size },
             "layers": layers,
         });
-        let body = serde_json::to_vec(&manifest)?;
+        let body = sorted_json(manifest)?;
         let m = self
             .store
             .put_small(&body)

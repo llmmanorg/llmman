@@ -1190,8 +1190,8 @@ mod tests {
     // -- the chain, against replayed AWS services ------------------------------
 
     /// An AWS HTTP client that answers from a script, in order, and keeps
-    /// what it was asked. The SDK's own replay client would do the same, but
-    /// its crate turns on `serde_json/preserve_order` for every test.
+    /// what it was asked, as the SDK's own replay client would, without
+    /// another crate.
     #[derive(Clone, Debug, Default)]
     struct Replay {
         replies: StdArc<StdMutex<VecDeque<(u16, String)>>>,
