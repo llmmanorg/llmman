@@ -65,6 +65,7 @@ mod spend;
 mod stream;
 mod types;
 mod usage;
+mod websearch;
 mod webui;
 
 use crate::wire::gemini::gemini_method;
@@ -389,6 +390,8 @@ struct Inner {
     video_handover: tokio::sync::RwLock<()>,
     // Finished videos of workers unloaded for another — see `media`.
     stashed_videos: std::sync::Mutex<std::collections::VecDeque<media::StashedVideo>>,
+    // `[search]`: see `websearch`. Off unless configured.
+    web_search: Arc<crate::websearch::Search>,
     // Sign-ins in progress for `/llmman/providers/:id/login`, see `login`.
     logins: crate::logins::flows::Hub,
 }
@@ -5625,6 +5628,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         .route("/llmman/search/model", get(search::handle_model))
         .route("/llmman/search/avatar", get(search::handle_avatar))
         .route("/llmman/shell", get(shell::handle_shell))
+        .route("/llmman/web-search", get(websearch::handle_services))
         // Ollama API
         .merge(ollama_router())
         // OpenAI API
@@ -5756,6 +5760,17 @@ fn ollama_router() -> Router<AppState> {
         )
         .route("/api/embed", post(handle_embed))
         .route("/api/embeddings", post(handle_embeddings))
+        .route("/api/web_search", post(websearch::handle_web_search))
+        .route("/api/web_fetch", post(websearch::handle_web_fetch))
+        // Where a local Ollama serves them, and its own client asks.
+        .route(
+            "/api/experimental/web_search",
+            post(websearch::handle_web_search),
+        )
+        .route(
+            "/api/experimental/web_fetch",
+            post(websearch::handle_web_fetch),
+        )
         .layer(middleware::from_fn(accept_any_content_type))
 }
 
@@ -6288,6 +6303,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         media_loads: Default::default(),
         video_handover: Default::default(),
         stashed_videos: Default::default(),
+        web_search: Arc::new(crate::websearch::Search::from_config()?),
         logins: crate::logins::flows::Hub::live(),
     }));
 

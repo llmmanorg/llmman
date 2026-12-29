@@ -588,13 +588,13 @@ async fn provider(uri: axum::http::Uri, Json(request): Json<Value>) -> Response 
 }
 
 /// The catalog of the process, held until this drops.
-struct HeldCatalog {
+pub(super) struct HeldCatalog {
     _keys: std::sync::MutexGuard<'static, ()>,
 }
 
 impl HeldCatalog {
     /// [`catalog`], with every provider at `upstream`.
-    fn at(upstream: &str) -> Self {
+    pub(super) fn at(upstream: &str) -> Self {
         let keys = crate::config::PROVIDER_KEYS_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

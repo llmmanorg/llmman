@@ -2149,6 +2149,33 @@ pub fn providers() -> anyhow::Result<Vec<ProviderSummary>> {
     Ok(get_json::<ProvidersResponse>("/llmman/providers")?.providers)
 }
 
+/// One service in `GET /llmman/web-search`; see `cmd::serve::websearch`.
+#[derive(Debug, Deserialize)]
+pub struct SearchService {
+    pub id: String,
+    pub name: String,
+    /// Absent for a server of the user's own that has none set.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub key_env: Option<String>,
+    pub needs_key: bool,
+    #[serde(default)]
+    pub credential: Option<CredentialStatus>,
+    /// Its place among the services asked, from 1.
+    #[serde(default)]
+    pub order: Option<usize>,
+}
+
+/// The web search services the daemon knows, set up or not.
+pub fn search_services() -> anyhow::Result<Vec<SearchService>> {
+    #[derive(Deserialize)]
+    struct Services {
+        services: Vec<SearchService>,
+    }
+    Ok(get_json::<Services>("/llmman/web-search")?.services)
+}
+
 /// Wire shape of `GET /llmman/providers/:id` — one provider, with the
 /// models it serves. See `ProviderResponse` in `cmd::serve`.
 #[derive(Debug, Deserialize)]

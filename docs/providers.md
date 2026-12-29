@@ -667,6 +667,8 @@ limited nor counted.
   prompt alone; and where llmman was still collecting the reply itself, or it
   ended without usage, as the whole estimate. The ledger keeps only
   reported usage, so a restart forgets these counts.
+- A reply that [searches the web](web-search.md) asks the model several times,
+  and every time counts.
 - A request goes out while the total, estimates included, is under the cap, so
   the last one can pass it. A few large requests in flight can hold the rest
   back until they finish.

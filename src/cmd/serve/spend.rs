@@ -100,6 +100,7 @@ impl Spend {
             date: day.date,
             amount,
             owed: 0,
+            kept: 0,
         }
     }
 
@@ -133,11 +134,24 @@ pub(super) struct Reservation {
     date: NaiveDate,
     amount: u64,
     owed: u64,
+    /// What of `owed` is final.
+    kept: u64,
 }
 
 impl Reservation {
     fn owe(&mut self, owed: u64) {
-        self.owed = owed;
+        self.owed = self.kept.saturating_add(owed);
+    }
+
+    /// What it owes by now is final, and `amount` is held for what comes next.
+    fn keep(&mut self, amount: u64) {
+        self.kept = self.owed;
+        let before = std::mem::replace(&mut self.amount, self.kept.saturating_add(amount));
+        let mut day = self.spend.lock();
+        if day.date == self.date {
+            day.reserved = day.reserved.saturating_sub(before);
+            day.reserved = day.reserved.saturating_add(self.amount);
+        }
     }
 }
 
@@ -224,6 +238,16 @@ impl Bill {
     /// The reply's usage came to `cost`.
     pub(super) fn cost(&mut self, cost: u64) {
         self.reservation.owe(cost);
+    }
+
+    /// The reply is settled and the model is asked again, with `added_bytes`
+    /// more than before: a request of its own, past the cap or not.
+    pub(super) fn again(&mut self, added_bytes: u64) {
+        self.estimate.grow(added_bytes);
+        self.reservation.keep(self.estimate.most());
+        self.open = 0;
+        self.answered = false;
+        self.reply_bytes = 0;
     }
 }
 
@@ -322,6 +346,21 @@ mod tests {
             b.refused();
         };
         assert_eq!(counted(first_answered), 200);
+    }
+
+    #[test]
+    fn a_reply_already_given_stays_owed_when_the_model_is_asked_again() {
+        let spend = spend(1);
+        let mut bill = bill(&spend);
+        bill.sent();
+        bill.answered();
+        bill.cost(7);
+        bill.again(40);
+        assert_eq!(spend.total(), 7 + 210, "the next reply's estimate is held");
+        bill.sent();
+        bill.refused();
+        drop(bill);
+        assert_eq!((spend.total(), spend.spent()), (7, 7));
     }
 
     #[test]

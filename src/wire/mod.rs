@@ -14,7 +14,8 @@
 //!
 //! The client dialects are in [`responses`], [`messages`], [`gemini`],
 //! [`ollama`] and [`openai`]; [`anthropic`] is the Messages upstream,
-//! [`sse`] reads a chat-completions stream, [`milestones`] times the first
+//! [`websearch`] is web search for a model that has none, [`sse`] reads a
+//! chat-completions stream, [`milestones`] times the first
 //! generated token of a reply read by a client and [`fields`] reads the
 //! `model` and `stream` of a native request.
 //!
@@ -56,6 +57,7 @@ pub mod openai;
 pub mod responses;
 pub mod sse;
 pub mod types;
+pub mod websearch;
 
 /// A chat-completions stream that says `Hi` and stops, for the examples in
 /// these docs.
@@ -214,6 +216,11 @@ pub trait LineConverter: Send + 'static {
     fn failure(&self) -> Option<&Failure> {
         None
     }
+    /// Reports a web search run for the reply between two of its lines.
+    /// Nothing, for a dialect that has no form for one.
+    fn search(&mut self, _event: &websearch::SearchEvent) -> String {
+        String::new()
+    }
     /// Ends the reply with `failure` for a reason only the caller can see,
     /// and returns what to send on. Nothing, for the converters that have no
     /// way to say so.
@@ -240,11 +247,25 @@ macro_rules! line_converter {
         }
     )*};
 }
-line_converter!(
-    messages::StreamConverter,
-    gemini::StreamConverter,
-    ollama::StreamConverter
-);
+line_converter!(gemini::StreamConverter, ollama::StreamConverter);
+
+impl LineConverter for messages::StreamConverter {
+    fn line(&mut self, line: &str) -> String {
+        Self::line(self, line)
+    }
+    fn finish(&mut self) -> String {
+        Self::finish(self)
+    }
+    fn failed(&self) -> bool {
+        Self::failed(self)
+    }
+    fn fold(&mut self, lines: Vec<String>) -> Value {
+        Self::fold(self, lines)
+    }
+    fn search(&mut self, event: &websearch::SearchEvent) -> String {
+        Self::search(self, event)
+    }
+}
 
 impl LineConverter for responses::StreamConverter {
     fn line(&mut self, line: &str) -> String {
@@ -264,6 +285,9 @@ impl LineConverter for responses::StreamConverter {
     }
     fn abort(&mut self, failure: Failure) -> String {
         Self::abort(self, failure)
+    }
+    fn search(&mut self, event: &websearch::SearchEvent) -> String {
+        Self::search(self, event)
     }
 }
 

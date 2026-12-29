@@ -6,10 +6,10 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 
 | API | Endpoints |
 |-----|-----------|
-| Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version` |
+| Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version`, `/api/web_search`, `/api/web_fetch` ([web-search.md](web-search.md)) |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
-| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell` |
+| llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
 | Prometheus | `/metrics` (off unless `LLMMAN_METRICS` is `1`, `true`, `yes` or `on`) |
@@ -187,7 +187,8 @@ a call to it comes back with its `namespace`. Fields outside the
 Responses API, such as `repeat_penalty` or `top_k`, still reach a local
 model. For a model served by llama-server, `/v1/responses/input_tokens`
 counts the translated chat completion, so the count matches what the
-request costs.
+request costs. The hosted `web_search` tool works once
+[web search](web-search.md) is set up, and is dropped otherwise.
 
 The `model` in a `/v1/chat/completions`, `/v1/completions` or `/v1/responses`
 reply (every streamed chunk too) is the one the client asked for, not the
@@ -406,8 +407,9 @@ one leading system message, `tool_use`/`tool_result` become
 reasoning (as `thinking`) and tool input stream back as they arrive,
 with the real `stop_reason` and usage. Anthropic's server tools, cache
 breakpoints and `anthropic-beta` headers have no chat-completion form
-and are dropped; a `tool_choice` naming a server tool is a 400. A
-provider on the `anthropic` wire gets the request relayed as sent (see
+and are dropped; a `tool_choice` naming a server tool is a 400. With
+[web search](web-search.md) set up, `web_search_*` works. A provider on
+the `anthropic` wire gets the request relayed as sent (see
 [wire formats](providers.md#wire-formats)).
 
 ## llmman's own API

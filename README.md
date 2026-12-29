@@ -706,4 +706,5 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
 | [docs/bench.md](docs/bench.md) | `llmman-bench`: the agent workload, and comparing engines fairly |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
+| [docs/web-search.md](docs/web-search.md) | Web search for agents on local models, through a search service you choose |
 | [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |

@@ -5,7 +5,8 @@
 //! - Tool calls arrive as argument fragments, so they are assembled and
 //!   emitted at completion.
 //! - Reasoning input items are dropped unless [`Options::reasoning_text`] reads
-//!   them back; Ollama's server-side `web_search`/`tool_search` are dropped.
+//!   them back; Ollama's server-side `web_search`/`tool_search` are dropped
+//!   (a caller that can search offers it first: [`super::websearch`]).
 //! - `tool_choice` and `text.format` are forwarded; `allowed_tools` offers
 //!   only the functions it allows.
 //! - `namespace` members flatten to `namespace_member`, since providers
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use super::ids::{gen_id, now_unix};
+use super::websearch::{self, Hit, SearchEvent};
 use super::{Failure, Limits};
 use crate::reasoning::Request;
 
@@ -834,6 +836,15 @@ enum Placement {
     Nested,
 }
 
+/// The function names `tools` go to the model under.
+pub(super) fn wire_names(tools: &[Value]) -> Vec<String> {
+    let names = ToolNames::new(tools).0;
+    names
+        .into_iter()
+        .map(|function| function.wire_name)
+        .collect()
+}
+
 impl ToolNames {
     fn new(tools: &[Value]) -> Self {
         let mut offered = Vec::new();
@@ -1195,6 +1206,8 @@ pub struct StreamConverter {
     done: bool,
     error: Option<Value>,
     failure: Option<Failure>,
+    /// What the web searches run for this reply found.
+    hits: Vec<Hit>,
 }
 
 impl StreamConverter {
@@ -1250,6 +1263,7 @@ impl StreamConverter {
             done: false,
             error: None,
             failure: None,
+            hits: Vec::new(),
         }
     }
 
@@ -1277,6 +1291,74 @@ impl StreamConverter {
     pub fn abort(&mut self, failure: Failure) -> String {
         let mut out = self.first_write();
         out.push_str(&self.response_failed(failure));
+        out
+    }
+
+    /// A web search as the `web_search_call` item OpenAI's own has.
+    pub fn search(&mut self, event: &SearchEvent) -> String {
+        if self.done {
+            return String::new();
+        }
+        let mut out = self.first_write();
+        let item = |id: &str, query: &str, status: &str| {
+            json!({
+                "id": format!("ws_{id}"),
+                "type": "web_search_call",
+                "status": status,
+                "action": { "type": "search", "query": query, "queries": [query] },
+            })
+        };
+        let output_index = self.output_index;
+        match event {
+            SearchEvent::Started { id, query } => {
+                out.push_str(&self.finish_reasoning());
+                out.push_str(&self.finish_message_item());
+                let output_index = self.output_index;
+                out.push_str(&self.new_event(
+                    "response.output_item.added",
+                    json!({ "output_index": output_index, "item": item(id, query, "in_progress") }),
+                ));
+                for kind in [
+                    "response.web_search_call.in_progress",
+                    "response.web_search_call.searching",
+                ] {
+                    out.push_str(&self.new_event(
+                        kind,
+                        json!({ "output_index": output_index, "item_id": format!("ws_{id}") }),
+                    ));
+                }
+            }
+            SearchEvent::Finished { id, query, outcome } => {
+                let done = match outcome {
+                    Ok(hits) => {
+                        self.hits.extend(hits.iter().cloned());
+                        let mut done = item(id, query, "completed");
+                        let asked = |v: &Value| v == "web_search_call.action.sources";
+                        if self.request["include"]
+                            .as_array()
+                            .is_some_and(|include| include.iter().any(asked))
+                        {
+                            done["action"]["sources"] = hits
+                                .iter()
+                                .map(|hit| json!({ "type": "url", "url": hit.url }))
+                                .collect();
+                        }
+                        out.push_str(&self.new_event(
+                            "response.web_search_call.completed",
+                            json!({ "output_index": output_index, "item_id": format!("ws_{id}") }),
+                        ));
+                        done
+                    }
+                    Err(_) => item(id, query, "failed"),
+                };
+                out.push_str(&self.new_event(
+                    "response.output_item.done",
+                    json!({ "output_index": output_index, "item": done }),
+                ));
+                self.completed_items.push(done);
+                self.output_index += 1;
+            }
+        }
         out
     }
 
@@ -1792,6 +1874,15 @@ impl StreamConverter {
         out
     }
 
+    /// A part with its text whole, citing the search results it names.
+    fn finished_part(&self, kind: PartKind, text: &str) -> Value {
+        let mut part = part_json(kind, text);
+        if kind == PartKind::Text && !self.hits.is_empty() {
+            part["annotations"] = Value::Array(websearch::responses_annotations(text, &self.hits));
+        }
+        part
+    }
+
     /// Ollama's `FinishMessageItem`, closing every part in order.
     fn finish_message_item(&mut self) -> String {
         if !self.content_started {
@@ -1803,7 +1894,7 @@ impl StreamConverter {
         let output_index = self.output_index;
         let content: Vec<Value> = parts
             .iter()
-            .map(|(kind, text)| part_json(*kind, text))
+            .map(|(kind, text)| self.finished_part(*kind, text))
             .collect();
         let item = json!({
             "id": item_id,
@@ -1817,6 +1908,24 @@ impl StreamConverter {
 
         let mut out = String::new();
         for (index, (kind, text)) in parts.iter().enumerate() {
+            let part = content[index].clone();
+            for (n, annotation) in part["annotations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                out.push_str(&self.new_event(
+                    "response.output_text.annotation.added",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": index,
+                        "annotation_index": n,
+                        "annotation": annotation,
+                    }),
+                ));
+            }
             let (event, mut data) = match kind {
                 PartKind::Text => (
                     "response.output_text.done",
@@ -1830,7 +1939,7 @@ impl StreamConverter {
             out.push_str(&self.new_event(event, data));
             out.push_str(&self.new_event(
                 "response.content_part.done",
-                json!({ "item_id": item_id, "output_index": output_index, "content_index": index, "part": part_json(*kind, text) }),
+                json!({ "item_id": item_id, "output_index": output_index, "content_index": index, "part": part }),
             ));
         }
         out.push_str(&self.new_event(

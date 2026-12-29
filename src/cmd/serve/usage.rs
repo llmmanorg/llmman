@@ -7,6 +7,7 @@
 //! `ensure_model` reports that via [`note_target`] through a task-local
 //! scoped around the handler.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes, HttpBody as _};
@@ -21,7 +22,7 @@ use serde_json::Value;
 
 use crate::hybrid::Reply;
 use crate::providers::Cost;
-use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Tokens};
+use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Rate, Tokens};
 
 use super::spend::Bill;
 use super::{aggregation, now_rfc3339, AppState, ChatBody, Target};
@@ -33,8 +34,9 @@ tokio::task_local! {
 #[derive(Default)]
 struct Capture {
     routed: Option<Routed>,
-    /// Reads the provider's own reply ([`read_reply`]).
-    upstream: Option<Arc<Mutex<Decoder>>>,
+    /// Each reads one reply of the provider itself ([`read_reply`]): more
+    /// than one where the model was asked again ([`Scope`]).
+    upstream: Vec<Arc<Mutex<Decoder>>>,
     /// [`ask_for_stream_usage`] asked for a chunk the client did not.
     strip_usage_chunk: bool,
     /// What the request says of its reply, for a hybrid pair's estimate.
@@ -42,6 +44,58 @@ struct Capture {
     /// It arrived in peak hours ([`is_peak`]).
     peak: bool,
     hybrid: Option<Hybrid>,
+    /// How many of `upstream` the bill counts already.
+    settled: usize,
+}
+
+impl Capture {
+    fn bill(&mut self) -> Option<&mut Bill> {
+        self.hybrid.as_mut()?.bill.as_mut()
+    }
+
+    /// The model answered and is asked again, with `added_bytes` more: what
+    /// that answer cost stays owed whatever becomes of the next.
+    fn again(&mut self, added_bytes: u64) {
+        let catalog = self.routed.as_ref().and_then(|r| r.cost.as_ref());
+        let last = self.upstream.get(self.settled..).and_then(<[_]>::last);
+        let bill = self.hybrid.as_mut().and_then(|h| h.bill.as_mut());
+        if let (Some(reply), Some(bill)) = (last, bill) {
+            let mut reply = lock(reply);
+            reply.finish();
+            settle(bill, &reply, catalog, self.peak, End::Whole);
+            bill.again(added_bytes);
+        }
+        self.settled = self.upstream.len();
+    }
+}
+
+/// How a reply ended.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// In full, so usage it has not reported never comes.
+    Whole,
+    /// Early: what was relayed says how much of it there was.
+    CutShort,
+    /// In an error, after llmman read it for itself: nothing says how much.
+    Lost,
+}
+
+/// Counts `reply` against the daily cap at its price. Zero tokens are no
+/// usage, as no prompt is empty, unless the provider says it charged for
+/// them, which has no rate.
+fn settle(bill: &mut Bill, reply: &Decoder, catalog: Option<&Cost>, peak: bool, end: End) {
+    let (rate, cost) = reply.price(catalog, peak);
+    let charged = cost.is_some() && rate.is_none();
+    let reported = reply
+        .tokens()
+        .filter(|t| charged || t.input > 0 || t.output > 0);
+    match reported.and(cost) {
+        Some(cost) if !reply.awaits_output() => bill.cost(crate::usage::nano_usd(cost)),
+        _ if end == End::Lost => bill.unreported(),
+        Some(_) => bill.cut_short(reported.zip(rate)),
+        None if end == End::CutShort || reply.failed() => bill.cut_short(None),
+        None => bill.unreported(),
+    }
 }
 
 /// A request a hybrid pair sent to its hosted half.
@@ -75,8 +129,28 @@ pub(super) fn note_target(model: &str, target: &Target) {
             provider,
             cost,
         });
-        capture.upstream = None;
+        capture.upstream.clear();
     });
+}
+
+/// The current request, for model calls made after its handler returned.
+pub(super) struct Scope(Option<Arc<Mutex<Capture>>>);
+
+impl Scope {
+    pub(super) fn current() -> Self {
+        Self(CAPTURE.try_with(Arc::clone).ok())
+    }
+
+    /// Runs `call`, which asks the model again with `added_bytes` more.
+    pub(super) async fn again<F: Future>(&self, added_bytes: u64, call: F) -> F::Output {
+        match &self.0 {
+            Some(capture) => {
+                lock(capture).again(added_bytes);
+                CAPTURE.scope(capture.clone(), call).await
+            }
+            None => call.await,
+        }
+    }
 }
 
 /// `body`, the reply of `provider` in `dialect` with its `headers`, read for
@@ -89,7 +163,7 @@ pub(super) fn read_reply(
 ) -> ChatBody {
     let reply = Decoder::new(dialect, content_type(headers), false).provider(provider);
     let reply = Arc::new(Mutex::new(reply));
-    let noted = CAPTURE.try_with(|capture| lock(capture).upstream = Some(reply.clone()));
+    let noted = CAPTURE.try_with(|capture| lock(capture).upstream.push(reply.clone()));
     if noted.is_err() {
         return body;
     }
@@ -126,7 +200,7 @@ pub(super) fn note_hybrid(reason: &'static str, bill: Option<Bill>) {
 
 fn with_bill(f: impl FnOnce(&mut Bill)) {
     let _ = CAPTURE.try_with(|capture| {
-        if let Some(bill) = lock(capture).hybrid.as_mut().and_then(|h| h.bill.as_mut()) {
+        if let Some(bill) = lock(capture).bill() {
             f(bill);
         }
     });
@@ -181,10 +255,11 @@ pub(super) fn ask_for_stream_usage(req: &mut Value) {
     });
 }
 
-/// Appends each successful, routed generation reply's usage to the
-/// ledger. A local reply to a peer's hop ([`aggregation::HOP`]) is the
-/// forwarding daemon's to record; the header is the client's to set, so
-/// a provider-routed one is recorded regardless.
+/// Appends each routed generation reply's usage to the ledger; a failed
+/// one's too if a model had answered part of it. A local reply to a
+/// peer's hop ([`aggregation::HOP`]) is the forwarding daemon's to record;
+/// the header is the client's to set, so a provider-routed one is recorded
+/// regardless.
 pub(super) async fn record_usage(
     State(state): State<AppState>,
     req: Request,
@@ -225,20 +300,20 @@ pub(super) async fn record_usage(
         ..Default::default()
     }));
     let response = CAPTURE.scope(capture.clone(), next.run(req)).await;
-    let Capture {
-        routed,
-        upstream,
-        strip_usage_chunk,
-        hybrid,
-        ..
-    } = std::mem::take(&mut *lock(&capture));
-    let routed =
-        routed.filter(|r| response.status().is_success() && !(hopped && r.provider.is_none()));
-    let Some(routed) = routed else {
+    let success = response.status().is_success();
+    let (provider, strip_usage_chunk) = {
+        let capture = lock(&capture);
+        let answered = success || !capture.upstream.is_empty();
+        let routed = capture.routed.as_ref();
+        let recorded = routed.filter(|r| answered && !(hopped && r.provider.is_none()));
+        let provider = recorded.map(|r| r.provider.clone());
+        (provider, capture.strip_usage_chunk)
+    };
+    let Some(provider) = provider else {
         return response;
     };
     let mut decoder = Decoder::new(dialect, content_type(response.headers()), strip_usage_chunk);
-    if let Some(provider) = &routed.provider {
+    if let Some(provider) = &provider {
         decoder = decoder.provider(provider);
     }
     let mut pending = Pending {
@@ -247,15 +322,11 @@ pub(super) async fn record_usage(
         time,
         route,
         client,
-        routed,
         decoder,
-        upstream,
-        hybrid,
-        whole: false,
+        capture,
+        end: if success { End::CutShort } else { End::Lost },
     };
-    if let Some(bill) = pending.bill() {
-        bill.relayed(0);
-    }
+    pending.relayed(0);
 
     let (mut parts, body) = response.into_parts();
     if strip_usage_chunk {
@@ -270,7 +341,7 @@ pub(super) async fn record_usage(
             Ok(bytes) => {
                 let out = pending.feed(bytes);
                 let rest = pending.decoder.finish();
-                pending.whole = true;
+                pending.ended();
                 let body = if rest.is_empty() {
                     Body::from(out)
                 } else {
@@ -297,7 +368,7 @@ pub(super) async fn record_usage(
                 Some(Ok(chunk)) => Ok(pending.feed(chunk)),
                 Some(Err(e)) => Err(e),
                 None => {
-                    pending.whole = true;
+                    pending.ended();
                     Ok(pending.decoder.finish())
                 }
             };
@@ -326,85 +397,116 @@ struct Pending {
     time: String,
     route: String,
     client: Option<String>,
-    routed: Routed,
     decoder: Decoder,
-    /// Reads the provider's own reply, where the client gets a translation.
-    upstream: Option<Arc<Mutex<Decoder>>>,
-    hybrid: Option<Hybrid>,
-    /// The reply came to its end, so usage it has not reported never comes.
-    whole: bool,
+    /// Its `upstream` is read instead, where the client gets a translation.
+    capture: Arc<Mutex<Capture>>,
+    end: End,
 }
 
 impl Pending {
     /// Reads a chunk of the reply; returns what to send on in its place.
     fn feed(&mut self, chunk: Bytes) -> Bytes {
-        if let Some(bill) = self.bill() {
-            bill.relayed(chunk.len());
-        }
+        self.relayed(chunk.len());
         self.decoder.feed(chunk)
     }
 
-    fn bill(&mut self) -> Option<&mut Bill> {
-        self.hybrid.as_mut()?.bill.as_mut()
+    fn relayed(&self, bytes: usize) {
+        if let Some(bill) = lock(&self.capture).bill() {
+            bill.relayed(bytes);
+        }
     }
 
-    /// Counts the reply against the daily cap: the cost in its ledger `entry`,
-    /// if it has one. Zero tokens are no usage, as no prompt is empty, unless
-    /// the provider says it charged for them, which has no rate.
-    fn settle(&mut self, entry: Option<&LedgerEntry<Option<Tokens>>>) {
-        let unfinished = self.decoder.awaits_output();
-        let cut_short = !self.whole || self.decoder.failed();
-        let Some(bill) = self.bill() else {
+    fn ended(&mut self) {
+        if self.end == End::CutShort {
+            self.end = End::Whole;
+        }
+    }
+}
+
+/// What the replies behind one entry add up to.
+#[derive(Default)]
+struct Total {
+    tokens: Option<Tokens>,
+    rate: Option<Rate>,
+    cost: Option<f64>,
+    overflowed: bool,
+}
+
+impl Total {
+    /// Adds a reply at its own price: the tier goes by the prompt of one
+    /// call. The rate stays while it explains the whole cost.
+    fn add(&mut self, reply: &mut Decoder, catalog: Option<&Cost>, peak: bool) {
+        reply.finish();
+        self.overflowed |= reply.overflowed();
+        let Some(tokens) = reply.tokens() else {
             return;
         };
-        let (tokens, rate, cost) = entry.map_or((None, None, None), |e| (e.tokens, e.rate, e.cost));
-        let charged = cost.is_some() && rate.is_none();
-        let reported = tokens.filter(|t| charged || t.input > 0 || t.output > 0);
-        match reported.and(cost) {
-            Some(_) if unfinished => bill.cut_short(reported.zip(rate)),
-            Some(cost) => bill.cost(crate::usage::nano_usd(cost)),
-            None if cut_short => bill.cut_short(None),
-            None => bill.unreported(),
+        let (rate, cost) = reply.price(catalog, peak);
+        match &mut self.tokens {
+            Some(sum) => {
+                sum.add(&tokens);
+                self.rate = self.rate.filter(|_| self.rate == rate);
+                self.cost = self.cost.zip(cost).map(|(before, cost)| before + cost);
+            }
+            None => (self.tokens, self.rate, self.cost) = (Some(tokens), rate, cost),
         }
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(upstream) = self.upstream.take() {
+        let capture = std::mem::take(&mut *lock(&self.capture));
+        let Some(routed) = capture.routed else {
+            return;
+        };
+        let (catalog, peak) = (routed.cost.as_ref(), capture.peak);
+        let mut hybrid = capture.hybrid;
+        let mut bill = hybrid.as_mut().and_then(|h| h.bill.as_mut());
+        if self.end == End::Whole && self.decoder.failed() {
             // The translation also knows of a connection that broke.
-            self.whole &= !self.decoder.failed();
-            std::mem::swap(&mut self.decoder, &mut lock(&upstream));
+            self.end = End::CutShort;
         }
-        self.decoder.finish();
-        let tokens = self.decoder.tokens();
-        let overflowed = self.decoder.overflowed();
+        let mut total = Total::default();
+        let mut add = |reply: &mut Decoder, settled: bool| {
+            total.add(reply, catalog, peak);
+            if let Some(bill) = bill.as_mut().filter(|_| !settled) {
+                settle(bill, reply, catalog, peak, self.end);
+            }
+        };
+        for (n, reply) in capture.upstream.iter().enumerate() {
+            add(&mut lock(reply), n < capture.settled);
+        }
+        if capture.upstream.is_empty() {
+            add(&mut self.decoder, false);
+        }
+        let Total {
+            tokens,
+            rate,
+            cost,
+            overflowed,
+        } = total;
         if tokens.is_none() && !overflowed {
-            self.settle(None);
             return;
         }
         let id = self
             .id
             .take()
             .unwrap_or_else(|| crate::promptlog::new_id(&self.time, &self.route, b""));
-        let peak = is_peak(&self.time);
-        let (rate, cost) = self.decoder.price(self.routed.cost.as_ref(), peak);
         let entry = LedgerEntry {
             id,
             time: std::mem::take(&mut self.time),
             route: std::mem::take(&mut self.route),
-            model: std::mem::take(&mut self.routed.model),
-            provider: self.routed.provider.take(),
+            model: routed.model,
+            provider: routed.provider,
             client: self.client.take(),
             tokens,
             rate,
             cost,
         };
-        self.settle(Some(&entry));
         let line = LedgerLine {
             entry,
             overflowed,
-            hybrid: self.hybrid.take().map(|h| h.reason.to_string()),
+            hybrid: hybrid.map(|h| h.reason.to_string()),
         };
         if let Err(e) = line.append(&self.log) {
             eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
@@ -430,6 +532,31 @@ mod tests {
         model.max_output = Some(1000);
         let estimate = crate::hybrid::Estimate::of(&model, Some(400), Reply::default()).unwrap();
         Bill::new(spend.reserve(estimate.most()), estimate)
+    }
+
+    /// A request for a provider's model at `cost`.
+    fn capture(
+        cost: Option<Cost>,
+        bill: Option<Bill>,
+        upstream: Option<Decoder>,
+    ) -> Arc<Mutex<Capture>> {
+        let reason = "size";
+        Arc::new(Mutex::new(Capture {
+            routed: Some(Routed {
+                model: "m".into(),
+                provider: Some("p".into()),
+                cost,
+            }),
+            upstream: upstream
+                .into_iter()
+                .map(|reply| Arc::new(Mutex::new(reply)))
+                .collect(),
+            hybrid: bill.map(|bill| Hybrid {
+                reason,
+                bill: Some(bill),
+            }),
+            ..Default::default()
+        }))
     }
 
     const MILLI: u64 = 1_000_000;
@@ -495,21 +622,16 @@ mod tests {
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/messages".into(),
                 client: None,
-                routed: Routed {
-                    model: "m".into(),
-                    provider: Some("p".into()),
-                    cost: Some(Cost {
+                decoder: Decoder::stream(Dialect::Anthropic),
+                capture: capture(
+                    Some(Cost {
                         modes: vec![("fast".into(), 2.0)],
                         ..Cost::flat(1000.0, 1000.0)
                     }),
-                },
-                decoder: Decoder::stream(Dialect::Anthropic),
-                upstream: None,
-                hybrid: Some(Hybrid {
-                    reason: "size",
-                    bill: Some(bill),
-                }),
-                whole,
+                    Some(bill),
+                    None,
+                ),
+                end: if whole { End::Whole } else { End::CutShort },
             };
             pending.feed(Bytes::from(body));
             drop(pending);
@@ -565,18 +687,13 @@ mod tests {
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/messages".into(),
                 client: None,
-                routed: Routed {
-                    model: "m".into(),
-                    provider: Some("xai".into()),
-                    cost: priced.then(|| Cost::flat(1000.0, 1000.0)),
-                },
                 decoder: Decoder::document(Dialect::Anthropic),
-                upstream: Some(Arc::new(Mutex::new(upstream))),
-                hybrid: Some(Hybrid {
-                    reason: "size",
-                    bill: Some(bill),
-                }),
-                whole: true,
+                capture: capture(
+                    priced.then(|| Cost::flat(1000.0, 1000.0)),
+                    Some(bill),
+                    Some(upstream),
+                ),
+                end: End::Whole,
             });
             assert_eq!(spend.spent(), owed * MILLI, "{usage}");
         }
@@ -614,15 +731,9 @@ mod tests {
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/chat/completions".into(),
                 client: None,
-                routed: Routed {
-                    model: "m".into(),
-                    provider: Some("p".into()),
-                    cost: Some(Cost::flat(1.0, 2.0)),
-                },
                 decoder: Decoder::stream(Dialect::OpenAi).line_limit(usage.len()),
-                upstream: None,
-                hybrid: None,
-                whole: true,
+                capture: capture(Some(Cost::flat(1.0, 2.0)), None, None),
+                end: End::Whole,
             };
             pending.decoder.observe(body.as_bytes());
         };
