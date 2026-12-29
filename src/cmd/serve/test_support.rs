@@ -88,6 +88,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         embedding_ctx_size: None,
         hybrid_local_bytes: None,
         hybrid_local_bytes_explicit: false,
+        hybrid: Default::default(),
         flash_attention: None,
         kv_cache_type: None,
         split_mode: None,

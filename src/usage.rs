@@ -164,7 +164,7 @@ impl Rate {
     }
 
     /// Every rate times `factor`.
-    fn times(self, factor: f64) -> Self {
+    pub(crate) fn times(self, factor: f64) -> Self {
         Self {
             input: self.input * factor,
             output: self.output * factor,
@@ -278,6 +278,10 @@ pub(crate) struct LedgerLine<E = LedgerEntry<Option<Tokens>>> {
     pub entry: E,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overflowed: bool,
+    /// Why a hybrid pair's hosted half served this
+    /// ([`crate::hybrid::Reason::as_str`]); absent for anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<String>,
 }
 
 #[cfg(feature = "daemon")]
@@ -292,6 +296,7 @@ pub fn append(path: &Path, entry: &Entry) -> std::io::Result<()> {
     LedgerLine {
         entry,
         overflowed: false,
+        hybrid: None,
     }
     .append(path)
 }
@@ -299,6 +304,31 @@ pub fn append(path: &Path, entry: &Entry) -> std::io::Result<()> {
 #[cfg(feature = "daemon")]
 pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
     crate::promptlog::read_lines(path)
+}
+
+/// The local calendar day of an RFC 3339 time.
+#[cfg(feature = "daemon")]
+pub(crate) fn local_day(time: &str) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Local).date_naive())
+}
+
+/// A ledger entry's dollars in billionths, rounded up.
+#[cfg(feature = "daemon")]
+pub(crate) fn nano_usd(usd: f64) -> u64 {
+    (usd * 1e9).ceil() as u64
+}
+
+/// What hybrid pairs spent on their hosted halves on `day` (local time), in
+/// billionths of a dollar.
+#[cfg(feature = "daemon")]
+pub(crate) fn hybrid_spend(lines: &[LedgerLine], day: chrono::NaiveDate) -> u64 {
+    lines
+        .iter()
+        .filter(|l| l.hybrid.is_some() && local_day(&l.entry.time) == Some(day))
+        .filter_map(|l| l.entry.cost.map(nano_usd))
+        .fold(0, u64::saturating_add)
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +746,8 @@ pub struct Decoder {
     stopped: bool,
     /// A Messages stream's `message_delta` has reported the output.
     delta_output: bool,
+    /// The reply said it failed, after a success status.
+    failed: bool,
 }
 
 impl Decoder {
@@ -787,6 +819,7 @@ impl Decoder {
             reported: false,
             stopped: false,
             delta_output: false,
+            failed: false,
         }
     }
 
@@ -829,6 +862,17 @@ impl Decoder {
     /// Whether a line (or a whole body) went over its limit.
     pub fn overflowed(&self) -> bool {
         self.limit_hit
+    }
+
+    /// Whether the reply carried an error, such as a stream's error event.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether this is a Messages stream whose output count is still the
+    /// placeholder it starts with.
+    pub fn awaits_output(&self) -> bool {
+        self.lines && self.dialect == Dialect::Anthropic && !self.delta_output
     }
 
     /// Reads a chunk; returns what to send on in its place.
@@ -902,7 +946,7 @@ impl Decoder {
             return None;
         }
         // A Messages stream's output is a placeholder until the delta.
-        if self.metered && self.lines && self.dialect == Dialect::Anthropic && !self.delta_output {
+        if self.metered && self.awaits_output() {
             return None;
         }
         let (tokens, presence) = self.passes.map_or_else(
@@ -996,7 +1040,8 @@ impl Decoder {
     fn line(&mut self, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
-        if !self.marked(payload) {
+        // Quoted text cannot match: its own quotes are escaped.
+        if !self.marked(payload) && !contains(payload, b"\"error\"") {
             return;
         }
         if let Ok(value) = serde_json::from_slice::<Value>(payload) {
@@ -1051,6 +1096,8 @@ impl Decoder {
     }
 
     fn read(&mut self, v: &Value) {
+        self.failed |=
+            v["type"] == "error" || !v["error"].is_null() || !v["response"]["error"].is_null();
         match self.dialect {
             Dialect::OpenAi => {
                 self.read_tier(v);
@@ -1365,6 +1412,35 @@ mod tests {
             (Dialect::Responses, "not json"),
         ] {
             assert_eq!(decode(dialect, "application/json", body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_error_in_a_reply_is_told_from_text_about_one() {
+        let failed = |dialect, body: &str| {
+            let mut decoder = Decoder::stream(dialect);
+            decoder.observe(body.as_bytes());
+            decoder.finish();
+            decoder.failed()
+        };
+        for (dialect, body) in [
+            (Dialect::OpenAi, r#"data: {"error":{"message":"x"}}"#),
+            (Dialect::Anthropic, r#"data: {"type":"error","error":{}}"#),
+            (Dialect::Responses, r#"data: {"type":"error","code":"x"}"#),
+            (
+                Dialect::Responses,
+                r#"data: {"type":"response.failed","response":{"error":{"code":"x"}}}"#,
+            ),
+            (Dialect::Ollama, r#"{"error":"x"}"#),
+        ] {
+            assert!(failed(dialect, body), "{body}");
+        }
+        for body in [
+            r#"data: {"error":null,"choices":[]}"#,
+            r#"data: {"choices":[{"delta":{"content":"{\"error\":1}"}}]}"#,
+            r#"data: {"response":{"error":null}}"#,
+        ] {
+            assert!(!failed(Dialect::OpenAi, body), "{body}");
         }
     }
 

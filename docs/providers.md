@@ -591,7 +591,9 @@ Which side serves a request:
    `LLMMAN_HYBRID_LOCAL_BYTES` sets the budget directly and is never
    overridden by a load, `0` turns the rule off. A request that declares
    no `Content-Length` stays local.
-3. **Otherwise, local.**
+3. **Otherwise, the queue**, if you turned that rule on
+   ([below](#queue-overflow)).
+4. **Otherwise, local.**
 
 Local is the default because the two mistakes are not equal: a worse
 local answer is recoverable, a request sent to someone else's servers is
@@ -605,6 +607,74 @@ before anything has reached the client. Without that an agent would see the loca
 compact its history and stay local. A `local` pin is never overridden
 this way, and `LLMMAN_HYBRID_LOCAL_BYTES=0` disables only the size rule,
 not this retry.
+
+### Queue overflow
+
+Off by default, because it sends data off the machine for no reason but
+speed. `queue` in `llmman.conf`'s `[hybrid]`, or `LLMMAN_HYBRID_QUEUE`, is how
+many requests may wait for the local model before the next one goes to the
+hosted half:
+
+```sh
+llmman config set hybrid.queue 2
+```
+
+- **Loaded.** Requests past the model's parallel slots are waiting
+  (`llmman_requests_queued` in [metrics.md](metrics.md)), whether they named
+  the pair or the local model. `0` sends a request out as soon as every slot
+  is busy.
+- **Loading.** Every request for the model is waiting. The first always stays,
+  since it starts the load.
+- **Slot count unknown.** The rule does not apply and requests stay local.
+  That is every engine but llama-server once it has loaded, and a model an
+  [aggregation](aggregation.md) peer may be serving.
+
+Only text generation overflows this way. Embeddings do not: vectors from two
+models cannot be compared. Nor does a request that only loads the model, or
+`/v1/completions` when the provider speaks the Anthropic wire, which lacks it.
+
+### Spending cap
+
+`daily_usd` in `[hybrid]`, or `LLMMAN_HYBRID_DAILY_USD`, caps what pairs spend
+on requests llmman itself sends to the hosted half, for their size, for the
+queue or on the retry. A day is a calendar day in the daemon's local time zone,
+as in `llmman usage --by day`. With no cap set nothing is limited.
+
+```sh
+llmman config set hybrid.daily_usd 5
+```
+
+At the cap such requests stay local, and one that does not fit gets the local
+model's own error. A request pinned to `cloud` still goes, and its cost counts
+toward the cap. Requests that name a provider's model directly are neither
+limited nor counted.
+
+- Spend is the cost in the usage ledger, where a pair's hosted requests carry
+  `"hybrid"` with the reason. It is read at startup, so a restart keeps it.
+  `llmman usage` ends with today's spend against the cap, if its own
+  environment and `llmman.conf` set one.
+- A request in flight counts as an estimate: four bytes a token in, and out the
+  model's longest reply or the request's own limit (`max_tokens`,
+  `max_completion_tokens`, `max_output_tokens`, `maxOutputTokens` or
+  `num_predict`), whichever is smaller, times `n`, at the ordinary rate or
+  DeepSeek's peak one; a fast service tier or US-only inference can cost more.
+  The real cost replaces it when the reply ends. A request the provider refused, or that never reached
+  it, gives it back.
+- Without reported usage the count errs high, since a provider bills what it
+  did before a client left. A reply cut short, by a disconnect or an error in
+  the stream, counts as the prompt and the bytes relayed so far, at four bytes
+  a token and never past the estimate; before the provider answers, as the
+  prompt alone; and where llmman was still collecting the reply itself, or it
+  ended without usage, as the whole estimate. The ledger keeps only
+  reported usage, so a restart forgets these counts.
+- A request goes out while the total, estimates included, is under the cap, so
+  the last one can pass it. A few large requests in flight can hold the rest
+  back until they finish.
+- If the catalog has no price for the hosted model, only pinned requests go to
+  it, counted only if the provider reports its charge. The log says so once.
+- With a cap set, requests on routes the ledger does not record, such as
+  images and token counts, stay local unless pinned.
+- The cap is per daemon.
 
 `/v1/audio/transcriptions` cannot forward to a provider, so a pair takes
 its local half there whatever the body size. An unload (`keep_alive: 0`)

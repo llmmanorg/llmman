@@ -1,6 +1,10 @@
 //! Hybrid pairs: which half of a `local+cloud` reference serves a
 //! request, and the one retry when the local half turns it down.
 //!
+//! A request nobody pinned leaves this machine for its size, for the queue
+//! in front of the local model ([`queue_rule`], opt-in) or on that retry,
+//! and only while [`admit`] finds the day's spending under its cap.
+//!
 //! The half is chosen from an estimate of the request's size (see
 //! [`crate::hybrid`] for the reference syntax and the routing rule
 //! itself), so the choice can be wrong. A local backend's own context
@@ -9,34 +13,171 @@
 //! possible at all. What the rest of the daemon sees of a resolved pair
 //! is [`resolve_hybrid_side`]'s own doc comment.
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures::StreamExt;
 
 use super::sched::ActivityGuard;
+use super::spend::{Bill, Spend};
 use super::{
-    context_overflow_message, ensure_model_for, running_key, AppError, AppState, ContextOverflow,
-    LoadOptions, Target, Task,
+    aggregation, context_overflow_message, ensure_model_for, load_identity, metrics,
+    provider_catalog, running_key, usage, AppError, AppState, ContextOverflow, LoadOptions, Target,
+    Task,
 };
+use crate::fmt::nano_dollars;
+use crate::hybrid::{Backlog, Decision, Estimate, Reason, Reply, Side};
+use crate::providers::Wire;
+
+/// `[hybrid]` as the daemon applies it.
+#[derive(Default)]
+pub(super) struct Hybrid {
+    /// Requests that may wait for a local model; `None`: no queue rule.
+    pub(super) queue: Option<u32>,
+    /// `None`: no cap.
+    pub(super) spend: Option<Arc<Spend>>,
+    /// See [`Waiting`]. Empty without a queue rule.
+    waiting: Mutex<HashMap<String, u32>>,
+}
+
+impl Hybrid {
+    /// The configured rules, with today's spend read from `usage_log`. A cap
+    /// without a ledger is an error: a restart would forget what was spent.
+    pub(super) fn from_config(usage_log: Option<&Path>) -> anyhow::Result<Self> {
+        let policy = crate::config::hybrid().map_err(anyhow::Error::msg)?;
+        if let Some(queue) = policy.queue {
+            eprintln!(
+                "[llmman] hybrid pairs go to their hosted half once {queue} are waiting for the \
+                 local model"
+            );
+        }
+        let spend = match policy.daily_nano_usd {
+            None => None,
+            Some(cap) => {
+                let log = usage_log.context(
+                    "a daily hybrid spending cap needs the usage ledger: unset LLMMAN_NOUSAGE",
+                )?;
+                let spend = Spend::load(cap, log)
+                    .with_context(|| format!("read usage ledger {}", log.display()))?;
+                eprintln!(
+                    "[llmman] hybrid pairs may spend {} a day (local time), {} spent today",
+                    nano_dollars(cap),
+                    nano_dollars(spend.spent())
+                );
+                Some(spend)
+            }
+        };
+        Ok(Self {
+            queue: policy.queue,
+            spend,
+            waiting: Mutex::default(),
+        })
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, HashMap<String, u32>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One request bound for a local model that has no claim on it yet: waiting
+/// for its load, or about to be counted in `in_flight`. Keyed by
+/// [`load_identity`], which a pull does not change.
+pub(super) struct Waiting {
+    state: AppState,
+    key: String,
+}
+
+impl Waiting {
+    /// Counts a request for the model `key`, if anything reads the count.
+    pub(super) fn enter(state: &AppState, key: &str) -> Option<Self> {
+        state.0.hybrid.queue?;
+        *state.0.hybrid.waiting().entry(key.to_string()).or_default() += 1;
+        Some(Self {
+            state: state.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waiting = self.state.0.hybrid.waiting();
+        if let Some(n) = waiting.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                waiting.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Why a request that should have gone to the hosted half was kept here.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// The day's spending, reservations included, has reached the cap.
+    Cap { total: u64, cap: u64 },
+    /// The hosted model has no known price, so a cap cannot be kept.
+    NoPrice,
+    /// The usage ledger does not cover this route, so neither can one.
+    Unrecorded,
+}
+
+impl Hold {
+    /// The `reason` of `llmman_hybrid_decisions_total`.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cap { .. } => "spending_cap",
+            Self::NoPrice => "no_price",
+            Self::Unrecorded => "unrecorded",
+        }
+    }
+}
+
+impl std::fmt::Display for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cap { total, cap } => write!(
+                f,
+                "{} of the {} daily cap is spent or reserved",
+                nano_dollars(*total),
+                nano_dollars(*cap)
+            ),
+            Self::NoPrice => write!(f, "no known price to hold against the daily cap"),
+            Self::Unrecorded => write!(f, "this route's cost is not recorded for the daily cap"),
+        }
+    }
+}
+
+/// The half [`resolve_hybrid_side`] picked.
+pub(super) struct Chosen {
+    pub(super) model: String,
+    /// Set when the queue rule let the request stay.
+    pub(super) waiting: Option<Waiting>,
+}
 
 /// Picks which half of a hybrid pair serves this request and returns
 /// that half's own ordinary reference (see [`crate::hybrid`]).
 /// Substitution rather than a third [`Target`] variant, so the rest of
 /// [`ensure_model`] and every proxy past it serve a pair unchanged.
-/// The only I/O is [`running_key`]'s store read.
+/// The only I/O is [`running_key`]'s store read and, under a cap, the
+/// provider catalog a hosted request needs anyway.
+///
+/// The queue rule is for generation: an embedding from another model would
+/// not match the ones before it, and a preload (`stays`) is for the local one.
 pub(super) async fn resolve_hybrid_side(
     state: &AppState,
     pair: &crate::hybrid::Pair<'_>,
     headers: Option<&HeaderMap>,
-) -> Result<String, AppError> {
+    opts: LoadOptions,
+    task: Task,
+) -> Result<Chosen, AppError> {
     let pin = request_pin(headers)?;
-    // The declared length is all that is knowable before the body is
-    // parsed. A chunked request declares none and stays local.
-    let request_bytes = headers
-        .and_then(|h| h.get(reqwest::header::CONTENT_LENGTH))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let request_bytes = declared_length(headers);
     // Only when the size rule can decide: `route` ignores the budget
     // for a pinned request and for one that declared no length, and
     // resolving one reads the store and takes the manager lock.
@@ -44,17 +185,46 @@ pub(super) async fn resolve_hybrid_side(
         (None, Some(_)) => local_budget(state, pair.local).await,
         _ => None,
     };
-    let decision = crate::hybrid::route(pin, request_bytes, budget);
+    let mut decision = crate::hybrid::route(pin, request_bytes, budget);
+    let mut waiting = None;
+    let queue = state.0.hybrid.queue.filter(|_| !opts.stays);
+    if let (Reason::LocalFirst, Some(limit), Task::Generate) = (decision.reason, queue, task) {
+        match queue_rule(state, pair.local, headers, limit).await {
+            Ok(counted) => waiting = counted,
+            Err(reason) => {
+                if !opts.completion || takes_completions(&pair.remote_ref()).await {
+                    decision = Decision {
+                        side: Side::Cloud,
+                        reason,
+                    }
+                }
+            }
+        }
+    }
 
-    let why = match decision.reason {
-        crate::hybrid::Reason::Pinned => format!("pinned by {}", crate::hybrid::ROUTE_HEADER),
-        crate::hybrid::Reason::Overflow { bytes, budget } => format!(
+    let mut why = match decision.reason {
+        Reason::Pinned => format!("pinned by {}", crate::hybrid::ROUTE_HEADER),
+        Reason::Overflow { bytes, budget } => format!(
             "{} request exceeds the {} this host serves locally",
             crate::fmt::human_size(bytes),
             crate::fmt::human_size(budget)
         ),
-        crate::hybrid::Reason::LocalFirst => "no reason to leave this machine".to_string(),
+        Reason::Queue { waiting, limit } => {
+            format!("{waiting} waiting for the local model, {limit} allowed")
+        }
+        Reason::Refused => "refused by the local model".to_string(),
+        Reason::LocalFirst => "no reason to leave this machine".to_string(),
     };
+    let mut label = decision.reason.as_str();
+    if decision.side == Side::Cloud {
+        let hosted = pair.remote_ref();
+        if let Err(hold) = admit(state, &hosted, decision.reason, request_bytes).await {
+            decision.side = Side::Local;
+            why = format!("{why}; kept local: {hold}");
+            label = hold.as_str();
+        }
+    }
+    metrics::record_hybrid_decision(decision.side.as_str(), label);
     // The sides differ in cost and in where the data goes, so every
     // request says which way it went. `{:?}`, as the request logs do:
     // both names come straight from the request.
@@ -64,7 +234,130 @@ pub(super) async fn resolve_hybrid_side(
         pair.remote_ref(),
         decision.side.as_str()
     );
-    Ok(pair.side_ref(decision.side))
+    Ok(Chosen {
+        model: pair.side_ref(decision.side),
+        waiting,
+    })
+}
+
+/// The request's `Content-Length`: all that is knowable of its size before
+/// the body is parsed. A chunked request declares none.
+fn declared_length(headers: Option<&HeaderMap>) -> Option<u64> {
+    headers?
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `hosted` is known to have a `/v1/completions`; see
+/// [`super::refusal::wire_refusal`].
+async fn takes_completions(hosted: &str) -> bool {
+    let Some((provider, _)) = crate::providers::split_remote_ref(hosted) else {
+        return false;
+    };
+    provider_catalog().await.is_ok_and(|catalog| {
+        catalog
+            .get(provider)
+            .is_some_and(|p| p.wire != Wire::Anthropic)
+    })
+}
+
+/// Applies the queue rule to a request for the local model `local`: why it
+/// goes to the hosted half, or, as it stays, its place among those waiting.
+/// Looked at and counted under one lock, so a burst cannot slip past.
+async fn queue_rule(
+    state: &AppState,
+    local: &str,
+    headers: Option<&HeaderMap>,
+    limit: u32,
+) -> Result<Option<Waiting>, Reason> {
+    let key = running_key(state, local);
+    let load_id = match state.0.mounted.find(local) {
+        Some(m) => m.name.clone(),
+        // An invalid reference is refused where it is loaded.
+        None => load_identity(&state.0.store_path, local).unwrap_or_else(|_| local.to_string()),
+    };
+    let mut mgr = state.0.manager.lock().await;
+    let waiting = state.0.hybrid.waiting().get(&load_id).copied().unwrap_or(0);
+    let loaded = mgr.running.get_mut(&key);
+    let backlog = match loaded.and_then(|m| m.process.is_alive().then_some(m)) {
+        Some(m) => m.parallel_slots.map_or(Backlog::Unknown, |slots| {
+            let active = m.in_flight.saturating_add(waiting);
+            Backlog::Loaded { active, slots }
+        }),
+        // A peer may be about to serve it, and its queue is not known here.
+        _ if headers.is_some_and(|h| aggregation::aggregates(state, h)) => Backlog::Unknown,
+        _ => Backlog::Loading { waiting },
+    };
+    match crate::hybrid::queue_overflow(backlog, limit) {
+        Some(reason) => Err(reason),
+        None => Ok(Waiting::enter(state, &load_id)),
+    }
+}
+
+/// Lets a request go to `hosted` for `reason`, marking it so in the usage
+/// ledger and reserving its estimated cost under the cap; or says why not.
+/// A pinned request always goes, counted where its cost is known.
+async fn admit(
+    state: &AppState,
+    hosted: &str,
+    reason: Reason,
+    request_bytes: Option<u64>,
+) -> Result<(), Hold> {
+    let bill = match &state.0.hybrid.spend {
+        Some(spend) => match reserve(spend, hosted, reason, request_bytes).await {
+            Ok(bill) => Some(bill),
+            // The provider may still say what it charged.
+            Err(Hold::NoPrice) if reason == Reason::Pinned => {
+                Some(Bill::new(spend.reserve(0), Estimate::unpriced()))
+            }
+            Err(_) if reason == Reason::Pinned => None,
+            Err(hold) => return Err(hold),
+        },
+        None => None,
+    };
+    usage::note_hybrid(reason.as_str(), bill);
+    Ok(())
+}
+
+async fn reserve(
+    spend: &Arc<Spend>,
+    hosted: &str,
+    reason: Reason,
+    request_bytes: Option<u64>,
+) -> Result<Bill, Hold> {
+    let Some((reply, peak)) = usage::noted_reply() else {
+        return Err(Hold::Unrecorded);
+    };
+    let estimate = match crate::providers::split_remote_ref(hosted) {
+        Some((provider, model)) => provider_catalog().await.ok().and_then(|catalog| {
+            let estimate = Estimate::of(catalog.model(provider, model)?, request_bytes, reply)?;
+            Some(if peak { estimate.at_peak() } else { estimate })
+        }),
+        None => None,
+    };
+    let Some(estimate) = estimate else {
+        if spend.warn_once(hosted) {
+            eprintln!(
+                "[llmman] warning: no known price for {hosted:?}: with a daily spending cap set, \
+                 hybrid pairs go there only when pinned, which counts only if the provider says \
+                 what it charged"
+            );
+        }
+        return Err(Hold::NoPrice);
+    };
+    let reservation = if reason == Reason::Pinned {
+        spend.reserve(estimate.most())
+    } else {
+        let cap = spend.cap;
+        spend
+            .try_reserve(estimate.most())
+            .map_err(|total| Hold::Cap { total, cap })?
+    };
+    Ok(Bill::new(reservation, estimate))
 }
 
 /// The largest request this pair's local half is routed with, in bytes.
@@ -149,33 +442,56 @@ fn hybrid_fallback(
 /// The refusal is `post_chat`'s [`ContextOverflow`] or, for a raw
 /// relay, the backend's own 400, read only when a fallback exists so a
 /// plain local model's error passes through untouched.
+///
+/// `reply` is what the request says of its reply's length, for the estimate
+/// held against the daily cap.
 pub(super) async fn send_with_hybrid_fallback<F, Fut>(
     state: &AppState,
     model_ref: &str,
     headers: Option<&HeaderMap>,
     opts: LoadOptions,
+    reply: Reply,
     send: F,
 ) -> Result<Response, AppError>
 where
     F: Fn(String, Target, ActivityGuard) -> Fut,
     Fut: std::future::Future<Output = Result<Response, AppError>>,
 {
+    usage::note_reply(reply);
     let resolve =
         |m: String| async move { ensure_model_for(state, &m, headers, opts, Task::Generate).await };
-    with_hybrid_fallback(model_ref, headers, resolve, send).await
+    let retry = |hosted: String, refusal: String| async move {
+        let held = admit(state, &hosted, Reason::Refused, declared_length(headers)).await;
+        let (side, label, kept) = match &held {
+            Ok(()) => (Side::Cloud, Reason::Refused.as_str(), String::new()),
+            Err(hold) => (Side::Local, hold.as_str(), format!("; kept local: {hold}")),
+        };
+        metrics::record_hybrid_decision(side.as_str(), label);
+        eprintln!(
+            "[llmman] hybrid {model_ref:?} -> {} ({refusal}{kept})",
+            side.as_str()
+        );
+        held.is_ok()
+    };
+    with_hybrid_fallback(model_ref, headers, resolve, retry, send).await
 }
 
 /// [`send_with_hybrid_fallback`] with `ensure_model` abstracted, so the
-/// retry itself is testable.
-pub(super) async fn with_hybrid_fallback<R, RFut, F, Fut>(
+/// retry itself is testable. `retry` is told the hosted half and the local
+/// refusal, and says whether the retry may go; otherwise the client gets
+/// that refusal.
+pub(super) async fn with_hybrid_fallback<R, RFut, A, AFut, F, Fut>(
     model_ref: &str,
     headers: Option<&HeaderMap>,
     resolve: R,
+    retry: A,
     send: F,
 ) -> Result<Response, AppError>
 where
     R: Fn(String) -> RFut,
     RFut: std::future::Future<Output = Result<(String, Target, ActivityGuard), AppError>>,
+    A: Fn(String, String) -> AFut,
+    AFut: std::future::Future<Output = bool>,
     F: Fn(String, Target, ActivityGuard) -> Fut,
     Fut: std::future::Future<Output = Result<Response, AppError>>,
 {
@@ -187,17 +503,23 @@ where
     let Some(cloud) = fallback else {
         return send(model, target, guard).await;
     };
-    let refusal = match send(model, target, guard).await {
-        Ok(resp) => match local_context_overflow(resp).await {
-            Ok(resp) => return Ok(resp),
-            Err(refusal) => refusal,
-        },
-        Err(err) => match err.0.downcast_ref::<ContextOverflow>() {
-            Some(overflow) => overflow.refusal.clone(),
-            None => return Err(err),
-        },
+    let (refusal, reply) = match send(model, target, guard).await {
+        Ok(resp) => {
+            let (refusal, resp) = local_context_overflow(resp).await;
+            (refusal, Ok(resp))
+        }
+        Err(err) => {
+            let overflow = err.0.downcast_ref::<ContextOverflow>();
+            (overflow.map(|o| o.refusal.clone()), Err(err))
+        }
     };
-    eprintln!("[llmman] hybrid {model_ref:?} -> cloud ({refusal})");
+    let Some(refusal) = refusal else {
+        return reply;
+    };
+    if !retry(cloud.clone(), refusal).await {
+        return reply;
+    }
+    drop(reply);
     let (model, target, guard) = resolve(cloud).await?;
     send(model, target, guard).await
 }
@@ -206,13 +528,12 @@ where
 /// llama-server's is one short JSON object.
 const OVERFLOW_BODY_LIMIT: usize = 64 * 1024;
 
-/// Splits a relayed response into the backend's context refusal (`Err`,
-/// with its message) or anything else (`Ok`, the response intact). Only
-/// a 400 is read, up to [`OVERFLOW_BODY_LIMIT`]; whatever was read is
-/// put back in front of the rest when it is some other error.
-async fn local_context_overflow(resp: Response) -> Result<Response, String> {
+/// The backend's context refusal, if a relayed response is one, and the
+/// response intact. Only a 400 is read, up to [`OVERFLOW_BODY_LIMIT`];
+/// whatever was read is put back in front of the rest.
+async fn local_context_overflow(resp: Response) -> (Option<String>, Response) {
     if resp.status() != StatusCode::BAD_REQUEST {
-        return Ok(resp);
+        return (None, resp);
     }
     let (parts, body) = resp.into_parts();
     let mut rest = body.into_data_stream();
@@ -224,18 +545,12 @@ async fn local_context_overflow(resp: Response) -> Result<Response, String> {
             Some(Err(_)) | None => break,
         }
     }
-    if head.len() <= OVERFLOW_BODY_LIMIT {
-        if let Some(refusal) =
-            context_overflow_message(parts.status, &String::from_utf8_lossy(&head))
-        {
-            return Err(refusal);
-        }
-    }
+    let refusal = (head.len() <= OVERFLOW_BODY_LIMIT)
+        .then(|| context_overflow_message(parts.status, &String::from_utf8_lossy(&head)))
+        .flatten();
     let head = futures::stream::once(futures::future::ready(Ok(Bytes::from(head))));
-    Ok(Response::from_parts(
-        parts,
-        Body::from_stream(head.chain(rest)),
-    ))
+    let body = Body::from_stream(head.chain(rest));
+    (refusal, Response::from_parts(parts, body))
 }
 
 #[cfg(test)]
@@ -275,36 +590,31 @@ mod tests {
                 .body(Body::from(body))
                 .unwrap()
         };
-        let refusal = local_context_overflow(resp(StatusCode::BAD_REQUEST, llama))
-            .await
-            .expect_err("the refusal must be intercepted");
-        assert!(
-            refusal.contains("exceeds the available context size"),
-            "{refusal}"
-        );
-
         let other = r#"{"error":{"code":400,"message":"invalid grammar"}}"#;
-        let passed = local_context_overflow(resp(StatusCode::BAD_REQUEST, other))
-            .await
-            .expect("another 400 passes through");
-        assert_eq!(passed.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(passed.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(body, other.as_bytes(), "body reattached intact");
+        for (body, refused) in [(llama, true), (other, false)] {
+            let (refusal, passed) =
+                local_context_overflow(resp(StatusCode::BAD_REQUEST, body)).await;
+            assert_eq!(
+                refusal.is_some_and(|r| r.contains("exceeds the available context size")),
+                refused,
+                "{body}"
+            );
+            assert_eq!(passed.status(), StatusCode::BAD_REQUEST);
+            let passed = axum::body::to_bytes(passed.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(passed, body.as_bytes(), "body reattached intact");
+        }
 
-        let ok = local_context_overflow(resp(StatusCode::OK, "data: {}"))
-            .await
-            .expect("a success is never read");
-        assert_eq!(ok.status(), StatusCode::OK);
+        let (refusal, ok) = local_context_overflow(resp(StatusCode::OK, "data: {}")).await;
+        assert_eq!((refusal, ok.status()), (None, StatusCode::OK));
 
         // Past the read limit: not classified, and nothing lost.
         let big: &'static str = String::from_utf8(vec![b'x'; OVERFLOW_BODY_LIMIT + 10])
             .unwrap()
             .leak();
-        let passed = local_context_overflow(resp(StatusCode::BAD_REQUEST, big))
-            .await
-            .expect("an oversized 400 passes through");
+        let (refusal, passed) = local_context_overflow(resp(StatusCode::BAD_REQUEST, big)).await;
+        assert_eq!(refusal, None);
         let body = axum::body::to_bytes(passed.into_body(), usize::MAX)
             .await
             .unwrap();

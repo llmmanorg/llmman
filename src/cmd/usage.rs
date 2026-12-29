@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use clap::{Args, ValueEnum};
 use serde_json::{json, Value};
 
 use super::log::{clean, patterns, window};
-use crate::usage::{LedgerLine, Tokens};
+use crate::fmt::{money, nano_dollars};
+use crate::usage::{hybrid_spend, local_day, LedgerLine, Tokens};
 
 const AFTER_HELP: &str = "\
 COST is US dollars at the catalog price when each request was made, or what
@@ -88,6 +89,12 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
     let path = crate::usage::path()?;
     let mut entries: Vec<LedgerLine> = crate::promptlog::read_lines(&path)
         .with_context(|| format!("read usage ledger {}", path.display()))?;
+    let note = match crate::config::hybrid() {
+        Ok(policy) if !args.json && !args.raw => {
+            hybrid_note(&entries, policy.daily_nano_usd, Local::now().date_naive())
+        }
+        _ => String::new(),
+    };
     filter(&mut entries, args, Utc::now())?;
 
     let out = if args.raw {
@@ -105,7 +112,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&row_json(&total, None))?
             )
         } else {
-            table(&[total], None)
+            table(&[total], None) + &note
         }
     } else {
         let rows = group(&entries, args.by);
@@ -113,7 +120,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
             let rows: Vec<Value> = rows.iter().map(|r| row_json(r, Some(args.by))).collect();
             format!("{}\n", serde_json::to_string_pretty(&rows)?)
         } else {
-            table(&rows, Some(args.by))
+            table(&rows, Some(args.by)) + &note
         }
     };
     crate::pager::emit("usage", &out, false)
@@ -224,9 +231,20 @@ fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
 
 /// The local calendar day of an RFC 3339 time.
 fn day(time: &str) -> String {
-    DateTime::parse_from_rfc3339(time)
-        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|_| "-".into())
+    local_day(time).map_or_else(|| "-".into(), |day| day.to_string())
+}
+
+/// The line under the table when a daily cap is set: today's spend against
+/// it, whatever the filters.
+fn hybrid_note(entries: &[LedgerLine], cap: Option<u64>, today: NaiveDate) -> String {
+    let Some(cap) = cap else {
+        return String::new();
+    };
+    format!(
+        "hybrid pairs spent {} of the {} daily cap today\n",
+        nano_dollars(hybrid_spend(entries, today)),
+        nano_dollars(cap)
+    )
 }
 
 /// Aligned columns as `llmman providers` prints; `by` is `None` for the
@@ -279,19 +297,6 @@ fn dollars(row: &Row) -> String {
     format!("{}{partial}", money(row.cost))
 }
 
-/// Two places above a cent, four below.
-fn money(value: f64) -> String {
-    if value == 0.0 {
-        "$0.00".into()
-    } else if value < 0.0001 {
-        "<$0.0001".into()
-    } else if value < 0.01 {
-        format!("${value:.4}")
-    } else {
-        format!("${value:.2}")
-    }
-}
-
 /// camelCase, as `verify --json`; `cost` is `null` without a price.
 fn row_json(row: &Row, by: Option<By>) -> Value {
     let mut value = json!({
@@ -335,6 +340,7 @@ mod tests {
         LedgerLine {
             entry,
             overflowed: false,
+            hybrid: None,
         }
     }
 
@@ -466,6 +472,23 @@ mod tests {
             ..Row::default()
         };
         assert_eq!(dollars(&free), "$0.00");
+    }
+
+    #[test]
+    fn the_note_sets_todays_hybrid_spend_against_the_cap() {
+        let mut entries = ledger();
+        entries[2].hybrid = Some("queue".into());
+        let today = local_day(&entries[2].entry.time).unwrap();
+        assert_eq!(hybrid_note(&entries, None, today), "");
+        assert_eq!(
+            hybrid_note(&entries, Some(5_000_000_000), today),
+            "hybrid pairs spent $1.50 of the $5.00 daily cap today\n"
+        );
+        let later = today + chrono::Days::new(2);
+        assert_eq!(
+            hybrid_note(&entries, Some(5_000_000_000), later),
+            "hybrid pairs spent $0.00 of the $5.00 daily cap today\n"
+        );
     }
 
     #[test]

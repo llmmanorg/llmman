@@ -424,6 +424,19 @@ pub(crate) fn record_scheduling_rejection() {
     record_scheduling_rejection_into(&REGISTRY);
 }
 
+fn record_hybrid_decision_into(store: &Mutex<Store>, side: &str, reason: &str) {
+    incr_into(
+        store,
+        "llmman_hybrid_decisions_total",
+        Labels::new(&[("side", side), ("reason", reason)]),
+    );
+}
+
+/// Records which half of a hybrid pair a request was sent to, and why.
+pub(crate) fn record_hybrid_decision(side: &str, reason: &str) {
+    record_hybrid_decision_into(&REGISTRY, side, reason);
+}
+
 /// One loaded model's live state, for `llmman_model_up`.
 pub(crate) struct ModelState {
     pub(crate) model: String,
@@ -711,6 +724,12 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
     counter(
         &mut out,
         store,
+        "llmman_hybrid_decisions_total",
+        "Hybrid pair routing decisions, by the side chosen and why.",
+    );
+    counter(
+        &mut out,
+        store,
         "llmman_http_requests_total",
         "Responses served, by matched route and status code.",
     );
@@ -825,6 +844,7 @@ mod tests {
                 "llmman_model_load_duration_seconds",
                 "llmman_model_load_oom_retries_total",
                 "llmman_model_unloads_total",
+                "llmman_hybrid_decisions_total",
                 "llmman_http_requests_total",
                 "llmman_http_request_ttfb_seconds",
                 "llmman_http_request_duration_seconds",
@@ -950,6 +970,23 @@ mod tests {
         }
         // And nothing invents a series for a reason that never happened.
         assert!(!rendered.contains("reason=\"idle\""), "{rendered}");
+    }
+
+    #[test]
+    fn hybrid_decisions_count_by_side_and_reason() {
+        let store = store();
+        record_hybrid_decision_into(&store, "cloud", "queue");
+        record_hybrid_decision_into(&store, "cloud", "queue");
+        record_hybrid_decision_into(&store, "local", "spending_cap");
+
+        let rendered = rendered(&store, &snapshot());
+        for series in [
+            "{side=\"cloud\",reason=\"queue\"} 2",
+            "{side=\"local\",reason=\"spending_cap\"} 1",
+        ] {
+            let line = format!("llmman_hybrid_decisions_total{series}\n");
+            assert!(rendered.contains(&line), "{line} in:\n{rendered}");
+        }
     }
 
     #[test]

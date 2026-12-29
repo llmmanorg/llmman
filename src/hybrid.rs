@@ -14,11 +14,13 @@
 //!
 //! [`route`] is mechanical, not semantic: a [`ROUTE_HEADER`] pin wins,
 //! otherwise a request too large for the local context goes to the
-//! provider, otherwise it stays here. Local is the default because the
-//! two mistakes are not equal: a worse local answer is recoverable,
-//! data sent to someone else's servers is not.
+//! provider, otherwise it stays here. [`queue_overflow`] is a further,
+//! opt-in rule for a local model with too many requests waiting. Local is
+//! the default because the two mistakes are not equal: a worse local answer
+//! is recoverable, data sent to someone else's servers is not.
 
 use crate::providers;
+use crate::usage::{Rate, Tokens};
 
 // ---------------------------------------------------------------------------
 // References
@@ -198,8 +200,25 @@ pub enum Reason {
     Pinned,
     /// The request is larger than the local side's context can hold.
     Overflow { bytes: u64, budget: u64 },
+    /// The local model has as many requests waiting as it is allowed.
+    Queue { waiting: u32, limit: u32 },
+    /// The local backend refused the request as over its context.
+    Refused,
     /// Nothing said otherwise.
     LocalFirst,
+}
+
+impl Reason {
+    /// How a reason is named in the usage ledger and in a metric label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Overflow { .. } => "size",
+            Self::Queue { .. } => "queue",
+            Self::Refused => "refused",
+            Self::LocalFirst => "default",
+        }
+    }
 }
 
 /// One routing decision: the side, and why.
@@ -229,6 +248,142 @@ pub fn route(pin: Option<Side>, request_bytes: Option<u64>, budget: Option<u64>)
             side: Side::Local,
             reason: Reason::LocalFirst,
         },
+    }
+}
+
+/// What the next request for a local model would find ahead of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backlog {
+    /// Loaded: `active` requests hold or wait for one of `slots`.
+    Loaded { active: u32, slots: u32 },
+    /// Not loaded: `waiting` requests for the load under way, 0 if none is.
+    Loading { waiting: u32 },
+    /// Nobody knows how many requests it serves at once.
+    Unknown,
+}
+
+/// Why the next request should not join `backlog`, when `limit` requests may
+/// already be waiting. While a model loads every request for it waits; one
+/// that finds no load under way always stays, or nothing would ever load.
+/// An unknown slot count is not guessed at: the request stays.
+pub fn queue_overflow(backlog: Backlog, limit: u32) -> Option<Reason> {
+    let (must_wait, waiting) = match backlog {
+        Backlog::Loaded { active, slots } => (active >= slots, active.saturating_sub(slots)),
+        Backlog::Loading { waiting } => (waiting > 0, waiting),
+        Backlog::Unknown => (false, 0),
+    };
+    (must_wait && waiting >= limit).then_some(Reason::Queue { waiting, limit })
+}
+
+/// The window and reply length assumed of a hosted model whose catalog entry
+/// has none.
+const ASSUMED_CONTEXT: u64 = 200_000;
+const ASSUMED_OUTPUT: u32 = 32_768;
+
+/// Most replies to one request an estimate counts: past what providers allow,
+/// and small enough not to overflow a day's total.
+const MOST_CHOICES: u64 = 1 << 16;
+
+/// What a request says of how much may be written in reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    limit: Option<u64>,
+    choices: Option<u64>,
+}
+
+impl Reply {
+    /// Reads the token limit `request` sets in one of `limits`, and its `n`.
+    /// The largest limit counts, as providers differ in which they heed. One
+    /// that is not a positive integer does not.
+    pub fn asked(request: Option<&serde_json::Value>, limits: &[&str]) -> Self {
+        let count = |field: &str| request?.get(field)?.as_u64().filter(|n| *n > 0);
+        Self {
+            limit: limits.iter().filter_map(|field| count(field)).max(),
+            choices: count("n"),
+        }
+    }
+
+    /// The most tokens of output from a model whose longest reply is `longest`.
+    fn most(self, longest: u64) -> u64 {
+        let choices = self.choices.unwrap_or(1).min(MOST_CHOICES);
+        self.limit
+            .map_or(longest, |limit| limit.min(longest))
+            .saturating_mul(choices)
+    }
+}
+
+/// What a request to a hosted model may cost, in billionths of a dollar.
+#[derive(Clone, Debug)]
+pub struct Estimate {
+    price: providers::Cost,
+    /// What `price` is multiplied by.
+    multiple: f64,
+    input: u64,
+    output: u64,
+}
+
+impl Estimate {
+    /// For a request of `request_bytes` to `model`: its body at
+    /// [`BYTES_PER_TOKEN`], or the whole window when it declared no length,
+    /// and the longest reply it lets the model give. `None` without a price.
+    pub fn of(model: &providers::Model, request_bytes: Option<u64>, reply: Reply) -> Option<Self> {
+        let window = model.max_context.unwrap_or(ASSUMED_CONTEXT);
+        Some(Self {
+            price: model.cost.clone()?,
+            multiple: 1.0,
+            input: request_bytes.map_or(window, |b| b.div_ceil(BYTES_PER_TOKEN).min(window)),
+            output: reply.most(model.max_output.unwrap_or(ASSUMED_OUTPUT).into()),
+        })
+    }
+
+    /// For a model with no known price: nothing.
+    pub fn unpriced() -> Self {
+        Self {
+            price: providers::Cost::flat(0.0, 0.0),
+            multiple: 1.0,
+            input: 0,
+            output: 0,
+        }
+    }
+
+    /// The same request in peak hours, where the provider has them.
+    pub fn at_peak(self) -> Self {
+        Self {
+            multiple: self.price.multiple("peak"),
+            ..self
+        }
+    }
+
+    /// With the longest reply.
+    pub fn most(&self) -> u64 {
+        self.with_output(self.output)
+    }
+
+    /// With a reply cut short after `reply_bytes`, also at
+    /// [`BYTES_PER_TOKEN`] and never past the longest. `reported` is what the
+    /// provider said of the prompt before that, if anything, and its rate.
+    pub fn cut_short(&self, reported: Option<(Tokens, Rate)>, reply_bytes: u64) -> u64 {
+        let output = reply_bytes.div_ceil(BYTES_PER_TOKEN).min(self.output);
+        match reported {
+            Some((tokens, rate)) => rate.cost_nano_usd(&Tokens {
+                output: tokens.output.max(output),
+                ..tokens
+            }),
+            None => self.with_output(output),
+        }
+    }
+
+    /// The prompt counts as written to the cache, and the output as
+    /// reasoning, where that costs more.
+    fn with_output(&self, output: u64) -> u64 {
+        let plain = Tokens::new(self.input, 0, 0, output);
+        let cached = Tokens::new(self.input, 0, self.input, output).with_cache_write_1h(self.input);
+        let rate = Rate::of(&self.price, self.input).times(self.multiple);
+        let cost = |tokens: Tokens| {
+            let reasoning = rate.cost_nano_usd(&tokens.with_reasoning(output));
+            rate.cost_nano_usd(&tokens).max(reasoning)
+        };
+        cost(plain).max(cost(cached))
     }
 }
 
@@ -513,6 +668,128 @@ mod tests {
                 reason: Reason::Pinned
             }
         );
+    }
+
+    #[test]
+    fn the_queue_rule_counts_requests_past_the_slots() {
+        let loaded = |active| Backlog::Loaded { active, slots: 2 };
+        let queue = |waiting, limit| Some(Reason::Queue { waiting, limit });
+        // A free slot is never a queue, even when none may wait.
+        assert_eq!(queue_overflow(loaded(1), 0), None);
+        assert_eq!(queue_overflow(loaded(2), 0), queue(0, 0));
+        // One may wait: the third request does, the fourth goes.
+        assert_eq!(queue_overflow(loaded(2), 1), None);
+        assert_eq!(queue_overflow(loaded(3), 1), queue(1, 1));
+        assert_eq!(queue_overflow(Backlog::Unknown, 0), None);
+    }
+
+    #[test]
+    fn a_loading_model_counts_all_its_requests_as_waiting() {
+        let loading = |waiting| Backlog::Loading { waiting };
+        // The first request has to start the load.
+        assert_eq!(queue_overflow(loading(0), 0), None);
+        assert!(queue_overflow(loading(1), 0).is_some());
+        assert_eq!(queue_overflow(loading(1), 2), None);
+        assert!(queue_overflow(loading(2), 2).is_some());
+    }
+
+    #[test]
+    fn an_estimate_covers_the_longest_reply_a_cache_write_and_reasoning() {
+        let mut model = providers::Model::new("m");
+        let most =
+            |model: &_, bytes| Estimate::of(model, bytes, Reply::default()).map(|e| e.most());
+        assert_eq!(most(&model, Some(4_000)), None, "no price");
+        model.cost = Some(providers::Cost::flat(3.0, 15.0));
+        model.max_output = Some(1_000);
+        model.max_context = Some(10_000);
+        // 1,000 tokens in at $3 and 1,000 out at $15, per million.
+        assert_eq!(most(&model, Some(4_000)), Some(18_000_000));
+        // No declared length: the whole window. A body past it: no more.
+        assert_eq!(most(&model, None), Some(45_000_000));
+        assert_eq!(most(&model, Some(1 << 30)), Some(45_000_000));
+        model.cost.as_mut().unwrap().cache_write = Some(3.75);
+        assert_eq!(most(&model, Some(4_000)), Some(18_750_000));
+        // The longer-lived write costs more, and may be the one asked for.
+        model.cost.as_mut().unwrap().cache_write_1h = Some(6.0);
+        assert_eq!(most(&model, Some(4_000)), Some(21_000_000));
+        model.cost.as_mut().unwrap().reasoning = Some(20.0);
+        assert_eq!(most(&model, Some(4_000)), Some(26_000_000));
+    }
+
+    #[test]
+    fn an_estimate_takes_the_requests_own_limit_times_n() {
+        let mut model = providers::Model::new("m");
+        model.cost = Some(providers::Cost::flat(0.0, 1.0));
+        model.max_output = Some(1_000);
+        let output = |request: serde_json::Value| {
+            let reply = Reply::asked(Some(&request), &["max_completion_tokens", "max_tokens"]);
+            Estimate::of(&model, Some(4), reply).unwrap().most() / 1_000
+        };
+        for (request, tokens) in [
+            (serde_json::json!({}), 1_000),
+            (serde_json::json!({ "max_tokens": 10 }), 10),
+            (serde_json::json!({ "max_completion_tokens": 10 }), 10),
+            (serde_json::json!({ "max_tokens": 5_000 }), 1_000),
+            (serde_json::json!({ "max_tokens": 10, "n": 3 }), 30),
+            (serde_json::json!({ "n": 3 }), 3_000),
+            (serde_json::json!({ "max_tokens": 10, "n": 0 }), 10),
+            // Either may be the one that is heeded.
+            (
+                serde_json::json!({ "max_completion_tokens": 10, "max_tokens": 20 }),
+                20,
+            ),
+            (
+                serde_json::json!({ "max_completion_tokens": 0, "max_tokens": 20 }),
+                20,
+            ),
+            (serde_json::json!({ "max_tokens": u64::MAX }), 1_000),
+            (serde_json::json!({ "n": u64::MAX }), 1_000 * MOST_CHOICES),
+        ] {
+            assert_eq!(output(request.clone()), tokens, "{request}");
+        }
+        for ignored in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("10"),
+            serde_json::Value::Null,
+        ] {
+            let request = serde_json::json!({ "max_tokens": ignored, "n": ignored });
+            assert_eq!(output(request.clone()), 1_000, "{request}");
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_short_costs_the_prompt_and_the_output_so_far() {
+        let mut model = providers::Model::new("m");
+        model.cost = Some(providers::Cost::flat(3.0, 15.0));
+        model.max_output = Some(1_000);
+        let estimate = Estimate::of(&model, Some(4_000), Reply::default()).unwrap();
+        assert_eq!(estimate.cut_short(None, 0), 3_000_000);
+        assert_eq!(estimate.cut_short(None, 397), 4_500_000);
+        assert_eq!(estimate.cut_short(None, 1 << 30), estimate.most());
+        // The provider's own prompt count, with a placeholder for the output.
+        let rate = Rate::of(model.cost.as_ref().unwrap(), 10);
+        let reported = Some((Tokens::new(10, 0, 0, 1), rate));
+        assert_eq!(estimate.cut_short(reported, 0), 45_000);
+        assert_eq!(estimate.cut_short(reported, 400), 1_530_000);
+    }
+
+    #[test]
+    fn an_estimate_doubles_in_peak_hours_where_the_provider_charges_double() {
+        let mut model = providers::Model::new("m");
+        model.max_output = Some(1_000);
+        for (modes, multiple) in [(vec![], 1), (vec![("peak".to_string(), 2.0)], 2)] {
+            model.cost = Some(providers::Cost {
+                modes,
+                ..providers::Cost::flat(3.0, 15.0)
+            });
+            let estimate = Estimate::of(&model, Some(4_000), Reply::default()).unwrap();
+            assert_eq!(estimate.most(), 18_000_000);
+            let peak = estimate.at_peak();
+            assert_eq!(peak.most(), 18_000_000 * multiple);
+            assert_eq!(peak.cut_short(None, 0), 3_000_000 * multiple);
+        }
     }
 
     #[test]

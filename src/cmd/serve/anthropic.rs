@@ -24,6 +24,7 @@ use super::{
     aggregation, backend_wire_model, chat_body, repeat_penalty_applies, send_chat_completion,
     AppError, AppState, LoadOptions, Target,
 };
+use crate::hybrid::Reply;
 use crate::wire::anthropic::MESSAGES_ROUTE;
 use crate::wire::messages;
 
@@ -57,6 +58,7 @@ pub(super) async fn handle_anthropic_messages(
         &model_ref,
         Some(&headers),
         opts,
+        Reply::asked(Some(&raw), &["max_tokens"]),
         |model, target, guard| anthropic_messages_to(&state, &headers, &raw, model, target, guard),
     )
     .await

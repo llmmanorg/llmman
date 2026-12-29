@@ -52,6 +52,11 @@ Use `llmman usage --raw --limited` to list just the replies that hit a
 limit, including those with no counts. The filter also works with summaries
 and other filters, for example `llmman usage --limited --since yesterday --by model`.
 
+A request a [hybrid pair](providers.md#hybrid-model-pairs) sent to its hosted
+half has `"hybrid"` with the reason: `pinned`, `size`, `queue` or `refused`.
+With a [daily cap](providers.md#spending-cap) set, the table ends with today's
+total for those requests against it, whatever the filters.
+
 Use a CLI that understands `overflowed` to export `usage.jsonl`. Older CLIs
 silently drop the flag and skip rows with null tokens. After a rollback,
 you can repeat the export with the newer CLI using the original ledger.

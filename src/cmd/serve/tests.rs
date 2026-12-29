@@ -1,6 +1,6 @@
 use super::anthropic::relay_anthropic_messages;
 use super::backend::would_use_mlx;
-use super::hybrid::{request_pin, resolve_hybrid_side, with_hybrid_fallback};
+use super::hybrid::{request_pin, with_hybrid_fallback};
 use super::openai::{
     apply_default_repeat_penalty, decode_f32s, encode_f32s, forward_openai_request, handle_tts,
     proxy_openai_generation_to, DEFAULT_TRANSCRIPTION_PROMPT,
@@ -1857,6 +1857,18 @@ fn pair(reference: &'static str) -> crate::hybrid::Pair<'static> {
     crate::hybrid::split_ref(reference).expect("test reference must be a pair")
 }
 
+/// The half a generation request goes to.
+async fn resolve_hybrid_side(
+    state: &AppState,
+    pair: &crate::hybrid::Pair<'_>,
+    headers: Option<&HeaderMap>,
+) -> Result<String, AppError> {
+    let opts = LoadOptions::default();
+    let chosen =
+        super::hybrid::resolve_hybrid_side(state, pair, headers, opts, Task::Generate).await?;
+    Ok(chosen.model)
+}
+
 /// What comes back is one half's own ordinary reference, with
 /// nothing left for anything downstream to special-case.
 #[tokio::test]
@@ -2334,7 +2346,7 @@ async fn a_local_refusal_is_retried_on_the_hosted_half_unless_pinned() {
         let calls = AtomicUsize::new(0);
         let remote_seen = AtomicUsize::new(0);
         let (calls, remote_seen, local) = (&calls, &remote_seen, &local);
-        let result = with_hybrid_fallback(PAIR, Some(&headers), resolve, |model, target, _| {
+        let send = |model: String, target: Target, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             async move {
                 if target.is_remote() {
@@ -2362,8 +2374,9 @@ async fn a_local_refusal_is_retried_on_the_hosted_half_unless_pinned() {
                     )),
                 }
             }
-        })
-        .await;
+        };
+        let retry = |_, _| async { true };
+        let result = with_hybrid_fallback(PAIR, Some(&headers), resolve, retry, send).await;
         (
             result.map(|r| r.status()).map_err(|e| e.1),
             calls.load(Ordering::SeqCst),
@@ -3680,9 +3693,11 @@ async fn an_unconfirmed_container_is_not_dropped_as_a_crashed_backend() {
     assert!(stop_all(&state, vec![unloaded]).await.is_err());
 
     assert!(check_running(&state, "m").await.is_none());
-    assert!(check_running_by_digest(&state, "m", &digest, None)
-        .await
-        .is_none());
+    assert!(
+        check_running_by_digest(&state, "m", &digest, None, &mut None)
+            .await
+            .is_none()
+    );
     let err = refuse_unconfirmed(&state, "m", &digest).await.unwrap_err();
     assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
     assert!(state.0.manager.lock().await.running.contains_key("m"));
@@ -8262,10 +8277,14 @@ async fn a_model_at_another_window_is_not_reused_for_a_request_that_names_one() 
         .running
         .insert(key.clone(), loaded_with(Some(40960), Some(40960)));
 
-    assert!(check_running_for(&state, &key, Some(4096)).await.is_none());
+    assert!(check_running_for(&state, &key, Some(4096), &mut None)
+        .await
+        .is_none());
     assert_eq!(in_flight(&state, &key).await, 0);
     for ctx in [None, Some(40960), Some(1 << 20)] {
-        let (_, guard) = check_running_for(&state, &key, ctx).await.unwrap();
+        let (_, guard) = check_running_for(&state, &key, ctx, &mut None)
+            .await
+            .unwrap();
         assert_eq!(in_flight(&state, &key).await, 1);
         drop(guard);
         for _ in 0..100 {
@@ -8383,7 +8402,9 @@ async fn a_model_waiting_to_be_retired_takes_no_new_requests() {
     assert!(!waiting.is_finished(), "and waits for the request");
     for ctx in [None, Some(40960), Some(4096)] {
         assert!(
-            check_running_for(&state, &key, ctx).await.is_none(),
+            check_running_for(&state, &key, ctx, &mut None)
+                .await
+                .is_none(),
             "{ctx:?}"
         );
     }
@@ -8391,7 +8412,9 @@ async fn a_model_waiting_to_be_retired_takes_no_new_requests() {
 
     waiting.abort();
     let _ = waiting.await;
-    let (_, guard) = check_running_for(&state, &key, None).await.unwrap();
+    let (_, guard) = check_running_for(&state, &key, None, &mut None)
+        .await
+        .unwrap();
     drop(guard);
 
     let waiting = retire();
