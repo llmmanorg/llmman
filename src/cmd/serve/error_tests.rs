@@ -318,16 +318,30 @@ async fn completions_refuse_a_suffix_only_for_a_local_llama_server() {
         state.0.manager.lock().await.running.insert(key, loaded);
     }
 
+    // When the llama-server model was last active, once no request holds it.
+    let idle_since = async || loop {
+        let key = running_key(&state, llama);
+        let mgr = state.0.manager.lock().await;
+        let loaded = &mgr.running[&key];
+        if loaded.in_flight == 0 {
+            break loaded.last_active;
+        }
+        drop(mgr);
+        tokio::task::yield_now().await;
+    };
+
     for stream in [false, true] {
         let ask = |model: &str, suffix: Value| {
             let body = json!({ "model": model, "prompt": "a", "suffix": suffix, "stream": stream });
             call(&state, "POST", "/v1/completions", body.to_string())
         };
+        let before = idle_since().await;
         let (status, _, reply) = ask(llama, json!("}")).await;
         assert_eq!(status, 400);
         let told = error_text(OpenAi, status, &reply, llama);
         assert!(told.contains("suffix is not supported"), "{told}");
         assert!(seen.lock().unwrap().is_empty(), "the engine was asked");
+        assert_eq!(idle_since().await, before, "a refusal is not activity");
 
         for (model, suffix) in [
             (llama, json!("")),
