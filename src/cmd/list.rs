@@ -62,16 +62,33 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;
     let mut images = store.list()?;
+    let had_any = !images.is_empty();
 
-    if let Some(filter) = &args.reference {
+    let filter = args
+        .reference
+        .as_deref()
+        .map(crate::shortnames::resolve)
+        .transpose()?;
+    if let Some(filter) = &filter {
         // Resolve once up front so an invalid filter surfaces its
         // validation error instead of silently matching nothing and
         // printing an empty table.
-        let filter = crate::shortnames::resolve(filter)?;
-        images.retain(|i| matches_filter(&i.reference, &filter));
+        images.retain(|i| matches_filter(&i.reference, filter));
     }
 
     if images.is_empty() {
+        // On stderr, so stdout stays as scripts expect; `--format` is for
+        // scripts, so it gets neither.
+        if args.format.is_none() {
+            match &filter {
+                Some(filter) if had_any => {
+                    eprintln!("No stored model matches {filter}. `llmman list` shows all of them.")
+                }
+                _ => eprintln!(
+                    "No models yet. Find one with `llmman search QUERY`, then `llmman pull MODEL`."
+                ),
+            }
+        }
         return Ok(());
     }
 
