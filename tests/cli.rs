@@ -745,6 +745,17 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                         .to_string(),
                     ),
                     ("POST", "/api/show") => ("200 OK", "{\"capabilities\":[\"completion\"]}\n".to_string()),
+                    ("POST", "/api/push" | "/api/pull" | "/api/generate")
+                        if body.contains("refused-model") =>
+                    {
+                        (
+                            "404 Not Found",
+                            "{\"error\":\"model not found: docker.io/ai/refused-model\"}\n".to_string(),
+                        )
+                    }
+                    ("POST", "/api/push") if body.contains("behind-a-proxy") => {
+                        ("502 Bad Gateway", "<h1>Bad Gateway</h1>\n".to_string())
+                    }
                     ("POST", "/api/chat") if body.contains("refuse me") => {
                         ("400 Bad Request", "{\"error\":\"refused\"}\n".to_string())
                     }
@@ -918,6 +929,31 @@ fn pull_against_fake_daemon(reference: &str) -> (std::process::Output, String, S
         String::from_utf8_lossy(&out.stderr)
     );
     (out, shown, seen)
+}
+
+/// A refusal shows the server's message alone, and the status and raw body
+/// only when the answer holds no message, as from a proxy in front of it.
+#[test]
+fn a_refused_pull_push_or_stop_prints_the_servers_message() {
+    let (addr, _) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let stderr = |args: [&str; 2]| {
+        let out = llmman_at(&addr, home.path()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for command in ["pull", "push", "stop"] {
+        assert_eq!(
+            stderr([command, "refused-model"]).trim_end(),
+            "Error: model not found: docker.io/ai/refused-model",
+            "{command}"
+        );
+    }
+    let proxied = stderr(["push", "behind-a-proxy"]);
+    assert!(
+        proxied.contains("server returned 502 Bad Gateway: <h1>Bad Gateway</h1>"),
+        "{proxied}"
+    );
 }
 
 /// Magnet links and `.torrent` URLs carry `&`, `?`, `=` and `%`: `pull` must

@@ -1540,7 +1540,11 @@ pub fn stream_progress_with(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
-        anyhow::bail!("{path} {shown}: server returned {status}: {body}");
+        anyhow::bail!(
+            "{}",
+            api_error(&body)
+                .unwrap_or_else(|| format!("{path} {shown}: server returned {status}: {body}"))
+        );
     }
 
     let mut progress = PullProgress::new(&shown, ProgressDrawTarget::stderr);
@@ -1879,9 +1883,10 @@ pub fn push(reference: &str) -> anyhow::Result<Option<String>> {
 /// `Ok(false)` is the daemon's "no such model" answer, which `llmman
 /// stop` renders as its error; `Ok(true)` covers a model loaded or not,
 /// which the unload does not distinguish, matching ollama. Any other
-/// failure is reported with its status and body, a 404 included: a proxy
-/// in front of the daemon answers 404 too, and "couldn't find model"
-/// would be the wrong story for that.
+/// failure is reported with the server's own message, or its status and
+/// body when there is none, a 404 included: a proxy in front of the
+/// daemon answers 404 too, and "couldn't find model" would be the wrong
+/// story for that.
 pub fn unload(reference: &str) -> anyhow::Result<bool> {
     let resp = client()?
         .post(format!("{}/api/generate", server()))
@@ -1896,7 +1901,11 @@ pub fn unload(reference: &str) -> anyhow::Result<bool> {
     if status == reqwest::StatusCode::NOT_FOUND && is_model_not_found_body(&body, reference) {
         return Ok(false);
     }
-    anyhow::bail!("stop {reference}: server returned {status}: {body}");
+    anyhow::bail!(
+        "{}",
+        api_error(&body)
+            .unwrap_or_else(|| format!("stop {reference}: server returned {status}: {body}"))
+    );
 }
 
 /// Loads `reference` and reports the context window the runner actually
