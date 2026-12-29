@@ -316,6 +316,99 @@ pub fn cncf_manifest_parts(
     Ok((cfg_data, manifest))
 }
 
+/// A licence file from disk, stored like one found in the source repository.
+pub struct LicenseFile {
+    name: String,
+    pub data: Vec<u8>,
+}
+
+impl LicenseFile {
+    pub fn read(path: &Path) -> Result<Self> {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        anyhow::ensure!(
+            crate::sources::is_license_file(name),
+            "{}: a licence file is stored under its own name, which must be LICENSE, LICENCE, \
+             NOTICE, USE_POLICY or USAGE_POLICY, optionally with .txt or .md",
+            path.display()
+        );
+        let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        anyhow::ensure!(!data.is_empty(), "{} is empty", path.display());
+        Ok(Self {
+            name: name.to_string(),
+            data,
+        })
+    }
+
+    /// Reads every path; two files cannot share a name.
+    pub fn read_all(paths: &[PathBuf]) -> Result<Vec<Self>> {
+        let mut files: Vec<Self> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file = Self::read(path)?;
+            anyhow::ensure!(
+                !files.iter().any(|f| f.replaces(&file.name)),
+                "two licence files are named {}",
+                file.name
+            );
+            files.push(file);
+        }
+        Ok(files)
+    }
+
+    /// Whether this file takes the place of the source's file at `path`.
+    pub fn replaces(&self, path: &str) -> bool {
+        self.name.eq_ignore_ascii_case(path)
+    }
+
+    pub fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            media_type: MEDIA_TYPE_MODEL_DOC_RAW.to_string(),
+            digest: format!("sha256:{:x}", Sha256::digest(&self.data)),
+            size: self.data.len() as i64,
+            annotations: Some(BTreeMap::from([(
+                ANNOTATION_FILEPATH.to_string(),
+                self.name.clone(),
+            )])),
+            ..Default::default()
+        }
+    }
+}
+
+/// Adds `licenses` to the model staged under `reference`, in place of files of
+/// the same name.
+pub fn add_license_files(
+    layout_dir: &Path,
+    reference: &str,
+    licenses: &[LicenseFile],
+) -> Result<()> {
+    if licenses.is_empty() {
+        return Ok(());
+    }
+    let staged = read_manifest_ref(layout_dir, reference)?;
+    let mut manifest: Manifest = serde_json::from_slice(&read_blob(layout_dir, &staged.digest)?)?;
+    manifest.layers.retain(|l| {
+        !l.annotation(ANNOTATION_FILEPATH)
+            .is_some_and(|path| licenses.iter().any(|f| f.replaces(path)))
+    });
+    for file in licenses {
+        write_blob(layout_dir, MEDIA_TYPE_MODEL_DOC_RAW, &file.data)?;
+        manifest.layers.push(file.descriptor());
+    }
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&read_blob(layout_dir, &manifest.config.digest)?)?;
+    config["modelfs"]["diffIds"] = manifest.layers.iter().map(|l| l.digest.clone()).collect();
+    manifest.config = write_blob(
+        layout_dir,
+        MEDIA_TYPE_MODEL_CONFIG,
+        &serde_json::to_vec(&config)?,
+    )?;
+    let desc = write_blob(
+        layout_dir,
+        MEDIA_TYPE_IMAGE_MANIFEST,
+        &serde_json::to_vec(&manifest)?,
+    )?;
+    write_manifest_ref(layout_dir, reference, desc)
+}
+
 // ---------------------------------------------------------------------------
 // Blob storage — mirrors shared_oci.go's blobPath/readBlob/writeBlob/
 // writeBlobStream/blobExists.
@@ -1175,6 +1268,65 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains_key(ANNOTATION_REVISION));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn add_license_files_replaces_a_file_of_the_same_name() {
+        let dir = tempfile();
+        ensure_layout(&dir).unwrap();
+        manifest_and_config(&dir, "");
+        let license = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            LicenseFile::read(&path).unwrap()
+        };
+        let add = |licenses: &[LicenseFile]| {
+            add_license_files(&dir, "owner/repo:tag", licenses).unwrap();
+            read_manifest_ref(&dir, "owner/repo:tag").unwrap().digest
+        };
+
+        let plain = add(&[]);
+        let first = add(&[license("LICENSE", "old")]);
+        assert_ne!(first, plain);
+        assert_eq!(add(&[license("LICENSE", "old")]), first);
+        assert_ne!(
+            add(&[license("license", "new"), license("NOTICE", "n")]),
+            first
+        );
+
+        let (manifest, config) = read_manifest_and_config(&dir, "owner/repo:tag");
+        let digests: Vec<&str> = manifest.layers.iter().map(|l| l.digest.as_str()).collect();
+        assert_eq!(config["modelfs"]["diffIds"], serde_json::json!(digests));
+        let added = &manifest.layers[1..];
+        let paths: Vec<_> = added
+            .iter()
+            .map(|l| l.annotation(ANNOTATION_FILEPATH).unwrap())
+            .collect();
+        assert_eq!(paths, ["license", "NOTICE"]);
+        assert_eq!(read_blob(&dir, &added[0].digest).unwrap(), b"new");
+        assert_eq!(added[0].media_type, MEDIA_TYPE_MODEL_DOC_RAW);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn license_files_need_a_license_name_and_text() {
+        let dir = tempfile();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        std::fs::create_dir(dir.join("other")).unwrap();
+        let paths = [write("LICENSE", "terms"), write("USE_POLICY.md", "policy")];
+        assert_eq!(LicenseFile::read_all(&paths).unwrap().len(), 2);
+
+        let refused = |paths: &[PathBuf]| LicenseFile::read_all(paths).err().unwrap().to_string();
+        assert!(refused(&[write("terms.md", "t")]).contains("must be LICENSE"));
+        assert!(refused(&[write("NOTICE", "")]).contains("is empty"));
+        assert!(refused(&[dir.join("LICENCE")]).contains("read "));
+        let twice = [paths[0].clone(), write("other/license", "t")];
+        assert!(refused(&twice).contains("two licence files"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

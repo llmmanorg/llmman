@@ -326,7 +326,7 @@ fn format_value(v: &crate::gguf::Value) -> String {
 }
 
 /// Finds and reads a manifest layer that looks like a license file
-/// (`LICENSE`, `LICENSE.txt`, `LICENSE.md`, case-insensitive) — or, for a
+/// (`LICENSE` or `LICENCE`, any extension, case-insensitive) — or, for a
 /// GGUF file, falls back to any `general.license*` metadata string.
 fn find_license(
     store: &OciStore,
@@ -345,7 +345,7 @@ fn find_license(
             .and_then(|f| f.to_str())
             .unwrap_or(filepath)
             .to_lowercase();
-        if base == "license" || base.starts_with("license.") {
+        if matches!(base.split('.').next(), Some("license" | "licence")) {
             if let Ok(text) = crate::modelpack::read_layer_text(store, layer) {
                 return Some(text);
             }

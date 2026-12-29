@@ -89,7 +89,11 @@ pub async fn pull(reference: &str, layout_dir: &Path, progress_key: &str) -> Res
 ///
 /// `changed` is always true on success, like `crate::hf::transfer`'s
 /// podman fallback: `ffi::push` doesn't report whether anything changed.
-pub async fn transfer(reference: &str, destination: &str) -> Result<crate::ffi::TransferOutcome> {
+pub async fn transfer(
+    reference: &str,
+    destination: &str,
+    licenses: &[oci::LicenseFile],
+) -> Result<crate::ffi::TransferOutcome> {
     let tmp = std::env::temp_dir().join(format!(
         "llmman-source-transfer-{}-{}",
         std::process::id(),
@@ -107,6 +111,7 @@ pub async fn transfer(reference: &str, destination: &str) -> Result<crate::ffi::
         },
     )
     .await
+    .and_then(|()| oci::add_license_files(&tmp, destination, licenses))
     .and_then(|()| {
         crate::ffi::push(
             tmp.to_str()
@@ -231,6 +236,20 @@ pub(crate) fn relative_to_prefix<'a>(key: &'a str, prefix: &str) -> Option<&'a s
 // Media-type classification (CNCF ModelPack)
 // ---------------------------------------------------------------------------
 
+/// True for a file that must travel with a model, by its name: a licence, a
+/// notice or a use policy, in any case, without extension or as `.txt`/`.md`.
+pub(crate) fn is_license_file(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let stem = base
+        .strip_suffix(".txt")
+        .or_else(|| base.strip_suffix(".md"))
+        .unwrap_or(&base);
+    matches!(
+        stem,
+        "license" | "licence" | "notice" | "use_policy" | "usage_policy"
+    )
+}
+
 /// Maps a file extension to the CNCF model layer media type to store it
 /// under. The raw (non-tar) variants, since each file becomes its own
 /// uncompressed blob.
@@ -250,9 +269,13 @@ pub fn classify_file(name: &str) -> &'static str {
         "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "model" | "tiktoken"
         | "vocab" | "merges" | "spm" | "jinja" => oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW,
         // Keep `.txt` configs (vocab, merges, prompts, labels, etc.) as
-        // weight-config so serving extracts them; only README/LICENSE `.txt`
-        // files are docs.
-        "txt" if !lower.starts_with("readme") && !lower.starts_with("licen") => {
+        // weight-config so serving extracts them; only README and licence
+        // `.txt` files are docs.
+        "txt"
+            if !lower.starts_with("readme")
+                && !lower.starts_with("licen")
+                && !is_license_file(&lower) =>
+        {
             oci::MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW
         }
         "py" | "sh" | "js" | "ts" => oci::MEDIA_TYPE_MODEL_CODE_RAW,
@@ -295,6 +318,7 @@ pub(crate) fn should_pack(path: &str) -> bool {
         && (classify_file(path) != oci::MEDIA_TYPE_MODEL_DOC_RAW
             || base.starts_with("readme")
             || base.starts_with("licen")
+            || is_license_file(&base)
             || base.ends_with(".txt")
             || base.ends_with(".md"))
 }
@@ -964,6 +988,8 @@ mod tests {
             "LICENSE.txt",
             "LICENCE.txt",
             "docs/license-apache.txt",
+            "NOTICE.txt",
+            "USE_POLICY.txt",
         ] {
             assert_eq!(
                 classify_file(doc_txt),
@@ -995,6 +1021,7 @@ mod tests {
             "handler.py",
             "README.md",
             "LICENSE",
+            "NOTICE",
             "vocab.txt",
         ] {
             assert!(should_pack(f), "{f} should be packed");

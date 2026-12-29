@@ -1,7 +1,10 @@
+use std::path::PathBuf;
+
 use anyhow::Context;
 use clap::Args;
 
 use crate::ffi;
+use crate::hf::oci::LicenseFile;
 use crate::hf::ClassifiedRef;
 
 #[derive(Args, Debug)]
@@ -23,6 +26,14 @@ pub struct TransferArgs {
     /// Set LLMMAN_SIGN_PASSWORD (or COSIGN_PASSWORD) for an encrypted key.
     #[arg(long, value_name = "PATH")]
     pub sign_key: Option<String>,
+
+    /// Add this licence file to the model, stored under its own name like one
+    /// found in the source; repeatable. The name must be LICENSE, LICENCE,
+    /// NOTICE, USE_POLICY or USAGE_POLICY, optionally with .txt or .md, and the
+    /// file replaces one of the same name in the source. Not for a registry
+    /// source, which is copied unchanged.
+    #[arg(long = "license-file", value_name = "PATH")]
+    pub license_files: Vec<PathBuf>,
 
     #[command(flatten)]
     pub hf_token: super::hf_token::HfTokenArgs,
@@ -68,6 +79,7 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(crate::verify::check_signing_key)
         .transpose()?;
+    let licenses = LicenseFile::read_all(&args.license_files)?;
 
     // This process fetches, so a token from the environment needs no help.
     let hf_token = args.hf_token.explicit()?;
@@ -86,13 +98,21 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
                 &reference,
                 &destination,
                 hf_token.as_ref().map(|t| t.as_str()),
+                &licenses,
             )
             .await
             .map(|o| (o, true)),
-            ClassifiedRef::Source(reference) => crate::sources::transfer(&reference, &destination)
-                .await
-                .map(|o| (o, true)),
+            ClassifiedRef::Source(reference) => {
+                crate::sources::transfer(&reference, &destination, &licenses)
+                    .await
+                    .map(|o| (o, true))
+            }
             ClassifiedRef::Other(normalized) => {
+                anyhow::ensure!(
+                    licenses.is_empty(),
+                    "--license-file cannot be used with {normalized}: a model from a registry is \
+                     copied unchanged, so its digest and signatures stay valid"
+                );
                 // An OCI source gets the same policy a pull would apply,
                 // reported before the transfer rather than after it —
                 // both so the warning arrives before a multi-gigabyte

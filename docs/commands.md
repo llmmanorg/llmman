@@ -19,7 +19,7 @@ reference; this is the one-line summary of each subcommand.
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
 | `push`    | Push a local image to a registry, or to another machine that runs llmman over ssh (`llmman push user@host:gemma4`; `--as NAME`, `--force`, `--dry-run`, `--quiet`, `--ssh-command`, `--remote-llmman`, see [ssh.md](ssh.md)) |
-| `transfer` | Transfer an image directly from one location to another (e.g. HuggingFace to an OCI registry) |
+| `transfer` | Transfer an image directly from one location to another (e.g. HuggingFace to an OCI registry); `--license-file` adds a licence the source lacks (see [Licence files](#licence-files)) |
 | `cp`      | Copy a local image to a new reference |
 | `rm`      | Remove a local image |
 | `show`    | Show a local model's architecture, parameters, license, and template |
@@ -132,3 +132,22 @@ non-ASCII ordering follows the host platform's native filename comparison).
 Leaving `SOURCE_DATE_EPOCH` unset or empty falls back to the current time; a
 non-numeric, signed, or out-of-range value fails the build instead of silently
 falling back.
+
+## Licence files
+
+`pull` and `transfer` keep the licence files at the top of a Hugging Face
+repository: `LICENSE`, `LICENCE`, `NOTICE`, `USE_POLICY` and `USAGE_POLICY`, in
+any case, with no extension, `.txt` or `.md`.
+
+Some repositories, often GGUF or quantized ones, leave out the licence of the
+original model. `transfer --license-file PATH` adds it from disk, stored like
+one found in the source. The option is repeatable, the file must have one of
+the names above, and it replaces a file of the same name in the source:
+
+```sh
+llmman transfer --license-file ./LICENSE hf.co/owner/model-GGUF registry.example.com/owner/model:v1
+```
+
+Repeating the command pushes nothing until the source or a licence file
+changes. A registry source is copied unchanged, so it does not take the option.
+For `build`, put the licence file in `CONTEXT_DIR`.

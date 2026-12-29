@@ -169,7 +169,7 @@ async fn pull_from_scoped(
             let draft = encoder
                 .as_ref()
                 .and_then(|enc| api::select_speculative_draft(&files, &shards[0], enc));
-            let license = api::select_license_file(&files);
+            let licenses = api::select_license_files(&files);
             // what a diffusion model takes from other repositories, resolved before
             // anything downloads so the space check covers it too
             let mut borrowed: Vec<(&str, super::RepoFile)> = Vec::new();
@@ -190,7 +190,7 @@ async fn pull_from_scoped(
                 .chain(borrowed.iter().map(|(_, b)| &b.file))
                 .chain(mmproj.iter())
                 .chain(encoder.iter())
-                .chain(license.iter())
+                .chain(licenses.iter())
                 .collect();
             ensure_room(reference, layout_dir, &wanted)?;
 
@@ -239,9 +239,7 @@ async fn pull_from_scoped(
                     Layer::OptionalBorrowed(oci::ROLE_SPECULATIVE_DRAFT),
                 ));
             }
-            if let Some(lic) = &license {
-                jobs.push(Job::new(here, lic, Layer::License));
-            }
+            jobs.extend(licenses.iter().map(|f| Job::new(here, f, Layer::License)));
             let layers = download_jobs(&fetcher, jobs).await?;
             oci::build_cncf_manifest(
                 layout_dir,
