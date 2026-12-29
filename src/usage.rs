@@ -31,6 +31,7 @@
 
 #[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -359,9 +360,26 @@ impl Dialect {
             Self::OpenAi => &[b"usage", b"timings"],
             // `message_stop` closes the stream the last `message_delta` is in.
             Self::Anthropic => &[b"usage", b"message_stop"],
-            _ => &[b"usage"],
+            // See `is_responses_end`: these close a stream, usage or not.
+            Self::Responses => &[
+                b"usage",
+                b"\"response.completed\"",
+                b"\"response.incomplete\"",
+                b"\"response.failed\"",
+            ],
+            Self::Gemini => &[b"usage"],
         }
     }
+}
+
+/// Whether a reply of this content type is a stream of events or lines.
+pub(crate) fn is_stream(content_type: Option<&str>) -> bool {
+    let essence = content_type
+        .and_then(|ct| ct.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence == "text/event-stream" || essence.ends_with("ndjson")
 }
 
 /// Which counters a reply reported: a counter left out reads as zero in
@@ -746,8 +764,11 @@ pub struct Decoder {
     stopped: bool,
     /// A Messages stream's `message_delta` has reported the output.
     delta_output: bool,
+    /// The reply said it was over ([`Decoder::ended`]).
+    closed: bool,
     /// The reply said it failed, after a success status.
     failed: bool,
+    generation: Option<Duration>,
 }
 
 impl Decoder {
@@ -782,16 +803,7 @@ impl Decoder {
     /// daemon asked for on a client's behalf is dropped from what
     /// [`Decoder::feed`] returns.
     pub fn new(dialect: Dialect, content_type: Option<&str>, strip: bool) -> Self {
-        let essence = content_type
-            .and_then(|ct| ct.split(';').next())
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        Self::of(
-            dialect,
-            essence == "text/event-stream" || essence.ends_with("ndjson"),
-            strip,
-        )
+        Self::of(dialect, is_stream(content_type), strip)
     }
 
     fn of(dialect: Dialect, lines: bool, strip: bool) -> Self {
@@ -819,7 +831,9 @@ impl Decoder {
             reported: false,
             stopped: false,
             delta_output: false,
+            closed: false,
             failed: false,
+            generation: None,
         }
     }
 
@@ -864,6 +878,12 @@ impl Decoder {
         self.limit_hit
     }
 
+    /// Whether the reply is whole: its dialect's closing event has come, or
+    /// it was one document. One past a limit is taken for whole.
+    pub fn ended(&self) -> bool {
+        self.closed || self.complete || self.stopped || self.limit_hit
+    }
+
     /// Whether the reply carried an error, such as a stream's error event.
     pub fn failed(&self) -> bool {
         self.failed
@@ -873,6 +893,11 @@ impl Decoder {
     /// placeholder it starts with.
     pub fn awaits_output(&self) -> bool {
         self.lines && self.dialect == Dialect::Anthropic && !self.delta_output
+    }
+
+    /// How long the engine said it spent generating the output.
+    pub fn generation(&self) -> Option<Duration> {
+        self.generation
     }
 
     /// Reads a chunk; returns what to send on in its place.
@@ -1040,6 +1065,7 @@ impl Decoder {
     fn line(&mut self, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
+        self.watch(line, payload);
         // Quoted text cannot match: its own quotes are escaped.
         if !self.marked(payload) && !contains(payload, b"\"error\"") {
             return;
@@ -1047,6 +1073,19 @@ impl Decoder {
         if let Ok(value) = serde_json::from_slice::<Value>(payload) {
             self.read(&value);
         }
+    }
+
+    /// Notes a line that ends the reply without parsing it.
+    fn watch(&mut self, line: &[u8], payload: &[u8]) {
+        self.failed |= line == b"event: error";
+        self.closed |= match self.dialect {
+            Dialect::OpenAi => payload == b"[DONE]",
+            // Its closing event is parsed.
+            Dialect::Responses => false,
+            Dialect::Anthropic => line == b"event: message_stop",
+            Dialect::Ollama => contains(payload, b"\"done\":true"),
+            Dialect::Gemini => contains(payload, b"\"finishReason\":"),
+        };
     }
 
     /// One JSON document (an array for Gemini without `alt=sse`), or
@@ -1096,8 +1135,17 @@ impl Decoder {
     }
 
     fn read(&mut self, v: &Value) {
-        self.failed |=
-            v["type"] == "error" || !v["error"].is_null() || !v["response"]["error"].is_null();
+        self.failed |= v["type"] == "error"
+            || v["type"] == "response.failed"
+            || !v["error"].is_null()
+            || !v["response"]["error"].is_null();
+        let ms = |v: &Value| Duration::try_from_secs_f64(v.as_f64()? / 1e3).ok();
+        // llama-server's, or a native reply's own.
+        let generation = v
+            .pointer("/timings/predicted_ms")
+            .and_then(ms)
+            .or_else(|| count(v, "/eval_duration").map(Duration::from_nanos));
+        self.generation = generation.filter(|d| !d.is_zero()).or(self.generation);
         match self.dialect {
             Dialect::OpenAi => {
                 self.read_tier(v);
@@ -1141,6 +1189,7 @@ impl Decoder {
                     .get("type")
                     .and_then(Value::as_str)
                     .is_some_and(is_responses_end);
+                self.closed |= end;
                 let sources = if self.metered && self.lines {
                     // Only the closing event's usage is the upstream's last word.
                     if !end {
@@ -1348,6 +1397,88 @@ mod tests {
         }
         assert_eq!(whole.1, body, "relayed unchanged");
         whole.0
+    }
+
+    #[test]
+    fn a_stream_says_whether_it_ended_or_failed_in_every_dialect() {
+        let read = |dialect, body: &str| {
+            let kind = match dialect {
+                Dialect::Ollama => "application/x-ndjson",
+                _ => "text/event-stream",
+            };
+            let mut decoder = Decoder::new(dialect, Some(kind), false);
+            for chunk in body.as_bytes().chunks(5) {
+                decoder.observe(chunk);
+            }
+            decoder.finish();
+            (decoder.ended(), decoder.failed())
+        };
+        for (dialect, token, end, error) in [
+            (
+                Dialect::OpenAi,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+                "data: [DONE]\n\n",
+                "data: {\"error\":{\"message\":\"x\"}}\n\n",
+            ),
+            (
+                Dialect::Responses,
+                "data: {\"type\":\"x\",\"delta\":\"response.completed\"}\n\n",
+                "data: {\"type\": \"response.completed\"}\n\n",
+                "data: {\"type\": \"response.failed\"}\n\n",
+            ),
+            (
+                Dialect::Anthropic,
+                "event: content_block_delta\ndata: {\"delta\":{\"text\":\"a\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{}}\n\n",
+            ),
+            (
+                Dialect::Ollama,
+                "{\"message\":{\"content\":\"\\\"done\\\":true\"},\"done\":false}\n",
+                "{\"done\":true}\n",
+                "{\"error\":\"x\"}\n",
+            ),
+            (
+                Dialect::Gemini,
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"finishReason\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+                "data: {\"error\":{\"code\":500}}\n\n",
+            ),
+        ] {
+            assert_eq!(read(dialect, token), (false, false), "{dialect:?}");
+            let whole = format!("{token}{end}");
+            assert_eq!(read(dialect, &whole), (true, false), "{dialect:?}");
+            let broken = format!("{token}{error}");
+            assert!(read(dialect, &broken).1, "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn an_engines_own_generation_time_is_read_where_it_is_given() {
+        for (dialect, body, ms) in [
+            (
+                Dialect::OpenAi,
+                r#"{"choices":[],"timings":{"predicted_n":5,"predicted_ms":100.5}}"#,
+                Some(100.5),
+            ),
+            (
+                Dialect::Ollama,
+                r#"{"done":true,"eval_count":5,"eval_duration":20000000}"#,
+                Some(20.0),
+            ),
+            (
+                Dialect::OpenAi,
+                r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#,
+                None,
+            ),
+        ] {
+            let mut decoder = Decoder::new(dialect, Some("application/json"), false);
+            decoder.observe(body.as_bytes());
+            decoder.finish();
+            let want = ms.map(|ms| Duration::from_secs_f64(ms / 1e3));
+            assert_eq!(decoder.generation(), want, "{body}");
+            assert!(decoder.ended() && !decoder.failed(), "{body}");
+        }
     }
 
     #[test]

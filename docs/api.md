@@ -12,7 +12,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
-| Prometheus | `/metrics` (off unless `LLMMAN_METRICS` is `1`, `true`, `yes` or `on`) |
+| Prometheus | `/metrics` (on a loopback address or with API keys; `LLMMAN_METRICS` forces it on or off) |
 
 Every route but the web UI's own files requires an API key when the
 daemon has any configured; see [Authentication](#authentication).
@@ -706,11 +706,10 @@ connection the process makes, providers included.
 
 ## Metrics
 
-`/metrics` is a Prometheus scrape target, off by default because an
-open daemon has no authentication; with keys configured it requires one
-like every other route. `LLMMAN_METRICS=1 llmman serve` turns it on;
-its metric families and how to read them are in
-[metrics.md](metrics.md).
+`/metrics` is a Prometheus scrape target. It is served on a loopback
+address, or with API keys configured, and then requires one like every
+other route; `LLMMAN_METRICS=1` or `0` forces it on or off. The metric
+families and how to read them are in [metrics.md](metrics.md).
 
 ## CORS
 

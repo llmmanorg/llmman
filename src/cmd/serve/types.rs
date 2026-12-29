@@ -196,6 +196,5 @@ pub(super) struct OAIEmbeddingsDatum {
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct OAIEmbeddingsUsage {
-    #[serde(default)]
-    pub(super) prompt_tokens: u64,
+    pub(super) prompt_tokens: Option<u64>,
 }

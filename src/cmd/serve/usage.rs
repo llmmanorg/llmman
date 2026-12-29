@@ -6,6 +6,8 @@
 //! provider's names its own model id, a hybrid pair's neither half), so
 //! `ensure_model` reports that via [`note_target`] through a task-local
 //! scoped around the handler.
+//!
+//! The same reading of the reply serves `/metrics`: see [`inference`].
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -25,20 +27,25 @@ use crate::providers::Cost;
 use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Rate, Tokens};
 
 use super::spend::Bill;
-use super::{aggregation, now_rfc3339, AppState, ChatBody, Target};
+use super::{aggregation, inference, now_rfc3339, AppState, ChatBody, Target};
 
 tokio::task_local! {
     static CAPTURE: Arc<Mutex<Capture>>;
 }
 
 #[derive(Default)]
-struct Capture {
+pub(super) struct Capture {
     routed: Option<Routed>,
     /// Each reads one reply of the provider itself ([`read_reply`]): more
     /// than one where the model was asked again ([`Scope`]).
     upstream: Vec<Arc<Mutex<Decoder>>>,
     /// [`ask_for_stream_usage`] asked for a chunk the client did not.
     strip_usage_chunk: bool,
+    /// The ledger is on and takes this route.
+    logged: bool,
+    /// An [`inference::Meter`] follows the request.
+    pub(super) metered: bool,
+    pub(super) notes: inference::Notes,
     /// What the request says of its reply, for a hybrid pair's estimate.
     reply: Reply,
     /// It arrived in peak hours ([`is_peak`]).
@@ -111,25 +118,35 @@ struct Routed {
     cost: Option<Cost>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `f` on what is known of the current request, if anything reads it.
+pub(super) fn with_capture(f: impl FnOnce(&mut Capture)) {
+    with_capture_handle(|capture| f(&mut lock(capture)));
+}
+
+/// [`with_capture`], for what outlives the handler.
+pub(super) fn with_capture_handle(f: impl FnOnce(&Arc<Mutex<Capture>>)) {
+    let _ = CAPTURE.try_with(f);
 }
 
 /// Records that the current request went to `target` as `model`; the
 /// last call wins. A no-op outside [`record_usage`].
 pub(super) fn note_target(model: &str, target: &Target) {
-    let _ = CAPTURE.try_with(|capture| {
+    with_capture(|capture| {
         let (provider, cost) = match target {
             Target::Remote(remote) => (Some(remote.provider.clone()), remote.cost.clone()),
             Target::Local(_) | Target::Peer(_) => (None, None),
         };
-        let mut capture = lock(capture);
         capture.routed = Some(Routed {
             model: model.to_string(),
             provider,
             cost,
         });
         capture.upstream.clear();
+        capture.notes.target(model, target);
     });
 }
 
@@ -171,36 +188,34 @@ pub(super) fn read_reply(
         .boxed()
 }
 
-fn content_type(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn content_type(headers: &HeaderMap) -> Option<&str> {
     headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
 }
 
 /// Records what the current request says of its reply.
 pub(super) fn note_reply(reply: Reply) {
-    let _ = CAPTURE.try_with(|capture| lock(capture).reply = reply);
+    with_capture(|capture| capture.reply = reply);
 }
 
 /// What [`note_reply`] recorded, and whether the request arrived in peak
 /// hours; `None` if the current request's usage is not being recorded.
 pub(super) fn noted_reply() -> Option<(Reply, bool)> {
-    let noted = CAPTURE.try_with(|capture| {
-        let capture = lock(capture);
-        (capture.reply, capture.peak)
+    let mut noted = None;
+    with_capture(|capture| {
+        noted = capture.logged.then_some((capture.reply, capture.peak));
     });
-    noted.ok()
+    noted
 }
 
 /// Records that a hybrid pair sent the current request to its hosted half
 /// for `reason`. A no-op outside [`record_usage`].
 pub(super) fn note_hybrid(reason: &'static str, bill: Option<Bill>) {
-    let _ = CAPTURE.try_with(|capture| {
-        lock(capture).hybrid = Some(Hybrid { reason, bill });
-    });
+    with_capture(|capture| capture.hybrid = Some(Hybrid { reason, bill }));
 }
 
 fn with_bill(f: impl FnOnce(&mut Bill)) {
-    let _ = CAPTURE.try_with(|capture| {
-        if let Some(bill) = lock(capture).bill() {
+    with_capture(|capture| {
+        if let Some(bill) = capture.bill() {
             f(bill);
         }
     });
@@ -230,13 +245,14 @@ pub(super) fn note_answer(answer: &anyhow::Result<reqwest::Response>) {
 
 /// Sets `stream_options.include_usage` on a streamed OpenAI request so
 /// the ledger has usage to read; if the client had not, the chunk is
-/// stripped from its stream again. A no-op outside [`record_usage`].
+/// stripped from its stream again. A no-op unless the ledger is on.
 pub(super) fn ask_for_stream_usage(req: &mut Value) {
-    let _ = CAPTURE.try_with(|capture| {
+    with_capture(|capture| {
         let asked = req
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool);
-        if req.get("stream").and_then(Value::as_bool) != Some(true) || asked == Some(true) {
+        let streams = req.get("stream").and_then(Value::as_bool) == Some(true);
+        if !capture.logged || !streams || asked == Some(true) {
             return;
         }
         let Some(o) = req.as_object_mut() else {
@@ -250,7 +266,7 @@ pub(super) fn ask_for_stream_usage(req: &mut Value) {
         }
         if let Some(options) = options.as_object_mut() {
             options.insert("include_usage".to_string(), Value::Bool(true));
-            lock(capture).strip_usage_chunk = true;
+            capture.strip_usage_chunk = true;
         }
     });
 }
@@ -259,32 +275,37 @@ pub(super) fn ask_for_stream_usage(req: &mut Value) {
 /// one's too if a model had answered part of it. A local reply to a
 /// peer's hop ([`aggregation::HOP`]) is the forwarding daemon's to record;
 /// the header is the client's to set, so a provider-routed one is recorded
-/// regardless.
+/// regardless. With `metered`, every inference request is also followed by
+/// an [`inference::Meter`].
 pub(super) async fn record_usage(
-    State(state): State<AppState>,
+    State((state, metered)): State<(AppState, bool)>,
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(log) = state.0.usage_log.clone() else {
-        return next.run(req).await;
-    };
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string());
-    // Gemini's countTokens shares a route with generation and reports no usage.
-    let dialect = route
-        .as_deref()
-        .filter(|_| !req.uri().path().ends_with(":countTokens"))
-        .and_then(Dialect::of_route);
-    let (Some(route), Some(dialect)) = (route, dialect) else {
+    let Some(route) = route.filter(|_| req.method() == axum::http::Method::POST) else {
         return next.run(req).await;
     };
-    if req.method() != axum::http::Method::POST {
-        return next.run(req).await;
-    }
-    let hopped = req.headers().contains_key(aggregation::HOP);
+    // Gemini's countTokens shares a route with generation and reports no usage.
+    let dialect = Dialect::of_route(&route).filter(|_| !req.uri().path().ends_with(":countTokens"));
+    let log = state.0.usage_log.clone().filter(|_| dialect.is_some());
     let time = now_rfc3339();
+    let capture = Arc::new(Mutex::new(Capture {
+        logged: log.is_some(),
+        peak: is_peak(&time),
+        ..Default::default()
+    }));
+    let mut meter = metered
+        .then(|| inference::Meter::new(&route, req.uri().path(), &capture))
+        .flatten();
+    let dialect = meter.as_ref().map(inference::Meter::dialect).or(dialect);
+    let Some(dialect) = dialect.filter(|_| log.is_some() || meter.is_some()) else {
+        return next.run(req).await;
+    };
+    let hopped = req.headers().contains_key(aggregation::HOP);
     let client = req
         .headers()
         .get(axum::http::header::USER_AGENT)
@@ -295,26 +316,29 @@ pub(super) async fn record_usage(
         .get::<crate::promptlog::PromptId>()
         .map(|id| id.0.clone());
 
-    let capture = Arc::new(Mutex::new(Capture {
-        peak: is_peak(&time),
-        ..Default::default()
-    }));
     let response = CAPTURE.scope(capture.clone(), next.run(req)).await;
-    let success = response.status().is_success();
-    let (provider, strip_usage_chunk) = {
+    let status = response.status();
+    let success = status.is_success();
+    let content_type = content_type(response.headers());
+    if let Some(meter) = &mut meter {
+        meter.answered(status, crate::usage::is_stream(content_type));
+    }
+    let (answered, provider, strip_usage_chunk) = {
         let capture = lock(&capture);
-        let answered = success || !capture.upstream.is_empty();
         let routed = capture.routed.as_ref();
-        let recorded = routed.filter(|r| answered && !(hopped && r.provider.is_none()));
-        let provider = recorded.map(|r| r.provider.clone());
-        (provider, capture.strip_usage_chunk)
+        let answered = success || !capture.upstream.is_empty();
+        let provider = routed.map(|r| r.provider.clone());
+        (answered, provider, capture.strip_usage_chunk)
     };
-    let Some(provider) = provider else {
+    let recorded = |p: &Option<String>| !(hopped && p.is_none());
+    let log = log.filter(|_| provider.as_ref().is_some_and(recorded));
+    // An error's body says nothing its status did not.
+    if !answered || (log.is_none() && meter.is_none()) {
         return response;
-    };
-    let mut decoder = Decoder::new(dialect, content_type(response.headers()), strip_usage_chunk);
-    if let Some(provider) = &provider {
-        decoder = decoder.provider(provider);
+    }
+    let mut decoder = Decoder::new(dialect, content_type, strip_usage_chunk);
+    if let Some(provider) = provider.flatten() {
+        decoder = decoder.provider(&provider);
     }
     let mut pending = Pending {
         log,
@@ -325,6 +349,7 @@ pub(super) async fn record_usage(
         decoder,
         capture,
         end: if success { End::CutShort } else { End::Lost },
+        meter,
     };
     pending.relayed(0);
 
@@ -341,7 +366,7 @@ pub(super) async fn record_usage(
             Ok(bytes) => {
                 let out = pending.feed(bytes);
                 let rest = pending.decoder.finish();
-                pending.ended();
+                pending.ended(true);
                 let body = if rest.is_empty() {
                     Body::from(out)
                 } else {
@@ -350,6 +375,7 @@ pub(super) async fn record_usage(
                 Response::from_parts(parts, body)
             }
             Err(e) => {
+                pending.ended(false);
                 parts.status = StatusCode::BAD_GATEWAY;
                 parts.headers.remove(axum::http::header::CONTENT_LENGTH);
                 Response::from_parts(parts, Body::from(format!("reading the reply: {e}")))
@@ -365,10 +391,18 @@ pub(super) async fn record_usage(
         .chain(futures::stream::once(async { None }))
         .filter_map(move |item| {
             let out = match item {
-                Some(Ok(chunk)) => Ok(pending.feed(chunk)),
-                Some(Err(e)) => Err(e),
+                Some(Ok(chunk)) => {
+                    if let Some(meter) = &mut pending.meter {
+                        meter.observe(&chunk);
+                    }
+                    Ok(pending.feed(chunk))
+                }
+                Some(Err(e)) => {
+                    pending.ended(false);
+                    Err(e)
+                }
                 None => {
-                    pending.ended();
+                    pending.ended(true);
                     Ok(pending.decoder.finish())
                 }
             };
@@ -392,7 +426,8 @@ pub(super) fn is_peak(time: &str) -> bool {
 
 /// One request's ledger entry, written when dropped.
 struct Pending {
-    log: std::path::PathBuf,
+    /// `None` where only the metrics want the reply read.
+    log: Option<std::path::PathBuf>,
     id: Option<String>,
     time: String,
     route: String,
@@ -401,6 +436,7 @@ struct Pending {
     /// Its `upstream` is read instead, where the client gets a translation.
     capture: Arc<Mutex<Capture>>,
     end: End,
+    meter: Option<inference::Meter>,
 }
 
 impl Pending {
@@ -411,14 +447,21 @@ impl Pending {
     }
 
     fn relayed(&self, bytes: usize) {
+        if self.log.is_none() {
+            return;
+        }
         if let Some(bill) = lock(&self.capture).bill() {
             bill.relayed(bytes);
         }
     }
 
-    fn ended(&mut self) {
-        if self.end == End::CutShort {
+    /// The body is over, whole or cut off by an error.
+    fn ended(&mut self, whole: bool) {
+        if whole && self.end == End::CutShort {
             self.end = End::Whole;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.body_ended(whole);
         }
     }
 }
@@ -455,8 +498,24 @@ impl Total {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        let capture = std::mem::take(&mut *lock(&self.capture));
-        let Some(routed) = capture.routed else {
+        let capture = {
+            let mut held = lock(&self.capture);
+            // Those are the meter's, which drops after this.
+            let notes = std::mem::take(&mut held.notes);
+            let rest = Capture {
+                notes,
+                ..Default::default()
+            };
+            std::mem::replace(&mut *held, rest)
+        };
+        if let Some(meter) = &mut self.meter {
+            self.decoder.finish();
+            for reply in &capture.upstream {
+                lock(reply).finish();
+            }
+            meter.judge(&self.decoder, &capture.upstream);
+        }
+        let (Some(log), Some(routed)) = (self.log.take(), capture.routed) else {
             return;
         };
         let (catalog, peak) = (routed.cost.as_ref(), capture.peak);
@@ -508,10 +567,19 @@ impl Drop for Pending {
             overflowed,
             hybrid: hybrid.map(|h| h.reason.to_string()),
         };
-        if let Err(e) = line.append(&self.log) {
-            eprintln!("[llmman] warning: usage ledger {}: {e}", self.log.display());
+        if let Err(e) = line.append(&log) {
+            eprintln!("[llmman] warning: usage ledger {}: {e}", log.display());
         }
     }
+}
+
+/// Runs `f` as a handler of the request `capture` is of.
+#[cfg(test)]
+pub(super) async fn scoped<F: std::future::Future>(
+    capture: Arc<Mutex<Capture>>,
+    f: F,
+) -> F::Output {
+    CAPTURE.scope(capture, f).await
 }
 
 #[cfg(test)]
@@ -617,7 +685,7 @@ mod tests {
             bill.sent();
             bill.answered();
             let mut pending = Pending {
-                log: log.clone(),
+                log: Some(log.clone()),
                 id: Some("a".repeat(40)),
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/messages".into(),
@@ -632,6 +700,7 @@ mod tests {
                     None,
                 ),
                 end: if whole { End::Whole } else { End::CutShort },
+                meter: None,
             };
             pending.feed(Bytes::from(body));
             drop(pending);
@@ -682,7 +751,7 @@ mod tests {
             let mut upstream = Decoder::document(Dialect::OpenAi).provider("xai");
             upstream.observe(format!(r#"{{"choices":[],"usage":{{{usage}}}}}"#).as_bytes());
             drop(Pending {
-                log: log.clone(),
+                log: Some(log.clone()),
                 id: Some("a".repeat(40)),
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/messages".into(),
@@ -694,6 +763,7 @@ mod tests {
                     Some(upstream),
                 ),
                 end: End::Whole,
+                meter: None,
             });
             assert_eq!(spend.spent(), owed * MILLI, "{usage}");
         }
@@ -726,7 +796,7 @@ mod tests {
         let usage = r#"data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
         let record = |body: &str| {
             let mut pending = Pending {
-                log: log.clone(),
+                log: Some(log.clone()),
                 id: Some("a".repeat(40)),
                 time: "2026-09-10T14:02:11Z".into(),
                 route: "/v1/chat/completions".into(),
@@ -734,6 +804,7 @@ mod tests {
                 decoder: Decoder::stream(Dialect::OpenAi).line_limit(usage.len()),
                 capture: capture(Some(Cost::flat(1.0, 2.0)), None, None),
                 end: End::Whole,
+                meter: None,
             };
             pending.decoder.observe(body.as_bytes());
         };

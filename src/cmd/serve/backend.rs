@@ -5,7 +5,7 @@
 //! readiness polling, and where the `llama-server` binary itself comes
 //! from.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,6 +17,7 @@ use tokio::time::{sleep, Duration, Instant};
 
 use super::sched::parse_keep_alive_str;
 use super::{canonical_ref, AppState, Engine, ModelProcess, Target};
+use crate::metrics::ModelMemory;
 use crate::modelpack::{resolve_model, ModelPath};
 
 /// `LLMMAN_SAFETENSORS_ENGINE`: which engine serves a
@@ -253,6 +254,7 @@ pub(super) type OutputTail = Arc<Tail>;
 #[derive(Default)]
 pub(super) struct Tail {
     lines: StdMutex<VecDeque<String>>,
+    memory: StdMutex<MemoryReport>,
     relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -261,11 +263,104 @@ impl Tail {
         self.lines.lock()
     }
 
+    /// The memory the engine said it took, if it said so.
+    pub(super) fn memory(&self) -> Option<ModelMemory> {
+        let report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        report.total()
+    }
+
     /// Waits up to [`TAIL_DRAIN`] for the relays to reach the end of their pipes.
     async fn drained(&self) {
         let relays = std::mem::take(&mut *self.relays.lock().unwrap_or_else(|e| e.into_inner()));
         let _ = tokio::time::timeout(TAIL_DRAIN, futures::future::join_all(relays)).await;
     }
+}
+
+/// What an engine's log says of the memory its model takes: the only place
+/// llama-server (from `--log-verbosity 4` in current builds) and vLLM
+/// report it.
+#[derive(Default)]
+struct MemoryReport {
+    seen: bool,
+    fixed: ModelMemory,
+    /// llama-server's scratch buffers by function and device. It sizes them
+    /// more than once, and the largest is the one kept.
+    compute: HashMap<String, (bool, u64)>,
+}
+
+impl MemoryReport {
+    /// Whether `line` may matter; the cheap test every line gets.
+    fn reads(line: &str) -> bool {
+        line.contains(" buffer size = ")
+            || line.contains("Model loading took ")
+            || line.contains("Available KV cache memory: ")
+    }
+
+    fn read(&mut self, line: &str) {
+        for vllm in ["Model loading took ", "Available KV cache memory: "] {
+            if let Some((_, rest)) = line.split_once(vllm) {
+                if let Some(bytes) = parse_memory(rest) {
+                    self.fixed.gpu += bytes;
+                    self.seen = true;
+                }
+                return;
+            }
+        }
+        // `load_tensors:   CUDA0 model buffer size =  762.81 MiB`
+        let Some((what, amount)) = line.split_once(" buffer size = ") else {
+            return;
+        };
+        let Some((function, buffer)) = what.rsplit_once(": ") else {
+            return;
+        };
+        let function = function.split_whitespace().last().unwrap_or_default();
+        let mut words = buffer.split_whitespace();
+        let (Some(device), Some(kind)) = (words.next(), words.next_back()) else {
+            return;
+        };
+        // Another machine's memory.
+        if device.starts_with("RPC") {
+            return;
+        }
+        let Some(bytes) = parse_memory(amount) else {
+            return;
+        };
+        self.seen = true;
+        let host = device.starts_with("CPU") || device.contains("_Host");
+        if kind == "compute" {
+            let key = format!("{function} {device}");
+            let largest = self.compute.entry(key).or_insert((host, 0));
+            largest.1 = largest.1.max(bytes);
+        } else if host {
+            self.fixed.cpu += bytes;
+        } else {
+            self.fixed.gpu += bytes;
+        }
+    }
+
+    fn total(&self) -> Option<ModelMemory> {
+        let mut total = self.fixed;
+        for &(host, bytes) in self.compute.values() {
+            if host {
+                total.cpu += bytes;
+            } else {
+                total.gpu += bytes;
+            }
+        }
+        self.seen.then_some(total)
+    }
+}
+
+/// The bytes of a leading `762.81 MiB` or `0.75 GiB`.
+fn parse_memory(text: &str) -> Option<u64> {
+    let mut words = text.split_whitespace();
+    let number: f64 = words.next()?.parse().ok()?;
+    let unit = match words.next()?.trim_end_matches(',') {
+        "MiB" => 1u64 << 20,
+        "GiB" => 1 << 30,
+        _ => return None,
+    };
+    (number.is_finite() && number >= 0.0).then_some((number * unit as f64) as u64)
 }
 
 /// How many trailing output lines `OutputTail` keeps — enough to catch a
@@ -296,6 +391,10 @@ fn spawn_tail_relay(
                 eprintln!("{line}");
             } else {
                 println!("{line}");
+            }
+            if MemoryReport::reads(&line) {
+                let mut report = tail.memory.lock().unwrap_or_else(|e| e.into_inner());
+                report.read(&line);
             }
             if let Ok(mut buf) = tail.lock() {
                 if buf.len() >= TAIL_LINES {
@@ -530,11 +629,11 @@ pub(super) fn extra_args_from_env(var: &str) -> Vec<String> {
     split_quoted_args(std::env::var(var).ok().as_deref()).unwrap_or_default()
 }
 
-/// `LLMMAN_LLAMA_ARGS`, and `--metrics` under `LLMMAN_METRICS`: off unless
+/// `LLMMAN_LLAMA_ARGS`, and `--metrics` under `LLMMAN_METRICS=1`: off unless
 /// asked for, unlike vLLM's.
 pub(super) fn llama_extra_args_from_env() -> Vec<String> {
     let mut args = extra_args_from_env(LLAMA_ARGS_VAR);
-    if super::metrics_enabled_from_env() && !llama_sets(&args, "--metrics", None) {
+    if super::metrics_forced_from_env() && !llama_sets(&args, "--metrics", None) {
         args.push("--metrics".into());
     }
     args
@@ -905,7 +1004,7 @@ pub(super) fn sglang_serve_args(
     args
 }
 
-/// [`sglang_serve_args`] plus `--enable-metrics` under `LLMMAN_METRICS`,
+/// [`sglang_serve_args`] plus `--enable-metrics` under `LLMMAN_METRICS=1`,
 /// `LLMMAN_SGLANG_ARGS`, `--port` and `--host` (see [`append_extra_args`]).
 pub(super) fn sglang_serve_args_from_env(
     model_dir: &str,
@@ -915,7 +1014,7 @@ pub(super) fn sglang_serve_args_from_env(
     context_length: Option<u32>,
 ) -> Vec<String> {
     let mut args = sglang_serve_args(model_dir, model_name, context_length);
-    if super::metrics_enabled_from_env() {
+    if super::metrics_forced_from_env() {
         args.push("--enable-metrics".into());
     }
     append_extra_args(&mut args, extra_args_from_env(SGLANG_ARGS_VAR), host, port);
@@ -1421,6 +1520,48 @@ pub(super) async fn would_use_mlx(state: &AppState, model_ref: &str) -> Option<S
 mod tests {
     use super::*;
     use std::sync::PoisonError;
+
+    #[test]
+    fn a_load_log_says_what_memory_the_model_takes() {
+        const MIB: u64 = 1 << 20;
+        let read = |log: &str| {
+            let mut report = MemoryReport::default();
+            for line in log.lines().filter(|line| MemoryReport::reads(line)) {
+                report.read(line);
+            }
+            report.total()
+        };
+        let llama = "\
+load_tensors: offloaded 25/25 layers to GPU
+load_tensors:   CPU_Mapped model buffer size =   137.00 MiB
+load_tensors:        CUDA0 model buffer size =   500.00 MiB
+load_tensors: RPC0[10.0.0.2:50052] model buffer size =   900.00 MiB
+load_tensors:          CPU layer input buffer size =     2.00 MiB (3 layers)
+llama_context:  CUDA_Host  output buffer size =     1.00 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    48.00 MiB
+llama_kv_cache: size =   48.00 MiB (  4096 cells,  24 layers,  1/1 seqs)
+0.03.873.706 I sched_reserve:      CUDA0 compute buffer size =   200.00 MiB
+sched_reserve:  CUDA_Host compute buffer size =     8.00 MiB
+sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
+        assert_eq!(
+            read(llama),
+            Some(ModelMemory {
+                gpu: 848 * MIB,
+                cpu: 148 * MIB
+            })
+        );
+        let vllm = "\
+(EngineCore pid=272) INFO [model_runner.py:428] Model loading took 0.75 GiB memory and 1.27 seconds
+(EngineCore pid=272) INFO [gpu_worker.py:772] Available KV cache memory: 2.0 GiB";
+        assert_eq!(
+            read(vllm),
+            Some(ModelMemory {
+                gpu: 2816 * MIB,
+                cpu: 0
+            })
+        );
+        assert_eq!(read("server is listening\nx buffer size = lots"), None);
+    }
 
     #[test]
     fn a_port_just_handed_out_is_refused_until_it_ages_out() {
@@ -1999,15 +2140,17 @@ mod tests {
         );
     }
 
-    /// Once each, and only when llmman's own endpoint is on.
+    /// Once each, and only when asked for: an endpoint that is on by default
+    /// changes no engine's command line.
     #[test]
-    fn llama_server_and_sglang_report_metrics_when_llmman_does() {
+    fn llama_server_and_sglang_report_metrics_when_llmman_is_told_to() {
         let _env = EXTRA_ARGS_ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let sglang = || sglang_serve_args_from_env("/m", "127.0.0.1", 41234, "m", None);
         let count = |args: Vec<String>, flag: &str| args.iter().filter(|a| *a == flag).count();
         for (enabled, llama_args, expected) in [
+            ("", "--cache-ram 1", 0),
             ("0", "--cache-ram 1", 0),
             ("1", "--cache-ram 1", 1),
             ("1", "--metrics", 1),

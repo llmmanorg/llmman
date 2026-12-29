@@ -44,6 +44,7 @@ mod config;
 mod connect;
 mod gemini;
 mod hybrid;
+mod inference;
 mod login;
 mod managed;
 mod media;
@@ -83,10 +84,11 @@ use config::{
     backend_ctx_size, container_cpu_limit, effective_num_parallel,
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
     gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, looks_like_oom,
-    max_loaded_models_from_env, max_queue_from_env, metrics_enabled_from_env,
-    next_ctx_size_after_oom, num_parallel_from_env, num_thread_oversubscription_warning,
-    sched_spread_from_env, supports_context_shift, threads_from_env_or_host, tls_from_env,
-    whole_prompt_batch, MAX_CTX_SHRINK_ATTEMPTS,
+    max_loaded_models_from_env, max_queue_from_env, metrics_access_from_env,
+    metrics_forced_from_env, next_ctx_size_after_oom, num_parallel_from_env,
+    num_thread_oversubscription_warning, sched_spread_from_env, supports_context_shift,
+    threads_from_env_or_host, tls_from_env, whole_prompt_batch, MetricsAccess,
+    MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -139,7 +141,7 @@ Environment Variables:
       LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
       LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
       LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
-      LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics (default: off)
+      LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics: 1 or 0 (default: on a loopback bind or with API keys)
       LLMMAN_MODELS                  The path to the models directory
       LLMMAN_NUM_PARALLEL            Maximum number of parallel requests per model (GGUF only; default: llama-server's auto, one for embedding models)
       LLMMAN_MLX_LM_VERSION          Exact mlx-lm release to install on macOS (default: PyPI's current)
@@ -420,6 +422,8 @@ struct ModelManager {
 /// Everything `handle_ps` (and, transitively, `llmman ps`) needs to know
 /// about a running model — see cmd::ps for the CLI side of this.
 struct RunningModel {
+    /// What the engine printed, which says where it put the model.
+    output: Option<OutputTail>,
     /// Tells this load from a later one under the same name; see
     /// `ActivityGuard::for_runner`.
     runner_id: u64,
@@ -1933,6 +1937,7 @@ fn try_admit(max_queue: usize) -> Result<QueueGuard, AppError> {
     let admitted = try_admit_against(&PENDING_REQUESTS, max_queue);
     if admitted.is_err() {
         metrics::record_scheduling_rejection();
+        inference::note_rejected();
     }
     admitted
 }
@@ -2414,6 +2419,7 @@ async fn resolve_remote_target(
     };
 
     let listed = provider.models.iter().find(|m| m.id == model);
+    inference::note_listed(listed.is_some());
     let mut target = RemoteTarget {
         provider: provider_id,
         base_url: credential
@@ -2596,7 +2602,15 @@ async fn ensure_model_for(
         true => Task::Other,
         false => task,
     };
-    let (model, target, guard) = resolve_target(state, model_ref, headers, opts, task).await?;
+    let mut loading = None;
+    let resolved = resolve_target(state, model_ref, headers, opts, task, &mut loading).await;
+    let (model, target, guard) = resolved.inspect_err(|e| {
+        // Not one refused, whether for the request's sake or for want of room.
+        let refused = !e.1.is_server_error() || e.1 == StatusCode::SERVICE_UNAVAILABLE;
+        if let Some(model) = loading.filter(|_| !refused) {
+            metrics::record_load_failure(&model);
+        }
+    })?;
     // A cold load was refused in resolve_target; this is a model already
     // loaded: a decision model, or a speech worker another request loaded.
     // A peer or provider judges for itself.
@@ -2638,12 +2652,14 @@ fn forwarded(
 }
 
 /// [`ensure_model_for`], before the usage ledger is told the outcome.
+/// `loading` names a load that was begun, for the metrics.
 async fn resolve_target(
     state: &AppState,
     model_ref: &str,
     headers: Option<&HeaderMap>,
     opts: LoadOptions,
     task: Task,
+    loading: &mut Option<String>,
 ) -> Result<(String, Target, ActivityGuard), AppError> {
     // First, so everything below sees one half rather than the pair. A
     // half is never itself a pair, so this cannot recurse.
@@ -2743,6 +2759,7 @@ async fn resolve_target(
     // reaches the `running.insert` below records, so this pairs exactly
     // with `llmman_model_loads_total`.
     let load_started = Instant::now();
+    inference::note_local(model_ref, false);
 
     // See try_admit's doc comment — held for the rest of this function.
     let _queue_guard = try_admit(state.0.max_queue)?;
@@ -2760,6 +2777,8 @@ async fn resolve_target(
     if replica {
         aggregation::admit_replica(state, model_ref).await?;
     }
+    // Any name can be asked for, so not a label until the store has it.
+    *loading = Some(metrics::inference::OTHER.to_string());
 
     // Pull if missing — and run pull_serialized even when present, so a
     // model already on disk is still subject to the signature policy
@@ -2823,6 +2842,9 @@ async fn resolve_target(
         return Ok((key, Target::Local(port), guard));
     }
     refuse_unconfirmed(state, model_ref, &desc.digest).await?;
+    metrics::expect_model(model_ref);
+    inference::note_local(model_ref, true);
+    *loading = Some(model_ref.to_string());
     // Layer digests, once per cold load: after every running-process
     // reuse check above (a tag for content already loaded by digest
     // must not re-hash the model) and ahead of every format arm below,
@@ -3016,6 +3038,10 @@ async fn resolve_target(
     let mut evicted_others = replica;
     let mut split_mode_relaxed = false;
     let mut process;
+    // Every piped child gets an output tail, for crash reasons and for
+    // what it says of its memory; only llama-server ones join the OOM
+    // retry loop below, whose fallbacks are llama-server flags.
+    let mut stderr_tail: Option<OutputTail>;
     let mut port = find_free_port()?;
     let llama_extra_args = backend::llama_extra_args_from_env();
     loop {
@@ -3049,10 +3075,7 @@ async fn resolve_target(
             hardened: state.0.hardened,
             extra_args: &llama_extra_args,
         };
-        // Every piped child gets an output tail for crash reasons; only
-        // llama-server ones join the OOM retry loop below, whose
-        // fallbacks are llama-server flags.
-        let mut stderr_tail: Option<OutputTail> = None;
+        stderr_tail = None;
         let mut oom_retryable = false;
         let max_model_len = vllm_max_model_len(ctx_size, ctx_explicit);
         // Per load, like use_mlx_for_safetensors, which it gates.
@@ -3464,6 +3487,7 @@ async fn resolve_target(
             trained_ctx,
             retiring: Default::default(),
             media: is_diffusion,
+            output: stderr_tail,
         },
     );
     // Same locked step as the insert, so this load is never both in
@@ -3730,6 +3754,17 @@ async fn collect_body(mut body: ChatBody) -> Vec<u8> {
 /// A non-2xx is returned as-is so a caller can relay the provider's own
 /// error. Only a request the Messages API cannot carry fails here (400).
 async fn send_chat_completion<T: Serialize + ?Sized>(
+    client: &Client,
+    target: &Target,
+    req: &T,
+    response_model: &str,
+) -> Result<ChatUpstream, AppError> {
+    let upstream = send_chat_to(client, target, req, response_model).await?;
+    Ok(inference::watch_chat(upstream))
+}
+
+/// [`send_chat_completion`], before the metrics watch the answer.
+async fn send_chat_to<T: Serialize + ?Sized>(
     client: &Client,
     target: &Target,
     req: &T,
@@ -5100,6 +5135,7 @@ async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
                 requests_queued: m
                     .parallel_slots
                     .map(|slots| u64::from(m.in_flight.saturating_sub(slots))),
+                memory: m.output.as_ref().and_then(|output| output.memory()),
             })
             .collect();
         (
@@ -5584,7 +5620,9 @@ async fn spawn_mediagen_backend(
 /// The daemon's routes and the layers over them, split out of
 /// [`serve_async`] so `the_scrape_endpoint_is_outside_the_cors_layer` can
 /// assert against the real router instead of a copy of this layering.
-fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
+fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Router {
+    let metrics = metrics.into();
+    let metrics_enabled = metrics != MetricsAccess::Off;
     let app = Router::new()
         // Web UI — see the `webui` module
         .route("/", get(webui::handle_root))
@@ -5674,7 +5712,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
         // Live transcription and spoken conversation, over a WebSocket
         .route(realtime::REALTIME_ROUTE, get(realtime::handle_realtime));
 
-    // Applied only when the operator asked for metrics. Nothing can read
+    // Applied only when metrics are served. Nothing can read
     // the store while the endpoint is absent — enabling it needs a
     // restart — so instrumenting a disabled daemon would buy a registry
     // lock and a map write on every request, and a `model` label set that
@@ -5692,7 +5730,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
     let log_requests = |router: Router<AppState>| {
         router
             .layer(middleware::from_fn_with_state(
-                app_state.clone(),
+                (app_state.clone(), metrics_enabled),
                 usage::record_usage,
             ))
             .layer(middleware::from_fn_with_state(
@@ -5735,7 +5773,7 @@ fn build_router(app_state: AppState, metrics_enabled: bool) -> Router {
     let require_key = || middleware::from_fn_with_state(app_state.clone(), auth::require_key);
     app.layer(require_key())
         .layer(cors_layer())
-        .merge(metrics_router(metrics_enabled).layer(require_key()))
+        .merge(metrics_router(metrics).layer(require_key()))
         .with_state(app_state)
 }
 
@@ -5774,8 +5812,8 @@ fn ollama_router() -> Router<AppState> {
         .layer(middleware::from_fn(accept_any_content_type))
 }
 
-/// `GET /metrics`, or nothing at all when `LLMMAN_METRICS` is unset —
-/// see [`metrics_enabled_from_env`]. Absent means a 404, the same answer
+/// `GET /metrics`, or nothing at all when it is off — see
+/// [`MetricsAccess`]. Absent means a 404, the same answer
 /// as any other path this daemon does not serve, so a disabled endpoint
 /// is not distinguishable from a build without one.
 ///
@@ -5786,16 +5824,40 @@ fn ollama_router() -> Router<AppState> {
 /// allowed origin — one could otherwise read version, route mix, model
 /// names and model churn out of every daemon it can reach. Nothing in a
 /// browser scrapes a metrics endpoint, so it gives up nothing to leave
-/// the layer out. Taking the parameter rather than reading the
+/// the layer out. A page whose own host name was pointed at this machine
+/// is the same origin to its browser, which [`local_host_only`] is for.
+/// Taking the parameter rather than reading the
 /// environment here is what lets both answers be tested against a real
 /// router.
-fn metrics_router(enabled: bool) -> Router<AppState> {
-    if !enabled {
-        return Router::new();
+fn metrics_router(access: MetricsAccess) -> Router<AppState> {
+    let router = Router::new().route("/metrics", get(handle_metrics));
+    let router = match access {
+        MetricsAccess::Off => return Router::new(),
+        MetricsAccess::Local => router.layer(middleware::from_fn(local_host_only)),
+        MetricsAccess::On => router,
+    };
+    router.layer(middleware::from_fn(track_metrics))
+}
+
+/// Refuses a request that names this daemon by anything but a loopback
+/// address, or that a page of another site sent.
+async fn local_host_only(req: Request, next: Next) -> Response {
+    use axum::http::uri::Authority;
+    let local = match req.headers().get(axum::http::header::HOST) {
+        Some(host) => Authority::try_from(host.as_bytes())
+            .is_ok_and(|host| crate::is_loopback_host(host.host())),
+        // HTTP/2 has it in the URI.
+        None => req.uri().host().is_none_or(crate::is_loopback_host),
+    };
+    if local && !foreign_origin(req.headers()) {
+        return next.run(req).await;
     }
-    Router::new()
-        .route("/metrics", get(handle_metrics))
-        .layer(middleware::from_fn(track_metrics))
+    AppError::status(
+        StatusCode::FORBIDDEN,
+        "/metrics answers only to a loopback address unless LLMMAN_METRICS=1 is set or API keys \
+         are configured",
+    )
+    .into_response()
 }
 
 /// What `--pull-only` still has to do once the runtime resolved: nothing
@@ -6220,6 +6282,8 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
             crate::daemon::bind_addr()
         );
     }
+    let metrics_access =
+        metrics_access_from_env(auth.enforced(), crate::daemon::reachable_only_locally());
     let tls = tls_from_env()?;
     let managed_config = crate::config::managed().map_err(anyhow::Error::msg)?;
     if managed_config.enabled {
@@ -6309,7 +6373,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
 
     // Managed routes have their own mandatory auth and bypass prompt logging
     // and the usage ledger.
-    let app = build_router(state.clone(), metrics_enabled_from_env()).merge(managed_routes);
+    let app = build_router(state.clone(), metrics_access).merge(managed_routes);
 
     // Before the listener binds, so uptime counts from the daemon coming
     // up rather than from whenever something first scraped it.
@@ -6512,6 +6576,8 @@ mod credential_tests;
 #[cfg(test)]
 mod hybrid_tests;
 
+#[cfg(test)]
+mod inference_tests;
 #[cfg(test)]
 mod test_support;
 

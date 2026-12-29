@@ -26,9 +26,9 @@ use super::sched::*;
 use super::stream::*;
 use super::types::*;
 use super::{
-    aggregation, backend_wire_model, ensure_model_for, forward_ollama, model_lock, now_rfc3339,
-    pull_serialized, release_model_lock, remote_status, unload_everywhere, AppError, AppState,
-    LoadOptions, Target, Task,
+    aggregation, backend_wire_model, ensure_model_for, forward_ollama, inference, model_lock,
+    now_rfc3339, pull_serialized, release_model_lock, remote_status, unload_everywhere, AppError,
+    AppState, LoadOptions, Target, Task,
 };
 use crate::fsutil::HashingWriter;
 use crate::hybrid::Reply;
@@ -1592,6 +1592,9 @@ pub(super) async fn handle_ollama_chat(
         req.messages.len()
     );
     check_think(&req.think)?;
+    if req.messages.is_empty() {
+        inference::note_no_inference();
+    }
 
     // Empty messages are ollama's unload request when paired with
     // `keep_alive: 0`, and its load-only request on their own — the same
@@ -1735,6 +1738,9 @@ pub(super) async fn handle_ollama_generate(
         req.prompt.len()
     );
     check_think(&req.think)?;
+    if req.prompt.is_empty() {
+        inference::note_no_inference();
+    }
 
     // Empty prompt + keep_alive:0 = unload request (ollama server/routes.go:354).
     // is_explicit_unload, not resolve_keep_alive: it still accepts every
@@ -1893,6 +1899,9 @@ async fn embed_via_backend(
             ),
         )
     };
+    if inputs.is_empty() {
+        inference::note_no_inference();
+    }
     // Before ensure_model, as proxy_openai_passthrough does, so a known
     // MLX model isn't loaded for a request that can't succeed.
     if !crate::providers::is_remote_ref(model_ref) {
@@ -2068,7 +2077,11 @@ async fn post_embeddings(
                 format!("{} returned no embedding", target.describe()),
             )
         })?;
-    Ok((vector, parsed.usage.prompt_tokens))
+    let tokens = parsed.usage.prompt_tokens;
+    if tokens.is_none() {
+        inference::note_uncounted();
+    }
+    Ok((vector, tokens.unwrap_or(0)))
 }
 
 /// Bounds the two token-conversion calls in `truncate_to_tokens`: both
@@ -2209,8 +2222,9 @@ pub(super) async fn handle_embeddings(
     } else {
         vec![req.prompt.clone()]
     };
-    let (embeddings, _tokens, _loaded) =
+    let (embeddings, tokens, _loaded) =
         embed_via_backend(&state, &headers, &req.model, &inputs, true, &req.keep_alive).await?;
+    inference::note_prompt(tokens);
     let embedding = embeddings
         .into_iter()
         .next()

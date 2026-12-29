@@ -217,6 +217,7 @@ pub(super) fn running_model_fixture(
     in_flight: u32,
 ) -> RunningModel {
     RunningModel {
+        output: None,
         runner_id: super::sched::next_runner_id(),
         process: ModelProcess::Local(Engine::LlamaServer, spawn_placeholder_process(), None),
         port: 0,
@@ -287,6 +288,7 @@ pub(super) fn running_model_fixture_with_engine(
     backend_model_path: Option<&str>,
 ) -> RunningModel {
     RunningModel {
+        output: None,
         runner_id: super::sched::next_runner_id(),
         process: ModelProcess::Local(engine, spawn_placeholder_process(), None),
         port: 0,
