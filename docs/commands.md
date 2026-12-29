@@ -46,6 +46,7 @@ reference; this is the one-line summary of each subcommand.
 * `launch` exits `1` if setup fails, for example during OpenClaw onboarding. Once the main
   agent starts, `launch` passes through its exit code and stderr. The agent can exit `1`
   without printing `Error:` or use `2` for its own errors.
+* [`llmman tk <command>`](optimizers.md#tk) returns the command's exit code.
 * [`scan`](scan.md) also exits `1` when a finding reaches the `--fail-on` threshold
   (default `high`). In that case, read the report on stdout.
 * Over ssh, `push`, `pull` and `list` have [additional exit codes](ssh.md#output-progress-and-exit-status).
