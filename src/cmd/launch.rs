@@ -690,14 +690,16 @@ pub(crate) fn canonical_integration(name: &str) -> Option<&'static str> {
     integration(name).map(|i| i.name)
 }
 
+/// Other names a launch accepts, with the integration each one means.
+const INTEGRATION_ALIASES: &[(&str, &str)] = &[("copilot-cli", "copilot"), ("muse-code", "muse")];
+
 /// The registry entry for a launch name, after resolving supported aliases.
 fn integration(name: &str) -> Option<&'static Integration> {
     let name = name.to_ascii_lowercase();
-    let canonical = match name.as_str() {
-        "copilot-cli" => "copilot",
-        "muse-code" => "muse",
-        other => other,
-    };
+    let canonical = INTEGRATION_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name.as_str(), |(_, id)| *id);
     INTEGRATIONS.iter().find(|i| i.name == canonical)
 }
 
@@ -1111,15 +1113,19 @@ fn unknown_integration(name: &str) -> anyhow::Error {
 }
 
 /// The integration `name` is most likely a slip for, allowing about one
-/// edit per three characters, as provider suggestions do.
+/// edit per three characters, as provider suggestions do. A slip in an
+/// alias suggests the integration it means.
 fn closest_integration(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_lowercase();
+    let length = name.chars().count();
     INTEGRATIONS
         .iter()
-        .map(|i| (crate::providers::edit_distance(&name, i.name), i.name))
-        .filter(|(d, id)| d * 3 <= name.len().max(id.len()))
+        .map(|i| (i.name, i.name))
+        .chain(INTEGRATION_ALIASES.iter().copied())
+        .map(|(known, id)| (crate::providers::edit_distance(&name, known), known, id))
+        .filter(|(d, known, _)| d * 3 <= length.max(known.len()))
         .min()
-        .map(|(_, id)| id)
+        .map(|(_, _, id)| id)
 }
 
 /// Integrations whose launcher writes their configuration to files
@@ -1548,6 +1554,8 @@ mod tests {
             ("claud", "claude"),
             ("opencod", "opencode"),
             ("CLUADE", "claude"),
+            ("copilt-cli", "copilot"),
+            ("muse-cod", "muse"),
         ] {
             assert!(
                 err(typo).starts_with(&format!(
@@ -1557,9 +1565,14 @@ mod tests {
                 err(typo)
             );
         }
-        assert!(
-            err("not-an-integration").starts_with("unknown integration \"not-an-integration\"\n")
-        );
+        // The second one is three characters, but twelve bytes.
+        for unlike in ["not-an-integration", "😀😀😀"] {
+            assert!(
+                err(unlike).starts_with(&format!("unknown integration {unlike:?}\n")),
+                "{}",
+                err(unlike)
+            );
+        }
     }
 
     #[test]
