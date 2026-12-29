@@ -46,6 +46,7 @@ mod connect;
 mod gemini;
 mod hybrid;
 mod inference;
+pub(crate) mod llama_log;
 mod login;
 mod managed;
 mod media;
@@ -77,9 +78,9 @@ use backend::{
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
-    use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args, vllm_max_model_len,
-    vllm_omni_serve_args_from_env, vllm_serve_args_from_env, wait_for_ready, GgufArm, GgufEngine,
-    OutputTail, SafetensorsEngine, POLL_INTERVAL,
+    tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args,
+    vllm_max_model_len, vllm_omni_serve_args_from_env, vllm_serve_args_from_env, wait_for_ready,
+    GgufArm, GgufEngine, OutputTail, SafetensorsEngine, POLL_INTERVAL,
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
@@ -502,12 +503,6 @@ struct RunningModel {
     media: bool,
 }
 
-/// Which engine is actually serving requests for a [`RunningModel`] — surfaced
-/// in `llmman ps`'s PROCESSOR column since, unlike Ollama's embedded
-/// inference engine, llmman shells out to one of several different ones and
-/// none of them report GPU/CPU memory split back to llmman, so there's no
-/// equivalent of Ollama's "100% GPU"/"N%/N% CPU/GPU" figure to show here —
-/// only which engine, and (for containers) which engine manager, is running.
 impl RunningModel {
     /// Whether a request's `num_ctx` (`want`) asks for a window other than
     /// the one this model is loaded with. Only a llama-server's window is
@@ -522,12 +517,27 @@ impl RunningModel {
         }
     }
 
+    /// The memory the engine said this model takes; `None` if it said nothing.
+    fn memory(&self) -> Option<metrics::ModelMemory> {
+        self.output
+            .as_ref()?
+            .memory()
+            .filter(|memory| memory.total() > 0)
+    }
+
+    /// `llmman ps`'s PROCESSOR column: which engine serves the model, for a
+    /// container which manager runs it, and the share of its memory that is
+    /// on the GPU where the engine told.
     fn processor(&self) -> String {
-        match &self.process {
+        let engine = match &self.process {
             ModelProcess::Local(engine, _, _) => format!("{} (local)", engine.label()),
             ModelProcess::Container(ociman, engine, _) => {
                 format!("{} (container/{})", engine.label(), ociman.binary())
             }
+        };
+        match self.memory() {
+            Some(memory) => format!("{engine}, {}% GPU", memory.gpu_percent()),
+            None => engine,
         }
     }
 
@@ -3161,7 +3171,8 @@ async fn resolve_target(
                             &state.0.llama_cpp_version,
                             llama_opts,
                         )?;
-                        stderr_tail = Some(tail_child_output(&mut child));
+                        let raised = llama_log::raises_level(&llama_extra_args, false);
+                        stderr_tail = Some(tail_llama_output(&mut child, raised));
                         oom_retryable = true;
                         ModelProcess::Container(ociman, Engine::LlamaServer, child)
                     }
@@ -5139,7 +5150,7 @@ async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
                 requests_queued: m
                     .parallel_slots
                     .map(|slots| u64::from(m.in_flight.saturating_sub(slots))),
-                memory: m.output.as_ref().and_then(|output| output.memory()),
+                memory: m.memory(),
             })
             .collect();
         (

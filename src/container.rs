@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
+use crate::cmd::serve::llama_log;
 use crate::hostgpu::{self, HostGpu};
 use crate::llama_release::LlamaPin;
 
@@ -1006,6 +1007,11 @@ fn llama_run_args(
         user,
         &tmpfs,
     );
+    if llama_log::raises_level(extra_args, false) {
+        let (var, level) = llama_log::RAISED_LEVEL;
+        args.push("-e".into());
+        args.push(format!("{var}={level}"));
+    }
     args.push("-v".into());
     args.push(format!("{model_dir}:/models:ro"));
     if let Some((dir, _)) = mmproj {
@@ -3797,6 +3803,28 @@ mod tests {
             args[args.len() - 4..],
             ["--threads", "2", "--slot-prompt-similarity", "0.5"]
         );
+        let env = args.iter().position(|a| a == "LLAMA_ARG_LOG_VERBOSITY=4");
+        let env = env.expect("the level that logs the memory");
+        assert_eq!(args[env - 1], "-e");
+        assert!(args[env..].iter().any(|a| a.starts_with("ghcr.io/")));
+
+        // The user's own level wins.
+        let user = ["--log-verbosity".into(), "3".into()];
+        let args = llama_run_args(
+            GpuBackend::Cpu,
+            "ghcr.io/ggml-org/llama.cpp:server".into(),
+            "/cache/blobs",
+            "sha256-abc",
+            None,
+            &[],
+            LlamaOptions {
+                extra_args: &user,
+                ..opts
+            },
+            None,
+        );
+        assert!(!args.iter().any(|a| a.contains("LOG_VERBOSITY")));
+        assert_eq!(args[args.len() - 2..], user);
     }
 
     #[test]

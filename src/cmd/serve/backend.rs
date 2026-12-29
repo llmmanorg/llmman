@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::time::{sleep, Duration, Instant};
 
 use super::sched::parse_keep_alive_str;
-use super::{canonical_ref, AppState, Engine, ModelProcess, Target};
+use super::{canonical_ref, llama_log, AppState, Engine, ModelProcess, Target};
 use crate::metrics::ModelMemory;
 use crate::modelpack::{resolve_model, ModelPath};
 
@@ -263,6 +263,24 @@ impl Tail {
         self.lines.lock()
     }
 
+    /// Takes in one line of the engine's output.
+    pub(super) fn push(&self, line: String) {
+        self.read_memory(&line);
+        if let Ok(mut buf) = self.lock() {
+            if buf.len() >= TAIL_LINES {
+                buf.pop_front();
+            }
+            buf.push_back(line);
+        }
+    }
+
+    fn read_memory(&self, line: &str) {
+        if MemoryReport::reads(line) {
+            let mut report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            report.read(line);
+        }
+    }
+
     /// The memory the engine said it took, if it said so.
     pub(super) fn memory(&self) -> Option<ModelMemory> {
         let report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
@@ -276,16 +294,30 @@ impl Tail {
     }
 }
 
+/// In the configuration vLLM logs before it loads the model.
+const VLLM_ON_CPU: &str = " device_config=cpu,";
+
+/// Starts each load of llama-server, which loads again after a sleep.
+const LLAMA_LOAD: &str = "load_model: loading model '";
+
+/// llama-server's lines on a multimodal projector: the size of its file,
+/// once for each modality in it, then the device it is on.
+const PROJECTOR_SIZE: &str = "load_hparams: model size: ";
+const PROJECTOR_DEVICE: &str = "mtmd_backends: using ";
+
 /// What an engine's log says of the memory its model takes: the only place
-/// llama-server (from `--log-verbosity 4` in current builds) and vLLM
-/// report it.
+/// llama-server (see [`llama_log`]) and vLLM report it.
 #[derive(Default)]
 struct MemoryReport {
     seen: bool,
+    /// vLLM runs on the CPU, where it words its lines as on a GPU.
+    vllm_on_cpu: bool,
     fixed: ModelMemory,
     /// llama-server's scratch buffers by function and device. It sizes them
     /// more than once, and the largest is the one kept.
     compute: HashMap<String, (bool, u64)>,
+    projector: u64,
+    projector_on_cpu: Option<bool>,
 }
 
 impl MemoryReport {
@@ -294,17 +326,43 @@ impl MemoryReport {
         line.contains(" buffer size = ")
             || line.contains("Model loading took ")
             || line.contains("Available KV cache memory: ")
+            || line.contains(VLLM_ON_CPU)
+            || line.contains(LLAMA_LOAD)
+            || line.contains(PROJECTOR_SIZE)
+            || line.contains(PROJECTOR_DEVICE)
     }
 
     fn read(&mut self, line: &str) {
+        if line.contains(LLAMA_LOAD) {
+            *self = Self::default();
+            return;
+        }
+        if line.contains(VLLM_ON_CPU) {
+            self.vllm_on_cpu = true;
+            return;
+        }
         for vllm in ["Model loading took ", "Available KV cache memory: "] {
             if let Some((_, rest)) = line.split_once(vllm) {
                 if let Some(bytes) = parse_memory(rest) {
-                    self.fixed.gpu += bytes;
+                    if self.vllm_on_cpu {
+                        self.fixed.cpu += bytes;
+                    } else {
+                        self.fixed.gpu += bytes;
+                    }
                     self.seen = true;
                 }
                 return;
             }
+        }
+        if let Some((_, size)) = line.split_once(PROJECTOR_SIZE) {
+            self.projector = parse_memory(size).unwrap_or_default();
+            return;
+        }
+        if let Some((_, device)) = line.split_once(PROJECTOR_DEVICE) {
+            // `RPC` is another machine's memory.
+            let local = !device.starts_with("RPC");
+            self.projector_on_cpu = local.then(|| device.starts_with("CPU"));
+            return;
         }
         // `load_tensors:   CUDA0 model buffer size =  762.81 MiB`
         let Some((what, amount)) = line.split_once(" buffer size = ") else {
@@ -326,7 +384,8 @@ impl MemoryReport {
             return;
         };
         self.seen = true;
-        let host = device.starts_with("CPU") || device.contains("_Host");
+        // `AMX` is the CPU's matrix unit.
+        let host = device.starts_with("CPU") || device.contains("_Host") || device == "AMX";
         if kind == "compute" {
             let key = format!("{function} {device}");
             let largest = self.compute.entry(key).or_insert((host, 0));
@@ -340,7 +399,8 @@ impl MemoryReport {
 
     fn total(&self) -> Option<ModelMemory> {
         let mut total = self.fixed;
-        for &(host, bytes) in self.compute.values() {
+        let projector = self.projector_on_cpu.map(|host| (host, self.projector));
+        for (host, bytes) in self.compute.values().copied().chain(projector) {
             if host {
                 total.cpu += bytes;
             } else {
@@ -378,30 +438,35 @@ const TAIL_LINES: usize = 20;
 /// fact (see `wait_for_ready`) can still report *why*, instead of just
 /// "the process exited" with the actual reason sitting only in a log file
 /// the caller (an HTTP client, ultimately a chat UI) never sees.
+///
+/// Of a line `filter` hides, only the memory it reports is kept.
 fn spawn_tail_relay(
     reader: impl AsyncRead + Unpin + Send + 'static,
     tail: OutputTail,
     to_stderr: bool,
+    mut filter: Option<llama_log::Filter>,
 ) {
     let owner = tail.clone();
     let relay = tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        // Not `lines()`, which stops at invalid UTF-8: llama-server cuts
+        // the model metadata it logs in the middle of a character.
+        while let Ok(1..) = reader.read_until(b'\n', &mut bytes).await {
+            let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = String::from_utf8_lossy(line).into_owned();
+            bytes.clear();
+            if filter.as_mut().is_some_and(|f| f.hides(&line)) {
+                tail.read_memory(&line);
+                continue;
+            }
             if to_stderr {
                 eprintln!("{line}");
             } else {
                 println!("{line}");
             }
-            if MemoryReport::reads(&line) {
-                let mut report = tail.memory.lock().unwrap_or_else(|e| e.into_inner());
-                report.read(&line);
-            }
-            if let Ok(mut buf) = tail.lock() {
-                if buf.len() >= TAIL_LINES {
-                    buf.pop_front();
-                }
-                buf.push_back(line);
-            }
+            tail.push(line);
         }
     });
     owner
@@ -498,6 +563,7 @@ pub(super) async fn spawn_llama_server(
         cmd.args(["-b", &n, "-ub", &n]);
     }
     cmd.args(extra_args);
+    let raised_log_level = raise_log_level(&mut cmd, extra_args);
     // See GPU_VISIBLE_DEVICE_VARS's own doc comment — already inherited
     // by default, forwarded explicitly here for clarity.
     for var in GPU_VISIBLE_DEVICE_VARS {
@@ -546,19 +612,40 @@ pub(super) async fn spawn_llama_server(
     cmd.kill_on_drop(true);
     let mut child = crate::childproc::spawn_backend(&mut cmd)
         .with_context(|| format!("spawn llama-server from {}", bin.display()))?;
-    let tail = tail_child_output(&mut child);
+    let tail = tail_llama_output(&mut child, raised_log_level);
     Ok((child, tail))
+}
+
+/// Sets [`llama_log::RAISED_LEVEL`] on a local llama-server, unless the user
+/// has set log options.
+fn raise_log_level(cmd: &mut tokio::process::Command, extra_args: &[String]) -> bool {
+    let raise = llama_log::raises_level(extra_args, true);
+    if raise {
+        let (var, level) = llama_log::RAISED_LEVEL;
+        cmd.env(var, level);
+    }
+    raise
 }
 
 /// Takes `child`'s piped stdout/stderr and relays both through
 /// [`spawn_tail_relay`], returning the shared tail.
 pub(super) fn tail_child_output(child: &mut tokio::process::Child) -> OutputTail {
+    tail_llama_output(child, false)
+}
+
+/// [`tail_child_output`] for llama-server, without the lines that are there
+/// only because llmman raised its log level.
+pub(super) fn tail_llama_output(
+    child: &mut tokio::process::Child,
+    raised_log_level: bool,
+) -> OutputTail {
     let tail = OutputTail::default();
+    let filter = || raised_log_level.then(llama_log::Filter::default);
     if let Some(stdout) = child.stdout.take() {
-        spawn_tail_relay(stdout, tail.clone(), false);
+        spawn_tail_relay(stdout, tail.clone(), false, filter());
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_tail_relay(stderr, tail.clone(), true);
+        spawn_tail_relay(stderr, tail.clone(), true, filter());
     }
     tail
 }
@@ -1556,6 +1643,36 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
                 cpu: 148 * MIB
             })
         );
+        let log = "\
+0.01.543.455 I srv    load_model: loading model '/models/model.gguf'
+0.06.239.267 I load_tensors:        CUDA0 model buffer size =   500.00 MiB
+0.07.707.804 I load_hparams: model size:         195.00 MiB
+0.07.807.804 I load_hparams: model size:         195.00 MiB
+0.08.152.296 I mtmd_backends: using CUDA0 backend
+0.08.189.530 I mtmd_context:      CUDA0 compute buffer size =   100.00 MiB";
+        assert_eq!(
+            read(log),
+            Some(ModelMemory {
+                gpu: 795 * MIB,
+                cpu: 0
+            })
+        );
+        assert_eq!(
+            read(&log.replace("using CUDA0", "using CPU")),
+            Some(ModelMemory {
+                gpu: 600 * MIB,
+                cpu: 195 * MIB
+            })
+        );
+        assert_eq!(
+            read(&log.replace("using CUDA0", "using RPC0")),
+            Some(ModelMemory {
+                gpu: 600 * MIB,
+                cpu: 0
+            })
+        );
+        // Loaded again after a sleep.
+        assert_eq!(read(&format!("{log}\n{log}")), read(log));
         let vllm = "\
 (EngineCore pid=272) INFO [model_runner.py:428] Model loading took 0.75 GiB memory and 1.27 seconds
 (EngineCore pid=272) INFO [gpu_worker.py:772] Available KV cache memory: 2.0 GiB";
@@ -1564,6 +1681,23 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
             Some(ModelMemory {
                 gpu: 2816 * MIB,
                 cpu: 0
+            })
+        );
+        let vllm_cpu = "\
+(EngineCore pid=7) INFO [core.py:123] Initializing a V1 LLM engine (v0.30.0) with config: model='/models', kv_cache_dtype=auto, device_config=cpu, seed=0
+(EngineCore pid=7) INFO [model_runner.py:428] Model loading took 0.75 GiB memory and 1.27 seconds";
+        assert_eq!(
+            read(vllm_cpu),
+            Some(ModelMemory {
+                gpu: 0,
+                cpu: 768 * MIB
+            })
+        );
+        assert_eq!(
+            read("load_tensors:          AMX model buffer size =   500.00 MiB"),
+            Some(ModelMemory {
+                gpu: 0,
+                cpu: 500 * MIB
             })
         );
         assert_eq!(read("server is listening\nx buffer size = lots"), None);
@@ -1586,14 +1720,22 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
 
     /// Sets `var` for its lifetime, restoring the previous value on drop.
     struct EnvVar {
-        var: &'static str,
+        var: String,
         previous: Option<String>,
     }
 
     impl EnvVar {
-        fn set(var: &'static str, value: &str) -> Self {
+        fn set(var: &str, value: &str) -> Self {
             let previous = std::env::var(var).ok();
             std::env::set_var(var, value);
+            let var = var.to_string();
+            Self { var, previous }
+        }
+
+        fn unset(var: &str) -> Self {
+            let previous = std::env::var(var).ok();
+            std::env::remove_var(var);
+            let var = var.to_string();
             Self { var, previous }
         }
     }
@@ -1601,8 +1743,8 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
     impl Drop for EnvVar {
         fn drop(&mut self) {
             match &self.previous {
-                Some(value) => std::env::set_var(self.var, value),
-                None => std::env::remove_var(self.var),
+                Some(value) => std::env::set_var(&self.var, value),
+                None => std::env::remove_var(&self.var),
             }
         }
     }
@@ -1686,7 +1828,7 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
         let mut process = exited_process().await;
         let tail = OutputTail::default();
         let (mut pipe, output) = tokio::io::duplex(256);
-        spawn_tail_relay(output, tail.clone(), true);
+        spawn_tail_relay(output, tail.clone(), true, None);
         tokio::spawn(async move {
             sleep(TAIL_DRAIN / 2).await;
             pipe.write_all(
@@ -1702,11 +1844,82 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
         assert!(err.contains("architecture 'asr'"), "{err}");
     }
 
+    #[tokio::test]
+    async fn a_raised_log_level_is_read_for_memory_and_kept_out_of_the_tail() {
+        let log = include_str!("../../testdata/llama-server-level-4.log");
+        // The load fails with its buffers sized; more is logged after that.
+        let (sized, _) = log.split_at(log.find("0.07.325.225 ").unwrap());
+        let error = "0.07.325.226 E llama_model_load: error loading model: out of memory";
+        let freed = "0.07.325.227 I ~llama_context: freed\n".repeat(2 * TAIL_LINES);
+        // Metadata cut in the middle of a character.
+        let cut = b"0.04.342.400 I llama_model_loader: - kv 9: a.b str = \xe4\xbd...\r\n";
+        let output = [
+            cut,
+            sized.as_bytes(),
+            error.as_bytes(),
+            b"\n",
+            freed.as_bytes(),
+        ]
+        .concat();
+
+        let mut process = exited_process().await;
+        let tail = OutputTail::default();
+        let filter = Some(llama_log::Filter::default());
+        spawn_tail_relay(std::io::Cursor::new(output), tail.clone(), true, filter);
+        let err = wait_for_ready(&Client::new(), 1, &mut process, Some(&tail))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("initializing ..."), "{err}");
+        assert!(err.contains(error), "{err}");
+        assert!(!err.contains("freed"), "{err}");
+        assert!(!err.contains("buffer size"), "{err}");
+
+        let mib = |n: f64| (n * 1048576.0) as u64;
+        assert_eq!(
+            tail.memory(),
+            Some(ModelMemory {
+                gpu: mib(497.40) + mib(48.0) + mib(77.06) + mib(48.36),
+                cpu: mib(198.93) + mib(3.79) + mib(12.09),
+            })
+        );
+    }
+
+    #[test]
+    fn a_local_llama_server_logs_its_memory_unless_the_user_set_the_log() {
+        let _env = EXTRA_ARGS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (var, level) = llama_log::RAISED_LEVEL;
+        let _inherited: Vec<_> = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| llama_log::is_log_var(name))
+            .map(|name| EnvVar::unset(&name))
+            .collect();
+        let set = |extra: &[&str]| {
+            let extra: Vec<_> = extra.iter().map(|a| a.to_string()).collect();
+            let mut cmd = tokio::process::Command::new("llama-server");
+            let raised = raise_log_level(&mut cmd, &extra);
+            let env = cmd.as_std().get_envs().next().map(|(k, v)| {
+                let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+                (text(k), v.map(text))
+            });
+            assert_eq!(raised, env.is_some());
+            env
+        };
+        let ours = Some((var.to_string(), Some(level.to_string())));
+        assert_eq!(set(&[]), ours);
+        assert_eq!(set(&["--n-gpu-layers", "10"]), ours);
+        assert_eq!(set(&["--log-verbosity", "3"]), None);
+        let _user = EnvVar::set(var, "2");
+        assert_eq!(set(&[]), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_relay_whose_pipe_stays_open_is_waited_for_only_so_long() {
         let tail = OutputTail::default();
         let (_pipe, output) = tokio::io::duplex(256);
-        spawn_tail_relay(output, tail.clone(), true);
+        spawn_tail_relay(output, tail.clone(), true, None);
         let start = Instant::now();
         tail.drained().await;
         assert_eq!(start.elapsed(), TAIL_DRAIN);

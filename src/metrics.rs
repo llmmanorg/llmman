@@ -556,6 +556,24 @@ pub(crate) struct ModelMemory {
     pub(crate) cpu: u64,
 }
 
+impl ModelMemory {
+    pub(crate) fn total(self) -> u64 {
+        self.gpu + self.cpu
+    }
+
+    /// The share on the GPU. 0 and 100 are exact, never rounded to.
+    pub(crate) fn gpu_percent(self) -> u64 {
+        if self.gpu == 0 {
+            return 0;
+        }
+        if self.cpu == 0 {
+            return 100;
+        }
+        let percent = 100.0 * self.gpu as f64 / self.total() as f64;
+        (percent.round() as u64).clamp(1, 99)
+    }
+}
+
 /// The values [`Store`] cannot accumulate on its own: they are read from
 /// live daemon state at scrape time by `cmd::serve::handle_metrics`.
 pub(crate) struct Snapshot {
@@ -1407,6 +1425,17 @@ vllm:e2e_request_latency_seconds_bucket{le=\"0.3\"} 1.0
                 "{zero}\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn only_all_and_nothing_are_100_and_0_percent_gpu() {
+        let percent = |gpu, cpu| ModelMemory { gpu, cpu }.gpu_percent();
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(0, 5), 0);
+        assert_eq!(percent(5, 0), 100);
+        assert_eq!(percent(1, 9999), 1);
+        assert_eq!(percent(9999, 1), 99);
+        assert_eq!(percent(3, 1), 75);
     }
 
     #[test]
