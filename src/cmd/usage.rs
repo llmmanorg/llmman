@@ -89,6 +89,7 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
     let path = crate::usage::path()?;
     let mut entries: Vec<LedgerLine> = crate::promptlog::read_lines(&path)
         .with_context(|| format!("read usage ledger {}", path.display()))?;
+    let was_empty = entries.is_empty();
     let note = match crate::config::hybrid() {
         Ok(policy) if !args.json && !args.raw => {
             hybrid_note(&entries, policy.daily_nano_usd, Local::now().date_naive())
@@ -96,6 +97,15 @@ pub fn run(args: &UsageArgs) -> anyhow::Result<()> {
         _ => String::new(),
     };
     filter(&mut entries, args, Utc::now())?;
+    if entries.is_empty() && !args.json && !args.raw {
+        if was_empty {
+            eprintln!(
+                "No usage recorded yet. `llmman serve` records it unless LLMMAN_NOUSAGE is set."
+            );
+        } else {
+            eprintln!("No recorded usage to show.");
+        }
+    }
 
     let out = if args.raw {
         let mut out = String::new();
