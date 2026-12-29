@@ -15,6 +15,7 @@
 
 use anyhow::{Context, Result};
 
+use super::oci::LicenseFile;
 use crate::ffi::TransferOutcome;
 
 /// Transfers `reference` (already stripped of any `hf://`/
@@ -22,22 +23,30 @@ use crate::ffi::TransferOutcome;
 /// what was pushed and the manifest digest that now sits at the
 /// destination — mirrors `ffi::transfer`'s own contract.
 ///
-/// `token`, when given, is used instead of [`super::token`].
+/// `token`, when given, is used instead of [`super::token`]. `licenses` are
+/// added to the model, in place of the repo's root files of the same name.
 pub async fn transfer(
     reference: &str,
     destination: &str,
     token: Option<&str>,
+    licenses: &[LicenseFile],
 ) -> Result<TransferOutcome> {
     #[cfg(feature = "docker")]
     {
         let token = super::PullToken::resolve(token);
-        docker::transfer(reference, destination, token.as_deref())
-            .await
-            .map_err(|e| token.explain(e))
+        docker::transfer(
+            reference,
+            destination,
+            token.as_deref(),
+            licenses,
+            super::hf_endpoint,
+        )
+        .await
+        .map_err(|e| token.explain(e))
     }
     #[cfg(not(feature = "docker"))]
     {
-        via_temp_pull(reference, destination, token).await
+        via_temp_pull(reference, destination, token, licenses).await
     }
 }
 
@@ -51,6 +60,7 @@ async fn via_temp_pull(
     reference: &str,
     destination: &str,
     token: Option<&str>,
+    licenses: &[LicenseFile],
 ) -> Result<TransferOutcome> {
     let tmp = std::env::temp_dir().join(format!(
         "llmman-hf-transfer-{}-{}",
@@ -64,6 +74,7 @@ async fn via_temp_pull(
     let result = super::pull::pull(reference, &tmp, "", token)
         .await
         .and_then(|()| super::oci::alias_manifest_ref(&tmp, reference, destination))
+        .and_then(|()| super::oci::add_license_files(&tmp, destination, licenses))
         .and_then(|()| {
             crate::ffi::push(
                 tmp.to_str()
@@ -105,6 +116,8 @@ mod docker {
         reference: &str,
         destination: &str,
         token: Option<&str>,
+        licenses: &[oci::LicenseFile],
+        endpoint: impl FnOnce(&str) -> String,
     ) -> Result<super::TransferOutcome> {
         let _guard = progress::DoneGuard(destination);
         let hf = api::parse_hf_ref(reference)?;
@@ -115,7 +128,7 @@ mod docker {
             tag,
             ..
         } = hf.clone();
-        let endpoint = super::super::hf_endpoint(&host);
+        let endpoint = endpoint(&host);
         let api_client = super::super::api_client()?;
         let dl_client = super::super::download_client()?;
         let head_client = super::super::head_client()?;
@@ -136,7 +149,9 @@ mod docker {
             ..Default::default()
         };
 
-        let files = api::fetch_files(&api_client, &endpoint, &owner, &repo, &commit, token).await?;
+        let mut files =
+            api::fetch_files(&api_client, &endpoint, &owner, &repo, &commit, token).await?;
+        files.retain(|f| !licenses.iter().any(|l| l.replaces(&f.path)));
 
         let mut changed = false;
         let diffusion = api::is_diffusion_repo(&files);
@@ -145,7 +160,7 @@ mod docker {
         } else {
             api::select_gguf(&files, &tag)
         };
-        let (layers, filepath_annotation) = match selected {
+        let (mut layers, filepath_annotation) = match selected {
             Ok(shards) if diffusion && shards.len() != 1 => {
                 anyhow::bail!("{owner}/{repo}: split diffusion transformers are not supported");
             }
@@ -297,7 +312,7 @@ mod docker {
                         }
                     }
                 }
-                if let Some(lic) = api::select_license_file(&files) {
+                for lic in api::select_license_files(&files) {
                     let mut d = transfer_layer(
                         &dl_client,
                         &head_client,
@@ -394,6 +409,14 @@ mod docker {
                 (layers, String::new())
             }
         };
+
+        for file in licenses {
+            let desc = file.descriptor();
+            changed |= push_bytes(&session, &desc, &file.data)
+                .await
+                .context("push licence file")?;
+            layers.push(desc);
+        }
 
         let manifest_digest = push_cncf_manifest(
             &session,
@@ -870,6 +893,7 @@ mod docker {
     /// Real Go push via FFI against axum mocks of the registry and HF.
     #[cfg(test)]
     mod tests {
+        use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
 
         use axum::extract::Request;
@@ -896,21 +920,36 @@ mod docker {
             addr.to_string()
         }
 
-        /// A registry that either has every blob (`has_blobs`) or none, and
-        /// accepts any upload.
+        /// What a registry was sent: blobs by digest, manifests by path.
+        type Stored = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
         async fn mock_registry(has_blobs: bool) -> (String, Log) {
+            let (registry, log, _) = mock_storing_registry(has_blobs).await;
+            (registry, log)
+        }
+
+        /// A registry that has every blob (`has_blobs`) or only those it was
+        /// sent, and accepts any upload.
+        async fn mock_storing_registry(has_blobs: bool) -> (String, Log, Stored) {
             let log = Log::default();
-            let seen = log.clone();
+            let stored = Stored::default();
+            let (seen, store) = (log.clone(), stored.clone());
             let app = Router::new().fallback(move |req: Request| {
-                let seen = seen.clone();
+                let (seen, store) = (seen.clone(), store.clone());
                 async move {
                     let (method, path) = (req.method().clone(), req.uri().path().to_string());
-                    let query = req.uri().query().unwrap_or_default().to_string();
                     seen.lock().unwrap().push(format!("{method} {path}"));
-                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let name = path.rsplit_once("/blobs/").map_or(&*path, |(_, d)| d);
+                    let held = store.lock().unwrap().get(name).map(|b| desc_of(b).digest);
                     match method {
                         Method::HEAD if path.contains("/blobs/") && has_blobs => {
                             StatusCode::OK.into_response()
+                        }
+                        Method::HEAD if held.is_some() => {
+                            [("Docker-Content-Digest", held.unwrap())].into_response()
                         }
                         Method::HEAD => StatusCode::NOT_FOUND.into_response(),
                         Method::POST => Response::builder()
@@ -921,11 +960,10 @@ mod docker {
                         // containerd rejects (and retries) a commit that
                         // doesn't echo the digest back.
                         Method::PUT => {
-                            let digest = query
-                                .split('&')
-                                .find_map(|kv| kv.strip_prefix("digest="))
-                                .unwrap_or_default()
-                                .replace("%3A", ":");
+                            let digest = desc_of(&body).digest;
+                            let is_manifest = path.contains("/manifests/");
+                            let key = if is_manifest { &path } else { &digest };
+                            store.lock().unwrap().insert(key.clone(), body.to_vec());
                             Response::builder()
                                 .status(StatusCode::CREATED)
                                 .header("Docker-Content-Digest", digest)
@@ -936,7 +974,7 @@ mod docker {
                     }
                 }
             });
-            (serve(app).await, log)
+            (serve(app).await, log, stored)
         }
 
         /// A stand-in for huggingface.co that answers every request with
@@ -954,6 +992,35 @@ mod docker {
                 }
             });
             (serve(app).await, log)
+        }
+
+        /// A stand-in for huggingface.co with one repository, `org/model`.
+        async fn mock_repo(files: &'static [(&'static str, &'static str)]) -> String {
+            let app = Router::new().fallback(move |req: Request| async move {
+                let path = req.uri().path();
+                if path == "/api/models/org/model" {
+                    return axum::Json(serde_json::json!({ "sha": "a".repeat(40) }))
+                        .into_response();
+                }
+                if path.starts_with("/api/models/org/model/tree/") {
+                    let tree = files.iter().map(|(path, body)| {
+                        serde_json::json!({ "path": path, "type": "file", "size": body.len() })
+                    });
+                    return axum::Json(tree.collect::<Vec<_>>()).into_response();
+                }
+                match files.iter().find(|(name, _)| path.ends_with(name)) {
+                    Some((_, body)) => body.into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            });
+            serve(app).await
+        }
+
+        fn license(name: &str, text: &str) -> oci::LicenseFile {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            oci::LicenseFile::read(&path).unwrap()
         }
 
         fn session(registry: &str) -> crate::ffi::PushSession {
@@ -1057,6 +1124,79 @@ mod docker {
             let pushed = push_bytes(&session, &desc_of(b"{}"), b"{}").await.unwrap();
             assert!(pushed);
             assert_eq!(count(&reg_log, "POST", "/blobs/uploads/"), 1);
+        }
+
+        /// The `(media type, path, digest)` of every doc or weight layer pushed
+        /// to `org/model:v1`.
+        fn pushed_layers(stored: &Stored) -> Vec<(String, String, String)> {
+            let stored = stored.lock().unwrap();
+            let manifest: oci::Manifest =
+                serde_json::from_slice(&stored["/v2/org/model/manifests/v1"]).unwrap();
+            manifest
+                .layers
+                .iter()
+                .map(|l| {
+                    assert!(stored.contains_key(&l.digest), "missing blob {}", l.digest);
+                    let path = l.annotation(oci::ANNOTATION_FILEPATH).unwrap();
+                    (l.media_type.clone(), path.to_string(), l.digest.clone())
+                })
+                .collect()
+        }
+
+        async fn transfer_to(
+            registry: &str,
+            repo: &str,
+            licenses: &[oci::LicenseFile],
+        ) -> super::super::TransferOutcome {
+            crate::ffi::ensure_runtime_init();
+            transfer(
+                "hf.co/org/model:latest",
+                &format!("{registry}/org/model:v1"),
+                None,
+                licenses,
+                |_| format!("http://{repo}/"),
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_added_license_is_stored_like_one_from_the_repo() {
+            const GGUF: &[(&str, &str)] = &[("model.gguf", "w"), ("LICENSE.md", "terms")];
+            const SAFETENSORS: &[(&str, &str)] =
+                &[("model.safetensors", "w"), ("LICENSE.md", "terms")];
+            for with_license in [GGUF, SAFETENSORS] {
+                let (registry, _, stored) = mock_storing_registry(false).await;
+                transfer_to(&registry, &mock_repo(with_license).await, &[]).await;
+                let found = pushed_layers(&stored);
+
+                let added = [license("LICENSE.md", "terms")];
+                transfer_to(&registry, &mock_repo(&with_license[..1]).await, &added).await;
+                assert_eq!(pushed_layers(&stored), found);
+                assert_eq!(found[1].0, oci::MEDIA_TYPE_MODEL_DOC_RAW);
+                assert_eq!(found[1].1, "LICENSE.md");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn only_a_changed_license_causes_a_new_push() {
+            let (registry, _, stored) = mock_storing_registry(false).await;
+            let repo = mock_repo(&[("model.gguf", "w"), ("license", "old terms")]).await;
+
+            let first = transfer_to(&registry, &repo, &[license("LICENSE", "terms")]).await;
+            assert!(first.changed);
+            let layers = pushed_layers(&stored);
+            assert_eq!(layers.len(), 2, "the repo's own file is replaced");
+            assert_eq!(layers[1].2, desc_of(b"terms").digest);
+
+            let again = transfer_to(&registry, &repo, &[license("LICENSE", "terms")]).await;
+            assert!(!again.changed);
+            assert_eq!(again.digest, first.digest);
+
+            let edited = transfer_to(&registry, &repo, &[license("LICENSE", "new terms")]).await;
+            assert!(edited.changed);
+            assert_ne!(edited.digest, first.digest);
+            assert_eq!(pushed_layers(&stored)[1].2, desc_of(b"new terms").digest);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

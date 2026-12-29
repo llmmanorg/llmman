@@ -1073,19 +1073,15 @@ pub fn select_mmproj(files: &[HfFile]) -> Option<HfFile> {
     candidates.first().map(|f| (*f).clone())
 }
 
-const LICENSE_FILENAMES: &[&str] = &["LICENSE", "LICENSE.txt", "LICENSE.md"];
-
-/// Returns the repo's root-level LICENSE file, if it has one.
-pub fn select_license_file(files: &[HfFile]) -> Option<HfFile> {
-    for want in LICENSE_FILENAMES {
-        if let Some(f) = files
-            .iter()
-            .find(|f| f.kind == "file" && f.path.eq_ignore_ascii_case(want))
-        {
-            return Some(f.clone());
-        }
-    }
-    None
+/// The repo's root-level licence files ([`crate::sources::is_license_file`]).
+pub fn select_license_files(files: &[HfFile]) -> Vec<HfFile> {
+    files
+        .iter()
+        .filter(|f| {
+            f.kind == "file" && !f.path.contains('/') && crate::sources::is_license_file(&f.path)
+        })
+        .cloned()
+        .collect()
 }
 
 /// True for files that belong in a local non-GGUF model directory
@@ -1113,10 +1109,7 @@ fn should_download_safetensors(path: &str) -> bool {
     ) {
         return true;
     }
-    matches!(
-        base.as_str(),
-        "readme.md" | "license" | "licence" | "license.txt" | "licence.txt"
-    )
+    base == "readme.md" || crate::sources::is_license_file(&base)
 }
 
 /// The extension of a lowercase file name, or "".
@@ -1839,9 +1832,26 @@ mod tests {
     }
 
     #[test]
-    fn select_license_file_case_insensitive() {
-        let files = vec![file("license", 10)];
-        assert!(select_license_file(&files).is_some());
+    fn both_paths_take_the_same_root_license_files() {
+        let names = [
+            "license",
+            "LICENSE.md",
+            "Licence.txt",
+            "NOTICE",
+            "USE_POLICY.md",
+            "USAGE_POLICY",
+        ];
+        let mut files: Vec<HfFile> = names.iter().map(|n| file(n, 10)).collect();
+        files.push(file("LICENSE.png", 10));
+        files.push(file("NOTICES.md", 10));
+        files.push(file("model.safetensors", 10));
+        let paths =
+            |picked: Vec<HfFile>| -> Vec<String> { picked.into_iter().map(|f| f.path).collect() };
+        assert_eq!(paths(select_license_files(&files)), names);
+        let mut picked = paths(select_downloadable_hf_files(&files));
+        assert_eq!(picked.pop().as_deref(), Some("model.safetensors"));
+        assert_eq!(picked, names);
+        assert!(select_license_files(&[file("vision/LICENSE", 10)]).is_empty());
     }
 
     #[test]
