@@ -4,8 +4,8 @@ name: Retry
 # acquired by Runner of type hosted"), and a runner can die mid-job or hit
 # its timeout. That fails a CI run on main that is otherwise green. Re-run
 # the failed jobs when that is the only kind of failure; anything else stays
-# red. A run a newer commit superseded is re-run too: every commit on main is
-# a release, and the shortage is GitHub's, not runs of ours competing.
+# red, and so does a run whose commit is no longer the tip of main: its re-run
+# would cancel the newest run (concurrency in ci.yml).
 on:
   workflow_run:
     workflows: [CI]
@@ -39,6 +39,11 @@ jobs:
           # the runner's (see e2e in ci.yml)
           TRANSIENT: ^(The job was not acquired by Runner|The hosted runner lost communication with the server|The runner has received a shutdown signal|The job (running on runner .* )?has exceeded the maximum execution time|The action 'Set up Go' has timed out)
         run: |
+          only_tip() {
+            tip=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+            [ "$SHA" = "$tip" ] || { echo "main is at $tip now, not retrying"; exit 0; }
+          }
+          only_tip
           jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\(.id)\t\(.conclusion)\t\(.name)"')
           [ -n "$jobs" ] || exit 0
@@ -70,10 +75,5 @@ jobs:
           sleep "$((wait > 60 ? 60 : wait))m"
           now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '"\(.run_attempt) \(.status)"')
           [ "$now" = "$ATTEMPT completed" ] || { echo "re-run meanwhile: attempt $now"; exit 0; }
-          # The release job of a re-run tags its commit anew, which GitHub
-          # refuses once the workflows differ from main's (release-tag.sh)
-          workflows() { gh api "repos/$GH_REPO/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
-          ours=$(workflows "$SHA")
-          tip=$(workflows main)
-          [ "$ours" = "$tip" ] || { echo "main's workflows changed since, not retrying"; exit 0; }
+          only_tip # again: main may have moved during the sleep
           gh run rerun "$RUN" --failed

@@ -8,7 +8,7 @@
 #                                   # write the given version instead, for a
 #                                   # source tarball that has no git history
 #
-# Every commit on main is a release, published to GitHub Releases,
+# Every green CI run on main is a release, published to GitHub Releases,
 # crates.io, Homebrew and scoop at once, so the version is
 #
 #     <MAJOR>.<MINOR>.<number of commits reachable from HEAD>

@@ -1,6 +1,6 @@
 name: CI
 
-# No `tags:` trigger: every commit on main is a release, and the `tag`
+# No `tags:` trigger: every green run on main is a release, and the `tag`
 # job creates the v<version> tag itself (see packaging/version.sh).
 on:
   push:
@@ -11,6 +11,12 @@ on:
   # branch (a pull_request skips it). Never releases: `release`'s `if:`
   # still requires a push to main.
   workflow_dispatch:
+
+# A push to main cancels the older push runs on main, releasing or not:
+# only the latest commit matters. Every other run has its own group.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 # Workflow-wide default: read-only. Only `tag`, `release` and `untag`
 # write to the repo (the release tag and the GitHub Release); they set
@@ -3161,7 +3167,7 @@ jobs:
         run: packaging/release-tag.sh ensure "$TAG" "$GITHUB_SHA"
 
   # --------------------------------------------------------------------------
-  # Release: a GitHub Release per commit on main, tagged v<version> where
+  # Release: a GitHub Release per green run on main, tagged v<version> where
   # version = packaging/version.sh's MAJOR.MINOR.<commit count>. The build
   # job compiled with that version in Cargo.toml, so the binaries report
   # it. Non-prerelease, so the install scripts' /releases/latest/ tracks main and
@@ -3344,8 +3350,8 @@ jobs:
           name: ${{ steps.version.outputs.tag_name }}
           body_path: release-notes.md
           prerelease: false
-          # by version, not by who publishes last: retry.yml can finish an
-          # older commit's release after a newer one
+          # by version, not by who publishes last: an older commit's run
+          # can be re-run by hand after a newer release
           make_latest: legacy
           files: |
             dist/llmman-*
@@ -3437,7 +3443,7 @@ jobs:
       # The versioned tag first (a docker-container builder: the default
       # can't push multi-platform; no provenance/sbom, so the index lists
       # only real platforms), then the floating ones — unless a newer
-      # release already exists, since runs are not ordered.
+      # release already exists (an older commit's run, re-run by hand).
       - name: Build and push
         env:
           GH_TOKEN: ${{ github.token }}
@@ -3581,8 +3587,8 @@ jobs:
           docker buildx imagetools create -t "$image:latest" "$image:$VERSION"
 
   # --------------------------------------------------------------------------
-  # crates.io: the `llmman` crate at the same version, on every commit to
-  # main. Versions are immutable there, which is fine: the commit count
+  # crates.io: the `llmman` crate at the same version, on every
+  # release. Versions are immutable there, which is fine: the commit count
   # never repeats. `cargo install llmman` builds from source (needs Go);
   # `cargo binstall llmman` fetches the release binary via Cargo.toml's
   # [package.metadata.binstall], whose v{ version } URL is this tag.
@@ -3734,8 +3740,7 @@ jobs:
             repo: llmmanorg/scoop-bucket
             file: bucket/llmman.json
             version_sed: 's/^    "version": "\(.*\)",$/\1/p'
-    # Queue, never cancel: two close merges must not interleave their
-    # pushes, and cancelling would drop an already-released version.
+    # Queue: two runs must not interleave their pushes.
     concurrency:
       group: publish-${{ matrix.id }}
       cancel-in-progress: false
@@ -3794,7 +3799,7 @@ jobs:
             git fetch --quiet origin "$branch"
             git reset --quiet --hard FETCH_HEAD
 
-            # Never downgrade: two main pushes can finish out of order.
+            # Never downgrade: an older commit's run can be re-run by hand.
             if [ -f "$FILE" ]; then
               have="$(sed -n "$VERSION_SED" "$FILE" | head -n1)"
               if [ -n "$have" ] && [ "$have" != "$VERSION" ] \

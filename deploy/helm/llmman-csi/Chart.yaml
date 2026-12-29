@@ -6,7 +6,7 @@ description: >-
   llmman.
 type: application
 version: 0.1.0
-# The default image tag. CI publishes every commit as 0.1.<commit count>
+# The default image tag. CI publishes each release as 0.1.<commit count>
 # (packaging/version.sh); pin one with --set image.tag=...
 appVersion: latest
 # Inline ephemeral CSI volumes are GA from 1.25.
