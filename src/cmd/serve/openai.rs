@@ -29,6 +29,7 @@ use super::responses::{
 };
 use super::sched::{begin_activity, resolve_keep_alive, ActivityGuard};
 use super::types::*;
+use super::websearch::{self, Searching};
 use super::{
     aggregation, backend_wire_model, ensure_model, ensure_model_for, provider_compat,
     running_by_digest, send_chat_completion, AppError, AppState, Engine, LoadOptions, Target, Task,
@@ -40,6 +41,7 @@ use crate::reasoning::{apply_to_chat, Facts};
 use crate::wire::openai::{
     consolidate_chat_system_messages, merge_adjacent_roles, strip_llama_fields,
 };
+use crate::wire::Dialect;
 
 pub(super) async fn handle_openai_models(
     State(state): State<AppState>,
@@ -450,6 +452,7 @@ pub(super) async fn proxy_openai_generation_to(
             &target,
             headers,
             req,
+            websearch::available(state, headers),
             activity,
             reply_model,
         )
@@ -462,15 +465,28 @@ pub(super) async fn proxy_openai_generation_to(
     }
     // A local engine gets a chat completion: llama-server's own Responses
     // route breaks clients that follow the API strictly, and mlx_lm.server
-    // has none. A peer translates for its own engine.
-    if llama_path == RESPONSES_ROUTE && matches!(target, Target::Local(_)) {
-        let mut chat_req = local_chat_from_responses(state, &target, &req).await?;
+    // has none. A peer translates for its own engine, unless this daemon runs
+    // the request's web searches.
+    let searching = if llama_path == RESPONSES_ROUTE {
+        Searching::of(
+            websearch::available(state, headers),
+            Dialect::Responses,
+            &req,
+        )?
+    } else {
+        None
+    };
+    if llama_path == RESPONSES_ROUTE && (searching.is_some() || matches!(target, Target::Local(_)))
+    {
+        let request = searching.as_ref().map_or(&req, Searching::request);
+        let mut chat_req = local_chat_from_responses(state, &target, request).await?;
         apply_default_repeat_penalty(&mut chat_req);
         return relay_translated(
             &state.0.client,
             &target,
             &req,
             chat_req,
+            searching,
             activity,
             reply_model,
         )
@@ -551,7 +567,10 @@ async fn local_chat_from_responses(
 ) -> Result<serde_json::Value, AppError> {
     let mut chat_req = translate_request(req)?;
     carry_engine_fields(req, &mut chat_req);
-    fit_chat_to_template(state, target, &mut chat_req).await;
+    // A peer knows the template of the engine it runs, and fits the request.
+    if matches!(target, Target::Local(_)) {
+        fit_chat_to_template(state, target, &mut chat_req).await;
+    }
     Ok(chat_req)
 }
 
@@ -654,8 +673,15 @@ pub(super) async fn forward_openai_request(
         drop(activity);
         return Ok(refusal);
     }
-    // Count the chat completion that a local `/v1/responses` generates from,
-    // so the count matches what the request costs.
+    // Count what `/v1/responses` generates from, so the count matches what
+    // the request costs: with the search function offered, and on a local
+    // engine as a chat completion.
+    if llama_path == RESPONSES_INPUT_TOKENS_ROUTE && !target.is_remote() {
+        let search = websearch::available(state, headers);
+        if let Some(searching) = Searching::of(search, Dialect::Responses, &req)? {
+            req = searching.request().clone();
+        }
+    }
     let llama_path =
         if llama_path == RESPONSES_INPUT_TOKENS_ROUTE && matches!(target, Target::Local(_)) {
             req = local_chat_from_responses(state, &target, &req).await?;

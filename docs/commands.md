@@ -14,7 +14,7 @@ reference; this is the one-line summary of each subcommand.
 | `ps`      | List models currently loaded |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
-| `providers` | List the hosted providers `--provider` can route to |
+| `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
 | `stop`    | Stop (unload) a running model |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
@@ -26,8 +26,8 @@ reference; this is the one-line summary of each subcommand.
 | `verify`  | Check a registry model's signatures against trusted public keys |
 | `scan`    | Statically scan a model (GGUF, safetensors, pickle, sidecar files) for hidden malware and payloads, without running anything; pulls a model not in the store unless `--no-pull`; `--json`, `--fail-on` (see [scan.md](scan.md)) |
 | `hub`     | `hub serve` runs llmman-hub, a registry that speaks the OCI Distribution and Hugging Face Hub APIs over one deduplicating store, serves ordinary container images too, scans and signs what it stores; `hub push` and `hub pull` move only the chunks the other side lacks; `hub copy SRC DST` copies an image from any registry, every platform; `hub gc`, `fsck`, `reindex`, `stats` and `rescan` operate it (see [hub.md](hub.md)) |
-| `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in); `--param KEY=VALUE` passes a method its settings |
-| `logout`  | Log out from a container registry, HuggingFace, or (`--provider`) a hosted provider |
+| `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in) or (`--search`) a [web search](web-search.md) service; `--param KEY=VALUE` passes a method its settings |
+| `logout`  | Log out from a container registry, HuggingFace, or (`--provider`, `--search`) a hosted provider or web search service |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
 

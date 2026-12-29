@@ -561,6 +561,21 @@ bind. `llmman serve` refuses to start on a host the network can reach
 `[aggregation] api_key` is the key this daemon presents to its peers;
 see [aggregation.md](aggregation.md#authentication).
 
+### Web search
+
+`[search]` names the web search services `llmman serve` may ask, and
+`[search.<id>]` holds each one's URL and key:
+
+```toml
+[search]
+provider = "searxng"
+
+[search.searxng]
+url = "http://localhost:8080"
+```
+
+See [web-search.md](web-search.md#settings).
+
 ### Registry mirrors
 
 `[registries."<host>"] mirrors` names the mirrors a pull from that
@@ -721,6 +736,7 @@ setting may not behave identically.
 | `LLMMAN_TORRENT_LISTEN` | Overrides `[torrent] listen` (`off`, `on` or a port). The default accepts no inbound connection. See [torrent.md](torrent.md#sharing-and-inbound-connections). |
 | `LLMMAN_TORRENT_SEED` | Overrides `[torrent] seed`: seconds to keep sharing after a torrent download. Needs `LLMMAN_TORRENT_LISTEN` or `[torrent] listen`. Default `0`. |
 | `LLMMAN_TORRENT_DHT` | Overrides `[torrent] dht` (`on` or `off`). Default `on`. |
+| `LLMMAN_SEARCH_PROVIDER`, `LLMMAN_SEARCH_FETCH`, `LLMMAN_SEARCH_<ID>_URL` | Override `[search] provider`, `[search] fetch` and `[search.<id>] url`. An empty `LLMMAN_SEARCH_PROVIDER` turns search off. See [web-search.md](web-search.md#settings). |
 | `LLMMAN_METRICS` | Serves the Prometheus scrape endpoint at `/metrics`. Accepts `1`/`true`/`yes`/`on`. Off by default: a daemon without keys has no authentication, so an upgrade should not start publishing this daemon's version, route mix, model names and model churn to whoever can reach the port. With keys, the scrape route requires one like every other. Unset, the route is absent and answers `404`. Includes the loaded engine's own metrics (and starts `llama-server` with `--metrics`, SGLang with `--enable-metrics`): see [metrics.md](metrics.md#the-engines-own-metrics). |
 | `LLMMAN_MODELS` | Local store directory, overriding the default above. `pull`/`push`/`run`/etc. go through the daemon and always use whichever store it was started with. |
 | `LLMMAN_MODEL_DIRS` | Model directories `llmman serve` serves where they are, as comma-separated `NAME=/absolute/directory` (`qwen3.8:27b-nvfp4=/models/qwen`; `C:\models\qwen` on Windows), for a directory something else filled, such as a read-only [`llmman-csi`](kubernetes.md#serving-a-mounted-model-with-llmman-serve) volume. Nothing is imported or copied, and the directory is only read. The name is listed on `/api/tags` and `/v1/models`, loads and unloads like a stored model, and matches in any spelling the store accepts; it wins over a stored model of the same name. A root `config.json` (or [Mistral's native layout](backends.md#mistrals-native-layout): `params.json` and consolidated weights) is served as safetensors by the engine `LLMMAN_SAFETENSORS_ENGINE` picks, a root `.gguf` file as GGUF. A Diffusers pipeline or a speech model is refused: those run from the store. Not pulled, pushed, copied or removed, not shown by `llmman list`, and not checked against `verify`. Under a container runtime, a symlink out of the directory is refused (the container sees only the directory). Every directory must exist at start, and a malformed value stops `llmman serve`. |

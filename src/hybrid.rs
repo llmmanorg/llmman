@@ -320,6 +320,8 @@ pub struct Estimate {
     multiple: f64,
     input: u64,
     output: u64,
+    /// The longest prompt the model takes.
+    window: u64,
 }
 
 impl Estimate {
@@ -333,6 +335,7 @@ impl Estimate {
             multiple: 1.0,
             input: request_bytes.map_or(window, |b| b.div_ceil(BYTES_PER_TOKEN).min(window)),
             output: reply.most(model.max_output.unwrap_or(ASSUMED_OUTPUT).into()),
+            window,
         })
     }
 
@@ -343,6 +346,7 @@ impl Estimate {
             multiple: 1.0,
             input: 0,
             output: 0,
+            window: 0,
         }
     }
 
@@ -352,6 +356,12 @@ impl Estimate {
             multiple: self.price.multiple("peak"),
             ..self
         }
+    }
+
+    /// The prompt is `bytes` longer.
+    pub fn grow(&mut self, bytes: u64) {
+        let longer = self.input.saturating_add(bytes.div_ceil(BYTES_PER_TOKEN));
+        self.input = longer.min(self.window);
     }
 
     /// With the longest reply.
@@ -773,6 +783,21 @@ mod tests {
         let reported = Some((Tokens::new(10, 0, 0, 1), rate));
         assert_eq!(estimate.cut_short(reported, 0), 45_000);
         assert_eq!(estimate.cut_short(reported, 400), 1_530_000);
+    }
+
+    #[test]
+    fn a_prompt_grows_to_the_models_window_at_most() {
+        let mut model = providers::Model::new("m");
+        model.cost = Some(providers::Cost::flat(3.0, 15.0));
+        model.max_context = Some(2_000);
+        let mut estimate = Estimate::of(&model, Some(4_000), Reply::default()).unwrap();
+        estimate.grow(2_000);
+        assert_eq!(estimate.cut_short(None, 0), 4_500_000);
+        estimate.grow(1 << 30);
+        assert_eq!(estimate.cut_short(None, 0), 6_000_000);
+        let mut whole = Estimate::of(&model, None, Reply::default()).unwrap();
+        whole.grow(4_000);
+        assert_eq!(whole.cut_short(None, 0), 6_000_000);
     }
 
     #[test]

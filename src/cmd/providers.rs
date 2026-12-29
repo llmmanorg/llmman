@@ -14,6 +14,10 @@ use crate::daemon::{self, ProviderSummary};
 /// as "providers containing `ls`" and printed modelscope and poolside.
 #[derive(Args, Debug)]
 pub struct ProvidersArgs {
+    /// List the web search services instead, and whether each is set up
+    #[arg(long)]
+    pub search: bool,
+
     /// Do not pipe the output into a pager
     #[arg(long)]
     pub no_pager: bool,
@@ -24,6 +28,10 @@ pub fn run(args: &ProvidersArgs) -> anyhow::Result<()> {
     // than tell the user to. It owns the catalog, and whatever runs next
     // needs it anyway.
     daemon::ensure_server("")?;
+    if args.search {
+        let table = search_table(&daemon::search_services()?);
+        return crate::pager::emit("providers", &table, !args.no_pager);
+    }
 
     let shown = daemon::providers()?;
 
@@ -82,6 +90,47 @@ pub fn run(args: &ProvidersArgs) -> anyhow::Result<()> {
     crate::pager::emit("providers", &out, !args.no_pager)
 }
 
+/// The web search services: `ORDER` is a service's place in `[search]
+/// provider`, `-` for one that is not asked.
+fn search_table(services: &[daemon::SearchService]) -> String {
+    let mut rows =
+        vec![["SERVICE", "NAME", "API KEY", "KEY", "STATUS", "ORDER"].map(str::to_string)];
+    rows.extend(services.iter().map(|s| {
+        let key = match (&s.credential, s.needs_key) {
+            (Some(c), _) => with_kind("set", Some(c)),
+            (None, true) => "unset".to_string(),
+            (None, false) => "none needed".to_string(),
+        };
+        let status = if s.url.is_none() {
+            "needs a URL"
+        } else if s.needs_key && s.credential.is_none() {
+            "needs a key"
+        } else {
+            "ready"
+        };
+        [
+            s.id.clone(),
+            s.name.clone(),
+            s.key_env.clone().unwrap_or_else(|| "-".to_string()),
+            key,
+            status.to_string(),
+            s.order.map_or_else(|| "-".to_string(), |n| n.to_string()),
+        ]
+    }));
+    let widths: Vec<usize> = (0..5)
+        .map(|i| rows.iter().map(|row| row[i].len()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in &rows {
+        for (cell, width) in row.iter().zip(&widths) {
+            out.push_str(&format!("{cell:<width$}    "));
+        }
+        out.push_str(&row[5]);
+        out.push('\n');
+    }
+    out
+}
+
 /// The variable column: `-` for a configured provider that names none.
 fn key_env(provider: &ProviderSummary) -> &str {
     provider.key_env.as_deref().unwrap_or("-")
@@ -116,9 +165,14 @@ fn key_status(provider: &ProviderSummary) -> String {
         (false, false, false) if provider.key_optional => "none needed",
         (false, false, false) => "unset",
     };
-    // A key in the environment or `llmman.conf` is just "set", as it has
-    // always been; a login or key command names what it is.
-    match provider.credential.as_ref() {
+    with_kind(base, provider.credential.as_ref())
+}
+
+/// `base` with what the credential is. A key in the environment or
+/// `llmman.conf` is just "set", as it has always been; a login or key command
+/// names what it is.
+fn with_kind(base: &str, credential: Option<&daemon::CredentialStatus>) -> String {
+    match credential {
         Some(c) if c.state == "expired" => format!("expired ({})", c.kind),
         Some(c) if !matches!(c.kind.as_str(), "env" | "config") => match base {
             "set" => format!("set ({})", c.kind),

@@ -50,6 +50,13 @@
 //! [registries."docker.io"]             # crate::ffi, go-shim
 //! mirrors = "https://mirror.gcr.io,registry-mirror.corp:5000"
 //!
+//! [search]                             # crate::websearch
+//! provider = "searxng, brave"          # tried in this order; absent: no web search
+//! fetch    = "direct"                  # who fetches a page for /api/web_fetch
+//!
+//! [search.searxng]
+//! url = "http://localhost:8080"
+//!
 //! [launch.opencode]                    # cmd::launch: flags to use when none are typed
 //! provider = "anthropic"
 //! model    = "claude-sonnet-5-5"
@@ -121,6 +128,9 @@ pub struct Conf {
     /// `[launch.<integration>]` tables, see [`launch_defaults`].
     #[serde(default)]
     pub launch: HashMap<String, LaunchConf>,
+    /// Private, like `providers`: reached through [`search_settings`] only.
+    #[serde(default)]
+    search: SearchConf,
 }
 
 #[derive(Deserialize, Default, Debug, Clone)]
@@ -264,6 +274,81 @@ impl std::fmt::Debug for AuthConf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConf")
             .field("api_keys", &self.api_keys.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The `[search]` section: web search, see [`crate::websearch`].
+#[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields)]
+struct SearchConf {
+    /// Comma-separated services, in the order to try them. A string, like
+    /// `peers`, so `llmman config set` can write it.
+    #[serde(default)]
+    provider: Option<String>,
+    /// `direct`, or a service that extracts pages.
+    #[serde(default)]
+    fetch: Option<String>,
+    #[serde(default)]
+    brave: Option<SearchServiceConf>,
+    #[serde(default)]
+    custom: Option<SearchServiceConf>,
+    #[serde(default)]
+    exa: Option<SearchServiceConf>,
+    #[serde(default)]
+    ollama: Option<SearchServiceConf>,
+    #[serde(default)]
+    perplexity: Option<SearchServiceConf>,
+    #[serde(default)]
+    searxng: Option<SearchServiceConf>,
+    #[serde(default)]
+    serper: Option<SearchServiceConf>,
+    #[serde(default)]
+    tavily: Option<SearchServiceConf>,
+}
+
+impl SearchConf {
+    /// The `[search.<id>]` tables that are present.
+    fn services(&self) -> impl Iterator<Item = (&'static str, &SearchServiceConf)> {
+        [
+            ("brave", &self.brave),
+            ("custom", &self.custom),
+            ("exa", &self.exa),
+            ("ollama", &self.ollama),
+            ("perplexity", &self.perplexity),
+            ("searxng", &self.searxng),
+            ("serper", &self.serper),
+            ("tavily", &self.tavily),
+        ]
+        .into_iter()
+        .filter_map(|(id, conf)| Some((id, conf.as_ref()?)))
+    }
+}
+
+/// One `[search.<id>]` table, its fields as in [`ProviderConf`].
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SearchServiceConf {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key_command: Option<String>,
+    #[serde(default)]
+    api_key_file: Option<String>,
+}
+
+impl std::fmt::Debug for SearchServiceConf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchServiceConf")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key_command", &self.api_key_command)
+            .field("api_key_file", &self.api_key_file)
             .finish()
     }
 }
@@ -501,22 +586,10 @@ impl ProviderConf {
     /// `api_key_command` / `api_key_file`, trimmed; blank is `Some("")`
     /// so a later file can clear one an earlier file set.
     fn external(&self) -> Result<Option<crate::credentials::ExternalSource>, String> {
-        let command = self.api_key_command.as_deref().map(str::trim);
-        let file = self.api_key_file.as_deref().map(str::trim);
-        match (command, file) {
-            (Some(c), Some(f)) if !c.is_empty() && !f.is_empty() => {
-                Err("api_key_command and api_key_file are alternatives; set one".to_string())
-            }
-            (Some(c), _) if !c.is_empty() => {
-                Ok(Some(crate::credentials::ExternalSource::Command {
-                    command: c.to_string(),
-                }))
-            }
-            (_, Some(f)) if !f.is_empty() => Ok(Some(crate::credentials::ExternalSource::File {
-                path: f.to_string(),
-            })),
-            _ => Ok(None),
-        }
+        external_source(
+            self.api_key_command.as_deref(),
+            self.api_key_file.as_deref(),
+        )
     }
 
     /// Whether this table defines a provider rather than only keying one.
@@ -537,6 +610,26 @@ impl ProviderConf {
             set.push("name");
         }
         set
+    }
+}
+
+/// `api_key_command` / `api_key_file` as a source; at most one may be set.
+fn external_source(
+    command: Option<&str>,
+    file: Option<&str>,
+) -> Result<Option<crate::credentials::ExternalSource>, String> {
+    use crate::credentials::ExternalSource;
+    match (set_value(command), set_value(file)) {
+        (Some(_), Some(_)) => {
+            Err("api_key_command and api_key_file are alternatives; set one".to_string())
+        }
+        (Some(command), None) => Ok(Some(ExternalSource::Command {
+            command: command.to_string(),
+        })),
+        (None, Some(path)) => Ok(Some(ExternalSource::File {
+            path: path.to_string(),
+        })),
+        (None, None) => Ok(None),
     }
 }
 
@@ -1178,6 +1271,22 @@ fn validate(conf: &Conf) -> Result<(), String> {
         }
     }
     validate_launch(&conf.launch)?;
+    if let Some(list) = &conf.search.provider {
+        crate::websearch::Service::parse_list(list).map_err(|e| format!("search.provider: {e}"))?;
+    }
+    if let Some(fetch) = set_value(conf.search.fetch.as_deref()) {
+        crate::websearch::check_fetch(fetch).map_err(|e| format!("search.fetch: {e}"))?;
+    }
+    for (id, service) in conf.search.services() {
+        if let Some(url) = set_value(service.url.as_deref()) {
+            base_url_of(url).map_err(|e| format!("[search.{id}] url: {e}"))?;
+        }
+        external_source(
+            service.api_key_command.as_deref(),
+            service.api_key_file.as_deref(),
+        )
+        .map_err(|e| format!("[search.{id}] {e}"))?;
+    }
     for (id, p) in &conf.providers {
         // `<provider>/<model>` is how a reference travels (see
         // `crate::providers::split_remote_ref`), so a slash in the id
@@ -1825,6 +1934,117 @@ fn merge_keys(per_file: Vec<HashMap<String, String>>) -> HashMap<String, String>
 }
 
 // ---------------------------------------------------------------------------
+// Web search
+// ---------------------------------------------------------------------------
+
+/// `[search]` and its environment variables, merged; see [`crate::websearch`].
+#[derive(Clone, Debug, Default)]
+pub struct SearchSettings {
+    /// The services to ask, comma-separated; empty for none.
+    pub provider: String,
+    pub fetch: Option<String>,
+    /// By service id; absent where nothing is set.
+    pub services: BTreeMap<String, SearchServiceSettings>,
+}
+
+/// What is set for one service, over its own defaults.
+#[derive(Clone, Debug, Default)]
+pub struct SearchServiceSettings {
+    pub url: Option<String>,
+    /// `Some(None)` where `api_key_env = ""` turns the default variable off.
+    pub key_env: Option<Option<String>>,
+    pub key: SearchKey,
+}
+
+/// A service's key as `llmman.conf` has it.
+#[derive(Clone, Debug, Default)]
+pub struct SearchKey {
+    pub api_key: Option<crate::credentials::Secret>,
+    pub external: Option<crate::credentials::ExternalSource>,
+}
+
+/// `[search]` over the files, later ones winning per key, then
+/// `LLMMAN_SEARCH_PROVIDER`, `LLMMAN_SEARCH_FETCH` and
+/// `LLMMAN_SEARCH_<ID>_URL`. An unreadable configuration is an error.
+pub fn search_settings() -> Result<SearchSettings, String> {
+    search_settings_from(|var| std::env::var(var).ok(), files()?)
+}
+
+fn search_settings_from(
+    env: impl Fn(&str) -> Option<String>,
+    files: &[File],
+) -> Result<SearchSettings, String> {
+    let pick = |var: &str, get: &dyn Fn(&File) -> Option<String>| {
+        env(var).or_else(|| files.iter().rev().find_map(get))
+    };
+    let own = |value: Option<String>| set_value(value.as_deref()).map(str::to_string);
+    let mut settings = SearchSettings {
+        provider: pick("LLMMAN_SEARCH_PROVIDER", &|f| {
+            f.conf.search.provider.clone()
+        })
+        .unwrap_or_default(),
+        fetch: own(pick("LLMMAN_SEARCH_FETCH", &|f| {
+            f.conf.search.fetch.clone()
+        })),
+        services: BTreeMap::new(),
+    };
+    for service in crate::websearch::Service::ALL {
+        let id = service.id();
+        fn conf<'a>(file: &'a File, id: &str) -> Option<&'a SearchServiceConf> {
+            file.conf
+                .search
+                .services()
+                .find(|(i, _)| *i == id)
+                .map(|(_, c)| c)
+        }
+        let from_env = env(&format!("LLMMAN_SEARCH_{}_URL", id.to_ascii_uppercase()));
+        if from_env.is_none() && !files.iter().any(|f| conf(f, id).is_some()) {
+            continue;
+        }
+        let last = |get: fn(&SearchServiceConf) -> &Option<String>| {
+            files.iter().rev().find_map(|f| get(conf(f, id)?).clone())
+        };
+        let url = own(from_env.or_else(|| last(|c| &c.url)))
+            .map(|url| base_url_of(&url).map_err(|e| format!("search.{id}.url: {e}")))
+            .transpose()?;
+        // The last file to name a source decides; a command or a key file's
+        // path is held to the standard of a key.
+        let mut external = None;
+        for file in files {
+            let Some(c) = conf(file, id) else { continue };
+            if c.api_key_command.is_none() && c.api_key_file.is_none() {
+                continue;
+            }
+            let source = external_source(c.api_key_command.as_deref(), c.api_key_file.as_deref())?;
+            match source.is_some().then(|| owner_readable_only(&file.path)) {
+                Some(Err(e)) => eprintln!(
+                    "[llmman] warning: ignoring search.{id}'s key command or file in {}: {e}",
+                    file.path.display()
+                ),
+                _ => external = source,
+            }
+        }
+        settings.services.insert(
+            id.to_string(),
+            SearchServiceSettings {
+                url,
+                key_env: last(|c| &c.api_key_env).map(|var| own(Some(var))),
+                key: SearchKey {
+                    api_key: own(secret_from_files(
+                        files,
+                        &format!("search.{id}.api_key"),
+                        |f| conf(f, id)?.api_key.as_deref(),
+                    ))
+                    .map(crate::credentials::Secret::new),
+                    external,
+                },
+            },
+        );
+    }
+    Ok(settings)
+}
+
+// ---------------------------------------------------------------------------
 // Aggregation peers
 // ---------------------------------------------------------------------------
 
@@ -2018,6 +2238,96 @@ mod tests {
             path: PathBuf::from(format!("/{name}/llmman.conf")),
             dir: PathBuf::from(format!("/{name}")),
             conf: conf(text),
+        }
+    }
+
+    #[test]
+    fn search_is_off_until_a_service_is_named_whatever_keys_are_around() {
+        let keys_only = |var: &str| var.ends_with("_API_KEY").then(|| "sk".to_string());
+        let settings = search_settings_from(keys_only, &[]).unwrap();
+        assert!(settings.provider.is_empty() && settings.fetch.is_none());
+        let keyed = [pull_file(
+            "home",
+            "[search.brave]\napi_key_env = \"MY_KEY\"\n",
+        )];
+        assert!(search_settings_from(keys_only, &keyed)
+            .unwrap()
+            .provider
+            .is_empty());
+    }
+
+    #[test]
+    fn search_settings_merge_per_key_and_the_environment_wins() {
+        let files = [
+            pull_file(
+                "etc",
+                "[search]\nprovider = \"brave\"\nfetch = \"exa\"\n\
+                 [search.searxng]\nurl = \"http://etc:8080/\"\napi_key_env = \"A\"\n",
+            ),
+            pull_file(
+                "home",
+                "[search]\nprovider = \"searxng, brave\"\nfetch = \"\"\n\
+                 [search.searxng]\napi_key_env = \"\"\n",
+            ),
+        ];
+        let settings = search_settings_from(|_| None, &files).unwrap();
+        assert_eq!(settings.provider, "searxng, brave");
+        assert_eq!(settings.fetch, None);
+        let searxng = &settings.services["searxng"];
+        assert_eq!(searxng.url.as_deref(), Some("http://etc:8080"));
+        assert_eq!(searxng.key_env, Some(None));
+
+        let env = |var: &str| match var {
+            "LLMMAN_SEARCH_PROVIDER" => Some("exa".to_string()),
+            "LLMMAN_SEARCH_EXA_URL" => Some("http://proxy/exa".to_string()),
+            _ => None,
+        };
+        let settings = search_settings_from(env, &files).unwrap();
+        assert_eq!(settings.provider, "exa");
+        assert_eq!(
+            settings.services["exa"].url.as_deref(),
+            Some("http://proxy/exa")
+        );
+    }
+
+    /// A misspelling is an error on the spot, and no key is shown.
+    #[test]
+    fn a_search_section_is_checked_when_it_is_parsed() {
+        for bad in [
+            "[search]\nprovider = \"goggle\"",
+            "[search]\nfetch = \"brave\"",
+            "[search.goggle]\nurl = \"http://x\"",
+            "[search.exa]\napi_kye = \"x\"",
+            "[search.searxng]\nurl = \"ftp://x\"",
+            "[search.searxng]\nurl = \"http://u:p@x\"",
+            "[search.exa]\napi_key_command = \"c\"\napi_key_file = \"f\"",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let conf = conf("[search.exa]\napi_key = \"sk-secret\"");
+        assert!(!format!("{conf:?}").contains("sk-secret"));
+        for (id, _) in conf.search.services() {
+            assert!(crate::websearch::Service::parse(id).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_search_key_or_key_command_in_a_loose_file_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "[search.exa]\napi_key = \"sk\"\n[search.brave]\napi_key_command = \"c\"\n",
+        )
+        .unwrap();
+        for (mode, held) in [(0o644, false), (0o600, true)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let files = load_from(vec![path.clone()]).unwrap();
+            let settings = search_settings_from(|_| None, &files).unwrap();
+            assert_eq!(settings.services["exa"].key.api_key.is_some(), held);
+            assert_eq!(settings.services["brave"].key.external.is_some(), held);
         }
     }
 

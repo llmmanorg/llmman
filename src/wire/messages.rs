@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::anthropic::sanitize_id;
 use super::ids::gen_id;
+use super::websearch::{self, Hit, SearchEvent};
 use crate::reasoning::Request;
 
 /// OpenAI's limit on a function name; Claude Code's MCP tool names
@@ -313,7 +314,8 @@ fn image_part(block: &Value) -> Option<Value> {
 }
 
 /// A client tool as an OpenAI function. Server tools (`web_search_*`,
-/// `bash_*`, ...) declare no schema and are dropped.
+/// `bash_*`, ...) declare no schema and are dropped; [`websearch`] gives the
+/// first one before the request gets here.
 fn convert_tool(tool: &Value, names: &mut ToolNames, taken: &mut Vec<String>) -> Option<Value> {
     let name = tool["name"].as_str()?;
     let schema = tool.get("input_schema")?;
@@ -444,6 +446,8 @@ enum Block {
     Text(String),
     Thinking(String),
     Tool(usize),
+    /// A block of a web search, or a text block that cites one.
+    Whole(Value),
 }
 
 /// One tool call by its OpenAI `tool_calls` index. Its block opens once
@@ -456,6 +460,8 @@ struct ToolCall {
     arguments: String,
     /// The Messages block index, once open.
     index: Option<usize>,
+    /// Closed ahead of a web search made in the same turn.
+    closed: bool,
 }
 
 /// Which non-tool block is open, if any.
@@ -484,6 +490,9 @@ pub struct StreamConverter {
     usage: Option<Value>,
     done: bool,
     error: Option<String>,
+    /// Web searches run for this reply, and all they found.
+    searches: u64,
+    hits: Vec<Hit>,
 }
 
 impl StreamConverter {
@@ -509,6 +518,8 @@ impl StreamConverter {
             usage: None,
             done: false,
             error: None,
+            searches: 0,
+            hits: Vec::new(),
         }
     }
 
@@ -578,6 +589,60 @@ impl StreamConverter {
         out
     }
 
+    /// A web search as the `server_tool_use` and `web_search_tool_result`
+    /// blocks Anthropic's own has.
+    pub fn search(&mut self, event: &SearchEvent) -> String {
+        if self.done {
+            return String::new();
+        }
+        let mut out = self.start();
+        match event {
+            SearchEvent::Started { id, query } => {
+                out.push_str(&self.close_open());
+                for call in self.tools.values_mut().filter(|c| !c.closed) {
+                    if let Some(index) = call.index {
+                        call.closed = true;
+                        out.push_str(&block_stop(index));
+                    }
+                }
+                let block = |input: Value| {
+                    json!({
+                        "type": "server_tool_use",
+                        "id": format!("srvtoolu_{id}"),
+                        "name": "web_search",
+                        "input": input,
+                    })
+                };
+                let input = json!({ "query": query });
+                let (index, start) = self.block_start(block(json!({})));
+                out.push_str(&start);
+                out.push_str(&content_delta(
+                    index,
+                    json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
+                ));
+                out.push_str(&block_stop(index));
+                self.blocks.push(Block::Whole(block(input)));
+            }
+            SearchEvent::Finished { id, outcome, .. } => {
+                let block = json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": format!("srvtoolu_{id}"),
+                    "content": websearch::messages_result(outcome),
+                });
+                let (index, start) = self.block_start(block.clone());
+                out.push_str(&start);
+                out.push_str(&block_stop(index));
+                self.blocks.push(Block::Whole(block));
+                if let Ok(hits) = outcome {
+                    // One that failed is not billed, so not counted.
+                    self.searches += 1;
+                    self.hits.extend(hits.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
     /// End of upstream stream: completes after a `finish_reason`, else
     /// fails, since `[DONE]` or EOF alone is not proof of completion.
     pub fn finish(&mut self) -> String {
@@ -621,6 +686,7 @@ impl StreamConverter {
                     json!({ "type": "thinking", "thinking": text, "signature": "" })
                 }
                 Block::Tool(oai_index) => self.tool_block(&self.tools[oai_index]),
+                Block::Whole(block) => block.clone(),
             })
             .collect();
         json!({
@@ -636,7 +702,11 @@ impl StreamConverter {
     }
 
     fn usage(&self) -> Value {
-        self.usage.clone().unwrap_or_else(|| usage_of(&Value::Null))
+        let mut usage = self.usage.clone().unwrap_or_else(|| usage_of(&Value::Null));
+        if self.searches > 0 {
+            usage["server_tool_use"] = json!({ "web_search_requests": self.searches });
+        }
+        usage
     }
 
     fn tool_block(&self, call: &ToolCall) -> Value {
@@ -780,11 +850,24 @@ impl StreamConverter {
             return String::new();
         };
         let text = std::mem::take(&mut self.text);
+        let mut out = String::new();
         self.blocks.push(match kind {
-            Open::Text => Block::Text(text),
+            Open::Text => match websearch::messages_citations(&text, &self.hits) {
+                cited if cited.is_empty() => Block::Text(text),
+                cited => {
+                    for citation in &cited {
+                        out.push_str(&content_delta(
+                            index,
+                            json!({ "type": "citations_delta", "citation": citation }),
+                        ));
+                    }
+                    Block::Whole(json!({ "type": "text", "text": text, "citations": cited }))
+                }
+            },
             Open::Thinking => Block::Thinking(text),
         });
-        block_stop(index)
+        out.push_str(&block_stop(index));
+        out
     }
 
     fn complete(&mut self) -> String {
@@ -815,7 +898,7 @@ impl StreamConverter {
         for oai_index in unopened {
             out.push_str(&self.open_tool(oai_index));
         }
-        for call in self.tools.values() {
+        for call in self.tools.values().filter(|c| !c.closed) {
             out.push_str(&block_stop(call.index.expect("all opened")));
         }
         out.push_str(&event(

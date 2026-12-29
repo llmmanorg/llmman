@@ -13,11 +13,20 @@ pub struct LogoutArgs {
     /// --provider`) instead of logging out of a registry.
     #[arg(long, value_name = "ID", conflicts_with = "server")]
     pub provider: Option<String>,
+
+    /// Remove the stored key of a web search service (see `llmman login
+    /// --search`) instead of logging out of a registry.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["server", "provider"])]
+    pub search: Option<String>,
 }
 
 pub fn run(args: &LogoutArgs) -> anyhow::Result<()> {
     if let Some(provider) = &args.provider {
         return logins::logout(provider);
+    }
+    if let Some(service) = &args.search {
+        let service = crate::websearch::Service::parse(service).map_err(anyhow::Error::msg)?;
+        return crate::websearch::logout(service);
     }
     let server = args
         .server

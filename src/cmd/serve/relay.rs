@@ -458,33 +458,51 @@ pub(super) fn relay_chat_upstream(upstream: ChatUpstream, activity: ActivityGuar
     builder.body(Body::from_stream(stream)).unwrap()
 }
 
-/// `body` translated by `converter`: streamed as SSE, with a trailing
-/// `None` so the converter can close a stream ended without `[DONE]`, or
-/// folded into one JSON object (502 when the converter failed).
+/// `body` translated by `converter`: streamed as SSE, or folded into one JSON
+/// object (502 when the converter failed).
 pub(super) async fn convert_upstream(
     body: ChatBody,
     activity: ActivityGuard,
-    mut converter: impl LineConverter,
+    converter: impl LineConverter,
     streaming: bool,
 ) -> Response {
+    let lines = bytes_to_lines(body);
     if !streaming {
-        let lines: Vec<String> = bytes_to_lines(body).collect().await;
+        let lines: Vec<String> = lines.collect().await;
         drop(activity);
-        let response = converter.fold(lines);
-        let status = if converter.failed() {
-            StatusCode::BAD_GATEWAY
-        } else {
-            StatusCode::OK
-        };
-        return (status, Json(response)).into_response();
+        return folded(converter, lines);
     }
-    let sse_stream = bytes_to_lines(body)
+    sse(lines, activity, converter, |converter, line| {
+        converter.line(&line)
+    })
+}
+
+/// The one JSON object of a reply that is not streamed.
+pub(super) fn folded(mut converter: impl LineConverter, lines: Vec<String>) -> Response {
+    let response = converter.fold(lines);
+    let status = if converter.failed() {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(response)).into_response()
+}
+
+/// A streamed reply: what `feed` makes of each step, with a trailing `None`
+/// so the converter can close a stream ended without `[DONE]`.
+pub(super) fn sse<S: Send + 'static, C: LineConverter>(
+    steps: impl futures::Stream<Item = S> + Send + 'static,
+    activity: ActivityGuard,
+    mut converter: C,
+    feed: fn(&mut C, S) -> String,
+) -> Response {
+    let sse_stream = steps
         .map(Some)
         .chain(futures::stream::once(futures::future::ready(None)))
-        .map(move |line| {
+        .map(move |step| {
             let _activity = &activity;
-            let out = match line {
-                Some(line) => converter.line(&line),
+            let out = match step {
+                Some(step) => feed(&mut converter, step),
                 None => converter.finish(),
             };
             Ok::<_, std::convert::Infallible>(Bytes::from(out))

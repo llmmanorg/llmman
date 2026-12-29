@@ -33,20 +33,28 @@ pub struct LoginArgs {
     /// the browser, a Claude token, a cloud's credentials (AWS, Google
     /// Vertex, Azure, Databricks, SAP AI Core, watsonx), or a key for any
     /// provider.
-    #[arg(long, value_name = "ID", conflicts_with_all = ["server", "username", "password"])]
+    #[arg(long, value_name = "ID", group = "stored",
+          conflicts_with_all = ["server", "username", "password"])]
     pub provider: Option<String>,
+
+    /// Store a key for a web search service (an id from `llmman providers
+    /// --search`) instead of logging in to a registry: `--method key` (the
+    /// default), `command` or `token-file`.
+    #[arg(long, value_name = "ID", group = "stored",
+          conflicts_with_all = ["server", "username", "password", "provider"])]
+    pub search: Option<String>,
 
     /// How to log in to --provider: the provider's own (see `llmman login
     /// --provider <id> --method ?`), or `key`, `command`, `token-file`.
-    #[arg(long, value_name = "METHOD", requires = "provider")]
+    #[arg(long, value_name = "METHOD", requires = "stored")]
     pub method: Option<String>,
 
     /// With `--method command`: the command whose output is the key.
-    #[arg(long, value_name = "COMMAND", requires = "provider")]
+    #[arg(long, value_name = "COMMAND", requires = "stored")]
     pub command: Option<String>,
 
     /// With `--method token-file`: a file (owner-only) holding the key.
-    #[arg(long, value_name = "PATH", requires = "provider")]
+    #[arg(long, value_name = "PATH", requires = "stored")]
     pub file: Option<String>,
 
     /// With `--method import-claude` or `import-codex`: move the other CLI's
@@ -73,6 +81,10 @@ pub struct LoginArgs {
 pub fn run(args: &LoginArgs) -> anyhow::Result<()> {
     if let Some(provider) = &args.provider {
         return run_provider(provider, args);
+    }
+    if let Some(service) = &args.search {
+        let service = crate::websearch::Service::parse(service).map_err(anyhow::Error::msg)?;
+        return crate::websearch::login(service, &options(args)?);
     }
     let server = args
         .server
@@ -164,6 +176,10 @@ fn run_provider(provider: &str, args: &LoginArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     check_known(provider)?;
+    logins::login(provider, &options(args)?)
+}
+
+fn options(args: &LoginArgs) -> anyhow::Result<logins::Options> {
     let mut params = Vec::new();
     for pair in &args.params {
         let (key, value) = pair
@@ -172,17 +188,14 @@ fn run_provider(provider: &str, args: &LoginArgs) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("--param takes KEY=VALUE, not {pair:?}"))?;
         params.push((key.trim().to_string(), value.trim().to_string()));
     }
-    logins::login(
-        provider,
-        &logins::Options {
-            method: args.method.clone(),
-            token: args.token.clone(),
-            command: args.command.clone(),
-            file: args.file.clone(),
-            copy: args.copy,
-            params,
-        },
-    )
+    Ok(logins::Options {
+        method: args.method.clone(),
+        token: args.token.clone(),
+        command: args.command.clone(),
+        file: args.file.clone(),
+        copy: args.copy,
+        params,
+    })
 }
 
 /// Refuses an id the catalog does not have, with its near-matches, so a

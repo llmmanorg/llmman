@@ -128,6 +128,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         media_loads: Default::default(),
         video_handover: Default::default(),
         stashed_videos: Default::default(),
+        web_search: Arc::new(crate::websearch::Search::new(&Default::default()).unwrap()),
         logins: crate::logins::flows::Hub::live(),
     }
 }

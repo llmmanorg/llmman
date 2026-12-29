@@ -193,6 +193,8 @@ pub mod usage;
 #[cfg(feature = "daemon")]
 pub mod verify;
 #[cfg(feature = "daemon")]
+pub mod websearch;
+#[cfg(feature = "daemon")]
 pub mod webui;
 pub mod wire;
 #[cfg(feature = "daemon")]

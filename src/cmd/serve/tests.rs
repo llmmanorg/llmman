@@ -398,6 +398,7 @@ async fn call_remote_responses_target(
         &target,
         &HeaderMap::new(),
         req,
+        None,
         ActivityGuard::new(&state, "m"),
         "llmman.provider/mockprov/mock-model".to_string(),
     )
@@ -2931,6 +2932,7 @@ async fn opencode_go_requests_carry_a_session_on_both_routes() {
         &target,
         &HeaderMap::new(),
         responses,
+        None,
         ActivityGuard::new(&state, "m"),
         "llmman.provider/opencode-go/m".to_string(),
     )

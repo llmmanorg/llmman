@@ -20,13 +20,14 @@ use super::hybrid::send_with_hybrid_fallback;
 use super::openai::apply_default_repeat_penalty;
 use super::relay::{convert_upstream, relay_rewriting_model, relay_stream_rewriting_model};
 use super::sched::{begin_activity, ActivityGuard};
+use super::websearch::{self, Searching};
 use super::{
     aggregation, backend_wire_model, chat_body, repeat_penalty_applies, send_chat_completion,
     AppError, AppState, LoadOptions, Target,
 };
 use crate::hybrid::Reply;
 use crate::wire::anthropic::MESSAGES_ROUTE;
-use crate::wire::messages;
+use crate::wire::{messages, Dialect};
 
 // -- Anthropic /v1/messages --------------------------------------------------
 
@@ -66,7 +67,7 @@ pub(super) async fn handle_anthropic_messages(
 
 /// [`handle_anthropic_messages`] against one resolved target. The
 /// response echoes the client's own `model` back, unchanged from before.
-async fn anthropic_messages_to(
+pub(super) async fn anthropic_messages_to(
     state: &AppState,
     headers: &HeaderMap,
     raw: &serde_json::Value,
@@ -99,8 +100,14 @@ async fn anthropic_messages_to(
     let client_model = raw["model"].as_str().unwrap_or_default().to_string();
     let bad_request = |e| AppError(e, StatusCode::BAD_REQUEST);
     let streaming = messages::streaming(raw).map_err(bad_request)?;
+    let searching = Searching::of(
+        websearch::available(state, headers),
+        Dialect::Anthropic,
+        raw,
+    )?;
+    let request = searching.as_ref().map_or(raw, Searching::request);
     let (mut chat_req, tool_names) =
-        messages::from_messages_request(raw, &wire_model).map_err(bad_request)?;
+        messages::from_messages_request(request, &wire_model).map_err(bad_request)?;
     if repeat_penalty_applies(&target) {
         apply_default_repeat_penalty(&mut chat_req);
     }
@@ -108,7 +115,21 @@ async fn anthropic_messages_to(
     let body = chat_body(&target, upstream).await?;
 
     let converter = messages::StreamConverter::new(&client_model, tool_names);
-    Ok(convert_upstream(body, activity, converter, streaming).await)
+    let Some(searching) = searching else {
+        return Ok(convert_upstream(body, activity, converter, streaming).await);
+    };
+    Ok(websearch::relay(
+        &state.0.client,
+        &target,
+        searching,
+        chat_req,
+        &wire_model,
+        body,
+        activity,
+        converter,
+        streaming,
+    )
+    .await)
 }
 
 /// Headers a `/v1/messages` caller sets for the provider: opt-in

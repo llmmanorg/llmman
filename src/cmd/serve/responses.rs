@@ -16,6 +16,8 @@
 //! `opencode`), so one that implements the API keeps it. A local engine
 //! always gets the conversion.
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Context};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -30,8 +32,11 @@ use super::relay::{
     relay_stream_rewriting_model,
 };
 use super::sched::ActivityGuard;
+use super::websearch::{self, Searching};
 use super::{remote_status, send_chat_completion, AppError, AppState, Target};
+use crate::websearch::Search;
 use crate::wire::responses::{from_responses_request, Options, StreamConverter};
+use crate::wire::Dialect;
 
 /// Whether a status code means the provider does not implement
 /// `/v1/responses`: 404 Not Found, 405 Method Not Allowed, or
@@ -78,11 +83,16 @@ pub(super) const RESPONSES_INPUT_TOKENS_ROUTE: &str = "/v1/responses/input_token
 /// missing or broken (404/405/501 from any provider, or any 5xx from
 /// `opencode`) is retried as a chat completion; any other HTTP response is
 /// relayed untouched. The retry happens before any body has been relayed.
+///
+/// The provider's own route also has its own web search, if any; `search` is
+/// for the translated request, which has none.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn remote_responses(
     client: &Client,
     target: &Target,
     headers: &HeaderMap,
     req: serde_json::Value,
+    search: Option<&Arc<Search>>,
     activity: ActivityGuard,
     canonical_model: String,
 ) -> Result<Response, AppError> {
@@ -121,8 +131,18 @@ pub(super) async fn remote_responses(
         );
     }
 
-    let chat_req = translate_request(&req)?;
-    relay_translated(client, target, &req, chat_req, activity, canonical_model).await
+    let searching = Searching::of(search, Dialect::Responses, &req)?;
+    let chat_req = translate_request(searching.as_ref().map_or(&req, Searching::request))?;
+    relay_translated(
+        client,
+        target,
+        &req,
+        chat_req,
+        searching,
+        activity,
+        canonical_model,
+    )
+    .await
 }
 
 /// [`from_responses_request`], its error a 400.
@@ -182,12 +202,14 @@ pub(super) fn carry_engine_fields(req: &Value, chat: &mut Value) {
 /// Sends `chat_req`, translated from `req`, and relays the reply as the
 /// Responses API reply to `req`, streamed or not as `req` asked. A 4xx, or
 /// any error from a local engine, goes back as the backend sent it, as the
-/// passthrough routes relay it.
+/// passthrough routes relay it. `searching` when `chat_req` offers web search.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn relay_translated(
     client: &Client,
     target: &Target,
     req: &Value,
     chat_req: Value,
+    searching: Option<Searching>,
     activity: ActivityGuard,
     canonical_model: String,
 ) -> Result<Response, AppError> {
@@ -210,7 +232,21 @@ pub(super) async fn relay_translated(
         report_tool_truncation: true,
         ..Options::default()
     });
-    Ok(convert_upstream(upstream.body, activity, converter, streaming).await)
+    let Some(searching) = searching else {
+        return Ok(convert_upstream(upstream.body, activity, converter, streaming).await);
+    };
+    Ok(websearch::relay(
+        client,
+        target,
+        searching,
+        chat_req,
+        &canonical_model,
+        upstream.body,
+        activity,
+        converter,
+        streaming,
+    )
+    .await)
 }
 
 pub(super) async fn handle_openai_responses_input_tokens(

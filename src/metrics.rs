@@ -399,6 +399,20 @@ pub(crate) fn record_forward(model: &str, reason: ForwardReason) {
     record_forward_into(&REGISTRY, model, reason);
 }
 
+fn record_web_search_into(store: &Mutex<Store>, service: &str, answered: bool) {
+    let result = if answered { "ok" } else { "error" };
+    incr_into(
+        store,
+        "llmman_web_searches_total",
+        Labels::new(&[("service", service), ("result", result)]),
+    );
+}
+
+/// Records one query sent to a web search service (`crate::websearch`).
+pub(crate) fn record_web_search(service: &str, answered: bool) {
+    record_web_search_into(&REGISTRY, service, answered);
+}
+
 fn record_oom_retry_into(store: &Mutex<Store>, model: &str, strategy: OomRetry) {
     incr_into(
         store,
@@ -730,6 +744,12 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
     counter(
         &mut out,
         store,
+        "llmman_web_searches_total",
+        "Queries sent to each web search service, by whether it answered.",
+    );
+    counter(
+        &mut out,
+        store,
         "llmman_http_requests_total",
         "Responses served, by matched route and status code.",
     );
@@ -845,6 +865,7 @@ mod tests {
                 "llmman_model_load_oom_retries_total",
                 "llmman_model_unloads_total",
                 "llmman_hybrid_decisions_total",
+                "llmman_web_searches_total",
                 "llmman_http_requests_total",
                 "llmman_http_request_ttfb_seconds",
                 "llmman_http_request_duration_seconds",
@@ -1003,6 +1024,24 @@ mod tests {
                     "llmman_model_load_oom_retries_total{{model=\"a:latest\",strategy=\"{strategy}\"}} {expected}\n"
                 )),
                 "{strategy} should be {expected} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_searches_count_by_service_and_result() {
+        let store = store();
+        record_web_search_into(&store, "searxng", false);
+        record_web_search_into(&store, "brave", true);
+        record_web_search_into(&store, "brave", true);
+
+        let rendered = rendered(&store, &snapshot());
+        for (service, result, expected) in [("brave", "ok", 2), ("searxng", "error", 1)] {
+            assert!(
+                rendered.contains(&format!(
+                    "llmman_web_searches_total{{service=\"{service}\",result=\"{result}\"}} {expected}\n"
+                )),
+                "{service}/{result} should be {expected} in:\n{rendered}"
             );
         }
     }

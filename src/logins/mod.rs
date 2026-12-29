@@ -1061,8 +1061,32 @@ fn poll_device<T>(
 
 /// `llmman login --provider <provider>`.
 pub fn login(provider: &str, opts: &Options) -> anyhow::Result<()> {
+    login_with(&terminal()?, provider, opts)?;
+    note_precedence(provider);
+    Ok(())
+}
+
+/// Stores a key, a key command or a key file under `id`, which is not a model
+/// provider's (`crate::websearch`).
+pub fn login_key(id: &str, opts: &Options) -> anyhow::Result<()> {
+    if let Some(method) = &opts.method {
+        anyhow::ensure!(
+            GENERIC.iter().any(|m| m.name == method),
+            "{id} has no login method {method:?}; it takes {}",
+            GENERIC
+                .iter()
+                .map(|m| m.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    login_with(&terminal()?, id, opts)
+}
+
+/// The user's own store, the real endpoints and the terminal.
+fn terminal() -> anyhow::Result<Ctx<'static>> {
     let store = Store::user().ok_or_else(|| anyhow!("no home directory to keep the login in"))?;
-    let ctx = Ctx {
+    Ok(Ctx {
         store,
         ep: Endpoints::live(),
         http: Http::new(),
@@ -1074,10 +1098,7 @@ pub fn login(provider: &str, opts: &Options) -> anyhow::Result<()> {
             }
         },
         hooks: Hooks::default(),
-    };
-    login_with(&ctx, provider, opts)?;
-    note_precedence(provider);
-    Ok(())
+    })
 }
 
 /// Says when something outranks the login just stored.
@@ -1769,15 +1790,21 @@ fn openrouter_port() -> u16 {
     }
 }
 
+/// Removes what is stored under `id`, a provider's or [`login_key`]'s.
+pub fn logout_key(id: &str) -> anyhow::Result<()> {
+    let store = Store::user().ok_or_else(|| anyhow!("no home directory to keep logins in"))?;
+    if store.remove(id)? {
+        println!("Removed the stored login for {id}");
+    } else {
+        println!("No stored login for {id}");
+    }
+    Ok(())
+}
+
 /// `llmman logout --provider <id>`: removes the stored login, and says
 /// what still applies.
 pub fn logout(provider: &str) -> anyhow::Result<()> {
-    let store = Store::user().ok_or_else(|| anyhow!("no home directory to keep logins in"))?;
-    if store.remove(provider)? {
-        println!("Removed the stored login for {provider}");
-    } else {
-        println!("No stored login for {provider}");
-    }
+    logout_key(provider)?;
     if let Ok(catalog) = crate::providers::catalog() {
         if let Some(p) = catalog.get(provider) {
             if let Some(var) = p
