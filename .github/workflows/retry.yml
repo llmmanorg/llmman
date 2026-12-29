@@ -4,7 +4,8 @@ name: Retry
 # acquired by Runner of type hosted"), and a runner can die mid-job or hit
 # its timeout. That fails a CI run on main that is otherwise green. Re-run
 # the failed jobs when that is the only kind of failure; anything else stays
-# red.
+# red. A run a newer commit superseded is re-run too: every commit on main is
+# a release, and the shortage is GitHub's, not runs of ours competing.
 on:
   workflow_run:
     workflows: [CI]
@@ -17,11 +18,13 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
-      github.event.workflow_run.run_attempt < 5
+      github.event.workflow_run.run_attempt < 10
     runs-on: ubuntu-26.04
+    timeout-minutes: 90
     permissions:
       actions: write
       checks: read
+      contents: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -29,9 +32,12 @@ jobs:
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
           # Whole messages, from the start: a test that prints one of these
-          # phrases is not a runner problem
-          TRANSIENT: ^(The job was not acquired by Runner|The hosted runner lost communication with the server|The runner has received a shutdown signal|The job running on runner .* has exceeded the maximum execution time)
+          # phrases is not a runner problem. "The job has exceeded" is GitHub's
+          # own 6 h limit. Set up Go is the one step whose timeout is a hang of
+          # the runner's (see e2e in ci.yml)
+          TRANSIENT: ^(The job was not acquired by Runner|The hosted runner lost communication with the server|The runner has received a shutdown signal|The job (running on runner .* )?has exceeded the maximum execution time|The action 'Set up Go' has timed out)
         run: |
           jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | "\(.id)\t\(.conclusion)\t\(.name)"')
@@ -58,7 +64,16 @@ jobs:
             transient=1
           done <<<"$jobs"
           [ "$transient" = 1 ] || { echo "no job lost its runner, not retrying"; exit 0; }
-          # A newer commit has its own run; do not re-run a stale one beside it
-          latest=$(gh run list --workflow ci.yml --branch main --event push --limit 1 --json databaseId --jq '.[0].databaseId')
-          [ "$latest" = "$RUN" ] || { echo "superseded by run $latest"; exit 0; }
+          # The first re-run starts at once, hours after the job failed. Later
+          # ones would start minutes after it, in the same shortage: wait
+          wait=$(((ATTEMPT - 1) * 20))
+          sleep "$((wait > 60 ? 60 : wait))m"
+          now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '"\(.run_attempt) \(.status)"')
+          [ "$now" = "$ATTEMPT completed" ] || { echo "re-run meanwhile: attempt $now"; exit 0; }
+          # The release job of a re-run tags its commit anew, which GitHub
+          # refuses once the workflows differ from main's (release-tag.sh)
+          workflows() { gh api "repos/$GH_REPO/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
+          ours=$(workflows "$SHA")
+          tip=$(workflows main)
+          [ "$ours" = "$tip" ] || { echo "main's workflows changed since, not retrying"; exit 0; }
           gh run rerun "$RUN" --failed

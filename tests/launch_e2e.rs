@@ -218,6 +218,15 @@ fn fresh_home(label: &str) -> PathBuf {
     dir
 }
 
+/// `home`'s `XDG_DATA_HOME`, with llmman's folder in it: without one, on a
+/// Windows machine whose own data folder holds data, every command prints a
+/// note about the move, and a test that reads the agent's stderr sees it.
+fn data_home(home: &Path) -> PathBuf {
+    let dir = home.join(".local").join("share");
+    std::fs::create_dir_all(dir.join("llmman")).expect("create llmman's data folder");
+    dir
+}
+
 /// Returns the last `n` bytes of `buf` as a lossy string, prefixed with an
 /// ellipsis marker when truncated — used by spawn_with_timeout's
 /// heartbeat to show recent output without the printed heartbeat itself
@@ -1009,7 +1018,7 @@ fn launch_command(
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_DATA_HOME", data_home(home))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         // Set, not cleared: a `QWEN_HOME` (or `GROK_HOME`, `CLINE_DIR`) in
         // the developer's shell would send the settings a launch writes
@@ -1712,7 +1721,7 @@ fn launch_codex_in_a_container_sandbox() {
         .args(["--", "exec", "--skip-git-repo-check", PROMPT])
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"));
+        .env("XDG_DATA_HOME", data_home(&home));
     let output = spawn_with_timeout(cmd, TIMEOUT, "`llmman launch codex --sandbox`");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2327,6 +2336,22 @@ fn a_failed_warm_up_is_kept_for_the_tests_after_it_and_poisons_nothing() {
     let ok = Mutex::new(None);
     assert_eq!(warmed(&ok, || Ok(())), Ok(()));
     assert_eq!(warmed(&ok, || Err("not run".to_string())), Ok(()));
+}
+
+/// CI run 52170925511, Windows: the note on stderr hid the shape
+/// `cline_nonzero_is_a_malformed_tool_call` knows, which wants none.
+#[test]
+fn a_launch_prints_no_note_about_a_moved_data_folder() {
+    let home = fresh_home("data-home");
+    // An empty provider is refused before the daemon starts.
+    let output = launch_command(&home, "cline", &["--provider", ""], &[])
+        .output()
+        .expect("run llmman");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!output.status.success());
+    assert!(stderr.contains("--provider needs"), "{stderr}");
+    assert!(!stderr.contains("XDG_DATA_HOME"), "{stderr}");
 }
 
 #[test]
@@ -3192,7 +3217,7 @@ fn launch_goose_desktop_env() {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"));
+        .env("XDG_DATA_HOME", data_home(&home));
     if cfg!(windows) {
         cmd.env("GOOSE_PATH_ROOT", &goose_root);
     }
