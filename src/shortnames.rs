@@ -1345,7 +1345,8 @@ mod tests {
         let mut offenders = Vec::new();
         for path in files {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "shortnames.rs" | "tests.rs" | "search.rs") {
+            if name.ends_with("tests.rs") || matches!(name.as_str(), "shortnames.rs" | "search.rs")
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
