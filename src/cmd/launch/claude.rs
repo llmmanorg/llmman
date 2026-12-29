@@ -90,7 +90,7 @@ pub(super) fn launch_claude(
         std::env::var_os(CLAUDE_MAX_OUTPUT_ENV).is_some(),
     )
     .or_else(|| std::env::var(CLAUDE_MAX_OUTPUT_ENV).ok());
-    let picker = models.offers_choice();
+    let picker = models.goes_in_a_file();
     approve_own_key(api_key);
     let (args, mut env) = with_addition(
         claude_args(model, extra_args),
@@ -135,7 +135,7 @@ fn picker_model(entry: &ModelEntry) -> String {
 }
 
 /// The `/model` picker for the list: one row per model, titled with its
-/// plain id and provider and described by what it takes, in the list's order
+/// shown name and described by what it takes, in the list's order
 /// and instead of claude's own lineup (a local model is none of its).
 fn picker_settings(models: &ModelList) -> serde_json::Value {
     let rows: Vec<serde_json::Value> = models
@@ -154,7 +154,7 @@ fn picker_settings(models: &ModelList) -> serde_json::Value {
             }
             serde_json::json!({
                 "model": picker_model(entry),
-                "label": entry.label(),
+                "label": entry.shown(),
                 "description": notes.join(", "),
             })
         })
@@ -933,7 +933,7 @@ mod tests {
             ]
         );
         assert_eq!(options[0]["label"], "small");
-        assert_eq!(options[2]["label"], "a/mid");
+        assert_eq!(options[2]["label"], "hosted: a/mid");
         assert_eq!(options[2]["description"], "200k context, tools");
     }
 

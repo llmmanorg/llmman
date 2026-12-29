@@ -23,9 +23,12 @@ models share one endpoint and one integration config.
 ## Every model inside the agent
 
 `llmman launch` gives the agent every pulled model and every chat model of
-every provider (embedding, speech, transcription and image models are left
-out), each with its variants, window and image input where known. The flags
-choose the starting model only:
+each provider it can use: one with a key (or whatever that provider needs), or
+the one `--provider` names. Embedding, speech, transcription and image models
+are left out. Each model comes with its variants, window and image input where
+known. A hosted one is shown as `hosted: provider/model` (in goose and hermes
+`llmman.provider/provider/model`, in aider the same after `openai/`): picking
+it sends prompts to that provider. The flags choose the starting model only:
 
 | Flags | The agent starts on |
 |-------|---------------------|

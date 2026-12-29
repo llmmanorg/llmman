@@ -407,12 +407,20 @@ mod tests {
         assert_eq!(
             ids,
             [
-                ("llmman.provider/acme/gpt-5.1", "acme", "acme/gpt-5.1"),
-                ("llmman.provider/acme/plain", "acme", "plain"),
-                ("llmman.provider/hosted/gpt-5.1", "hosted", "hosted/gpt-5.1"),
+                (
+                    "llmman.provider/acme/gpt-5.1",
+                    "acme",
+                    "hosted: acme/gpt-5.1"
+                ),
+                ("llmman.provider/acme/plain", "acme", "hosted: acme/plain"),
+                (
+                    "llmman.provider/hosted/gpt-5.1",
+                    "hosted",
+                    "hosted: hosted/gpt-5.1"
+                ),
                 ("qwen3.5:0.8b", "llmman", "qwen3.5:0.8b"),
             ],
-            "ids stay routable; a name shared by two rows says its provider"
+            "ids stay routable; a hosted name says so"
         );
         let supports = |i: usize| &models[i]["capabilities"]["supports"];
         assert_eq!(

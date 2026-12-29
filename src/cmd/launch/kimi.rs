@@ -42,10 +42,9 @@ const KIMI_KEY_ENV: &str = "LLMMAN_API_KEY";
 /// kimi: with a model, hands the CLI the list where it reads several models from: the Python
 /// kimi-cli a `--config-file` of its own (removed when the launch ends), Kimi Code only
 /// `$KIMI_CODE_HOME/config.toml`, into which llmman's provider and models are merged. Neither file
-/// holds the key. With nothing to switch to (one model, all an `--sandbox openshell` kimi is given)
-/// there is no file: an inline `--config` for the Python CLI, `KIMI_MODEL_*` for Kimi Code. Without
-/// a model, kimi uses its own configuration and Kimi Code is given the list beside it, not as a
-/// default.
+/// holds the key. An `--sandbox openshell` kimi sees no file: its one model goes in an inline
+/// `--config` for the Python CLI, `KIMI_MODEL_*` for Kimi Code. Without a model, kimi uses its own
+/// configuration and Kimi Code is given the list beside it, not as a default.
 pub(super) fn launch_kimi(
     model: &str,
     api_key: &str,
@@ -58,8 +57,9 @@ pub(super) fn launch_kimi(
     let base_url = format!("{server}/v1");
     if model.is_empty() || models.is_empty() {
         // Its own configuration picks the model. Kimi Code is also given the
-        // list, to switch to, which leaves that choice as it is.
-        if models.is_empty() || kimi_cli(&bin)? == KimiCli::Legacy {
+        // list, to switch to, which leaves that choice as it is. An empty list
+        // takes out the models an earlier launch wrote.
+        if sandbox::env_on_command_line() || kimi_cli(&bin)? == KimiCli::Legacy {
             return exec_with_env(&bin, extra_args, &[("OLLAMA_HOST", server.as_str())]);
         }
         write_kimi_code_config(&kimi_code_home()?.join("config.toml"), models, &base_url)?;
@@ -71,7 +71,7 @@ pub(super) fn launch_kimi(
     if cli == KimiCli::Legacy {
         legacy_takes(model)?;
     }
-    if !models.offers_choice() {
+    if !models.goes_in_a_file() {
         return match cli {
             KimiCli::Legacy => exec_with_env(
                 &bin,
@@ -98,7 +98,8 @@ pub(super) fn launch_kimi(
         }
         KimiCli::Code => {
             let path = kimi_code_home()?.join("config.toml");
-            let start = write_kimi_code_config(&path, models, &base_url)?;
+            let start = write_kimi_code_config(&path, models, &base_url)?
+                .context("no model to start on")?;
             exec_with_owned_env(
                 &bin,
                 &kimi_code_args(&start, extra_args),
@@ -243,7 +244,11 @@ fn add_kimi_models(
     }
     provider["base_url"] = toml_edit::value(base_url);
     let providers = child_table(document.as_table_mut(), "providers")?;
-    providers.insert(KIMI_PROVIDER, toml_edit::Item::Table(provider));
+    if models.is_empty() {
+        providers.remove(KIMI_PROVIDER);
+    } else {
+        providers.insert(KIMI_PROVIDER, toml_edit::Item::Table(provider));
+    }
 
     let table = child_table(document.as_table_mut(), "models")?;
     let stale: Vec<String> = table
@@ -344,13 +349,16 @@ fn reserved_context_size(window: u64) -> u64 {
 
 /// Adds llmman's provider and models to Kimi Code's `config.toml` at `path`, created if absent and
 /// otherwise kept as is (comments included). A file that is not TOML is left alone. Returns the
-/// alias of the starting model.
+/// alias of the starting model; an empty list has none, and only takes out what a launch left.
 fn write_kimi_code_config(
     path: &Path,
     models: &ModelList,
     base_url: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Option<String>> {
     let existing = read_if_exists(path)?;
+    if existing.is_none() && models.is_empty() {
+        return Ok(None);
+    }
     let mut document: toml_edit::DocumentMut = existing
         .as_deref()
         .unwrap_or_default()
@@ -362,7 +370,6 @@ fn write_kimi_code_config(
             )
         })?;
     let aliases = add_kimi_models(KimiCli::Code, &mut document, models, base_url)?;
-    let start = aliases.into_iter().next().context("no model to start on")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -372,7 +379,7 @@ fn write_kimi_code_config(
         None => crate::fsutil::write_private(path, text.as_bytes()),
     }
     .with_context(|| format!("write {}", path.display()))?;
-    Ok(start)
+    Ok(aliases.into_iter().next())
 }
 
 /// A resumed Kimi Code session keeps its own model unless `--model` names
@@ -607,7 +614,7 @@ mod tests {
         assert_eq!(agent["provider"].as_str(), Some("llmman"));
         assert_eq!(agent["model"].as_str(), Some("llmman.provider/alpha/agent"));
         assert_eq!(agent["max_context_size"].as_integer(), Some(200_000));
-        assert_eq!(agent["display_name"].as_str(), Some("alpha/agent"));
+        assert_eq!(agent["display_name"].as_str(), Some("hosted: alpha/agent"));
         let caps = |m: &toml::Value| -> Vec<String> {
             m["capabilities"]
                 .as_array()
@@ -661,11 +668,17 @@ mod tests {
         let config = parsed(&doc);
         let models = config["models"].as_table().unwrap();
         assert_eq!(models.len(), 3);
-        assert_eq!(models["llmman/a/m"]["display_name"].as_str(), Some("a/m"));
-        assert_eq!(models["llmman/b/m"]["display_name"].as_str(), Some("b/m"));
+        assert_eq!(
+            models["llmman/a/m"]["display_name"].as_str(),
+            Some("hosted: a/m")
+        );
+        assert_eq!(
+            models["llmman/b/m"]["display_name"].as_str(),
+            Some("hosted: b/m")
+        );
         assert_eq!(
             models["llmman/c/solo"]["display_name"].as_str(),
-            Some("solo")
+            Some("hosted: c/solo")
         );
     }
 
@@ -719,7 +732,7 @@ mod tests {
         )
         .unwrap();
         let start = write_kimi_code_config(&path, &list(), "http://h/v1").unwrap();
-        assert_eq!(start, "llmman/qwen3.5:0.8b");
+        assert_eq!(start.as_deref(), Some("llmman/qwen3.5:0.8b"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# mine\n"), "{text}");
         let config: toml::Value = text.parse().unwrap();
@@ -744,6 +757,18 @@ mod tests {
             again["providers"]["llmman"]["base_url"].as_str(),
             Some("http://other/v1")
         );
+
+        // Fewer models, then none: what is not offered any more goes.
+        let one = ModelList::of(list().entries()[..1].to_vec());
+        for (models, rows) in [(one, 2), (ModelList::default(), 1)] {
+            write_kimi_code_config(&path, &models, "http://h/v1").unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let config: toml::Value = text.parse().unwrap();
+            assert_eq!(config["models"].as_table().unwrap().len(), rows, "{text}");
+            assert!(config["models"].get("mine").is_some(), "{text}");
+            let provider = config["providers"].get("llmman");
+            assert_eq!(provider.is_some(), !models.is_empty(), "{text}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -751,6 +776,9 @@ mod tests {
     fn kimi_code_config_is_created_and_a_broken_one_is_refused() {
         let dir = super::super::test_temp_dir("kimi-code-new");
         let path = dir.join("home").join("config.toml");
+        // Nothing to offer and nothing to take out.
+        write_kimi_code_config(&path, &ModelList::default(), "http://h/v1").unwrap();
+        assert!(!path.exists());
         write_kimi_code_config(&path, &list(), "http://h/v1").unwrap();
         #[cfg(unix)]
         {

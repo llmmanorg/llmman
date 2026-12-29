@@ -72,7 +72,7 @@ pub(super) fn launch_aider(
         MODEL_FILE_LIMIT,
         "aider parses its model file in pure Python at every start, 1.3 ms a model",
     );
-    let metadata = if !listed.offers_choice() {
+    let metadata = if !listed.goes_in_a_file() {
         None
     } else {
         // In its own state directory, which a --sandbox mounts.

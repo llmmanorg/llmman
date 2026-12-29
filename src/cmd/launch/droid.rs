@@ -151,9 +151,11 @@ fn droid_settings_merged(
                 .and_then(serde_json::Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            // A name the user gave stays; one an older launch gave does not.
             let display = entry
                 .get("displayName")
                 .and_then(serde_json::Value::as_str)
+                .filter(|shown| *shown != row.id && *shown != row.label())
                 .map(str::to_string)
                 .unwrap_or(name);
             let id = entry
@@ -416,7 +418,14 @@ mod tests {
             .iter()
             .map(|m| m["displayName"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["beta/shared", "qwen3.5:0.8b", "alpha/shared"]);
+        assert_eq!(
+            names,
+            [
+                "hosted: beta/shared",
+                "qwen3.5:0.8b",
+                "hosted: alpha/shared"
+            ]
+        );
         let ids: Vec<&str> = custom[1..]
             .iter()
             .map(|m| m["id"].as_str().unwrap())
@@ -424,9 +433,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "custom:beta/shared-1",
+                "custom:hosted:-beta/shared-1",
                 "custom:qwen3.5:0.8b-2",
-                "custom:alpha/shared-3"
+                "custom:hosted:-alpha/shared-3"
             ]
         );
         assert!(
@@ -436,10 +445,10 @@ mod tests {
         for (index, model) in custom.iter().enumerate().skip(1) {
             assert_eq!(model["index"].as_u64(), Some(index as u64));
         }
-        assert_eq!(id.as_deref(), Some("custom:beta/shared-1"));
+        assert_eq!(id.as_deref(), Some("custom:hosted:-beta/shared-1"));
         assert_eq!(
             merged["sessionDefaultSettings"]["model"],
-            "custom:beta/shared-1"
+            "custom:hosted:-beta/shared-1"
         );
 
         // Again: the same entries at the same places, nothing doubled.
@@ -447,6 +456,12 @@ mod tests {
             droid_settings_merged(&merged, &list.entries()[0].reference, URL, &list);
         assert_eq!(again, merged);
         assert_eq!(same, id);
+        // A name an older launch gave, unmarked, is replaced; its id stays.
+        let mut older = merged.clone();
+        older["customModels"][1]["displayName"] = "beta/shared".into();
+        older["customModels"][3]["displayName"] = "shared".into();
+        let (renamed, _) = droid_settings_merged(&older, "qwen3.5:0.8b", URL, &list);
+        assert_eq!(renamed["customModels"], merged["customModels"]);
         // Another start moves only the default.
         let (other, id) = droid_settings_merged(&merged, "qwen3.5:0.8b", URL, &list);
         assert_eq!(id.as_deref(), Some("custom:qwen3.5:0.8b-2"));

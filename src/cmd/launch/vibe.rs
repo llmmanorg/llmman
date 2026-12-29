@@ -20,9 +20,8 @@ const VIBE_PROVIDER: &str = "llmman";
 /// 32k on Windows), and Vibe reads models from no file but `config.toml`. So the provider and every
 /// model are written there and taken out when the last launch using them exits (a killed launch
 /// leaves them for the next to replace). Vibe is told only the start model and the key's variable;
-/// the key itself is never written. With nothing to switch to there is no file: the one model goes
-/// in `VIBE_PROVIDERS` and `VIBE_MODELS`, the only route an `--sandbox openshell` Vibe has. Without
-/// a model, Vibe uses its own configuration.
+/// the key itself is never written. An `--sandbox openshell` Vibe sees no file: its one model goes
+/// in `VIBE_PROVIDERS` and `VIBE_MODELS`. Without a model, Vibe uses its own configuration.
 ///
 /// Vibe sends the entry's `name`, the reference, as the model name, whichever model `/model` picks.
 pub(super) fn launch_vibe(
@@ -34,7 +33,7 @@ pub(super) fn launch_vibe(
 ) -> anyhow::Result<()> {
     let bin = find_on_path("vibe").ok_or_else(|| anyhow::anyhow!("vibe is not installed"))?;
     let server = server();
-    if !models.offers_choice() {
+    if !models.goes_in_a_file() {
         let mut env = vibe_single_env(model, api_key, &server, context_window);
         if !model.is_empty() {
             env.extend(daemon_no_proxy_env(&server));
@@ -156,12 +155,11 @@ fn merge_vibe_models(text: &str, models: &ModelList, base_url: &str) -> anyhow::
     provider["backend"] = value("generic");
     push_entry(&mut document, "providers", provider)?;
 
-    let name = models.display_namer();
     for (entry, alias) in models.entries().iter().zip(vibe_aliases(models)) {
         push_entry(
             &mut document,
             "models",
-            vibe_model(entry, &alias, &name(entry)),
+            vibe_model(entry, &alias, &entry.shown()),
         )?;
     }
     Ok(document.to_string())
@@ -397,7 +395,14 @@ mod tests {
             .iter()
             .map(|m| m["display_name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["alpha/gpt", "beta/gpt", "other"]);
+        assert_eq!(
+            names,
+            [
+                "hosted: alpha/gpt",
+                "hosted: beta/gpt",
+                "hosted: alpha/other"
+            ]
+        );
     }
 
     #[test]

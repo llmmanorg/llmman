@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::common::write_json_merged;
-use super::models::{write_transient, ModelEntry, ModelList};
+use super::models::{write_transient, ModelList};
 use super::optimizer::Optimizer;
 use super::{
     exec_with_env, find_on_path, server, thinking_choices, xdg_dir, Thinking, WINDOWS_PATH_EXTS,
@@ -108,7 +108,7 @@ fn opencode_args(standalone: bool, model: Option<&str>, extra_args: &[String]) -
 }
 
 /// What opencode shows for the model the launch starts on: its row's name in the list, as the
-/// picker shows it (the plain id, `provider/id` where two rows share one), else the model as given.
+/// picker shows it, else the model as given.
 fn start_name(models: &ModelList, model: &str) -> String {
     match models.start() {
         Some(start) if start.reference == model => models.display_names().swap_remove(0),
@@ -544,7 +544,7 @@ fn opencode_config(
 /// with variants, window, output ceiling and image input. No endpoint or key:
 /// `OPENCODE_CONFIG_CONTENT` carries those and opencode merges it over this.
 fn opencode_catalog(models: &ModelList) -> String {
-    let labels: Vec<String> = models.entries().iter().map(ModelEntry::label).collect();
+    let names = models.display_names();
     let thinking: Vec<Thinking> = models
         .entries()
         .iter()
@@ -557,13 +557,13 @@ fn opencode_catalog(models: &ModelList) -> String {
     let records: Vec<(&str, Model)> = models
         .entries()
         .iter()
-        .zip(&labels)
+        .zip(&names)
         .zip(&variants)
-        .map(|((entry, label), variants)| {
+        .map(|((entry, name), variants)| {
             (
                 entry.reference.as_str(),
                 Model::new(
-                    label,
+                    name,
                     variants,
                     None,
                     entry.vision,
@@ -590,6 +590,7 @@ fn opencode_catalog(models: &ModelList) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::models::ModelEntry;
     use super::super::PORTABLE_THINKING_LEVELS;
     use super::*;
     use crate::chat_template::ThinkingControls;
@@ -657,6 +658,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A hosted row reads as one in the picker. Every row stays under the
+    /// provider and id that saved selections name.
+    #[test]
+    fn a_hosted_row_is_marked_by_name_and_keeps_its_id() {
+        let list = ModelList::of(vec![
+            ModelEntry::unlisted("gpt-oss"),
+            ModelEntry::unlisted("llmman.provider/acme/gpt-oss"),
+        ]);
+        let catalog: serde_json::Value = serde_json::from_str(&opencode_catalog(&list)).unwrap();
+        assert_eq!(catalog["provider"].as_object().unwrap().len(), 1);
+        let models = &catalog["provider"]["ollama"]["models"];
+        assert_eq!(models.as_object().unwrap().len(), 2);
+        assert_eq!(models["gpt-oss"]["name"], "gpt-oss");
+        assert_eq!(
+            models["llmman.provider/acme/gpt-oss"]["name"],
+            "hosted: acme/gpt-oss"
+        );
+    }
+
     /// opencode showed the routed reference (`llmman.provider/<provider>/<id>`)
     /// in its status line and recent list for the model the launch started on,
     /// while its picker, from the catalog, showed the row's name.
@@ -667,13 +687,7 @@ mod tests {
             ModelEntry::unlisted(reference),
             ModelEntry::unlisted("qwen3.5:0.8b"),
         ]);
-        assert_eq!(start_name(&list, reference), "gpt-5.1");
-        // Where another provider has the same id, the provider tells them apart.
-        let shared = ModelList::of(vec![
-            ModelEntry::unlisted(reference),
-            ModelEntry::unlisted("llmman.provider/beta/gpt-5.1"),
-        ]);
-        assert_eq!(start_name(&shared, reference), "acme/gpt-5.1");
+        assert_eq!(start_name(&list, reference), "hosted: acme/gpt-5.1");
         // Not in the list (a forwarded model): as given.
         assert_eq!(start_name(&list, "other"), "other");
         assert_eq!(start_name(&ModelList::default(), "default"), "default");
@@ -690,7 +704,7 @@ mod tests {
         );
         let config: serde_json::Value = serde_json::from_str(&text).unwrap();
         let model = &config["provider"]["ollama"]["models"][reference];
-        assert_eq!(model["name"], "gpt-5.1");
+        assert_eq!(model["name"], "hosted: acme/gpt-5.1");
         assert_eq!(config["model"], format!("ollama/{reference}"));
     }
 

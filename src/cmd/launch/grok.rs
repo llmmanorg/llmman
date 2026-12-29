@@ -367,18 +367,18 @@ mod tests {
             assert_eq!(entry["env_key"].as_str(), Some(GROK_API_KEY_ENV));
             assert!(entry.get("api_key").is_none());
         }
-        // Plain ids, with the provider only where two rows share one.
+        // A stored model by its id, a hosted one marked and with its provider.
         assert_eq!(
             models["docker.io/ai/qwen3.5:0.8b"]["name"].as_str(),
             Some("qwen3.5:0.8b")
         );
         assert_eq!(
             models["llmman.provider/alpha/agent"]["name"].as_str(),
-            Some("alpha/agent")
+            Some("hosted: alpha/agent")
         );
         assert_eq!(
             models["llmman.provider/beta/agent"]["name"].as_str(),
-            Some("beta/agent")
+            Some("hosted: beta/agent")
         );
     }
 

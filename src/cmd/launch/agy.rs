@@ -40,7 +40,7 @@ pub(super) fn launch_agy(
     let gemini_dir = agy_settings_dir()?;
     write_agy_settings_at(&gemini_dir, std::env::current_dir().ok().as_deref())?;
     let mut args = vec![format!("--gemini_dir={}", gemini_dir.display())];
-    let labels = models.unique_keys(ModelEntry::label);
+    let labels = models.unique_keys(ModelEntry::shown);
     if let Some(start) = labels.first().filter(|_| agy_takes_settings(&bin)) {
         let file = models::write_transient(
             &gemini_dir,
@@ -435,8 +435,11 @@ mod tests {
             // The same id from another provider is told apart, not lost.
             ModelEntry::unlisted("llmman.provider/beta/agent"),
         ]);
-        let labels = list.unique_keys(ModelEntry::label);
-        assert_eq!(labels, ["qwen3.5:0.8b", "alpha/agent", "beta/agent"]);
+        let labels = list.unique_keys(ModelEntry::shown);
+        assert_eq!(
+            labels,
+            ["qwen3.5:0.8b", "hosted: alpha/agent", "hosted: beta/agent"]
+        );
         let settings: serde_json::Value =
             serde_json::from_str(&session_settings(&list, &labels)).unwrap();
         let models = &settings["customModelsConfig"]["customModels"];
@@ -449,15 +452,15 @@ mod tests {
             })
         );
         assert_eq!(
-            models["alpha/agent"],
+            models["hosted: alpha/agent"],
             serde_json::json!({
                 "modelName": "gemini-api://llmman.provider/alpha/agent",
-                "label": "alpha/agent",
+                "label": "hosted: alpha/agent",
                 "maxOutputTokens": 8000
             })
         );
         assert_eq!(
-            models["beta/agent"]["modelName"],
+            models["hosted: beta/agent"]["modelName"],
             "gemini-api://llmman.provider/beta/agent"
         );
     }
@@ -474,7 +477,7 @@ mod tests {
             ModelEntry::unlisted("qwen3.5:0.8b"),
             ModelEntry::unlisted("llmman.provider/mid/m"),
         ]);
-        let labels = list.unique_keys(ModelEntry::label);
+        let labels = list.unique_keys(ModelEntry::shown);
         let text = session_settings(&list, &labels);
         let at = |label: &str| text.find(&format!("\"label\":\"{label}\"")).expect(label);
         let positions: Vec<usize> = labels.iter().map(|l| at(l)).collect();
@@ -482,11 +485,11 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "zeta/start",
-                "zeta/another",
-                "acme/a",
+                "hosted: zeta/start",
+                "hosted: zeta/another",
+                "hosted: acme/a",
                 "qwen3.5:0.8b",
-                "mid/m"
+                "hosted: mid/m"
             ]
         );
         // Still the object AGY reads.
@@ -509,7 +512,7 @@ mod tests {
                 ..ModelEntry::unlisted("b")
             },
         ]);
-        let labels = list.unique_keys(ModelEntry::label);
+        let labels = list.unique_keys(ModelEntry::shown);
         assert_eq!(labels, ["a", "a-2"]);
         let settings: serde_json::Value =
             serde_json::from_str(&session_settings(&list, &labels)).unwrap();

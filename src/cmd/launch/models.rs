@@ -126,6 +126,16 @@ impl ModelEntry {
         }
     }
 
+    /// What an agent's picker calls the row: the id of a stored model, and a
+    /// hosted one marked as such, since its prompts leave this machine. The
+    /// mark leads because a picker cuts a long name at its end.
+    pub(super) fn shown(&self) -> String {
+        match &self.provider {
+            Some(_) => format!("hosted: {}", self.label()),
+            None => self.label(),
+        }
+    }
+
     pub(super) fn provider_id(&self) -> Option<&str> {
         self.provider.as_ref().map(|(id, _)| id.as_str())
     }
@@ -154,11 +164,16 @@ impl ModelList {
         self.entries.is_empty()
     }
 
-    /// Whether there is anything to switch to. An agent given a list of one
-    /// needs no file, and is configured for its one model alone: all an
-    /// `--sandbox openshell` agent, which cannot see a file, can be given.
+    /// Whether there is anything to switch to.
     pub(super) fn offers_choice(&self) -> bool {
         self.entries.len() > 1
+    }
+
+    /// Whether the agent is given the list in a file, even a list of one: the
+    /// row says more of a model than an environment can. An `--sandbox
+    /// openshell` agent cannot see a file.
+    pub(super) fn goes_in_a_file(&self) -> bool {
+        !self.is_empty() && !super::sandbox::env_on_command_line()
     }
 
     /// The model the launch starts on; `None` for a launch with none.
@@ -212,31 +227,16 @@ impl ModelList {
         self
     }
 
-    /// What an agent's picker calls each row: the plain id, and the provider
-    /// too where two rows would otherwise read alike.
-    pub(super) fn display_namer(&self) -> impl Fn(&ModelEntry) -> String {
-        let mut ids = std::collections::HashMap::<String, usize>::new();
-        for entry in &self.entries {
-            *ids.entry(entry.id.clone()).or_default() += 1;
-        }
-        move |entry| match ids.get(&entry.id) {
-            Some(1) | None => entry.id.clone(),
-            Some(_) => entry.label(),
-        }
-    }
-
-    /// [`Self::display_namer`] for every row, in order.
+    /// [`ModelEntry::shown`] for every row, in order.
     pub(super) fn display_names(&self) -> Vec<String> {
-        let name = self.display_namer();
-        self.entries.iter().map(name).collect()
+        self.entries.iter().map(ModelEntry::shown).collect()
     }
 
-    /// `f` over every row with its [`Self::display_namer`] name, in order.
+    /// `f` over every row with its [`ModelEntry::shown`] name, in order.
     pub(super) fn map_named<T>(&self, mut f: impl FnMut(&ModelEntry, &str) -> T) -> Vec<T> {
-        let name = self.display_namer();
         self.entries
             .iter()
-            .map(|entry| f(entry, &name(entry)))
+            .map(|entry| f(entry, &entry.shown()))
             .collect()
     }
 
@@ -462,24 +462,25 @@ pub(super) fn resolve_start(
 }
 
 /// The list the agent is offered with `start` first, if it has one: then `first`'s models
-/// when `--provider` named it, the stored models, the providers `usable`
-/// says a key is held for, and the rest, each group in the order given.
+/// when `--provider` named it, the stored models, and the providers `usable`
+/// says a key is held for, each group in the order given. Any other provider
+/// is left out: it could only refuse.
 pub(super) fn ordered(
     start: Option<ModelEntry>,
     mut entries: Vec<ModelEntry>,
     first: Option<&str>,
     usable: impl Fn(&str) -> bool,
 ) -> ModelList {
-    if let Some(start) = &start {
-        entries.retain(|e| e.reference != start.reference);
-    }
-    let group = |e: &ModelEntry| match e.provider_id() {
+    entries.retain(|e| {
+        start.as_ref().is_none_or(|s| s.reference != e.reference)
+            && e.provider_id()
+                .is_none_or(|p| Some(p) == first || usable(p))
+    });
+    entries.sort_by_key(|e| match e.provider_id() {
         Some(p) if Some(p) == first => 0,
         None => 1,
-        Some(p) if usable(p) => 2,
-        Some(_) => 3,
-    };
-    entries.sort_by_key(group);
+        Some(_) => 2,
+    });
     let mut all: Vec<ModelEntry> = start.into_iter().collect();
     all.extend(entries);
     ModelList::of(all)
@@ -1161,17 +1162,45 @@ mod tests {
         let (start, _) = resolve_start(Want::Local("hf.co/o/tiny"), &entries, usable).unwrap();
         let list = ordered(Some(start), entries, None, usable);
         let labels: Vec<String> = list.entries().iter().map(ModelEntry::label).collect();
-        // Stored, then the provider with a key, then the one without.
+        // Stored, then the provider with a key; not the one without.
+        assert_eq!(labels, ["hf.co/o/tiny", "qwen3.5:0.8b", "beta/beta-1"]);
+    }
+
+    /// Hosted models are listed for the providers a key is held for, and read
+    /// as hosted; the stored ones are the same rows whatever keys there are.
+    #[test]
+    fn hosted_rows_need_a_key_and_are_marked_and_stored_rows_never_change() {
+        let entries = offered(&catalog());
+        let start = entries[0].clone();
+        let list =
+            |usable: fn(&str) -> bool| ordered(Some(start.clone()), entries.clone(), None, usable);
+        let stored = ["qwen3.5:0.8b", "hf.co/o/tiny"];
+
+        let no_key = list(|_| false);
+        assert_eq!(no_key.display_names(), stored);
+        assert_eq!(no_key.entries(), &entries[..2]);
+
+        let one_key = list(usable);
         assert_eq!(
-            labels,
-            [
-                "hf.co/o/tiny",
-                "qwen3.5:0.8b",
-                "beta/beta-1",
-                "alpha/alpha-plain",
-                "alpha/alpha-agent"
-            ]
+            one_key.display_names(),
+            [stored[0], stored[1], "hosted: beta/beta-1"]
         );
+        assert_eq!(one_key.entries()[..2], entries[..2]);
+        // What is saved and sent carries no mark.
+        assert_eq!(
+            one_key.entries()[2].reference,
+            "llmman.provider/beta/beta-1"
+        );
+    }
+
+    /// A start named without a key for it (a proxy may need none) is kept.
+    #[test]
+    fn the_start_is_listed_whatever_its_provider() {
+        let entries = offered(&catalog());
+        let start = ModelEntry::unlisted("llmman.provider/alpha/alpha-agent");
+        let list = ordered(Some(start.clone()), entries, None, |_| false);
+        assert_eq!(list.start(), Some(&start));
+        assert!(list.entries()[1..].iter().all(|e| e.provider.is_none()));
     }
 
     #[test]
@@ -1183,6 +1212,14 @@ mod tests {
         let list = ModelList::of(long).for_slow_start("x");
         assert_eq!(list.entries().len(), MODEL_LIST_LIMIT);
         assert_eq!(list.start(), Some(&start));
+    }
+
+    /// One pulled model and no key is a list of one.
+    #[test]
+    fn a_list_of_one_goes_in_a_file_and_an_empty_one_does_not() {
+        let one = ModelList::of(vec![ModelEntry::unlisted("qwen3.5:0.8b")]);
+        assert!(one.goes_in_a_file() && !one.offers_choice());
+        assert!(!ModelList::default().goes_in_a_file());
     }
 
     #[test]

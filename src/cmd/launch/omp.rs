@@ -324,7 +324,12 @@ mod tests {
         let names: Vec<&str> = models.iter().map(|m| m["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["beta/shared", "qwen3.5:0.8b", "alpha/shared", "solo"]
+            [
+                "hosted: beta/shared",
+                "qwen3.5:0.8b",
+                "hosted: alpha/shared",
+                "hosted: alpha/solo"
+            ]
         );
     }
 
@@ -447,7 +452,7 @@ mod tests {
         );
         assert_eq!(provider["models"][0]["contextWindow"], 32_768);
         assert_eq!(provider["models"][1]["id"], "llmman.provider/alpha/agent");
-        assert_eq!(provider["models"][1]["name"], "agent");
+        assert_eq!(provider["models"][1]["name"], "hosted: alpha/agent");
         // Only the placeholder is ever written.
         let text = std::fs::read_to_string(&models_path).unwrap();
         assert!(text.contains(providers::PLACEHOLDER_API_KEY));

@@ -454,7 +454,12 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["beta/shared", "qwen3.5:0.8b", "alpha/shared", "solo"]
+            [
+                "hosted: beta/shared",
+                "qwen3.5:0.8b",
+                "hosted: alpha/shared",
+                "hosted: alpha/solo"
+            ]
         );
         let settings = pi_settings_merged(&serde_json::json!({}), &list.start().unwrap().reference);
         assert_eq!(settings["defaultModel"], "llmman.provider/beta/shared");

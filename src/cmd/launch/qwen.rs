@@ -890,7 +890,15 @@ mod tests {
             ]
         );
         let names: Vec<&str> = openai.iter().map(|e| e["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["shared", "beta/shared", "alpha/shared", "solo"]);
+        assert_eq!(
+            names,
+            [
+                "shared",
+                "hosted: beta/shared",
+                "hosted: alpha/shared",
+                "solo"
+            ]
+        );
         assert_eq!(doc["model"]["name"], "shared");
         for entry in openai {
             assert_eq!(entry["envKey"], QWEN_ENV_KEY);

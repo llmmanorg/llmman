@@ -451,10 +451,11 @@ llmman launch grok --model qwen3.8 -- -p "Explain this repository"
 ```
 
 Every launch offers the agent every model, not just the one it starts on:
-each pulled model and every chat model of every [provider](docs/providers.md),
-with each one's variants (thinking levels), window and image input where
-known, so you can switch inside the agent. `--model` and `--provider` only
-choose where it starts:
+each pulled model and, marked `hosted:` in most agents, every chat model of
+each [provider](docs/providers.md) llmman can use (with a key, a login, or
+none needed), with each one's variants (thinking levels), window and image
+input where known, so you can switch inside the agent. `--model` and
+`--provider` only choose where it starts:
 
 ```
 llmman launch claude --provider anthropic --model claude-sonnet-5-5  # starts there
