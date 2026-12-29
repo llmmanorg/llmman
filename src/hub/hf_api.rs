@@ -1606,19 +1606,11 @@ pub fn gguf_manifest(hub: &Hub, repo: &str, quant: &str) -> Option<(Vec<u8>, Str
                 && !f.path.to_ascii_lowercase().contains("mmproj")
         })
         .collect();
-    let q = quant.to_ascii_lowercase();
-    let chosen = if q == "latest" {
-        ggufs
-            .iter()
-            .find(|f| f.path.to_ascii_lowercase().contains("q4_k_m"))
-            .or_else(|| ggufs.first())
+    let find = |quant: &str| crate::hf::api::find_quant(&ggufs, |f| &f.path, quant);
+    let chosen = if quant.eq_ignore_ascii_case("latest") {
+        find("Q4_K_M").or_else(|| ggufs.first())
     } else {
-        ggufs.iter().find(|f| {
-            f.path
-                .to_ascii_lowercase()
-                .replace('-', "_")
-                .contains(&q.replace('-', "_"))
-        })
+        find(quant)
     }?;
     let mmproj = files.iter().find(|f| {
         f.path.to_ascii_lowercase().contains("mmproj")

@@ -627,8 +627,8 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
         .filter(|label| seen.insert(label.to_uppercase()))
         .filter_map(|label| {
             let picked = hf::api::select_gguf(files, &label).ok()?;
-            // Only a label that selects its own file: a substring of a
-            // longer one (`Q4_K` of `Q4_K_M`) would pull something else.
+            // Only a label that selects its own file: `pull` takes the first
+            // file with it, which may be another one (`M-Q8_0-mtp.gguf`).
             gguf_quant_label(&picked.first()?.path).filter(|l| l.eq_ignore_ascii_case(&label))?;
             Some(Variant {
                 name: format!("{name}:{label}"),
@@ -1277,6 +1277,16 @@ mod tests {
         assert_eq!(
             variant_details(&upper_variants),
             [("hf.co/o/U:Q8_0", Some(890), true)]
+        );
+
+        // `F16` pulls its own file, not the `BF16` listed before it.
+        let floats = [file("M-BF16.gguf", 300), file("M-F16.gguf", 310)];
+        assert_eq!(
+            variant_details(&hugging_face_variants("hf.co/o/F", &floats)),
+            [
+                ("hf.co/o/F:BF16", Some(300), true),
+                ("hf.co/o/F:F16", Some(310), false),
+            ]
         );
 
         // A safetensors repo is one download, named as a tagless pull is stored.
