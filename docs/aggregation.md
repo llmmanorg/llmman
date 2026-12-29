@@ -3,7 +3,7 @@
 A group of manatees is an aggregation. An llmman aggregation is a group
 of `llmman serve` daemons on different machines pooling their hardware:
 send a request to any one of them and it is served by whichever node has
-the model loaded, or has the most room to load it.
+the model loaded and a slot free, or has the most room to load it.
 
 ```
                  ┌──────────────┐
@@ -76,11 +76,13 @@ not offered; the peer key over TLS is the equivalent.
 
 ## What each node does
 
-For a request naming a model this node does not have loaded, it asks
-every peer `GET /llmman/node` — what it has loaded, what it has stored,
-how much memory it has — and picks:
+A request for a model loaded here with a free slot is served here, and no
+peer is asked anything. For one naming a model this node does not have
+loaded, it asks every peer `GET /llmman/node` (what it has loaded and
+stored, how busy that is, how much memory it has) and picks:
 
-1. A node that already has the model **loaded**. Never a second copy.
+1. A node that already has the model **loaded**: the least busy, if there
+   are several (see [below](#load)).
 2. Otherwise, of the nodes the model **fits** on (free memory, estimated
    as capacity less the weights already loaded), one that has it
    **stored**: loading from disk beats pulling over the network.
@@ -99,10 +101,58 @@ Apple Silicon is unified, so it is system RAM there too. Unknown memory
 reports `0`: assumed to fit anything, ranked last on room.
 
 A peer that does not answer within 3 seconds is simply not part of the
-aggregation for that decision. Nothing is remembered between requests:
-bring a node up or down and the next request sees it.
+aggregation for that decision. An answer is used for a second, and a peer
+that gave none is left alone for ten, unless a model has to be loaded
+somewhere: then everyone is asked afresh.
 
 `llmman serve <model>` pre-loads on the node it was run on, always.
+
+## Load
+
+When every slot of the copy loaded here is taken, the request goes to
+the copy with the most free slots, or if none has any, to the one with
+the shortest queue for its number of slots; ties go to this node. Peers
+get half a second to answer, and what this node has sent a peer since it
+last answered counts too, so a burst does not all land on one idle node.
+
+A copy takes such a request only if its context window is at least as
+large as the one here (the same, for a request with `num_ctx`) and it
+reports its slots. A request that only loads the model or sets its
+`keep_alive`, one to `/api/embed` or `/api/embeddings`, the local half of
+a [hybrid pair](providers.md#hybrid-model-pairs) and a mounted model
+(`LLMMAN_MODEL_DIRS`) stay here. The `keep_alive` of a request that
+generates applies to the copy that serves it.
+
+**Another copy.** When every copy is full, one is started on the
+roomiest node that has the model stored and the free memory for it, with
+the context window of the busy one. It loads in the background while the
+request that asked for it queues, and serves the ones after. It never
+pulls and never evicts: a node that would have to refuses, and is not
+asked again for a minute. It is unloaded like any model, by its own
+`keep_alive` or by `llmman stop`.
+
+`max_replicas` caps how many nodes a model is started on this way:
+
+```toml
+[aggregation]
+max_replicas = "2"
+```
+
+`LLMMAN_MAX_REPLICAS` overrides it. The default, `0`, is no cap. With `1`
+no second copy is ever started, a copy loaded here always serves here
+however long its queue, and this node takes no copies from others.
+
+**Conversations** stay on the node that holds their prompt cache, even
+when a slot is free elsewhere, until the wait there is longer by a whole
+round of its slots (four more queued, for four slots). Then the
+conversation moves, and stays where it went. For a conversation held by a
+peer, that peer alone is asked first.
+
+A conversation is recognized by the session id its agent sends (Claude
+Code and Codex do) or `prompt_cache_key`, if any, together with its first
+message that is not a system prompt. Only a hash of these is kept, in
+memory, for the 4096 latest conversations, and it counts for half an hour
+after the last request.
 
 ## Seeing the aggregation
 
@@ -126,9 +176,20 @@ too:
 {
   "memory": 137438953472,
   "loaded": { "docker.io/ai/gemma4:latest": 8100000000 },
-  "stored": { "docker.io/ai/gemma4:latest": 8100000000, "docker.io/ai/qwen3.5:0.8b": 700000000 }
+  "stored": { "docker.io/ai/gemma4:latest": 8100000000, "docker.io/ai/qwen3.5:0.8b": 700000000 },
+  "load": { "docker.io/ai/gemma4:latest": { "in_flight": 5, "slots": 4, "context": 65536 } }
 }
 ```
+
+`load` has the requests each loaded model is serving or holding, its
+parallel slots and its context window. The last two are left out when
+unknown: only `llama-server` reports slots. A copy that does not is never
+taken for full, so its node neither spills nor gets a second copy. A node
+of a version without `load` still serves what it has loaded, and is not
+sent other nodes' overflow.
+
+`llmman_requests_forwarded_total` counts what this node sent its peers,
+by reason (see [metrics.md](metrics.md)).
 
 ## What it is not
 
@@ -139,7 +200,11 @@ them with `--rpc`; that is a different tool for a different problem.
 Nor is it prefill/decode disaggregation or KV-cache-aware routing in
 the way [llm-d](https://llm-d.ai) or
 [Dynamo](https://github.com/ai-dynamo/dynamo) do it: there is no
-tokenizer in the router, no engine events, no shared state. A static
-peer list and a poll per cold request is what those systems fall back
-to when there is no cluster to ask, and it is all a handful of machines
-on one network needs.
+tokenizer in the router, no engine events, no shared state. A node knows
+where it last sent a conversation, not what is in anyone's cache, and it
+knows only its own: a conversation continued through another node starts
+over there. Two nodes deciding at once can start one copy more than
+`max_replicas`. A request already queued is not moved. A static peer list
+and a poll when this node is busy is what those systems fall back to when
+there is no cluster to ask, and it is all a handful of machines on one
+network needs.

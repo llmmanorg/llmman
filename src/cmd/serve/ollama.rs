@@ -1612,11 +1612,17 @@ pub(super) async fn handle_ollama_chat(
     // request would.
     let model_ref = req.model.clone();
     let started = Instant::now();
+    let opening = req.messages.iter().find(|m| m.role != "system");
+    let opts = LoadOptions {
+        session: aggregation::session(&state, &headers, None, opening.map(|m| &m.content)),
+        stays: req.messages.is_empty(),
+        ..opt_load_options(&req.options)
+    };
     send_with_hybrid_fallback(
         &state,
         &model_ref,
         Some(&headers),
-        opt_load_options(&req.options),
+        opts,
         |model, target, guard| {
             ollama_chat_to(&state, &headers, &req, model, target, guard, started)
         },
@@ -1759,11 +1765,16 @@ pub(super) async fn handle_ollama_generate(
 
     let model_ref = req.model.clone();
     let started = Instant::now();
+    let opts = LoadOptions {
+        session: aggregation::session(&state, &headers, None, None::<()>),
+        stays: req.prompt.is_empty(),
+        ..opt_load_options(&req.options)
+    };
     send_with_hybrid_fallback(
         &state,
         &model_ref,
         Some(&headers),
-        opt_load_options(&req.options),
+        opts,
         |model, target, guard| {
             ollama_generate_to(&state, &headers, &req, model, target, guard, started)
         },
@@ -1887,15 +1898,13 @@ async fn embed_via_backend(
         }
     }
     let started = Instant::now();
-    // No `LoadOptions`: OllamaEmbedRequest has no `options` blob.
-    let (model, target, guard) = ensure_model_for(
-        state,
-        model_ref,
-        Some(headers),
-        LoadOptions::default(),
-        Task::Embed,
-    )
-    .await?;
+    // Nothing else of `LoadOptions`: OllamaEmbedRequest has no `options` blob.
+    let opts = LoadOptions {
+        stays: true,
+        ..LoadOptions::default()
+    };
+    let (model, target, guard) =
+        ensure_model_for(state, model_ref, Some(headers), opts, Task::Embed).await?;
     let loaded = started.elapsed();
     if !target.is_remote() && would_use_mlx(state, &model).await.is_some() {
         return Err(mlx_unsupported(&model));
@@ -1958,7 +1967,10 @@ async fn embed_one(
         Ok(ok) => Ok(ok),
         Err((status, body)) if truncate && !target.is_remote() && status.is_server_error() => {
             let Target::Local(port) = target else {
-                unreachable!("guarded by !is_remote")
+                return Err(AppError(
+                    anyhow!("{} {status}: {body}", target.describe()),
+                    remote_status(target, status),
+                ));
             };
             let limit = query_context_length(&state.0.client, *port)
                 .await
@@ -2228,6 +2240,7 @@ fn opt_load_options(opts: &Option<serde_json::Value>) -> LoadOptions {
     LoadOptions {
         threads: opt_num_thread(opts),
         ctx: opt_num_ctx(opts),
+        ..LoadOptions::default()
     }
 }
 
@@ -2658,7 +2671,11 @@ mod tests {
     fn opt_load_options_reads_threads_and_context_apart() {
         let load = |options: serde_json::Value| opt_load_options(&Some(options));
         let both = serde_json::json!({"num_thread": 4, "num_ctx": 8192, "temperature": 0.5});
-        let expect = |threads, ctx| LoadOptions { threads, ctx };
+        let expect = |threads, ctx| LoadOptions {
+            threads,
+            ctx,
+            ..LoadOptions::default()
+        };
         assert_eq!(load(both), expect(Some(4), Some(8192)));
         assert_eq!(
             load(serde_json::json!({"num_ctx": 8192})),

@@ -513,8 +513,9 @@ hardware with, comma-separated and spelled like `LLMMAN_HOST`
 (`[scheme://]host[:port]`, port defaulting to `17434`, or 80/443 with an
 explicit scheme). `LLMMAN_PEERS`
 overrides it for one daemon; a user file's value replaces `/etc`'s
-rather than merging with it, and `peers = ""` opts out. See
-[aggregation.md](aggregation.md).
+rather than merging with it, and `peers = ""` opts out. `max_replicas`
+(`LLMMAN_MAX_REPLICAS`) caps how many of them a busy model is loaded on.
+See [aggregation.md](aggregation.md).
 
 ### Authentication
 
@@ -710,6 +711,7 @@ setting may not behave identically.
 | `LLMMAN_DS4_ARGS` | The same as `LLMMAN_VLLM_ARGS`, for every `ds4-server` llmman starts: `--ssd-streaming`, `--batched-session 4`, ... |
 | `LLMMAN_LLAMA_ARGS` | Extra arguments appended to every `llama-server` llmman starts, local or in a container, split like `LLMMAN_VLLM_ARGS`. For llama-server's own knobs llmman has no variable for: `--slot-prompt-similarity 0.5`, `--cache-ram 16384`. `--port` or `--host` here stops `llmman serve` at startup: llmman sets both. A flag llmman sets from its own variable belongs in that variable (`--ctx-size` in `LLMMAN_CONTEXT_LENGTH`, `--parallel` in `LLMMAN_NUM_PARALLEL`, ...): llama-server warns on a repeated flag. In a container a path here must exist inside it: only the model (`/models`) and multimodal projector (`/mmproj`) directories are mounted. |
 | `LLMMAN_PEERS` | Comma-separated peer daemons (`[scheme://]host[:port]`) to pool hardware with, overriding `[aggregation]` in `llmman.conf`. Set but empty takes this daemon out of its aggregation. See [aggregation.md](aggregation.md). |
+| `LLMMAN_MAX_REPLICAS` | How many [aggregation](aggregation.md#load) nodes a model may be started on while every loaded copy is busy, overriding `[aggregation] max_replicas`. `0`, the default, is no cap; `1` never loads a second copy and never sends a request for a model loaded here elsewhere. Anything but a number stops `llmman serve`. |
 | `LLMMAN_REGISTRY_MIRRORS` | Comma-separated mirrors (`[scheme://]host[:port][/path]`) to try before Docker Hub for a `docker.io/...` pull, overriding `[registries."docker.io"]` in `llmman.conf`; set but empty removes Hub's mirrors. Hub only, like dockerd's `--registry-mirror`; other registries take theirs from `llmman.conf`. See [registry mirrors](#registry-mirrors). |
 | `LLMMAN_ORIGINS` | A comma-separated list of extra allowed CORS origins for the HTTP API. A single `*` anywhere in an entry matches any substring (`http://host:*` for any port, `https://*.example.com` for any subdomain, a bare `*` for everything), same as Ollama. Always includes every scheme/port on `localhost`/`127.0.0.1`/`0.0.0.0`/`[::1]` regardless of this variable. |
 | `LLMMAN_SHELL` | The web UI's Shell (`/llmman/shell`, a terminal on the daemon's machine as the daemon's user). `0`/`false`/`no`/`off` removes it; unset (or `1`/`true`/`yes`/`on`) runs the login shell; any other value is the command to run instead, split like `LLMMAN_VLLM_ARGS`, so a quoted argument can hold a space (`tmux new -A -s llmman`, `sh -c 'exec tmux new -A'`); an unclosed quote stops `llmman serve` at startup. Regardless of this variable the shell is off whenever `LLMMAN_HOST` binds beyond loopback, requires the daemon's API key when it has one, requires the token `llmman serve` keeps in `shell-<host>-<port>.token` in llmman's data directory, and a browser page may only open one from an origin `LLMMAN_ORIGINS` allows. See [webui.md](webui.md). |

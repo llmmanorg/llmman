@@ -126,6 +126,31 @@ impl OomRetry {
     }
 }
 
+/// Why a request went to an aggregation peer, as the `reason` label on
+/// `llmman_requests_forwarded_total` (see `cmd::serve::aggregation`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardReason {
+    /// Not loaded here, and loaded there.
+    Loaded,
+    /// Loaded nowhere, and placed there.
+    Placed,
+    /// Loaded here, with every slot busy.
+    Busy,
+    /// Its conversation's prompt cache is there.
+    Affinity,
+}
+
+impl ForwardReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Placed => "placed",
+            Self::Busy => "busy",
+            Self::Affinity => "affinity",
+        }
+    }
+}
+
 /// One series' labels, rendered and escaped once at record time:
 /// `model="qwen3.5:0.8b",reason="idle"`, or empty for an unlabelled
 /// series.
@@ -364,6 +389,19 @@ fn record_model_unload_into(store: &Mutex<Store>, model: &str, reason: UnloadRea
 
 pub(crate) fn record_model_unload(model: &str, reason: UnloadReason) {
     record_model_unload_into(&REGISTRY, model, reason);
+}
+
+fn record_forward_into(store: &Mutex<Store>, model: &str, reason: ForwardReason) {
+    incr_into(
+        store,
+        "llmman_requests_forwarded_total",
+        Labels::new(&[("model", model), ("reason", reason.as_str())]),
+    );
+}
+
+/// Records one request sent to an aggregation peer.
+pub(crate) fn record_forward(model: &str, reason: ForwardReason) {
+    record_forward_into(&REGISTRY, model, reason);
 }
 
 fn record_oom_retry_into(store: &Mutex<Store>, model: &str, strategy: OomRetry) {
@@ -648,6 +686,12 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
     counter(
         &mut out,
         store,
+        "llmman_requests_forwarded_total",
+        "Requests sent to an aggregation peer, by why it and not this node.",
+    );
+    counter(
+        &mut out,
+        store,
         "llmman_model_loads_total",
         "Models loaded since this daemon started.",
     );
@@ -762,6 +806,7 @@ mod tests {
                 "llmman_model_up",
                 "llmman_requests_in_flight",
                 "llmman_requests_queued",
+                "llmman_requests_forwarded_total",
                 "llmman_model_loads_total",
                 "llmman_model_load_duration_seconds",
                 "llmman_model_load_oom_retries_total",
@@ -1020,6 +1065,21 @@ mod tests {
             ),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn forwarded_requests_are_counted_by_reason() {
+        let store = store();
+        record_forward_into(&store, "a:latest", ForwardReason::Busy);
+        record_forward_into(&store, "a:latest", ForwardReason::Busy);
+        record_forward_into(&store, "a:latest", ForwardReason::Affinity);
+        let rendered = rendered(&store, &snapshot());
+        for (reason, n) in [("busy", 2), ("affinity", 1), ("loaded", 0), ("placed", 0)] {
+            let series = format!(
+                "llmman_requests_forwarded_total{{model=\"a:latest\",reason=\"{reason}\"}}"
+            );
+            assert_eq!(value_of(&rendered, &series), n, "{rendered}");
+        }
     }
 
     /// The format's three escape sequences, and the one control character

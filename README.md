@@ -412,8 +412,8 @@ context length, keep-alive and the other daemon settings in
 
 Several machines each running `llmman serve` can pool their hardware — a
 group of manatees is an aggregation. Name the others on each node and a
-request to any of them is served by whichever has the model loaded, or
-the most room to load it:
+request to any of them is served by whichever has the model loaded and is
+least busy, or the most room to load it:
 
 ```
 llmman config set aggregation.peers asahi,spark

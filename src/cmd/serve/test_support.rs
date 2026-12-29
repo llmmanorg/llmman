@@ -102,6 +102,7 @@ pub(super) fn test_inner(store_path: PathBuf) -> Inner {
         max_queue: usize::MAX,
         max_loaded_models: 0,
         peers: Vec::new(),
+        pool: Default::default(),
         memory: 0,
         store_path,
         mounted: Default::default(),
@@ -162,6 +163,7 @@ pub(super) fn node(memory: u64, loaded: &[&str], stored: &[&str]) -> aggregation
         memory,
         loaded: map(loaded),
         stored: map(stored),
+        load: Some(HashMap::new()),
     }
 }
 
