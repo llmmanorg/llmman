@@ -31,6 +31,35 @@ reference; this is the one-line summary of each subcommand.
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
 
+## Exit codes
+
+| Code | Usual meaning |
+|------|---------------|
+| `0` | The command succeeded. Running `llmman` without arguments prints help and exits `0`. |
+| `1` | The command failed. Look for `Error:` on stderr. |
+| `2` | A usage error, such as an unknown option. |
+
+* `list` exits `0` even when the local store is empty or no model matches.
+* `config get` exits `1` if the key is unset.
+* `rm` exits `1` if any removal fails, even if it removed other models.
+* `ps` and `stop` exit `1` if the server is not running.
+* `launch` exits `1` if setup fails, for example during OpenClaw onboarding. Once the main
+  agent starts, `launch` passes through its exit code and stderr. The agent can exit `1`
+  without printing `Error:` or use `2` for its own errors.
+* [`scan`](scan.md) also exits `1` when a finding reaches the `--fail-on` threshold
+  (default `high`). In that case, read the report on stdout.
+* Over ssh, `push`, `pull` and `list` have [additional exit codes](ssh.md#output-progress-and-exit-status).
+
+To fail a CI job when no local model matches, check the output of `list` as well as its exit code.
+
+```sh
+models=$(llmman list gemma4 --format '{{.Name}}') || exit $?
+if [ -z "$models" ]; then
+    echo "No local model matched gemma4" >&2
+    exit 1
+fi
+```
+
 ## Piped input
 
 `llmman run` reads all of stdin when it is not a terminal:
