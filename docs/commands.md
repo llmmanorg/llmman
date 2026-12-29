@@ -101,6 +101,9 @@ model directory, every layer of the artifact at its packaged path: what
 [`llmman-csi`](kubernetes.md) mounts into pods. Both take `--cache DIR` and
 `--no-pull`.
 
+`llmman k8s MODEL` prints Kubernetes manifests that serve the model, for
+`kubectl apply -f -`; see [kubernetes.md](kubernetes.md#generating-manifests).
+
 ## Building images
 
 `llmman build -t REFERENCE [CONTEXT_DIR]` packages the files under
