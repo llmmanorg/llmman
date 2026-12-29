@@ -1475,6 +1475,11 @@ fn parse_nvx_layer(raw: &str) -> anyhow::Result<(PathBuf, String)> {
     let path = path.trim();
     let uuid = uuid.trim().to_ascii_lowercase();
     anyhow::ensure!(!path.is_empty(), "{NVX_LAYER_ENV} path must not be empty");
+    // nvx splits `--layer` on every comma.
+    anyhow::ensure!(
+        !path.contains(','),
+        "{NVX_LAYER_ENV} path {path:?} must not contain a comma"
+    );
     anyhow::ensure!(
         is_hyphenated_uuid(&uuid),
         "{NVX_LAYER_ENV} UUID {uuid:?} must be hyphenated 8-4-4-4-12 hex"
@@ -3265,7 +3270,7 @@ mod tests {
     }
 
     #[test]
-    fn nvx_parses_layer_paths_including_commas_and_rejects_bad_uuids() {
+    fn nvx_parses_layers_and_rejects_bad_paths_and_uuids() {
         assert_eq!(
             parse_nvx_layer("build/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59").unwrap(),
             (
@@ -3274,10 +3279,10 @@ mod tests {
             )
         );
         assert_eq!(
-            parse_nvx_layer(" /tmp/a,b/ubuntu.erofs , F44A5D68-23D4-61BD-A100-D5349270AA59 ")
+            parse_nvx_layer(" /tmp/a b/ubuntu.erofs , F44A5D68-23D4-61BD-A100-D5349270AA59 ")
                 .unwrap(),
             (
-                PathBuf::from("/tmp/a,b/ubuntu.erofs"),
+                PathBuf::from("/tmp/a b/ubuntu.erofs"),
                 "f44a5d68-23d4-61bd-a100-d5349270aa59".to_string()
             )
         );
@@ -3285,6 +3290,7 @@ mod tests {
             "",
             "no-comma",
             ",f44a5d68-23d4-61bd-a100-d5349270aa59",
+            "/tmp/a,b/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59",
             "ubuntu.erofs,not-a-uuid",
             "ubuntu.erofs,f44a5d6823d461bda100d5349270aa59",
             "ubuntu.erofs,zzzzzzzz-23d4-61bd-a100-d5349270aa59",
@@ -3730,7 +3736,9 @@ mod tests {
         let home = tmp.join("nvx/claude");
         let held = nvx_lock_home(&home).unwrap();
         assert!(nvx_lock_home(&home).is_err());
-        drop(held);
+        // Not `drop`: a child another test is spawning may still share the
+        // descriptor, which would keep the lock.
+        held.unlock().unwrap();
         assert!(nvx_lock_home(&home).is_ok());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
