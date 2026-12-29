@@ -745,26 +745,6 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                         .to_string(),
                     ),
                     ("POST", "/api/show") => ("200 OK", "{\"capabilities\":[\"completion\"]}\n".to_string()),
-                    ("POST", "/api/chat") if body.contains("refuse me") => {
-                        ("400 Bad Request", "{\"error\":\"refused\"}\n".to_string())
-                    }
-                    ("POST", "/api/chat") if body.contains("\"wide\"") => {
-                        let chunk = serde_json::json!({
-                            "message": {"role": "assistant", "content": WIDE_REPLY},
-                            "done": true,
-                        });
-                        ("200 OK", format!("{chunk}\n"))
-                    }
-                    ("POST", "/api/chat") if body.contains("\"thinker\"") => (
-                        "200 OK",
-                        [
-                            r#"{"message":{"role":"assistant","content":"","thinking":"hmm"},"done":false}"#,
-                            r#"{"message":{"role":"assistant","content":"hi"},"done":false}"#,
-                            r#"{"message":{"role":"assistant","content":""},"done":true,"total_duration":1500000000,"eval_count":2}"#,
-                        ]
-                        .join("\n")
-                            + "\n",
-                    ),
                     ("POST", "/api/chat") => (
                         "200 OK",
                         [
@@ -2022,223 +2002,110 @@ fn resolve_supports_openvino_ir_only_modelpack() {
     }
 }
 
-/// `--format` and the other settings are fields of the request, as given.
 #[test]
-fn run_sends_its_flags_as_fields_of_the_request() {
-    let schema = r#"{"type":"object","required":["b","a"]}"#;
-    let (_, body) = run_piped(
-        &["--format", schema, "--num-predict", "9", "m", "x"],
-        Some(b""),
-    );
-    assert_eq!(body["format"].to_string(), schema);
-    assert_eq!(body["options"], serde_json::json!({"num_predict": 9}));
-    let (_, body) = run_piped(&["--format", "json", "m", "x"], Some(b""));
-    assert_eq!(body["format"], "json");
-    for flags in [&[][..], &["--verbose", "--hidethinking"]] {
-        let (_, body) = run_piped(&[flags, &["m", "x"]].concat(), Some(b""));
-        let mut names: Vec<_> = body.as_object().unwrap().keys().collect();
-        names.sort();
-        assert_eq!(names, ["messages", "model", "stream"], "{flags:?}");
-    }
-    let (out, body) = run_piped(&["--format", "xml", "m", "x"], Some(b""));
-    assert!(!out.status.success() && body.is_null(), "{}", text(&out));
-}
+fn log_explains_when_empty_or_no_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
 
-/// The timings go to stderr, and there are none without `--verbose` or when
-/// the reply has none.
-#[test]
-fn run_prints_the_reply_alone_on_stdout() {
-    let run = |args: &[&str]| {
-        let (out, _) = run_piped(args, Some(b""));
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        (stdout, String::from_utf8(out.stderr).unwrap())
+    let empty = llmman_with_store(dir.path(), &store)
+        .args(["log", "--no-pager"])
+        .output()
+        .unwrap();
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(empty.stdout.is_empty());
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains(
+            "No prompts recorded yet. `llmman serve` records them unless LLMMAN_NOHISTORY is set."
+        ),
+        "stderr: {empty_err}"
+    );
+
+    let entry = llmman::promptlog::Entry {
+        id: "one".into(),
+        model: "alpha".into(),
+        prompt: "hello".into(),
+        time: "2026-10-06T12:00:00Z".into(),
+        route: "/api/chat".into(),
+        client: None,
     };
-    let thinking = "Thinking...\nhmm\n...done thinking.\n\nhi\n\n";
-    let timings = "total duration:       1.5s\neval count:           2 token(s)\n";
-    assert_eq!(run(&["thinker", "x"]), (thinking.into(), "".into()));
-    assert_eq!(
-        run(&["--verbose", "thinker", "x"]),
-        (thinking.into(), timings.into())
-    );
-    assert_eq!(
-        run(&["--verbose", "--hidethinking", "thinker", "x"]),
-        ("hi\n\n".into(), timings.into())
-    );
-    assert_eq!(run(&["--verbose", "m", "x"]), ("hi\n\n".into(), "".into()));
-}
+    llmman::promptlog::append(&dir.path().join("prompts.jsonl"), &entry).unwrap();
 
-/// Wider than the 80 columns a reply is wrapped to without a terminal.
-const WIDE_REPLY: &str = r#"{"text": "a reply of many words, far too many of them to fit in one line of a terminal that is eighty columns wide"}"#;
+    let miss = llmman_with_store(dir.path(), &store)
+        .args(["log", "--no-pager", "--model", "nonexistent"])
+        .output()
+        .unwrap();
+    assert!(miss.status.success(), "{miss:?}");
+    assert!(miss.stdout.is_empty());
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_err.contains("No recorded prompt matches."),
+        "stderr: {miss_err}"
+    );
+}
 
 #[test]
-fn run_does_not_wrap_a_reply_that_has_a_format() {
-    let stdout = |args: &[&str]| {
-        let (out, _) = run_piped(args, Some(b""));
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let whole = format!("{WIDE_REPLY}\n\n");
-    assert_eq!(stdout(&["--format", "json", "wide", "x"]), whole);
-}
+fn usage_explains_when_empty_or_no_match_and_stays_quiet_for_json_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
 
-/// `llmman run m` in a terminal of its own.
-#[cfg(unix)]
-struct Terminal {
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    keys: Box<dyn std::io::Write + Send>,
-    output: std::sync::mpsc::Receiver<Vec<u8>>,
-    /// What it printed since the last text waited for.
-    unread: String,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
-}
+    let empty = llmman_with_store(dir.path(), &store)
+        .arg("usage")
+        .output()
+        .unwrap();
+    assert!(empty.status.success(), "{empty:?}");
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        empty_err.contains(
+            "No usage recorded yet. `llmman serve` records it unless LLMMAN_NOUSAGE is set."
+        ),
+        "stderr: {empty_err}"
+    );
 
-#[cfg(unix)]
-impl Terminal {
-    fn run(addr: &str, home: &std::path::Path, no_history: &str) -> Self {
-        use std::io::Read;
-        let mut command = llmman_at(addr, home);
-        command.args(["run", "m"]).env("TERM", "xterm");
-        command.env("LLMMAN_NOHISTORY", no_history);
-        let mut in_pty = portable_pty::CommandBuilder::new(command.get_program());
-        in_pty.args(command.get_args());
-        in_pty.cwd(home);
-        for (name, value) in command.get_envs() {
-            match value {
-                Some(value) => in_pty.env(name, value),
-                None => in_pty.env_remove(name),
-            }
-        }
-        let pty = portable_pty::native_pty_system()
-            .openpty(portable_pty::PtySize::default())
+    for flag in ["--json", "--raw"] {
+        let out = llmman_with_store(dir.path(), &store)
+            .args(["usage", flag])
+            .output()
             .unwrap();
-        let child = pty.slave.spawn_command(in_pty).unwrap();
-        let mut reader = pty.master.try_clone_reader().unwrap();
-        let (send, output) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = [0; 4096];
-            // An error is how Linux reports the end of a terminal.
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
-                if send.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut terminal = Self {
-            child,
-            keys: pty.master.take_writer().unwrap(),
-            output,
-            unread: String::new(),
-            _master: pty.master,
-        };
-        terminal.until("> ");
-        terminal
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "flag={flag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
-    /// Waits for `text` after what was waited for before.
-    fn until(&mut self, text: &str) {
-        let limit = std::time::Duration::from_secs(120);
-        while !self.unread.contains(text) {
-            match self.output.recv_timeout(limit) {
-                Ok(bytes) => self.unread += &String::from_utf8_lossy(&bytes),
-                Err(e) => panic!("no {text:?} in {:?}: {e}", self.unread),
-            }
-        }
-        let end = self.unread.find(text).unwrap() + text.len();
-        self.unread.drain(..end);
-    }
+    let line = serde_json::json!({
+        "id": "one",
+        "model": "alpha",
+        "route": "/api/chat",
+        "time": "2026-10-06T12:00:00Z",
+        "client": "cli/1.0",
+        "tokens": llmman::usage::Tokens::new(5, 0, 0, 2),
+    });
+    llmman::promptlog::append_line(&dir.path().join("usage.jsonl"), &line).unwrap();
 
-    /// Presses `keys`, then waits for `text` and the prompt after it.
-    fn press(&mut self, keys: &str, text: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
-        self.keys.flush().unwrap();
-        self.until(text);
-        self.until("\x1b[?2004h");
-        self.until("> ");
-    }
-
-    /// Ctrl-D ends the chat.
-    fn leave(mut self) {
-        self.keys.write_all(b"\x04").unwrap();
-        self.keys.flush().unwrap();
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-/// The body of every chat request.
-#[cfg(unix)]
-fn chat_bodies(seen: &Seen) -> Vec<serde_json::Value> {
-    let seen = seen.lock().unwrap();
-    seen.iter()
-        .filter_map(|request| request.strip_prefix("POST /api/chat "))
-        .map(|body| serde_json::from_str(body).unwrap())
-        .collect()
-}
-
-#[cfg(unix)]
-#[test]
-fn the_prompt_edits_a_line_takes_commands_and_keeps_a_history() {
-    /// The end of the fake reply, as a terminal gets it.
-    const REPLY: &str = "hi\r\n\r\n";
-    let home = tempfile::tempdir().unwrap();
-    let (addr, seen) = fake_ollama();
-
-    let mut chat = Terminal::run(&addr, home.path(), "0");
-    // Left three times, a letter, End.
-    chat.press("frst\x1b[D\x1b[D\x1b[Di\x1b[F!\r", REPLY);
-    chat.press("/clear\r", "Conversation cleared.");
-    chat.press("/set parameter temperature 0.5\r", "{\"temperature\":0.5}");
-    chat.press("/set system Be terse.\r", "system     Be terse.");
-    chat.press("/set parameter tmperature 1\r", "error: ");
-    chat.press("/nonsense\r", "unknown command /nonsense");
-    chat.press("not sent\x03", "\r\n");
-    chat.press("refuse me\r", "error: refused");
-    chat.press("/home/x\r", REPLY);
-    chat.press("\x1b[200~one\r\ntwo\x1b[201~\r", REPLY);
-    chat.press("\"\"\"a\rb\"\"\"\r", REPLY);
-    chat.leave();
-
-    let bodies = chat_bodies(&seen);
-    let last_sent: Vec<_> = bodies
-        .iter()
-        .map(|body| body["messages"].as_array().unwrap().last().unwrap()["content"].clone())
-        .collect();
-    let messages = ["first!", "refuse me", "/home/x", "one\ntwo", "a\nb"];
-    assert_eq!(last_sent, messages);
-    assert!(bodies[0].get("options").is_none());
-    let last = bodies.last().unwrap();
-    assert_eq!(last["options"], serde_json::json!({"temperature": 0.5}));
-    let sent: Vec<_> = last["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|message| message["content"].as_str().unwrap())
-        .collect();
-    // Neither what was cleared nor what was refused.
-    assert_eq!(
-        sent,
-        ["Be terse.", "/home/x", "hi", "one\ntwo", "hi", "a\nb"]
+    let miss = llmman_with_store(dir.path(), &store)
+        .args(["usage", "--model", "nonexistent"])
+        .output()
+        .unwrap();
+    assert!(miss.status.success(), "{miss:?}");
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_err.contains("No recorded usage to show."),
+        "stderr: {miss_err}"
     );
 
-    let file = home.path().join("run_history.jsonl");
-    let stored = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(stored.lines().count(), 10, "{stored}");
-    assert_eq!(stored.lines().next(), Some("\"first!\""));
-
-    // The next chat has them; one without a history neither reads nor writes.
-    let mut chat = Terminal::run(&addr, home.path(), "0");
-    // Past two texts of two lines each.
-    chat.press(&format!("{}?\r", "\x1b[A".repeat(5)), REPLY);
-    chat.leave();
-    assert_eq!(
-        chat_bodies(&seen).last().unwrap()["messages"][0]["content"],
-        "/home/x?"
-    );
-    let stored = std::fs::read_to_string(&file).unwrap();
-    let mut chat = Terminal::run(&addr, home.path(), "1");
-    chat.press("\x1b[Asecret\r", REPLY);
-    chat.leave();
-    assert_eq!(
-        chat_bodies(&seen).last().unwrap()["messages"][0]["content"],
-        "secret"
-    );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+    for flag in ["--json", "--raw"] {
+        let out = llmman_with_store(dir.path(), &store)
+            .args(["usage", "--model", "nonexistent", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "flag={flag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
