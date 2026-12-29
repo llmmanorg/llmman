@@ -1,13 +1,15 @@
 //! Prometheus text-format metrics for `llmman serve` — the data behind
 //! its `GET /metrics` route (see `cmd::serve::handle_metrics`), which
-//! only exists when `LLMMAN_METRICS=1`.
+//! `LLMMAN_METRICS` governs.
 //!
 //! Kept in its own module so the exposition format is a pure function
 //! over an owned snapshot, testable without a running daemon.
 //!
-//! The families kept here are daemon-level: request flow, queue admission
-//! and model lifecycle — what only llmman knows. What the engine knows
-//! (token counters, its queue, KV-cache usage) is never re-derived: the
+//! Scope is what llmman sees itself: request flow, queue admission, model
+//! lifecycle and, in [`inference`], what each reply said it cost. Tokens
+//! are the counts an engine put in its reply, read as it is relayed; a
+//! reply without counts is counted as such instead of estimated. What only
+//! the engine knows (its queue, KV-cache usage) is never re-derived: the
 //! route appends the engine's own families as the engine wrote them, through
 //! [`engine_families`].
 //!
@@ -30,7 +32,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Upper bounds, in seconds, shared by every histogram here.
+pub(crate) mod inference;
+
+/// Upper bounds, in seconds, of the request and load duration histograms.
 ///
 /// Not Prometheus' default bucket set, which tops out at 10s: an
 /// `/api/chat` load-and-generate against a cold model routinely runs into
@@ -38,12 +42,13 @@ use std::time::Duration;
 /// resolution at all. Model loads need the same range for the same
 /// reason, so they share this rather than getting a second constant —
 /// the lowest few buckets are then dead weight on that family, which
-/// costs four lines of a scrape and no accuracy.
+/// costs four lines of a scrape and no accuracy. A load of a large model
+/// that is pulled first can take more than ten minutes, hence the last two.
 ///
 /// The `+Inf` bucket is not stored: it equals [`Histogram::count`] by
 /// definition, and [`render`] emits it from there.
-const DURATION_BUCKETS: [f64; 13] = [
-    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+const DURATION_BUCKETS: &[f64] = &[
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
 ];
 
 /// Why a model left `ModelManager::running`, as the `reason` label on
@@ -82,6 +87,16 @@ pub(crate) enum UnloadReason {
 }
 
 impl UnloadReason {
+    const ALL: [Self; 7] = [
+        Self::Idle,
+        Self::Requested,
+        Self::Crashed,
+        Self::Oom,
+        Self::Evicted,
+        Self::Reloaded,
+        Self::Switched,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -112,6 +127,8 @@ pub(crate) enum OomRetry {
 }
 
 impl OomRetry {
+    const ALL: [Self; 3] = [Self::EvictOthers, Self::SplitMode, Self::CtxShrink];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::EvictOthers => "evict_others",
@@ -171,6 +188,15 @@ impl Labels {
         Self(out)
     }
 
+    /// These labels and one more.
+    fn and(&self, name: &str, value: &str) -> Self {
+        let more = Self::new(&[(name, value)]).0;
+        match self.0.is_empty() {
+            true => Self(more),
+            false => Self(format!("{},{more}", self.0)),
+        }
+    }
+
     /// `{model="a"}`, or nothing at all when there are no labels — a
     /// bare `{}` is legal but noisy, and no other exporter emits it.
     fn braces(&self) -> String {
@@ -180,28 +206,19 @@ impl Labels {
             format!("{{{}}}", self.0)
         }
     }
-
-    /// `{model="a",le="0.05"}` — a histogram bucket's own labels plus the
-    /// bound, with the same empty-label case handled.
-    fn with_le(&self, upper: &str) -> String {
-        if self.0.is_empty() {
-            format!("{{le=\"{upper}\"}}")
-        } else {
-            format!("{{{},le=\"{upper}\"}}", self.0)
-        }
-    }
 }
 
 /// A metric name plus the labels of one series under it.
 type Key = (&'static str, Labels);
 
 /// One series' accumulated observations.
-#[derive(Clone, Default, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Histogram {
-    /// Cumulative counts for [`DURATION_BUCKETS`], already summed into
-    /// each bucket's own `le` — Prometheus histogram buckets are
-    /// cumulative, so [`render`] emits these verbatim.
-    buckets: [u64; DURATION_BUCKETS.len()],
+    bounds: &'static [f64],
+    /// Cumulative counts for `bounds`, already summed into each bucket's
+    /// own `le` — Prometheus histogram buckets are cumulative, so
+    /// [`Histogram::render`] emits these verbatim.
+    buckets: Vec<u64>,
     /// Total observed seconds, for the histogram's `_sum`.
     sum_seconds: f64,
     /// Total observations, for the histogram's `_count` and its `+Inf`
@@ -210,15 +227,36 @@ struct Histogram {
 }
 
 impl Histogram {
+    fn new(bounds: &'static [f64]) -> Self {
+        Self {
+            bounds,
+            buckets: vec![0; bounds.len()],
+            sum_seconds: 0.0,
+            count: 0,
+        }
+    }
+
     fn observe(&mut self, elapsed: Duration) {
         let seconds = elapsed.as_secs_f64();
         self.sum_seconds += seconds;
         self.count += 1;
-        for (bucket, upper) in self.buckets.iter_mut().zip(DURATION_BUCKETS) {
-            if seconds <= upper {
+        for (bucket, upper) in self.buckets.iter_mut().zip(self.bounds) {
+            if seconds <= *upper {
                 *bucket += 1;
             }
         }
+    }
+
+    /// Emits this series of the family `name`.
+    fn render(&self, out: &mut String, name: &str, labels: &Labels) {
+        for (count, upper) in self.buckets.iter().zip(self.bounds) {
+            let labels = labels.and("le", &upper.to_string());
+            out.push_str(&format!("{name}_bucket{} {count}\n", labels.braces()));
+        }
+        let (inf, braces) = (labels.and("le", "+Inf"), labels.braces());
+        out.push_str(&format!("{name}_bucket{} {}\n", inf.braces(), self.count));
+        out.push_str(&format!("{name}_sum{braces} {}\n", self.sum_seconds));
+        out.push_str(&format!("{name}_count{braces} {}\n", self.count));
     }
 }
 
@@ -235,10 +273,11 @@ impl Histogram {
 /// so parallel tests never observe each other's samples — the same split
 /// `try_admit_against` uses for `cmd::serve`'s queue counter, and for the
 /// same reason.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Store {
     counters: BTreeMap<Key, u64>,
     histograms: BTreeMap<Key, Histogram>,
+    inference: inference::All,
 }
 
 impl Store {
@@ -246,6 +285,7 @@ impl Store {
         Self {
             counters: BTreeMap::new(),
             histograms: BTreeMap::new(),
+            inference: BTreeMap::new(),
         }
     }
 }
@@ -321,7 +361,7 @@ fn observe_into(store: &Mutex<Store>, name: &'static str, labels: Labels, elapse
     with_store(store, |s| {
         s.histograms
             .entry((name, labels))
-            .or_default()
+            .or_insert_with(|| Histogram::new(DURATION_BUCKETS))
             .observe(elapsed)
     });
 }
@@ -372,6 +412,48 @@ fn record_model_load_into(store: &Mutex<Store>, model: &str, elapsed: Duration) 
 /// in `ModelManager::running` and answering.
 pub(crate) fn record_model_load(model: &str, elapsed: Duration) {
     record_model_load_into(&REGISTRY, model, elapsed);
+}
+
+/// Creates every series `model` can have, at 0, so a rate over its first
+/// failure or unload is not lost.
+fn expect_model_into(store: &Mutex<Store>, model: &str) {
+    let of = Labels::new(&[("model", model)]);
+    with_store(store, |s| {
+        let mut zero = |name, labels| {
+            s.counters.entry((name, labels)).or_insert(0);
+        };
+        zero("llmman_model_loads_total", of.clone());
+        zero(LOAD_FAILURES, of.clone());
+        for reason in UnloadReason::ALL {
+            let labels = of.and("reason", reason.as_str());
+            zero("llmman_model_unloads_total", labels);
+        }
+        for strategy in OomRetry::ALL {
+            let labels = of.and("strategy", strategy.as_str());
+            zero("llmman_model_load_oom_retries_total", labels);
+        }
+        s.histograms
+            .entry(("llmman_model_load_duration_seconds", of))
+            .or_insert_with(|| Histogram::new(DURATION_BUCKETS));
+        inference::expect_into(s, model);
+    });
+}
+
+/// Called with the name of a stored model that is about to be loaded.
+pub(crate) fn expect_model(model: &str) {
+    expect_model_into(&REGISTRY, model);
+}
+
+const LOAD_FAILURES: &str = "llmman_model_load_failures_total";
+
+fn record_load_failure_into(store: &Mutex<Store>, model: &str) {
+    incr_into(store, LOAD_FAILURES, Labels::new(&[("model", model)]));
+}
+
+/// Records one load that was started and failed; `model` is
+/// [`inference::OTHER`] if it is not a stored model.
+pub(crate) fn record_load_failure(model: &str) {
+    record_load_failure_into(&REGISTRY, model);
 }
 
 fn record_model_unload_into(store: &Mutex<Store>, model: &str, reason: UnloadReason) {
@@ -463,6 +545,15 @@ pub(crate) struct ModelState {
     pub(crate) requests_in_flight: u64,
     /// `requests_in_flight` beyond the parallel slots; `None` if unknown.
     pub(crate) requests_queued: Option<u64>,
+    /// `None` if its engine did not say.
+    pub(crate) memory: Option<ModelMemory>,
+}
+
+/// What a loaded model's engine said it allocated, in bytes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelMemory {
+    pub(crate) gpu: u64,
+    pub(crate) cpu: u64,
 }
 
 /// The values [`Store`] cannot accumulate on its own: they are read from
@@ -547,16 +638,16 @@ fn gauge(out: &mut String, name: &str, help: &str, labels: &Labels, value: impl 
 }
 
 /// Emits a gauge family with a series per model in label order; `series`
-/// returns `None` to skip one.
-fn model_gauge(
+/// returns nothing to skip one.
+fn model_gauge<S: IntoIterator<Item = (Labels, u64)>>(
     out: &mut String,
     name: &str,
     help: &str,
     models: &[ModelState],
-    series: impl Fn(&ModelState) -> Option<(Labels, u64)>,
+    series: impl Fn(&ModelState) -> S,
 ) {
     header(out, name, "gauge", help);
-    let samples: BTreeMap<Labels, u64> = models.iter().filter_map(series).collect();
+    let samples: BTreeMap<Labels, u64> = models.iter().flat_map(series).collect();
     for (labels, value) in &samples {
         out.push_str(&format!("{name}{} {value}\n", labels.braces()));
     }
@@ -596,23 +687,7 @@ fn counter_unlabelled(out: &mut String, store: &Store, name: &'static str, help:
 fn histogram(out: &mut String, store: &Store, name: &str, help: &str) {
     header(out, name, "histogram", help);
     for ((_, labels), hist) in store.histograms.iter().filter(|((f, _), _)| *f == name) {
-        for (count, upper) in hist.buckets.iter().zip(DURATION_BUCKETS) {
-            out.push_str(&format!(
-                "{name}_bucket{} {count}\n",
-                labels.with_le(&upper.to_string())
-            ));
-        }
-        out.push_str(&format!(
-            "{name}_bucket{} {}\n",
-            labels.with_le("+Inf"),
-            hist.count
-        ));
-        out.push_str(&format!(
-            "{name}_sum{} {}\n",
-            labels.braces(),
-            hist.sum_seconds
-        ));
-        out.push_str(&format!("{name}_count{} {}\n", labels.braces(), hist.count));
+        hist.render(out, name, labels);
     }
 }
 
@@ -705,6 +780,18 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
         },
     );
 
+    model_gauge(
+        &mut out,
+        "llmman_model_memory_bytes",
+        "Memory a loaded model's engine reported allocating, by device; absent where it reports none.",
+        &snapshot.models,
+        |m| {
+            let of = |device| Labels::new(&[("model", &m.model), ("device", device)]);
+            let devices = m.memory.map(|m| [(of("gpu"), m.gpu), (of("cpu"), m.cpu)]);
+            devices.into_iter().flatten()
+        },
+    );
+
     counter(
         &mut out,
         store,
@@ -722,6 +809,12 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
         store,
         "llmman_model_load_duration_seconds",
         "Cold start: from llmman finding a model unloaded to it answering, including any queue wait, pull and eviction.",
+    );
+    counter(
+        &mut out,
+        store,
+        LOAD_FAILURES,
+        "Loads that were started and failed, a failed pull included.",
     );
     counter(
         &mut out,
@@ -765,6 +858,7 @@ fn render_from(store: &Store, snapshot: &Snapshot) -> String {
         "llmman_http_request_duration_seconds",
         "Time from llmman receiving a request to it finishing that response's body, streaming included.",
     );
+    inference::render(&mut out, &store.inference);
 
     out
 }
@@ -794,9 +888,10 @@ pub(crate) fn engine_families(prefixes: &[&str], body: &str) -> String {
 /// must not block the request path for as long as it takes to build a
 /// several-kilobyte string.
 pub(crate) fn render(snapshot: &Snapshot) -> String {
-    let store = with_store(&REGISTRY, |s| Store {
-        counters: s.counters.clone(),
-        histograms: s.histograms.clone(),
+    let store = with_store(&REGISTRY, |s| {
+        let other = Labels::new(&[("model", inference::OTHER)]);
+        s.counters.entry((LOAD_FAILURES, other)).or_insert(0);
+        s.clone()
     });
     render_from(&store, snapshot)
 }
@@ -859,9 +954,11 @@ mod tests {
                 "llmman_model_up",
                 "llmman_requests_in_flight",
                 "llmman_requests_queued",
+                "llmman_model_memory_bytes",
                 "llmman_requests_forwarded_total",
                 "llmman_model_loads_total",
                 "llmman_model_load_duration_seconds",
+                "llmman_model_load_failures_total",
                 "llmman_model_load_oom_retries_total",
                 "llmman_model_unloads_total",
                 "llmman_hybrid_decisions_total",
@@ -869,6 +966,13 @@ mod tests {
                 "llmman_http_requests_total",
                 "llmman_http_request_ttfb_seconds",
                 "llmman_http_request_duration_seconds",
+                "llmman_inference_requests_total",
+                "llmman_prompt_tokens_total",
+                "llmman_cached_prompt_tokens_total",
+                "llmman_generated_tokens_total",
+                "llmman_inference_requests_without_usage_total",
+                "llmman_time_to_first_token_seconds",
+                "llmman_time_per_output_token_seconds",
             ]
         );
     }
@@ -1057,6 +1161,7 @@ mod tests {
                 up: true,
                 requests_in_flight: 2,
                 requests_queued: Some(1),
+                memory: None,
             },
             ModelState {
                 model: "b:latest".into(),
@@ -1064,6 +1169,7 @@ mod tests {
                 up: true,
                 requests_in_flight: 3,
                 requests_queued: None,
+                memory: None,
             },
         ];
 
@@ -1091,6 +1197,7 @@ mod tests {
                 up: true,
                 requests_in_flight: 0,
                 requests_queued: None,
+                memory: None,
             },
             ModelState {
                 model: "b:latest".into(),
@@ -1098,6 +1205,7 @@ mod tests {
                 up: false,
                 requests_in_flight: 0,
                 requests_queued: None,
+                memory: None,
             },
         ];
 
@@ -1257,18 +1365,7 @@ vllm:e2e_request_latency_seconds_bucket{le=\"0.3\"} 1.0
     /// dashboard, fails here rather than in someone's alerting rules.
     #[test]
     fn enum_labels_are_stable() {
-        let unloads: Vec<&str> = [
-            UnloadReason::Idle,
-            UnloadReason::Requested,
-            UnloadReason::Crashed,
-            UnloadReason::Oom,
-            UnloadReason::Evicted,
-            UnloadReason::Reloaded,
-            UnloadReason::Switched,
-        ]
-        .iter()
-        .map(|r| r.as_str())
-        .collect();
+        let unloads = UnloadReason::ALL.map(UnloadReason::as_str);
         assert_eq!(
             unloads,
             [
@@ -1282,15 +1379,135 @@ vllm:e2e_request_latency_seconds_bucket{le=\"0.3\"} 1.0
             ]
         );
 
-        let retries: Vec<&str> = [
-            OomRetry::EvictOthers,
-            OomRetry::SplitMode,
-            OomRetry::CtxShrink,
-        ]
-        .iter()
-        .map(|r| r.as_str())
-        .collect();
+        let retries = OomRetry::ALL.map(OomRetry::as_str);
         assert_eq!(retries, ["evict_others", "split_mode", "ctx_shrink"]);
+    }
+
+    /// `rate()` misses what happened before a series' first sample.
+    #[test]
+    fn a_model_starts_with_every_series_at_zero() {
+        let store = store();
+        expect_model_into(&store, "m");
+        record_load_failure_into(&store, "m");
+        // A later load of it resets nothing.
+        expect_model_into(&store, "m");
+        let rendered = rendered(&store, &snapshot());
+        assert!(rendered.contains("llmman_model_load_failures_total{model=\"m\"} 1\n"));
+        for zero in [
+            "llmman_model_loads_total{model=\"m\"}",
+            "llmman_model_unloads_total{model=\"m\",reason=\"oom\"}",
+            "llmman_model_load_oom_retries_total{model=\"m\",strategy=\"ctx_shrink\"}",
+            "llmman_model_load_duration_seconds_count{model=\"m\"}",
+            "llmman_inference_requests_total{model=\"m\",target=\"local\",outcome=\"failed\"}",
+            "llmman_generated_tokens_total{model=\"m\",target=\"local\"}",
+            "llmman_time_to_first_token_seconds_count{model=\"m\",target=\"local\"}",
+        ] {
+            assert!(
+                rendered.contains(&format!("{zero} 0\n")),
+                "{zero}\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_is_absent_where_the_engine_reports_none() {
+        let model = |model: &str, memory| ModelState {
+            model: model.into(),
+            engine: "llama-server",
+            up: true,
+            requests_in_flight: 0,
+            requests_queued: None,
+            memory,
+        };
+        let mut snapshot = snapshot();
+        let memory = ModelMemory { gpu: 700, cpu: 0 };
+        snapshot.models = vec![model("a", Some(memory)), model("b", None)];
+        let rendered = rendered(&store(), &snapshot);
+        let samples: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("llmman_model_memory_bytes{"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                "llmman_model_memory_bytes{model=\"a\",device=\"cpu\"} 0",
+                "llmman_model_memory_bytes{model=\"a\",device=\"gpu\"} 700",
+            ]
+        );
+    }
+
+    /// What `promtool check metrics` and a scraper ask of the text: each
+    /// family described once and in one block, no series twice, buckets
+    /// that never fall and end at `_count`.
+    #[test]
+    fn the_exposition_is_well_formed() {
+        let store = store();
+        for (n, model) in ["a", "b \"quoted\"", "c\\d"].into_iter().enumerate() {
+            expect_model_into(&store, model);
+            record_model_load_into(&store, model, Duration::from_secs(1000 * n as u64));
+            record_request_into(&store, "/api/chat", 200, Duration::from_millis(30));
+        }
+        let mut snapshot = snapshot();
+        snapshot.models = vec![ModelState {
+            model: "a".into(),
+            engine: "llama-server",
+            up: true,
+            requests_in_flight: 1,
+            requests_queued: Some(0),
+            memory: Some(ModelMemory { gpu: 1, cpu: 2 }),
+        }];
+        let rendered = rendered(&store, &snapshot);
+
+        assert!(rendered.ends_with('\n'));
+        let mut families = std::collections::BTreeSet::new();
+        let mut series = std::collections::BTreeSet::new();
+        let (mut family, mut kind) = ("", "");
+        // The last bucket's labels without `le`, its bound and its count.
+        let mut bucket: Option<(String, f64, f64)> = None;
+        for line in rendered.lines() {
+            if let Some(help) = line.strip_prefix("# HELP ") {
+                let (name, text) = help.split_once(' ').expect(line);
+                assert!(families.insert(name), "{name} twice");
+                assert!(!text.is_empty(), "{line}");
+                family = name;
+                continue;
+            }
+            if let Some(of) = line.strip_prefix("# TYPE ") {
+                let (name, of) = of.split_once(' ').expect(line);
+                assert_eq!(name, family);
+                assert!(["counter", "gauge", "histogram"].contains(&of), "{line}");
+                assert_eq!(of == "counter", name.ends_with("_total"), "{line}");
+                kind = of;
+                continue;
+            }
+            let (id, value) = line.rsplit_once(' ').expect(line);
+            let value: f64 = value.parse().expect(line);
+            assert!(series.insert(id), "{id} twice");
+            let name = id.split('{').next().unwrap();
+            if kind != "histogram" {
+                assert_eq!(name, family);
+                continue;
+            }
+            match name.strip_prefix(family).expect(line) {
+                "_bucket" => {
+                    let (labels, le) = id.rsplit_once("le=\"").expect(line);
+                    let le = le.trim_end_matches("\"}").replace("+Inf", "inf");
+                    let le: f64 = le.parse().expect(line);
+                    if let Some((of, bound, count)) = &bucket {
+                        if of == labels {
+                            assert!(le > *bound && value >= *count, "{line}");
+                        }
+                    }
+                    bucket = Some((labels.to_string(), le, value));
+                }
+                "_sum" => assert!(value >= 0.0),
+                "_count" => {
+                    let (_, le, count) = bucket.take().expect(line);
+                    assert!(le.is_infinite() && count == value, "{line}");
+                }
+                other => panic!("{other}: {line}"),
+            }
+        }
     }
 
     /// Metrics are observability, not service: a panic while a recorder

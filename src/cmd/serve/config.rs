@@ -360,26 +360,62 @@ fn parse_tls(
     }
 }
 
-/// Whether to serve `GET /metrics` at all, from `LLMMAN_METRICS`. Off
-/// unless the operator asked for it: a daemon without keys (see the
-/// `auth` module) has no authentication, and a scrape reports version,
-/// route mix, model names and model churn. None of that should start
-/// answering because llmman was upgraded. With keys configured, the
-/// scrape route requires one like every other.
-pub(super) fn metrics_enabled_from_env() -> bool {
-    parse_metrics_enabled(std::env::var("LLMMAN_METRICS").ok().as_deref())
+/// Who `GET /metrics` answers. A scrape reports version, route mix, model
+/// names and token counts, so not anyone who can merely reach the daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MetricsAccess {
+    /// Not served, and nothing recorded.
+    Off,
+    /// Served to a request made to a loopback address.
+    Local,
+    /// Served, behind an API key where the daemon requires one.
+    On,
 }
 
-/// [`metrics_enabled_from_env`]'s parsing, split out so it's testable
-/// without mutating the real process environment. `1` is what the README
-/// documents; the rest of the truthy set is here because every other
-/// boolean env var in this file accepts it, and a `LLMMAN_METRICS=true`
-/// that silently did nothing would be worse than the extra branch.
-fn parse_metrics_enabled(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
+impl From<bool> for MetricsAccess {
+    fn from(on: bool) -> Self {
+        if on {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// [`MetricsAccess`] from `LLMMAN_METRICS`, or without it from whether the
+/// daemon requires `keyed` requests and listens on `loopback` only.
+pub(super) fn metrics_access_from_env(keyed: bool, loopback: bool) -> MetricsAccess {
+    let setting = parse_metrics(std::env::var("LLMMAN_METRICS").ok().as_deref());
+    let access = metrics_access(setting, keyed, loopback);
+    if setting.is_none() && access == MetricsAccess::Off {
+        eprintln!(
+            "[llmman] /metrics is off on an address others can reach without a key; \
+             set LLMMAN_METRICS=1 to serve it, or LLMMAN_API_KEYS"
+        );
+    }
+    access
+}
+
+/// Whether `LLMMAN_METRICS` asks for metrics, so engines report theirs too.
+pub(super) fn metrics_forced_from_env() -> bool {
+    parse_metrics(std::env::var("LLMMAN_METRICS").ok().as_deref()) == Some(true)
+}
+
+fn metrics_access(setting: Option<bool>, keyed: bool, loopback: bool) -> MetricsAccess {
+    match setting {
+        Some(on) => on.into(),
+        None if keyed => MetricsAccess::On,
+        None if loopback => MetricsAccess::Local,
+        None => MetricsAccess::Off,
+    }
+}
+
+/// `LLMMAN_METRICS`, `None` when unset or blank. Anything that is not a
+/// yes is a no: it was set to say something, and off is the safe reading.
+fn parse_metrics(value: Option<&str>) -> Option<bool> {
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    let value = value.filter(|v| !v.is_empty())?;
+    Some(matches!(value.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Maximum number of models `ensure_model` keeps loaded at once, from
@@ -565,17 +601,37 @@ mod tests {
     }
 
     #[test]
-    fn parse_metrics_enabled_accepts_the_truthy_spellings_and_nothing_else() {
+    fn parse_metrics_tells_unset_from_off() {
         for on in ["1", "true", "TRUE", "yes", "on", " 1 "] {
-            assert!(parse_metrics_enabled(Some(on)), "{on:?} should enable");
+            assert_eq!(parse_metrics(Some(on)), Some(true), "{on:?}");
         }
-        for off in ["0", "false", "no", "off", "", "  ", "2", "enabled"] {
-            assert!(!parse_metrics_enabled(Some(off)), "{off:?} should not");
+        for off in ["0", "false", "no", "off", "2", "enabled"] {
+            assert_eq!(parse_metrics(Some(off)), Some(false), "{off:?}");
         }
-        assert!(
-            !parse_metrics_enabled(None),
-            "unset is the default, and the default is off"
-        );
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(parse_metrics(unset), None, "{unset:?}");
+        }
+    }
+
+    #[test]
+    fn metrics_are_served_by_default_only_where_strangers_cannot_read_them() {
+        use MetricsAccess::{Local, Off, On};
+        for (setting, keyed, loopback, access) in [
+            (None, false, true, Local),
+            (None, true, true, On),
+            (None, true, false, On),
+            (None, false, false, Off),
+            (Some(true), false, false, On),
+            (Some(true), false, true, On),
+            (Some(false), true, true, Off),
+            (Some(false), false, true, Off),
+        ] {
+            assert_eq!(
+                metrics_access(setting, keyed, loopback),
+                access,
+                "{setting:?} keyed={keyed} loopback={loopback}"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! providers document. The prices and the expected dollars are from the
 //! providers' price pages, not from a catalog.
 
-use super::test_support::{ledger_of, serve_router, test_inner};
+use super::test_support::{ledger_of, rendered_registry, serve_router_with, test_inner};
 use super::*;
 use crate::usage::{Decoder, Dialect, Entry};
 use serde_json::{json, Value};
@@ -608,9 +608,23 @@ impl HeldCatalog {
     }
 }
 
+/// The sum of a metric over what [`catalog`]'s providers were sent.
+fn hosted_total(family: &str, outcome: &str) -> u64 {
+    let of_catalog = |line: &&str| {
+        let names = catalog();
+        let mut names = names.iter().map(|p| p.id.clone());
+        line.starts_with(&format!("{family}{{"))
+            && line.contains(outcome)
+            && names.any(|id| line.contains(&format!("llmman.provider/{id}/")))
+    };
+    let count = |line: &str| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap();
+    let rendered = rendered_registry();
+    rendered.lines().filter(of_catalog).map(count).sum()
+}
+
 /// Every case, on every client route it can take, streamed and not: the
-/// ledger has the list price to a billionth of a dollar, and the client is
-/// told the tokens it is billed.
+/// ledger has the list price to a billionth of a dollar, the client is
+/// told the tokens it is billed, and the metrics add up to them.
 #[tokio::test]
 async fn every_provider_reply_costs_its_list_price_on_every_route() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -623,7 +637,7 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
     let log = dir.path().join(crate::usage::FILE);
     let mut inner = test_inner(std::env::temp_dir());
     inner.usage_log = Some(log.clone());
-    let base = serve_router(AppState(Arc::new(inner))).await;
+    let base = serve_router_with(AppState(Arc::new(inner)), true).await;
     let client = Client::new();
 
     let mut sent = Vec::new();
@@ -710,6 +724,23 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
 
     let entries = ledger_of(&log, sent.len()).await;
     assert_eq!(entries.len(), sent.len());
+
+    const REQUESTS: &str = "llmman_inference_requests_total";
+    let n = sent.len() as u64;
+    // A request is counted just after its ledger entry is written.
+    for _ in 0..1000 {
+        if hosted_total(REQUESTS, "") >= n {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(hosted_total(REQUESTS, "outcome=\"ok\""), n);
+    let sum = |of: fn(&(u64, u64)) -> u64| sent.iter().map(|(_, _, t)| of(t)).sum::<u64>();
+    let (input, output) = (sum(|t| t.0), sum(|t| t.1));
+    assert_eq!(hosted_total("llmman_prompt_tokens_total", ""), input);
+    assert_eq!(hosted_total("llmman_generated_tokens_total", ""), output);
+    assert!(!rendered_registry().contains("new/model"), "unlisted");
+
     for (label, want, tokens) in sent {
         let of_label = |e: &&Entry| e.client.as_deref() == Some(&label);
         let entry = entries.iter().find(of_label).unwrap();

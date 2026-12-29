@@ -7885,7 +7885,7 @@ async fn the_usage_ledger_prices_a_provider_reply_and_skips_the_rest() {
             }),
         )
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            (state.clone(), false),
             usage::record_usage,
         ))
         .with_state(state);

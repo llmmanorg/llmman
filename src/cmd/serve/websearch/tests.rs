@@ -8,10 +8,14 @@ use axum::Router;
 
 use super::super::aggregation;
 use super::super::anthropic::anthropic_messages_to;
+use super::super::inference_tests::{finished, value};
 use super::super::openai::{forward_openai_request, proxy_openai_generation_to};
 use super::super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES_ROUTE};
+use super::super::running_key;
 use super::super::spend::Spend;
-use super::super::test_support::{ledger_of, remote_target, serve_router, test_inner};
+use super::super::test_support::{
+    ledger_of, remote_target, running_model_fixture, serve_router, serve_router_with, test_inner,
+};
 use super::super::usage_tests::HeldCatalog;
 use super::*;
 use crate::config::{SearchKey, SearchServiceSettings, SearchSettings};
@@ -744,6 +748,49 @@ async fn the_ledger_and_the_cap_count_every_round_of_a_hosted_model_once() {
             }
             assert_eq!(spend.total(), spend.spent(), "nothing is still held");
         }
+    }
+}
+
+/// One request to its client, and to the engine a prompt and an answer each
+/// round. The search between them is not time spent on tokens. A round whose
+/// tokens are missing is not hidden by one that has them.
+#[tokio::test]
+async fn the_metrics_count_every_round_of_a_local_model_in_one_request() {
+    for (streamed, counted) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (state, _service) = searching();
+        let mut first = searches("news");
+        if !counted {
+            first = first.replace("\"usage\"", "\"unused\"");
+        }
+        let (port, _asked) = engine(vec![first, answers("New.")]).await;
+        let model = format!("docker.io/ai/searched-{streamed}-{counted}:latest");
+        let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+        loaded.port = port;
+        let key = running_key(&state, &model);
+        state.0.manager.lock().await.running.insert(key, loaded);
+        let base = serve_router_with(state, true).await;
+        let mut req = ask_messages(json!({}));
+        req["model"] = json!(model);
+        req["stream"] = json!(streamed);
+        let reply = reqwest::Client::new()
+            .post(format!("{base}/v1/messages"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        reply.bytes().await.unwrap();
+        finished(&model, "local", "ok", 1.0).await;
+        let of = |family| value(&model, "local", family, "");
+        let (prompt, generated, without) = match counted {
+            true => (250.0, 30.0, 0.0),
+            false => (150.0, 20.0, 1.0),
+        };
+        assert_eq!(of("prompt_tokens_total"), prompt);
+        assert_eq!(of("generated_tokens_total"), generated);
+        assert_eq!(of("inference_requests_without_usage_total"), without);
+        assert_eq!(of("time_to_first_token_seconds_count"), 1.0);
+        assert_eq!(of("time_per_output_token_seconds_count"), 0.0);
     }
 }
 
