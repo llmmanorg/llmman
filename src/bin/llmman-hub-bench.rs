@@ -22,6 +22,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use llmman::bench::{median_p95, Rng};
 use llmman::hub::chunker::{self, Cdc, ChunkId, Params};
 use llmman::hub::clone::RecordingCloner;
 use llmman::hub::registry::{Hub, HubOptions};
@@ -88,28 +89,6 @@ enum Scenario {
 // ---------------------------------------------------------------------------
 // Corpus
 // ---------------------------------------------------------------------------
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    fn fill(&mut self, buf: &mut [u8]) {
-        for chunk in buf.chunks_mut(8) {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            let b = self.0.to_le_bytes();
-            chunk.copy_from_slice(&b[..chunk.len()]);
-        }
-    }
-    fn bytes(&mut self, n: usize) -> Vec<u8> {
-        let mut v = vec![0u8; n];
-        self.fill(&mut v);
-        v
-    }
-}
 
 struct Tensor {
     name: String,
@@ -414,16 +393,6 @@ fn machine_info(work: &Path) -> String {
         if dirty { " (+ uncommitted changes)" } else { "" },
         env!("LLMMAN_VERSION")
     )
-}
-
-fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    if v.is_empty() {
-        return (0.0, 0.0);
-    }
-    let med = v[v.len() / 2];
-    let idx = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
-    (med, v[idx])
 }
 
 fn mib(b: u64) -> f64 {

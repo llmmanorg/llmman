@@ -743,6 +743,15 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                         .join("\n")
                             + "\n",
                     ),
+                    ("POST", "/v1/chat/completions") => (
+                        "200 OK",
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .to_string(),
+                    ),
                     ("GET", "/api/version") => ("200 OK", format!("{version}\n")),
                     ("POST", "/api/pull") => (
                         "200 OK",
@@ -769,6 +778,52 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
         }
     });
     (addr, seen)
+}
+
+/// The agent workload sends the same requests to llmman and to a `--url`
+/// server, which alone gets nothing else: no pull and no unload.
+#[test]
+fn bench_agent_workload_asks_a_raw_server_for_chat_completions_only() {
+    let bench = |target: &[&str], host: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmman-bench"))
+            .args(["-m", "docker.io/ai/m:latest", "--workload", "agent"])
+            .args(["--concurrency", "1,2", "--turns", "2", "--format", "json"])
+            .args(target)
+            .env("LLMMAN_HOST", host)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", common::text(&out));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let chats = |seen: &Seen| {
+        let (mut chats, other): (Vec<_>, Vec<_>) = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .partition(|r| r.starts_with("POST /v1/chat/completions "));
+        chats.sort();
+        (chats, other)
+    };
+
+    let (addr, seen) = fake_ollama();
+    let report = bench(&["--url", &format!("http://{addr}/v1")], &closed_addr());
+    let levels = report["results"][0]["levels"].as_array().unwrap();
+    for (level, (sessions, requests)) in levels.iter().zip([(1, 2), (2, 4)]) {
+        assert_eq!(level["concurrency"], sessions);
+        assert_eq!(level["completed"], requests);
+        assert_eq!(level["output_tokens"], requests * 2);
+        assert!(level["cached_prompt_tokens"].is_null(), "{level}");
+    }
+    let (raw, other) = chats(&seen);
+    assert_eq!(raw.len(), 1 + 2 + 4, "one warm-up, then the levels");
+    assert_eq!(other, Vec::<String>::new());
+
+    let (addr, seen) = fake_ollama();
+    bench(&[], &addr);
+    let (through_llmman, other) = chats(&seen);
+    assert_eq!(through_llmman, raw);
+    assert!(other.iter().any(|r| r.starts_with("POST /api/generate ")));
 }
 
 /// `llmman` against the server at `addr`, keeping everything it would write

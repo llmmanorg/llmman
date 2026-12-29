@@ -704,5 +704,6 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/ssh.md](docs/ssh.md) | `push`, `pull` and `list` over ssh: the command shape, the protocol, trust, resume and troubleshooting |
 | [docs/hub.md](docs/hub.md) | llmman-hub: the OCI and Hugging Face compatible registry, its on-disk format, protocol coverage, de-duplication, scanning, signing, operations and benchmarks |
 | [docs/scan.md](docs/scan.md) | `llmman scan`: every finding ID, what it checks, and its limits |
+| [docs/bench.md](docs/bench.md) | `llmman-bench`: the agent workload, and comparing engines fairly |
 | [docs/metrics.md](docs/metrics.md) | The Prometheus `/metrics` families |
 | [docs/library.md](docs/library.md) | The `gateway` feature: the library layer, its extension points, and how to add a dialect or a wire |
