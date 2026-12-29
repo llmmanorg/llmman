@@ -122,7 +122,7 @@ Every command and API that takes a model reads it by one rule:
 | `registry.example.com/org/model:tag` | That registry, as written |
 | `hf://owner/repo` | Hugging Face, even without a slash |
 | `owner/repo:Q4_K_M@7ae5576…`, `hf.co/owner/repo@main` | Hugging Face at that commit, branch or tag ([details](verification.md#pin-a-hugging-face-commit)) |
-| `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written |
+| `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written ([credentials](configuration.md#model-source-credentials)) |
 | `magnet:?xt=urn:btih:…`, `torrent://<hash>` | BitTorrent ([details](torrent.md)) |
 | `https://host/model.torrent`, `/path/model.torrent` | BitTorrent, from that `.torrent` file, as written |
 | an `[aliases]` name | Its target ([configuration.md](configuration.md#short-name-aliases)) |
