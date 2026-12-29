@@ -142,7 +142,7 @@ pub struct OllamaGenerateChunk {
 
 /// Ollama's metrics, on the `done` chunk only: durations in nanoseconds,
 /// counts in tokens, from the upstream's `usage` or llama-server's `timings`.
-#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq)]
 pub struct OllamaMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_duration: Option<u64>,

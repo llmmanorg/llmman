@@ -23,6 +23,7 @@ use serde_json::Value;
 use super::{chat_client, extract_files, start_spinner, MediaFile, RunArgs, SpinnerGuard, Turns};
 use crate::daemon;
 use crate::ordered::Ordered;
+use crate::wire::types::OllamaMetrics;
 
 // ---------------------------------------------------------------------------
 // Questions: --ask, --choice, --level
@@ -177,9 +178,8 @@ impl FromArgMatches for Asked {
 /// Other models fail on a decision model's flags rather than ignore them.
 pub(super) fn reject_questions(args: &RunArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
-        args.ask.is_empty() && args.format.is_none() && !args.verbose,
-        "{} is not a decision model, so --ask, --choice, --level, --format and --verbose \
-         don't apply to it",
+        args.ask.is_empty(),
+        "{} is not a decision model, so --ask, --choice and --level don't apply to it",
         args.model
     );
     Ok(())
@@ -433,6 +433,11 @@ pub(super) fn run(
 ) -> anyhow::Result<()> {
     let args = reparse(args)?;
     super::check_keepalive(args.keepalive.as_deref())?;
+    anyhow::ensure!(
+        args.format.as_ref().is_none_or(|format| format == "json"),
+        "{} is a decision model, so --format takes only json",
+        args.model
+    );
     let mut session = Session {
         rt: tokio::runtime::Runtime::new().context("start tokio runtime")?,
         client: chat_client(None)?,
@@ -444,7 +449,7 @@ pub(super) fn run(
     };
     if interactive {
         eprintln!("{}", session.hint());
-        return super::run_interactive_tty(&mut session);
+        return super::prompt::run(model, &mut session);
     }
 
     let mut text = args.prompt.join(" ");
@@ -524,11 +529,15 @@ impl Session<'_> {
             print!("{}", render(&unique, &response)?);
         }
         if self.args.verbose {
-            eprintln!("total duration:       {elapsed:?}");
-            let tokens = response.usage["input_tokens"].as_u64().unwrap_or(0);
-            if tokens > 0 {
-                eprintln!("prompt eval count:    {tokens} token(s)");
-            }
+            let tokens = response.usage["input_tokens"].as_u64();
+            eprint!(
+                "{}",
+                super::timing_text(&OllamaMetrics {
+                    total_duration: Some(elapsed.as_nanos() as u64),
+                    prompt_eval_count: tokens.filter(|&n| n > 0),
+                    ..Default::default()
+                })
+            );
         }
         Ok(())
     }
@@ -574,15 +583,9 @@ impl Turns for Session<'_> {
         if input.is_empty() {
             return Ok(());
         }
-        // A failed question does not end the session.
-        let report = |result: anyhow::Result<()>| {
-            if let Err(e) = result {
-                eprintln!("error: {e:#}");
-            }
-        };
         if !self.questions.is_empty() {
             // With --ask, each message is a text to answer them about.
-            report(self.decide(&input, &self.questions));
+            self.decide(&input, &self.questions)?;
         } else if let Some(state) = &self.state {
             // Each line is a question; pasted lines are asked together.
             let questions: Vec<Question> = input
@@ -593,7 +596,7 @@ impl Turns for Session<'_> {
                 .map(Question::yes_no)
                 .collect();
             if !questions.is_empty() {
-                report(self.decide(state, &questions));
+                self.decide(state, &questions)?;
             }
         } else {
             self.state = Some(input);
@@ -605,6 +608,10 @@ impl Turns for Session<'_> {
     fn clear(&mut self) {
         self.state = None;
         eprintln!("Cleared. {}", self.hint());
+    }
+
+    fn settings(&mut self) -> Option<&mut super::Settings> {
+        None
     }
 }
 
