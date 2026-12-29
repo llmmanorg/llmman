@@ -93,14 +93,14 @@ export function Field({
         <TextInput
           ref={ref}
           accessibilityLabel={label}
-          accessibilityHint={error || hint}
           placeholderTextColor={c.textMuted}
           autoCapitalize="none"
           autoCorrect={false}
           spellCheck={false}
           secureTextEntry={secure && !shown}
-          {...(Platform.OS === "web" && error ? ({ "aria-invalid": true } as object) : {})}
           {...input}
+          accessibilityHint={error || hint || input.accessibilityHint}
+          {...(Platform.OS === "web" && error ? ({ "aria-invalid": true } as object) : {})}
           style={[styles.input, { color: c.text }, style]}
         />
         {secure ? (

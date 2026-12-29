@@ -32,3 +32,13 @@ it("omits aria-invalid on web when there is no error", async () => {
   expect(input.props["aria-invalid"]).toBeUndefined();
   expect(input.props.accessibilityHint).toBe("Optional hint");
 });
+
+it("keeps error precedence over caller accessibilityHint and aria-invalid", async () => {
+  jest.replaceProperty(Platform, "OS", "web");
+  await render(
+    <Field label="API key" error="Wrong API key" accessibilityHint="Caller hint" aria-invalid={false} />,
+  );
+  const input = screen.getByLabelText("API key");
+  expect(input.props["aria-invalid"]).toBe(true);
+  expect(input.props.accessibilityHint).toBe("Wrong API key");
+});
