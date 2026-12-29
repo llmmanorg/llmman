@@ -69,13 +69,14 @@ as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
 - **nvx** mounts `sandbox_home` separately at `/home/llmman` (or
   `/home/llmman-sandbox` if the workspace or state overlaps `/home/llmman`),
   mounts the workspace at its host path, keeps configured guest paths for
-  symlinked state directories while canonicalizing the host source, and skips
-  overlapping state directories (except `dsh`, which refuses the launch). Because `nvx` rejects nested mounts, `.git` is hidden with
+  symlinked state directories while canonicalizing the host source, and
+  refuses state directories that overlap an existing mount without already
+  being exposed at the same path. Because `nvx` rejects nested mounts, `.git` is hidden with
   `--mount-deny .git` rather than mounted read-only (so `git` commands inside
-  the guest will not see repository history). Only the workspace's top-level
-  `.git` is hidden, and as with the image-based sandboxes nothing stops the
-  integration from creating one, so check a repository it created before you
-  run `git` in it.
+  the guest will not see repository history). Any existing `.git` metadata
+  inside the workspace (including worktree targets) is hidden, though as with
+  the image-based sandboxes nothing stops the integration from creating one,
+  so check a repository it created before you run `git` in it.
 - **openshell** has no bind mounts by default. The workspace is uploaded
   (skipping `.gitignore`d files), and llmman prints the `openshell sandbox
   download` command that copies the changes back when the integration
@@ -171,17 +172,18 @@ Mac restarts. Run the command again after a restart.
   (defaults to `--upper ram`), optionally `LLMMAN_NVX_MEMORY_MIB` (for
   example `1024` for Bun/Node agents, as `nvx` defaults to `256`), and
   optionally `LLMMAN_NVX_TIMEOUT` in seconds (defaults to `86400` so `nvx`'s
-  `60`s default does not end interactive sessions). By default `nvx` runs
+  `60`s default does not end long runs). By default `nvx` runs
   the workload as `65534:65534` with `--mount-owner vmm`: host workspace,
   `sandbox_home`, and state directories must allow writes by that UID, or set
   `LLMMAN_NVX_WORKLOAD_USER=<uid>:<gid>` to match an account present in the
-  custom layer. For integrations with a verified config-dir variable
-  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `CLINE_DIR`,
-  `COPILOT_HOME`, `GH_CONFIG_DIR`, `KIMI_SHARE_DIR`, `KIMI_CODE_HOME`,
-  `VIBE_HOME`, `HERMES_HOME`, `OPENCLAW_STATE_DIR`, `QWEN_HOME`, `GROK_HOME`),
-  llmman sets it to the mounted state directory when unset; integrations
-  without one (for example `aider`, `droid`, and `agy`) still read under the
-  guest `HOME`. SQLite WAL databases hang on `nvx`'s `virtio-fs` mounts,
+  custom layer. `nvx` gives the workload no TTY, so only headless runs work
+  (pass the prompt after `--`); a terminal stdin is replaced with an empty
+  one. State directories under your home directory are symlinked into the
+  guest `HOME`; for one moved elsewhere (`CODEX_HOME` and the like), llmman
+  sets the integration's config-dir variable where it has one. `nvx` also
+  limits a run to 64 workload arguments, 256 environment variables and 4096
+  bytes for each (64 KiB total), and refuses whitespace, quotes, backslashes,
+  or `=` in a mounted guest target. SQLite WAL databases hang on `nvx`'s `virtio-fs` mounts,
   so llmman sets `OPENCODE_DB=/tmp/opencode.db` for `opencode` (unless already
   set in the guest env); session history ends with the VM. Other agents with
   SQLite WAL databases in mounted directories can still hang. Environment variables are passed through a private `0600` JSON file

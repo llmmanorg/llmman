@@ -133,7 +133,12 @@ const NVX_DEFAULT_TIMEOUT: &str = "86400";
 const NVX_MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 const NVX_GUEST_HOME: &str = "/home/llmman";
 const NVX_GUEST_HOME_FALLBACK: &str = "/home/llmman-sandbox";
-const NVX_ENV_FILE_MAX_BYTES: usize = 1024 * 1024;
+// The bounds of nvx's exec request (`protocol/exec.rs` and the 64 KiB control
+// payload). Checked here to fail before a VM boots.
+const NVX_ENV_FILE_MAX_BYTES: usize = 64 * 1024;
+const NVX_MAX_ENV_ENTRIES: usize = 256;
+const NVX_MAX_ARGUMENTS: usize = 64;
+const NVX_MAX_ARGUMENT_BYTES: usize = 4096;
 
 /// Docker Sandboxes' agent images: the agent on `PATH`, `tini` entrypoint.
 const TEMPLATES: &str = "docker.io/docker/sandbox-templates";
@@ -212,6 +217,7 @@ struct NvxConfig {
     workload_user: String,
     memory_mib: Option<u32>,
     timeout: String,
+    hypervisor: &'static str,
 }
 
 struct Active {
@@ -1337,7 +1343,7 @@ struct NvxStateDir {
 struct NvxMounts {
     guest_home: &'static str,
     mounts: Vec<Mount>,
-    deny_git: Option<PathBuf>,
+    deny_git: Vec<PathBuf>,
     mounted_state: Vec<(usize, String)>,
 }
 
@@ -1389,7 +1395,20 @@ fn nvx_config_from_env() -> anyhow::Result<NvxConfig> {
         workload_user,
         memory_mib,
         timeout,
+        hypervisor: nvx_hypervisor(
+            Path::new("/dev/kvm").exists(),
+            Path::new("/dev/mshv").exists(),
+        ),
     })
+}
+
+/// nvx's `auto` means KVM on Linux, so an MSHV-only host has to name it.
+fn nvx_hypervisor(kvm: bool, mshv: bool) -> &'static str {
+    if !kvm && mshv {
+        "mshv"
+    } else {
+        "auto"
+    }
 }
 
 fn parse_nvx_layer_format(raw: &str) -> anyhow::Result<NvxLayerFormat> {
@@ -1570,12 +1589,60 @@ fn nvx_apply_state_env(
     }
 }
 
+/// Makes `$HOME/<rel>` in the guest resolve to `target`, where the state dir
+/// is mounted: integrations look under `HOME`, and nvx refuses nested mounts.
+///
+/// The guest can write `sandbox_home`, so never create anything through a
+/// symlink already there: it could point anywhere on the host.
+#[cfg(unix)]
+fn nvx_link_state(sandbox_home: &Path, rel: &Path, target: &Path) -> anyhow::Result<()> {
+    let link = sandbox_home.join(rel);
+    let skip = |why: &str| {
+        eprintln!("[llmman] not linking {}: {why}", link.display());
+        Ok(())
+    };
+    let mut parent = sandbox_home.to_path_buf();
+    for component in rel.parent().into_iter().flat_map(Path::components) {
+        let std::path::Component::Normal(name) = component else {
+            return skip("not a plain path under the home directory");
+        };
+        parent.push(name);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return skip("a parent is not a directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&parent)
+                .with_context(|| format!("create {}", parent.display()))?,
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", parent.display())),
+        }
+    }
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(&link).with_context(|| format!("remove {}", link.display()))?
+        }
+        // Only an empty directory is ours to replace.
+        Ok(meta) if meta.is_dir() => {
+            if std::fs::remove_dir(&link).is_err() {
+                return skip("a non-empty directory is already there");
+            }
+        }
+        Ok(_) => return skip("a file is already there"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", link.display())),
+    }
+    std::os::unix::fs::symlink(target, &link).with_context(|| format!("link {}", link.display()))
+}
+
+#[cfg(not(unix))]
+fn nvx_link_state(_: &Path, _: &Path, _: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("--sandbox nvx is supported on Linux only")
+}
+
 fn nvx_mounts(
     integration: &str,
     workspace: &Path,
     sandbox_home: &Path,
     state: &[NvxStateDir],
-    deny_dot_git: bool,
+    git_paths: &[PathBuf],
 ) -> anyhow::Result<NvxMounts> {
     anyhow::ensure!(
         !paths_overlap(workspace, sandbox_home),
@@ -1605,16 +1672,20 @@ fn nvx_mounts(
                 || paths_overlap(&entry.guest, Path::new(&existing.guest))
         });
         if overlaps {
-            anyhow::ensure!(
-                integration != "dsh",
-                "--sandbox nvx cannot mount dsh config directory {} without overlapping an existing mount",
-                entry.guest.display()
+            // Already visible at the same path through an earlier mount.
+            let visible = entry.host == entry.guest
+                && mounts
+                    .iter()
+                    .any(|m| m.host == m.guest && entry.guest.starts_with(&m.guest));
+            if visible {
+                mounted_state.push((idx, guest_str.to_string()));
+                continue;
+            }
+            anyhow::bail!(
+                "--sandbox nvx cannot mount {integration} state directory {} ({}) without overlapping an existing mount",
+                entry.guest.display(),
+                entry.host.display()
             );
-            eprintln!(
-                "[llmman] skipping overlapping nvx state directory {}",
-                entry.guest.display()
-            );
-            continue;
         }
         mounts.push(Mount {
             host: host_str.to_string(),
@@ -1623,7 +1694,19 @@ fn nvx_mounts(
         });
         mounted_state.push((idx, guest_str.to_string()));
     }
-    let deny_git = deny_dot_git.then(|| workspace.join(".git"));
+    // Git metadata the writable workspace mount would expose. Sorted, so a
+    // path follows its parent: nvx refuses overlapping deny rules.
+    let mut inside: Vec<&PathBuf> = git_paths
+        .iter()
+        .filter(|p| p.as_path() != workspace && p.starts_with(workspace))
+        .collect();
+    inside.sort_unstable();
+    let mut deny_git: Vec<PathBuf> = Vec::new();
+    for path in inside {
+        if !deny_git.iter().any(|d| path.starts_with(d)) {
+            deny_git.push(path.clone());
+        }
+    }
     Ok(NvxMounts {
         guest_home,
         mounts,
@@ -1636,7 +1719,9 @@ fn nvx_mount_spec(guest: &Path, host: &Path, read_only: bool) -> anyhow::Result<
     let guest = utf8(guest)?;
     let host = utf8(host)?;
     anyhow::ensure!(
-        !guest.contains(',') && !guest.chars().any(char::is_control),
+        !guest
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ",=\"\\".contains(c)),
         "--sandbox nvx cannot mount at guest target {guest:?}"
     );
     anyhow::ensure!(
@@ -1648,6 +1733,10 @@ fn nvx_mount_spec(guest: &Path, host: &Path, read_only: bool) -> anyhow::Result<
 }
 
 fn nvx_env_json(env: &BTreeMap<String, String>) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        env.len() <= NVX_MAX_ENV_ENTRIES,
+        "nvx takes at most {NVX_MAX_ENV_ENTRIES} environment variables"
+    );
     let mut entries = Vec::with_capacity(env.len());
     for (k, v) in env {
         anyhow::ensure!(
@@ -1658,7 +1747,12 @@ fn nvx_env_json(env: &BTreeMap<String, String>) -> anyhow::Result<String> {
             !v.contains('\0'),
             "invalid nvx environment variable value for {k:?}"
         );
-        entries.push(format!("{k}={v}"));
+        let entry = format!("{k}={v}");
+        anyhow::ensure!(
+            entry.len() <= NVX_MAX_ARGUMENT_BYTES,
+            "nvx environment variable {k:?} exceeds {NVX_MAX_ARGUMENT_BYTES} bytes"
+        );
+        entries.push(entry);
     }
     let json = serde_json::to_string(&entries)?;
     anyhow::ensure!(
@@ -1685,7 +1779,7 @@ fn nvx_args(
         "sandbox".into(),
         "run".into(),
         "--hypervisor".into(),
-        "auto".into(),
+        config.hypervisor.into(),
         "--timeout".into(),
         config.timeout.clone(),
         "--layer".into(),
@@ -1724,8 +1818,9 @@ fn nvx_args(
             "--mount".into(),
             nvx_mount_spec(Path::new(&m.guest), Path::new(&m.host), m.read_only)?,
         ]);
+        // A deny rule applies to the `--mount` before it.
         if Some(m.guest.as_str()) == workspace_guest {
-            if let Some(deny) = &mounts.deny_git {
+            for deny in &mounts.deny_git {
                 args.extend(["--mount-deny".into(), utf8(deny)?.to_string()]);
             }
         }
@@ -1735,15 +1830,34 @@ fn nvx_args(
         utf8(env_file)?.to_string(),
         "--inherit-default-environment".into(),
         "--cwd".into(),
-        workdir.to_string(),
+        {
+            anyhow::ensure!(
+                workdir.starts_with('/')
+                    && workdir.len() <= NVX_MAX_ARGUMENT_BYTES
+                    && !workdir.contains('\0'),
+                "nvx working directory must be an absolute path of at most {NVX_MAX_ARGUMENT_BYTES} bytes without NUL"
+            );
+            workdir.to_string()
+        },
         "--entrypoint".into(),
         "/usr/bin/env".into(),
     ]);
+    let mut workload = Vec::new();
     for var in remove_env {
-        args.extend(["--arg=-u".into(), format!("--arg={var}")]);
+        workload.extend(["-u", var]);
     }
-    args.push("--arg=--".into());
-    for arg in command {
+    workload.push("--");
+    workload.extend(command.iter().map(String::as_str));
+    // The entrypoint counts towards nvx's limit.
+    anyhow::ensure!(
+        workload.len() < NVX_MAX_ARGUMENTS,
+        "nvx takes at most {NVX_MAX_ARGUMENTS} workload arguments; pass fewer after `--`"
+    );
+    for arg in workload {
+        anyhow::ensure!(
+            !arg.is_empty() && arg.len() <= NVX_MAX_ARGUMENT_BYTES && !arg.contains('\0'),
+            "nvx arguments must be 1 to {NVX_MAX_ARGUMENT_BYTES} bytes without NUL"
+        );
         args.push(format!("--arg={arg}"));
     }
     Ok(args)
@@ -1758,6 +1872,8 @@ fn run_nvx(
 ) -> anyhow::Result<i32> {
     let sandbox_home = crate::data_root()?
         .join("sandbox")
+        // Apart from the image sandboxes' homes: this one holds symlinks.
+        .join("nvx")
         .join(&active.integration);
     let workdir = std::env::current_dir()?;
     run_nvx_with(
@@ -1769,7 +1885,7 @@ fn run_nvx(
         args,
         env,
         remove_env,
-        |cmd| status_code(cmd, "nvx"),
+        |cmd| nvx_status_code(cmd, std::io::stdin().is_terminal()),
     )
 }
 
@@ -1796,21 +1912,10 @@ fn run_nvx_with(
         .canonicalize()
         .with_context(|| format!("resolve {}", active.workspace.display()))?;
 
-    let dot_git = workspace.join(".git");
-    let deny_dot_git = match std::fs::symlink_metadata(&dot_git) {
-        Ok(meta) => {
-            anyhow::ensure!(
-                !meta.file_type().is_symlink(),
-                "Git metadata path {} must not be a symlink",
-                dot_git.display()
-            );
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(e).with_context(|| format!("inspect {}", dot_git.display()));
-        }
-    };
+    let git_paths = git_metadata_paths(&workspace)?
+        .into_iter()
+        .map(|(host, _)| host)
+        .collect::<Vec<_>>();
 
     let mut state_dirs = Vec::with_capacity(active.state.len());
     for entry in &active.state {
@@ -1830,7 +1935,7 @@ fn run_nvx_with(
         &workspace,
         &sandbox_home,
         &state_dirs,
-        deny_dot_git,
+        &git_paths,
     )?;
     #[cfg(unix)]
     for mount in &mounts.mounts {
@@ -1839,7 +1944,20 @@ fn run_nvx_with(
     let mut env_map = guest_env(Path::new(mounts.guest_home), env, |name| {
         std::env::var(name).ok()
     })?;
-    nvx_apply_state_env(&active.integration, &mounts.mounted_state, &mut env_map);
+    let mut outside_home = Vec::new();
+    let mut linked: Vec<&Path> = Vec::new();
+    for (idx, guest) in &mounts.mounted_state {
+        match Path::new(guest).strip_prefix(&active.home) {
+            // Already reached through a parent's link.
+            Ok(rel) if linked.iter().any(|parent| rel.starts_with(parent)) => {}
+            Ok(rel) => {
+                nvx_link_state(&sandbox_home, rel, Path::new(guest))?;
+                linked.push(rel);
+            }
+            Err(_) => outside_home.push((*idx, guest.clone())),
+        }
+    }
+    nvx_apply_state_env(&active.integration, &outside_home, &mut env_map);
     nvx_redirect_opencode_db(bin, &mut env_map);
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
@@ -1861,8 +1979,28 @@ fn run_nvx_with(
     runner(cmd)
 }
 
-fn status_code(mut cmd: Command, what: &str) -> anyhow::Result<i32> {
-    cmd.stdin(Stdio::inherit())
+/// nvx streams stdin to the workload, which has no TTY. A terminal never
+/// ends, so an agent reading to EOF would hang until the timeout.
+fn nvx_stdin_is_null(stdin_is_terminal: bool) -> bool {
+    stdin_is_terminal
+}
+
+fn nvx_status_code(cmd: Command, stdin_is_terminal: bool) -> anyhow::Result<i32> {
+    let stdin = if nvx_stdin_is_null(stdin_is_terminal) {
+        eprintln!("[llmman] --sandbox nvx has no TTY: only headless runs work");
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+    status_code_with_stdin(cmd, "nvx", stdin)
+}
+
+fn status_code(cmd: Command, what: &str) -> anyhow::Result<i32> {
+    status_code_with_stdin(cmd, what, Stdio::inherit())
+}
+
+fn status_code_with_stdin(mut cmd: Command, what: &str, stdin: Stdio) -> anyhow::Result<i32> {
+    cmd.stdin(stdin)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let status =
@@ -3137,23 +3275,24 @@ mod tests {
                 host: PathBuf::from("/home/me/src/repo/subdir"),
                 guest: PathBuf::from("/home/me/src/repo/subdir"),
             },
-            // Overlaps sandbox_home -> must be skipped
-            NvxStateDir {
-                host: PathBuf::from("/data/llmman/sandbox/claude/nested"),
-                guest: PathBuf::from("/data/llmman/sandbox/claude/nested"),
-            },
-            // Duplicate guest dir -> must be skipped
-            NvxStateDir {
-                host: PathBuf::from("/mnt/other"),
-                guest: PathBuf::from("/home/me/.claude"),
-            },
         ];
 
-        let plan = nvx_mounts("claude", &workspace, &sandbox_home, &state, true).unwrap();
+        let plan = nvx_mounts(
+            "claude",
+            &workspace,
+            &sandbox_home,
+            &state,
+            &["/home/me/src/repo/.git".into()],
+        )
+        .unwrap();
         assert_eq!(plan.guest_home, NVX_GUEST_HOME);
         assert_eq!(
             plan.mounted_state,
-            vec![(0, "/home/me/.claude".to_string())]
+            vec![
+                (0, "/home/me/.claude".to_string()),
+                // Visible through the workspace mount.
+                (1, "/home/me/src/repo/subdir".to_string()),
+            ]
         );
         assert_eq!(
             plan.mounts,
@@ -3175,7 +3314,14 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(plan.deny_git, Some(PathBuf::from("/home/me/src/repo/.git")));
+        assert_eq!(plan.deny_git, vec![PathBuf::from("/home/me/src/repo/.git")]);
+
+        // An overlapping symlink whose guest target is NOT visible fails closed.
+        let symlink_overlap = [NvxStateDir {
+            host: PathBuf::from("/home/me/src/repo/.claude"),
+            guest: PathBuf::from("/home/me/claude-link"),
+        }];
+        assert!(nvx_mounts("claude", &workspace, &sandbox_home, &symlink_overlap, &[]).is_err());
     }
 
     #[test]
@@ -3203,7 +3349,7 @@ mod tests {
                     read_only: false,
                 },
             ],
-            deny_git: Some(PathBuf::from("/home/me/app/.git")),
+            deny_git: vec!["/home/me/app/.git".into()],
             mounted_state: vec![],
         };
         let ram_args = nvx_args(
@@ -3215,6 +3361,7 @@ mod tests {
                 workload_user: NVX_WORKLOAD_USER.into(),
                 memory_mib: None,
                 timeout: NVX_DEFAULT_TIMEOUT.into(),
+                hypervisor: "auto",
             },
             &mounts,
             Path::new("/tmp/env.json"),
@@ -3283,6 +3430,7 @@ mod tests {
                 workload_user: "1000:1000".into(),
                 memory_mib: Some(1024),
                 timeout: "180".into(),
+                hypervisor: "auto",
             },
             &mounts,
             Path::new("/tmp/env.json"),
@@ -3329,15 +3477,15 @@ mod tests {
             host: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
             guest: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
         }];
-        let plan = nvx_mounts("dsh", &workspace, &sandbox_home, &dsh_state, false).unwrap();
+        let plan = nvx_mounts("dsh", &workspace, &sandbox_home, &dsh_state, &[]).unwrap();
         assert_eq!(plan.guest_home, NVX_GUEST_HOME_FALLBACK);
         assert_eq!(plan.mounts[0].guest, NVX_GUEST_HOME_FALLBACK);
 
         let overlapping_dsh = [NvxStateDir {
-            host: PathBuf::from("/home/llmman/project/dsh"),
-            guest: PathBuf::from("/home/llmman/project/dsh"),
+            host: PathBuf::from("/data/llmman/sandbox/dsh/nested"),
+            guest: PathBuf::from("/data/llmman/sandbox/dsh/nested"),
         }];
-        assert!(nvx_mounts("dsh", &workspace, &sandbox_home, &overlapping_dsh, false).is_err());
+        assert!(nvx_mounts("dsh", &workspace, &sandbox_home, &overlapping_dsh, &[]).is_err());
     }
 
     #[test]
@@ -3452,8 +3600,14 @@ mod tests {
                 workload_user: "1000:1000".into(),
                 memory_mib: Some(1024),
                 timeout: "180".into(),
+                hypervisor: "auto",
             }),
-            state: vec![State::Dir(state_dir)],
+            state: vec![
+                State::Dir(state_dir),
+                State::Dir(tmp.path().join("host-home/.factory")),
+                // Nested: reached through the link above.
+                State::Dir(tmp.path().join("host-home/.factory/sessions")),
+            ],
         };
 
         let run_direct = |mut cmd: Command| Ok(cmd.status()?.code().unwrap_or(1));
@@ -3502,10 +3656,14 @@ mod tests {
         let env_json = std::fs::read_to_string(&trace_env).unwrap();
         assert!(env_json.contains("OPENAI_API_KEY=sk-run-nvx-secret"));
         assert!(env_json.contains("HOME=/home/llmman"));
-        assert!(env_json.contains(&format!(
-            "CLAUDE_CONFIG_DIR={}",
-            tmp.path().join("state-link").display()
-        )));
+        assert_eq!(
+            std::fs::read_link(sbx_home.join(".factory")).unwrap(),
+            tmp.path().join("host-home/.factory")
+        );
+        // A value in the developer's own environment wins.
+        let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
+            .unwrap_or_else(|_| tmp.path().join("state-link").display().to_string());
+        assert!(env_json.contains(&format!("CLAUDE_CONFIG_DIR={config_dir}")));
         let env_file_path = std::fs::read_to_string(&trace_mode).unwrap();
         let mode = std::fs::metadata(env_file_path.trim())
             .unwrap()
@@ -3535,6 +3693,63 @@ mod tests {
     }
 
     #[test]
+    fn nvx_names_mshv_only_when_kvm_is_missing() {
+        assert_eq!(nvx_hypervisor(true, true), "auto");
+        assert_eq!(nvx_hypervisor(true, false), "auto");
+        assert_eq!(nvx_hypervisor(false, true), "mshv");
+    }
+
+    #[test]
+    fn nvx_nulls_stdin_only_for_a_terminal() {
+        assert!(nvx_stdin_is_null(true));
+        assert!(!nvx_stdin_is_null(false));
+    }
+
+    #[test]
+    fn nvx_denies_git_metadata_inside_the_workspace_once() {
+        let mounts = nvx_mounts(
+            "claude",
+            Path::new("/w"),
+            Path::new("/s"),
+            &[],
+            &[
+                "/w/.git".into(),
+                "/w/meta/worktrees/a".into(),
+                "/w/meta".into(),
+                "/elsewhere/git".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            mounts.deny_git,
+            vec![PathBuf::from("/w/.git"), PathBuf::from("/w/meta")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvx_links_state_under_home_without_following_guest_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("sandbox-home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = Path::new("/host/.config/goose");
+
+        nvx_link_state(&home, Path::new(".config/goose"), target).unwrap();
+        nvx_link_state(&home, Path::new(".config/goose"), target).unwrap();
+        assert_eq!(
+            std::fs::read_link(home.join(".config/goose")).unwrap(),
+            target
+        );
+
+        // A parent the guest swapped for a symlink is not written through.
+        std::os::unix::fs::symlink(&outside, home.join(".local")).unwrap();
+        nvx_link_state(&home, Path::new(".local/share/goose"), target).unwrap();
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
     fn nvx_env_json_serializes_entries_and_rejects_bad_keys() {
         let env = BTreeMap::from([
             ("HOME".to_string(), NVX_GUEST_HOME.to_string()),
@@ -3549,6 +3764,13 @@ mod tests {
 
         let bad = BTreeMap::from([("BAD=KEY".to_string(), "v".to_string())]);
         assert!(nvx_env_json(&bad).is_err());
+
+        let long = BTreeMap::from([("K".to_string(), "v".repeat(NVX_MAX_ARGUMENT_BYTES))]);
+        assert!(nvx_env_json(&long).is_err());
+        let many = (0..=NVX_MAX_ENV_ENTRIES)
+            .map(|i| (format!("K{i}"), String::new()))
+            .collect();
+        assert!(nvx_env_json(&many).is_err());
     }
 
     #[test]
