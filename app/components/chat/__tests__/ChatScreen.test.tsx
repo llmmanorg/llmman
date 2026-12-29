@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react-native";
+import { Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
 import { idleDictation } from "@/test/dictation";
@@ -196,6 +197,51 @@ describe("empty chat", () => {
 
 const field = () => screen.getByPlaceholderText(/Ask llmman|Describe a task/);
 const mode = (name: string) => screen.getByRole("radio", { name });
+
+describe("Enter on the web", () => {
+  const g = globalThis as { document?: unknown; window?: unknown };
+  const was = { os: Platform.OS, document: g.document, window: g.window };
+  beforeEach(() => {
+    const target = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    Platform.OS = "web";
+    g.document = target;
+    g.window = target;
+  });
+  afterEach(async () => {
+    await cleanup();
+    Platform.OS = was.os;
+    g.document = was.document;
+    g.window = was.window;
+  });
+
+  const enter = async (keys: object = {}) => {
+    const preventDefault = jest.fn();
+    await fireEvent(field(), "keyPress", { nativeEvent: { key: "Enter", ...keys }, preventDefault });
+    return preventDefault;
+  };
+
+  it.each([
+    ["while composing", { isComposing: true, keyCode: 229 }],
+    ["when only isComposing is set", { isComposing: true }],
+    ["in Safari, after the composition has ended", { isComposing: false, keyCode: 229 }],
+  ])("accepts the input method's word %s, and the next Enter sends", async (_when, keys) => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.changeText(field(), "日本語");
+    expect(await enter(keys)).not.toHaveBeenCalled();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(field().props.value).toBe("日本語");
+
+    expect(await enter({ isComposing: false, keyCode: 13 })).toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("Shift+Enter still adds a line instead of sending", async () => {
+    await render(<ChatScreen id="a" />);
+    await fireEvent.changeText(field(), "hello");
+    expect(await enter({ shiftKey: true })).not.toHaveBeenCalled();
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+});
 
 describe("Chat / Task toggle", () => {
   it("starts in Chat: the toggle says so and the bar is the usual one", async () => {
