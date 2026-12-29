@@ -176,7 +176,7 @@ Mac restarts. Run the command again after a restart.
   the workload as `65534:65534` with `--mount-owner vmm`: host workspace,
   `sandbox_home`, and state directories must allow writes by that UID, or set
   `LLMMAN_NVX_WORKLOAD_USER=<uid>:<gid>` to match an account present in the
-  custom layer. `nvx` gives the workload no TTY, so only headless runs work
+  custom layer. Only one `nvx` run per integration can be active at a time, since runs share a writable home. `nvx` gives the workload no TTY, so only headless runs work
   (pass the prompt after `--`); a terminal stdin is replaced with an empty
   one. State directories under your home directory are symlinked into the
   guest `HOME`; for one moved elsewhere (`CODEX_HOME` and the like), llmman

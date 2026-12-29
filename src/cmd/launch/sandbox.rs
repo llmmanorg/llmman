@@ -1597,19 +1597,22 @@ fn nvx_apply_state_env(
 #[cfg(unix)]
 fn nvx_link_state(sandbox_home: &Path, rel: &Path, target: &Path) -> anyhow::Result<()> {
     let link = sandbox_home.join(rel);
-    let skip = |why: &str| {
-        eprintln!("[llmman] not linking {}: {why}", link.display());
-        Ok(())
+    // The agent would read the guest's own copy instead of llmman's.
+    let refuse = |why: &str| {
+        Err(anyhow::anyhow!(
+            "--sandbox nvx cannot link {}: {why}; move it aside and retry",
+            link.display()
+        ))
     };
     let mut parent = sandbox_home.to_path_buf();
     for component in rel.parent().into_iter().flat_map(Path::components) {
         let std::path::Component::Normal(name) = component else {
-            return skip("not a plain path under the home directory");
+            return refuse("not a plain path under the home directory");
         };
         parent.push(name);
         match std::fs::symlink_metadata(&parent) {
             Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return skip("a parent is not a directory"),
+            Ok(_) => return refuse("a parent is not a directory"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&parent)
                 .with_context(|| format!("create {}", parent.display()))?,
             Err(e) => return Err(e).with_context(|| format!("inspect {}", parent.display())),
@@ -1622,10 +1625,10 @@ fn nvx_link_state(sandbox_home: &Path, rel: &Path, target: &Path) -> anyhow::Res
         // Only an empty directory is ours to replace.
         Ok(meta) if meta.is_dir() => {
             if std::fs::remove_dir(&link).is_err() {
-                return skip("a non-empty directory is already there");
+                return refuse("a non-empty directory is already there");
             }
         }
-        Ok(_) => return skip("a file is already there"),
+        Ok(_) => return refuse("a file is already there"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("inspect {}", link.display())),
     }
@@ -1882,6 +1885,7 @@ fn run_nvx(
         .join("nvx")
         .join(&active.integration);
     let workdir = std::env::current_dir()?;
+    let _lock = nvx_lock_home(&sandbox_home)?;
     run_nvx_with(
         active,
         Path::new(Sandbox::Nvx.cli()),
@@ -1893,6 +1897,29 @@ fn run_nvx(
         remove_env,
         |cmd| nvx_status_code(cmd, std::io::stdin().is_terminal()),
     )
+}
+
+/// Another guest writing the same home could swap a directory for a symlink
+/// while `nvx_link_state` walks it. Held until the returned file drops.
+fn nvx_lock_home(sandbox_home: &Path) -> anyhow::Result<std::fs::File> {
+    // Beside the home, where no guest can reach it.
+    let path = sandbox_home.with_extension("lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.try_lock().map_err(|e| {
+        anyhow::anyhow!(
+            "cannot lock {} (is this integration already running under --sandbox nvx?): {e}",
+            path.display()
+        )
+    })?;
+    Ok(file)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1950,20 +1977,19 @@ fn run_nvx_with(
     let mut env_map = guest_env(Path::new(mounts.guest_home), env, |name| {
         std::env::var(name).ok()
     })?;
-    let mut outside_home = Vec::new();
     let mut linked: Vec<&Path> = Vec::new();
-    for (idx, guest) in &mounts.mounted_state {
-        match Path::new(guest).strip_prefix(&active.home) {
-            // Already reached through a parent's link.
-            Ok(rel) if linked.iter().any(|parent| rel.starts_with(parent)) => {}
-            Ok(rel) => {
-                nvx_link_state(&sandbox_home, rel, Path::new(guest))?;
-                linked.push(rel);
-            }
-            Err(_) => outside_home.push((*idx, guest.clone())),
+    for (_, guest) in &mounts.mounted_state {
+        let Ok(rel) = Path::new(guest).strip_prefix(&active.home) else {
+            continue;
+        };
+        // A parent's link already reaches it.
+        if !linked.iter().any(|parent| rel.starts_with(parent)) {
+            nvx_link_state(&sandbox_home, rel, Path::new(guest))?;
+            linked.push(rel);
         }
     }
-    nvx_apply_state_env(&active.integration, &outside_home, &mut env_map);
+    // Under HOME too: a custom location is not the agent's default.
+    nvx_apply_state_env(&active.integration, &mounts.mounted_state, &mut env_map);
     nvx_redirect_opencode_db(bin, &mut env_map);
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
@@ -3699,6 +3725,17 @@ mod tests {
     }
 
     #[test]
+    fn nvx_runs_one_launch_per_home() {
+        let tmp = test_temp_dir("nvx-lock");
+        let home = tmp.join("nvx/claude");
+        let held = nvx_lock_home(&home).unwrap();
+        assert!(nvx_lock_home(&home).is_err());
+        drop(held);
+        assert!(nvx_lock_home(&home).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn nvx_names_mshv_only_when_kvm_is_missing() {
         assert_eq!(nvx_hypervisor(true, true), "auto");
         assert_eq!(nvx_hypervisor(true, false), "auto");
@@ -3749,9 +3786,13 @@ mod tests {
             target
         );
 
+        // A directory in the way fails rather than leaving config unread.
+        std::fs::create_dir_all(home.join(".hermes/data")).unwrap();
+        assert!(nvx_link_state(&home, Path::new(".hermes"), target).is_err());
+
         // A parent the guest swapped for a symlink is not written through.
         std::os::unix::fs::symlink(&outside, home.join(".local")).unwrap();
-        nvx_link_state(&home, Path::new(".local/share/goose"), target).unwrap();
+        assert!(nvx_link_state(&home, Path::new(".local/share/goose"), target).is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 
