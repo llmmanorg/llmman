@@ -320,7 +320,7 @@ fn parse_date(s: &str, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
 
 fn invalid_date(s: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "invalid date: {s:?} (use YYYY-MM-DD, \"YYYY-MM-DD HH:MM\", RFC 3339, \"yesterday\" or \"2 hours ago\")"
+        "invalid date: {s:?} (use YYYY-MM-DD, \"YYYY-MM-DD HH:MM[:SS]\", \"YYYY-MM-DDTHH:MM:SS\", RFC 3339, \"yesterday\", or \"2 hours ago\")"
     )
 }
 
@@ -604,7 +604,10 @@ mod tests {
         ] {
             let err = parse_date(bad, now).unwrap_err().to_string();
             assert!(
-                err.contains("YYYY-MM-DD") && err.contains("yesterday"),
+                err.contains("YYYY-MM-DD")
+                    && err.contains("YYYY-MM-DD HH:MM[:SS]")
+                    && err.contains("YYYY-MM-DDTHH:MM:SS")
+                    && err.contains("yesterday"),
                 "{bad}: {err}"
             );
         }
