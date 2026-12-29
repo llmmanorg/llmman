@@ -59,6 +59,11 @@ stops a `pull`, `push` or `transfer` on the second credential refusal in a row
 (a token that ran out during a long upload gets one retry) rather than after
 the full retry budget.
 
+After sending a blob of 100 MB or more, the Docker-backed build waits 30 seconds
+plus one second per 100 MB for the registry to confirm it (about 35 minutes for
+209 GB). If no answer comes, it asks the registry for the blob for up to 10
+minutes before it sends it again.
+
 ## llmman.conf
 
 Everything that needs a file rather than an environment variable lives in
