@@ -6256,6 +6256,9 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     }
 
     // Logged at startup so a typo is reported before the first request.
+    for warning in config::setting_warnings(|name| std::env::var_os(name)) {
+        eprintln!("{warning}");
+    }
     let chosen = match safetensors_engine_from_env() {
         SafetensorsEngine::Auto => None,
         SafetensorsEngine::Vllm => Some("vllm"),

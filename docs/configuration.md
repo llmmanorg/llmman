@@ -740,6 +740,13 @@ different program underneath (no per-GPU memory estimator, no embedded
 inference engine, no cloud/desktop-app features), so an equivalent
 setting may not behave identically.
 
+At startup, `llmman serve` warns once for each invalid context length,
+parallel slot count, queue limit, loaded model limit, keep-alive duration
+or load timeout. The server still starts with the usual defaults. Leaving
+one of these settings blank uses its default without a warning. Use a
+plain number for context lengths (`LLMMAN_CONTEXT_LENGTH=32768`) and
+express a day in hours (`LLMMAN_KEEP_ALIVE=24h`).
+
 | Variable | Effect |
 |----------|--------|
 | `LLMMAN_DEBUG` | Enables verbose diagnostic logging (a spawned backend's full command line, per-GPU probe detail, etc). Accepts `1`/`true`/`yes`/`on`, or any other non-zero integer. |

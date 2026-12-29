@@ -7,6 +7,43 @@
 
 use std::path::PathBuf;
 
+/// Report a bad setting once at startup, even for settings read per request.
+/// Only the outer `None` from a duration parser means a fallback to the default.
+pub(super) fn setting_warnings(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut check = |name: &str, expected: &str, valid: fn(&str) -> bool| {
+        let Some(value) = env(name) else { return };
+        if value
+            .to_str()
+            .is_none_or(|v| !v.trim().is_empty() && !valid(v))
+        {
+            warnings.push(format!(
+                "[llmman] warning: {name}={value:?} is not {expected}; using the default"
+            ));
+        }
+    };
+
+    for name in ["LLMMAN_CONTEXT_LENGTH", "LLMMAN_EMBEDDING_CONTEXT_LENGTH"] {
+        check(name, "a whole number", |v| {
+            parse_context_length(Some(v)).is_some()
+        });
+    }
+    check("LLMMAN_NUM_PARALLEL", "a positive whole number", |v| {
+        parse_num_parallel(Some(v)).is_some()
+    });
+    for name in ["LLMMAN_MAX_QUEUE", "LLMMAN_MAX_LOADED_MODELS"] {
+        check(name, "a whole number", |v| parse_limit(v).is_some());
+    }
+    let duration = "a duration such as 30m, 24h or -1";
+    check("LLMMAN_KEEP_ALIVE", duration, |v| {
+        super::parse_keep_alive_str(v).is_some()
+    });
+    check("LLMMAN_LOAD_TIMEOUT", duration, |v| {
+        super::backend::parse_load_timeout(v).is_some()
+    });
+    warnings
+}
+
 /// Context tokens requested for every backend this daemon spawns — read
 /// from `LLMMAN_CONTEXT_LENGTH` (an env var, not a `llmman serve` flag).
 /// Forwarded to llama-server as-is for generation models (0 meaning
@@ -330,10 +367,11 @@ pub(super) fn max_queue_from_env() -> usize {
 /// Unlike most other `parse_*` functions here, `0` is a real value (see
 /// `try_admit_against`'s doc comment), not "unset".
 fn parse_max_queue(value: Option<&str>) -> usize {
-    match value.map(str::trim) {
-        Some(v) if !v.is_empty() => v.parse().unwrap_or(DEFAULT_MAX_QUEUE),
-        _ => DEFAULT_MAX_QUEUE,
-    }
+    value.and_then(parse_limit).unwrap_or(DEFAULT_MAX_QUEUE)
+}
+
+fn parse_limit(value: &str) -> Option<usize> {
+    value.trim().parse().ok()
 }
 
 /// The certificate chain and private key `llmman serve` terminates TLS
@@ -428,10 +466,7 @@ pub(super) fn max_loaded_models_from_env() -> usize {
 }
 
 fn parse_max_loaded_models(value: Option<&str>) -> usize {
-    value
-        .map(str::trim)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+    value.and_then(parse_limit).unwrap_or(0)
 }
 
 /// Whether `model_ref` gets `--context-shift`. Enabled except for
@@ -570,6 +605,38 @@ pub(super) fn looks_like_oom(detail: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setting_warnings_skip_unset_and_blank_values() {
+        assert!(setting_warnings(|_| None).is_empty());
+        for value in ["", "  ", " 1 "] {
+            assert!(setting_warnings(|_| Some(value.into())).is_empty());
+        }
+    }
+
+    #[test]
+    fn setting_warnings_follow_each_parser() {
+        let number = "a whole number";
+        let duration = "a duration such as 30m, 24h or -1";
+        for (name, good, bad, expected) in [
+            ("LLMMAN_CONTEXT_LENGTH", "0", "32k", number),
+            ("LLMMAN_EMBEDDING_CONTEXT_LENGTH", "0", "4294967296", number),
+            ("LLMMAN_NUM_PARALLEL", "2", "0", "a positive whole number"),
+            ("LLMMAN_MAX_QUEUE", "0", "-1", number),
+            ("LLMMAN_MAX_LOADED_MODELS", "0", "two", number),
+            ("LLMMAN_KEEP_ALIVE", "1h30m", "1d", duration),
+            ("LLMMAN_LOAD_TIMEOUT", "-1", "-oops", duration),
+        ] {
+            let warnings = |v: &str| setting_warnings(|key| (key == name).then(|| v.into()));
+            assert!(warnings(good).is_empty(), "{name}={good}");
+            assert_eq!(
+                warnings(bad),
+                [format!(
+                    "[llmman] warning: {name}={bad:?} is not {expected}; using the default"
+                )]
+            );
+        }
+    }
 
     #[test]
     fn default_threads_halves_only_above_eight() {

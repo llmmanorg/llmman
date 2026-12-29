@@ -1403,7 +1403,7 @@ pub(super) fn load_timeout_from_env() -> Option<Duration> {
 /// `"-..."` unconditionally, which would otherwise make a typo like
 /// `LLMMAN_LOAD_TIMEOUT=-garbage` disable the timeout forever instead of
 /// falling back to the documented default.
-fn parse_load_timeout(value: &str) -> Option<Option<Duration>> {
+pub(super) fn parse_load_timeout(value: &str) -> Option<Option<Duration>> {
     let trimmed = value.trim();
     if let Some(magnitude) = trimmed.strip_prefix('-') {
         return parse_keep_alive_str(magnitude).map(|_| None);
