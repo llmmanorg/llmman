@@ -969,15 +969,31 @@ fn file_is_gguf(file: &mut std::fs::File) -> anyhow::Result<bool> {
     Ok(is_gguf)
 }
 
-fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
+/// A GGUF inside an uncompressed tar. Ordered by path, as extracted files are.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TarGguf {
+    path: PathBuf,
+    offset: u64,
+    size: u64,
+}
+
+impl TarGguf {
+    fn file_name(&self) -> std::ffi::OsString {
+        self.path.file_name().unwrap_or_default().to_owned()
+    }
+}
+
+/// The weight GGUFs of an uncompressed tar (its mmproj files when it holds
+/// nothing else), sorted.
+fn tar_gguf_entries<R: std::io::Read + std::io::Seek>(
     reader: R,
     blob_len: u64,
-) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
+) -> anyhow::Result<Vec<TarGguf>> {
     let mut archive = tar::Archive::new(reader);
     // Keyed by normalized full path (`layers::entry_target`) so later entries at
     // the same path (e.g. `tar --append` updates) overwrite earlier ones,
     // matching `layers::unpack_tar`.
-    let mut entries: std::collections::BTreeMap<String, (std::ffi::OsString, u64, u64)> =
+    let mut entries: std::collections::BTreeMap<String, TarGguf> =
         std::collections::BTreeMap::new();
     for entry in archive.entries_with_seek().context("read tar archive")? {
         let entry = entry.context("read tar entry")?;
@@ -997,26 +1013,94 @@ fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
         if !is_gguf_filename(base) {
             continue;
         }
-        let base_os = std::ffi::OsString::from(base);
-        entries.insert(norm_path, (base_os, offset, size));
+        let gguf = TarGguf {
+            path: PathBuf::from(&norm_path),
+            offset,
+            size,
+        };
+        entries.insert(norm_path, gguf);
     }
-    let all: Vec<(std::ffi::OsString, u64, u64)> = entries.into_values().collect();
+    let mut all: Vec<TarGguf> = entries.into_values().collect();
+    all.sort();
     let weights: Vec<_> = all
         .iter()
-        .filter(|(name, _, _)| !is_mmproj_name(&name.to_string_lossy()))
+        .filter(|gguf| !is_mmproj_path(&gguf.path))
         .cloned()
         .collect();
-    let chosen = if weights.is_empty() { all } else { weights };
-    let mut reader = archive.into_inner();
-    let mut out = Vec::with_capacity(chosen.len());
-    for (name, offset, size) in chosen {
-        let label = name.to_string_lossy().into_owned();
-        let info = ReadSlice::new(&mut reader, offset, size)
-            .map_err(anyhow::Error::from)
-            .and_then(|slice| crate::gguf::read_info_reader(slice, size, &label));
-        out.push((name, info));
+    Ok(if weights.is_empty() { all } else { weights })
+}
+
+/// The header of `gguf` in the uncompressed tar `reader`.
+fn read_tar_gguf_info<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    gguf: &TarGguf,
+) -> anyhow::Result<crate::gguf::Info> {
+    let slice = ReadSlice::new(reader, gguf.offset, gguf.size)?;
+    crate::gguf::read_info_reader(slice, gguf.size, &gguf.path.display().to_string())
+}
+
+fn inspect_tar_gguf_shards_reader<R: std::io::Read + std::io::Seek>(
+    mut reader: R,
+    blob_len: u64,
+) -> anyhow::Result<Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>)>> {
+    Ok(tar_gguf_entries(&mut reader, blob_len)?
+        .into_iter()
+        .map(|gguf| (gguf.file_name(), read_tar_gguf_info(&mut reader, &gguf)))
+        .collect())
+}
+
+/// A GGUF whose header can be read without extracting anything.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GgufSource {
+    /// The GGUF, or the uncompressed tar blob holding it.
+    path: PathBuf,
+    tar_entry: Option<TarGguf>,
+}
+
+impl GgufSource {
+    fn file(path: PathBuf) -> Self {
+        GgufSource {
+            path,
+            tar_entry: None,
+        }
     }
-    Ok(out)
+
+    fn read_info(&self) -> anyhow::Result<crate::gguf::Info> {
+        let Some(gguf) = &self.tar_entry else {
+            return crate::gguf::read_info(&self.path);
+        };
+        read_tar_gguf_info(&mut crate::verify::open_regular_blob(&self.path)?, gguf)
+    }
+}
+
+/// The GGUFs inside a tar layer's blob. Empty for a compressed layer, which
+/// has to be extracted first, or a tar that will not parse.
+fn stored_tar_ggufs(
+    store_path: &Path,
+    layer: &crate::storage::oci::Descriptor,
+) -> Vec<(std::ffi::OsString, GgufSource)> {
+    if layers::is_compressed_layer(layer) {
+        return Vec::new();
+    }
+    let entries = raw_blob_path(store_path, layer).and_then(|path| {
+        let blob = crate::verify::open_regular_blob(&path)?;
+        let len = blob.metadata()?.len();
+        Ok((tar_gguf_entries(blob, len)?, path))
+    });
+    let Ok((entries, path)) = entries else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|gguf| {
+            let name = gguf.file_name();
+            let source = GgufSource {
+                path: path.clone(),
+                tar_entry: Some(gguf),
+            };
+            (name, source)
+        })
+        .collect()
 }
 
 /// Validates split GGUF shards in a manifest stored in `store_path` (for fresh
@@ -1483,19 +1567,19 @@ fn sum_gguf_shards<T: Ord>(
 
 /// Collects candidate primary GGUF weight files for `manifest` sorted by
 /// `(filename, path)` to match `resolve_gguf`, without reading any GGUF
-/// headers. Also reports whether any non-raw weight layer has not been
-/// extracted into `cache_path` yet.
+/// headers. Also reports whether any weight layer can only be read once it is
+/// extracted into `cache_path`.
 fn gguf_weight_sources(
     store_path: &Path,
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
-) -> (Vec<(std::ffi::OsString, Option<PathBuf>)>, bool) {
+) -> (Vec<(std::ffi::OsString, Option<GgufSource>)>, bool) {
     let weight_layers = gguf_weight_layers(manifest);
     if weight_layers.is_empty() {
         return (Vec::new(), false);
     }
 
-    let mut sources: Vec<(std::ffi::OsString, Option<PathBuf>)> = Vec::new();
+    let mut sources: Vec<(std::ffi::OsString, Option<GgufSource>)> = Vec::new();
     let mut pending_extraction = false;
     for layer in weight_layers {
         let hex = digest_hex(&layer.digest).ok();
@@ -1504,23 +1588,26 @@ fn gguf_weight_sources(
             .ok()
             .filter(|p| blob_is_gguf(p))
         {
-            sources.push((default_name(), Some(path)));
+            sources.push((default_name(), Some(GgufSource::file(path))));
             continue;
         }
         let cached = hex
             .map(|h| cached_weight_ggufs(cache_path, h))
             .unwrap_or_default();
+        for path in &cached {
+            let name = path
+                .file_name()
+                .map(std::ffi::OsStr::to_owned)
+                .unwrap_or_else(default_name);
+            sources.push((name, Some(GgufSource::file(path.clone()))));
+        }
         if cached.is_empty() {
-            pending_extraction = true;
-            sources.push((default_name(), None));
-        } else {
-            for path in cached {
-                let name = path
-                    .file_name()
-                    .map(std::ffi::OsStr::to_owned)
-                    .unwrap_or_else(default_name);
-                sources.push((name, Some(path)));
+            let stored = stored_tar_ggufs(store_path, layer);
+            if stored.is_empty() {
+                pending_extraction = true;
+                sources.push((default_name(), None));
             }
+            sources.extend(stored.into_iter().map(|(name, src)| (name, Some(src))));
         }
     }
 
@@ -1530,18 +1617,18 @@ fn gguf_weight_sources(
     (sources, pending_extraction)
 }
 
-type GgufShardEntry = (
+type GgufShardEntry<S> = (
     std::ffi::OsString,
     anyhow::Result<crate::gguf::Info>,
-    Option<PathBuf>,
+    Option<S>,
 );
 
-fn read_gguf_source(
-    path: Option<&Path>,
-    read_info: &mut impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+fn read_gguf_source<S>(
+    source: Option<&S>,
+    read_info: &mut impl FnMut(&S) -> anyhow::Result<crate::gguf::Info>,
 ) -> anyhow::Result<crate::gguf::Info> {
-    match path {
-        Some(p) => read_info(p),
+    match source {
+        Some(s) => read_info(s),
         None => Err(anyhow!("GGUF layer not extracted")),
     }
 }
@@ -1555,13 +1642,13 @@ fn read_gguf_source(
 /// returns shard 0 immediately without opening sibling shards. Otherwise reads
 /// each remaining source once, picks the fallback via `select_fallback`, and
 /// delegates validation/summing to [`sum_gguf_shards`].
-fn probe_and_sum_gguf_sources(
-    sources: Vec<(std::ffi::OsString, Option<PathBuf>)>,
+fn probe_and_sum_gguf_sources<S: Ord>(
+    sources: Vec<(std::ffi::OsString, Option<S>)>,
     probe_idx: usize,
     probe_res: anyhow::Result<crate::gguf::Info>,
     sum_siblings: bool,
-    mut read_info: impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
-    select_fallback: impl FnOnce(&[GgufShardEntry]) -> Option<crate::gguf::Info>,
+    mut read_info: impl FnMut(&S) -> anyhow::Result<crate::gguf::Info>,
+    select_fallback: impl FnOnce(&[GgufShardEntry<S>]) -> Option<crate::gguf::Info>,
 ) -> Option<crate::gguf::Info> {
     if let Ok(ref info) = probe_res {
         let is_split_zero = info.u64("split.no") == Some(0)
@@ -1581,16 +1668,16 @@ fn probe_and_sum_gguf_sources(
     }
 
     let mut probe_res = Some(probe_res);
-    let shards: Vec<GgufShardEntry> = sources
+    let shards: Vec<GgufShardEntry<S>> = sources
         .into_iter()
         .enumerate()
-        .map(|(idx, (name, path))| {
+        .map(|(idx, (name, source))| {
             let info = if idx == probe_idx {
                 probe_res.take().unwrap()
             } else {
-                read_gguf_source(path.as_deref(), &mut read_info)
+                read_gguf_source(source.as_ref(), &mut read_info)
             };
-            (name, info, path)
+            (name, info, source)
         })
         .collect();
 
@@ -1609,17 +1696,17 @@ fn probe_and_sum_gguf_sources(
 ///   immediately without reading sibling shards.
 /// - When a split set is present but shard 0 is unavailable, returns `None`
 ///   rather than substituting a later shard's header.
-fn read_gguf_info_from_sources(
-    sources: Vec<(std::ffi::OsString, Option<PathBuf>)>,
+fn read_gguf_info_from_sources<S: Ord>(
+    sources: Vec<(std::ffi::OsString, Option<S>)>,
     sum_siblings: bool,
-    mut read_info: impl FnMut(&Path) -> anyhow::Result<crate::gguf::Info>,
+    mut read_info: impl FnMut(&S) -> anyhow::Result<crate::gguf::Info>,
 ) -> Option<crate::gguf::Info> {
     if sources.is_empty() {
         return None;
     }
 
     if sources.len() == 1 {
-        let mut info = read_gguf_source(sources[0].1.as_deref(), &mut read_info).ok()?;
+        let mut info = read_gguf_source(sources[0].1.as_ref(), &mut read_info).ok()?;
         if info.u64("split.count").is_some_and(|c| c > 1) {
             if info.u64("split.no") != Some(0) {
                 return None;
@@ -1655,7 +1742,7 @@ fn read_gguf_info_from_sources(
         0
     };
 
-    let probe_res = read_gguf_source(sources[probe_idx].1.as_deref(), &mut read_info);
+    let probe_res = read_gguf_source(sources[probe_idx].1.as_ref(), &mut read_info);
     probe_and_sum_gguf_sources(
         sources,
         probe_idx,
@@ -1690,26 +1777,26 @@ fn read_gguf_info_from_sources(
     )
 }
 
-/// Like [`gguf_info`], also reporting whether any primary weight layer is not
-/// a raw GGUF blob and has not been extracted into `cache_path` yet (so
-/// callers that cache `ModelFacts` defer caching until all weight shards are
-/// available).
+/// Like [`gguf_info`], also reporting whether any primary weight layer can
+/// only be read once it is extracted into `cache_path` (so callers that cache
+/// `ModelFacts` defer caching until all weight shards are available).
 pub fn gguf_info_checked(
     store_path: &Path,
     cache_path: &Path,
     manifest: &crate::storage::oci::Manifest,
 ) -> (Option<crate::gguf::Info>, bool) {
     let (sources, pending_extraction) = gguf_weight_sources(store_path, cache_path, manifest);
-    let info = read_gguf_info_from_sources(sources, true, crate::gguf::read_info);
+    let info = read_gguf_info_from_sources(sources, true, GgufSource::read_info);
     (info, pending_extraction)
 }
 
-/// The model's parsed GGUF header: the blob as stored, or a tar layer
-/// already extracted. For split GGUF sets, metadata comes from shard 0 (or
-/// `None` if shard 0 is unavailable) and `parameter_count` is summed across
-/// sibling shards only when shard 0 lacks a non-zero `general.parameter_count`
-/// (or quantization metadata). Like [`chat_template`] it extracts nothing
-/// itself, so a read-only caller never copies a checkout into the cache.
+/// The model's parsed GGUF header: the blob as stored, a file inside an
+/// uncompressed tar layer, or a tar layer already extracted. For split GGUF
+/// sets, metadata comes from shard 0 (or `None` if shard 0 is unavailable) and
+/// `parameter_count` is summed across sibling shards only when shard 0 lacks a
+/// non-zero `general.parameter_count` (or quantization metadata). Like
+/// [`chat_template`] it extracts nothing itself, so a read-only caller never
+/// copies a checkout into the cache.
 /// `None` for a checkout-layout model, or a header that will not parse.
 pub fn gguf_info(
     store_path: &Path,
@@ -1720,8 +1807,8 @@ pub fn gguf_info(
 }
 
 /// The GGUF header of the companion mmproj layer, read like [`gguf_info`].
-/// `None` without a projector, for one in a tar layer not extracted yet, or
-/// for a header that will not parse.
+/// `None` without a projector, for one in a compressed layer not extracted
+/// yet, or for a header that will not parse.
 pub fn projector_info(
     store_path: &Path,
     cache_path: &Path,
@@ -1729,19 +1816,25 @@ pub fn projector_info(
 ) -> Option<crate::gguf::Info> {
     let (_, projector) = gguf_layers(manifest)?;
     let projector = projector?;
-    let path = raw_blob_path(store_path, projector)
+    raw_blob_path(store_path, projector)
         .ok()
         .filter(|p| blob_is_gguf(p))
-        .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))?;
-    crate::gguf::read_info(&path).ok()
+        .or_else(|| cached_gguf(cache_path, digest_hex(&projector.digest).ok()?))
+        .map(GgufSource::file)
+        .or_else(|| {
+            let (_, source) = stored_tar_ggufs(store_path, projector).into_iter().next()?;
+            Some(source)
+        })?
+        .read_info()
+        .ok()
 }
 
 /// Ollama's `api.ShowResponse.Template`: the model's chat template, read
 /// without extracting anything (a read-only `/api/show` must not copy a
 /// checkout into the cache). A GGUF's `tokenizer.chat_template`, from
-/// shard 0 as stored or a tar layer already extracted; else a
-/// checkout's `chat_template.jinja`, or `tokenizer_config.json`'s
-/// `chat_template` (the `default` of Transformers' named templates).
+/// shard 0 as [`gguf_info`] finds it; else a checkout's `chat_template.jinja`,
+/// or `tokenizer_config.json`'s `chat_template` (the `default` of
+/// Transformers' named templates).
 pub fn chat_template(
     store: &OciStore,
     store_path: &Path,
@@ -1750,7 +1843,7 @@ pub fn chat_template(
 ) -> Option<String> {
     if gguf_layers(manifest).is_some() {
         let (sources, _) = gguf_weight_sources(store_path, cache_path, manifest);
-        return read_gguf_info_from_sources(sources, false, crate::gguf::read_info)?
+        return read_gguf_info_from_sources(sources, false, GgufSource::read_info)?
             .str("tokenizer.chat_template")
             .map(str::to_string);
     }
@@ -1851,9 +1944,12 @@ fn cached_ggufs(cache_path: &Path, layer_hex: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// The GGUF a tar layer was already extracted to, if any.
+/// The GGUF a tar layer was already extracted to, if any: the one
+/// [`extract_gguf_layer`] picks.
 fn cached_gguf(cache_path: &Path, layer_hex: &str) -> Option<PathBuf> {
-    cached_ggufs(cache_path, layer_hex).into_iter().next()
+    cached_weight_ggufs(cache_path, layer_hex)
+        .into_iter()
+        .next()
 }
 
 /// Every primary weight GGUF a tar layer was already extracted to (falling
@@ -2252,6 +2348,7 @@ fn dir_gguf_info_with_reader(
         .iter()
         .position(|(_, p)| p.as_ref() == Some(&primary))?;
 
+    let read_info = |p: &PathBuf| read_info(p);
     probe_and_sum_gguf_sources(sources, probe_idx, Ok(first), true, read_info, |shards| {
         shards[probe_idx]
             .1
@@ -3079,22 +3176,17 @@ mod tests {
                 capabilities(&store, &manifest),
                 vec!["completion", "vision"]
             );
-            if raw {
-                assert_eq!(
-                    gguf_info(store.root(), &cache, &manifest)
-                        .and_then(|i| i.architecture().map(str::to_string)),
-                    Some("llama".to_string())
-                );
-                assert_eq!(
-                    projector_info(store.root(), &cache, &manifest)
-                        .and_then(|i| i.architecture().map(str::to_string)),
-                    Some("clip".to_string())
-                );
-            } else {
-                // Before extraction, neither header is read and the projector is not substituted.
-                assert!(gguf_info(store.root(), &cache, &manifest).is_none());
-                assert!(projector_info(store.root(), &cache, &manifest).is_none());
-            }
+            // Both headers are read in place, before anything is extracted.
+            assert_eq!(
+                gguf_info(store.root(), &cache, &manifest)
+                    .and_then(|i| i.architecture().map(str::to_string)),
+                Some("llama".to_string())
+            );
+            assert_eq!(
+                projector_info(store.root(), &cache, &manifest)
+                    .and_then(|i| i.architecture().map(str::to_string)),
+                Some("clip".to_string())
+            );
 
             let resolved = resolve_model(store.root(), &cache, tag).unwrap();
             match resolved {
@@ -5952,7 +6044,7 @@ mod tests {
         assert_eq!(info.parameter_count, 64);
         assert_eq!(info.quantization.as_deref(), Some("Q4_K"));
 
-        // Single multi-shard tar layer after extraction sums across every unpacked shard.
+        // Single multi-shard tar layer sums across every shard, in place and extracted.
         let mut tar_buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_buf);
@@ -5980,13 +6072,46 @@ mod tests {
             );
         let mut tar_manifest = manifest.clone();
         tar_manifest.layers = vec![tar_desc.clone()];
-        assert!(gguf_info(store.root(), cache.path(), &tar_manifest).is_none());
+        let in_place = gguf_info(store.root(), cache.path(), &tar_manifest).expect("in-place info");
+        assert_eq!(in_place.architecture(), Some("llama"));
+        assert_eq!(in_place.parameter_count, 96);
         layers::extract_tar_layer(store.root(), cache.path(), &tar_desc, Compression::None)
             .unwrap();
         let tar_info =
             gguf_info(store.root(), cache.path(), &tar_manifest).expect("extracted tar info");
         assert_eq!(tar_info.architecture(), Some("llama"));
         assert_eq!(tar_info.parameter_count, 96);
+    }
+
+    #[test]
+    fn a_tar_of_several_ggufs_gives_the_same_one_in_place_and_extracted() {
+        let [a, b] =
+            [2, 15].map(|t| crate::gguf::test_gguf_bytes_with(&[("general.file_type", t)]));
+        // The second is picked: `a/` is before `a-b/` as a path, though not
+        // as a string or in the archive.
+        let weights = [("a-b/m.gguf", &a[..]), ("a/m.gguf", &b[..])];
+        let projectors = [("a-b/mmproj.gguf", &a[..]), ("a/mmproj.gguf", &b[..])];
+        // A name without `mmproj` goes first, as in the loader.
+        let mixed = [("mmproj.gguf", &a[..]), ("n.gguf", &b[..])];
+        let (store, mut manifest) = manifest_with(vec![]);
+        let model = tar_layer(&store, "weight", "tar", &weights);
+        for (projector, name) in [(&projectors, "same name"), (&mixed, "mixed")] {
+            let projector = tar_layer(&store, "weight", "tar", projector);
+            manifest.layers = vec![model.clone(), projector];
+            let cache = tempfile::tempdir().unwrap();
+            let file_types = || {
+                [gguf_info, projector_info].map(|read| {
+                    read(store.root(), cache.path(), &manifest)
+                        .and_then(|info| info.u64("general.file_type"))
+                })
+            };
+            assert_eq!(file_types(), [Some(15); 2], "{name}, in place");
+            for layer in &manifest.layers {
+                layers::extract_tar_layer(store.root(), cache.path(), layer, Compression::None)
+                    .unwrap();
+            }
+            assert_eq!(file_types(), [Some(15); 2], "{name}, extracted");
+        }
     }
 
     #[test]
@@ -6867,9 +6992,9 @@ mod tests {
             gguf_weight_sources(store.root(), cache.path(), &valid_manifest);
         assert!(!pending);
         let mut valid_reads = 0usize;
-        let valid_info = read_gguf_info_from_sources(valid_sources, true, |p| {
+        let valid_info = read_gguf_info_from_sources(valid_sources, true, |s| {
             valid_reads += 1;
-            crate::gguf::read_info(p)
+            s.read_info()
         })
         .expect("matching split.count fast-path info");
         assert_eq!(valid_reads, 1, "matching split.count should use fast path");
@@ -6888,9 +7013,9 @@ mod tests {
                 gguf_weight_sources(store.root(), cache.path(), &mismatch_manifest);
             assert!(!pending);
             let mut reads = 0usize;
-            let info = read_gguf_info_from_sources(sources, sum_siblings, |p| {
+            let info = read_gguf_info_from_sources(sources, sum_siblings, |s| {
                 reads += 1;
-                crate::gguf::read_info(p)
+                s.read_info()
             })
             .expect("mismatched suffix falls back to shard 0");
             assert_eq!(

@@ -354,7 +354,7 @@ fn refuse_mounted(state: &AppState, reference: &str, action: &str) -> Result<(),
 }
 
 /// [`ModelFacts`] by store and manifest digest. Only a header that was read
-/// is kept: a tar layer's GGUF is unreadable until first extracted.
+/// is kept: a compressed layer's GGUF is unreadable until first extracted.
 static MODEL_FACTS: LazyLock<StdMutex<ModelFactsCache>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
@@ -395,7 +395,7 @@ pub(super) fn listed_model_facts(
                 projector.as_ref(),
                 template.as_deref(),
             ));
-            // Not cached while a tar-layer weight shard or projector is unextracted.
+            // Not cached while a compressed weight shard or projector is unextracted.
             let projector_pending =
                 projector.is_none() && crate::modelpack::has_projector_layer(&manifest);
             if gguf.is_some() && !weights_pending && !projector_pending {
