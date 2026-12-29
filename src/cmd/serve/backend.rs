@@ -766,22 +766,28 @@ pub(super) fn vllm_family_args(model_dir: &Path) -> Vec<String> {
     if crate::modelpack::mistral::dir_is_native_layout(model_dir) {
         return mistral_native_args(model_dir);
     }
-    let model_type = std::fs::read_to_string(model_dir.join("config.json"))
+    let config = std::fs::read_to_string(model_dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|config| config["model_type"].as_str().map(str::to_owned));
-    match model_type.as_deref() {
-        Some("qwen3_5" | "qwen3_5_moe") => [
-            "--enable-auto-tool-choice",
-            "--tool-call-parser",
-            "qwen3_coder",
-            "--reasoning-parser",
-            "qwen3",
-        ]
-        .map(String::from)
-        .to_vec(),
-        _ => Vec::new(),
-    }
+        .unwrap_or_default();
+    let (tool_calls, reasoning) = match config["model_type"].as_str() {
+        Some("qwen3_5" | "qwen3_5_moe") => ("qwen3_coder", "qwen3"),
+        // Only 1.5 has this key, and only 1.0 uses the `muse_glimmer` parsers.
+        Some("muse_glimmer") if config["vision_config"]["use_ij_pos_encoding"] == true => {
+            ("muse", "muse")
+        }
+        Some("muse_glimmer") => ("muse_glimmer", "muse_glimmer"),
+        _ => return Vec::new(),
+    };
+    [
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        tool_calls,
+        "--reasoning-parser",
+        reasoning,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 const MISTRAL_FORMAT_ARGS: [&str; 6] = [
@@ -1775,7 +1781,7 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
     }
 
     #[test]
-    fn vllm_gets_the_parsers_qwen3_5_needs_before_the_users_args() {
+    fn vllm_gets_the_parsers_a_family_needs_before_the_users_args() {
         let _env = EXTRA_ARGS_ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1796,6 +1802,24 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
             ]
         );
         assert_eq!(family_of(r#"{"model_type": "qwen3_5_moe"}"#), qwen);
+        for (config, parser) in [
+            (r#"{"model_type": "muse_glimmer"}"#, "muse_glimmer"),
+            (
+                r#"{"model_type": "muse_glimmer", "vision_config": {"use_ij_pos_encoding": true}}"#,
+                "muse",
+            ),
+        ] {
+            assert_eq!(
+                family_of(config),
+                [
+                    "--enable-auto-tool-choice",
+                    "--tool-call-parser",
+                    parser,
+                    "--reasoning-parser",
+                    parser
+                ]
+            );
+        }
         // Other families, and a model with no readable config, are left alone.
         assert!(family_of(r#"{"model_type": "llama"}"#).is_empty());
         assert!(family_of("not json").is_empty());
