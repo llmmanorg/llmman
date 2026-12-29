@@ -446,6 +446,17 @@ pub(super) async fn proxy_openai_generation_to(
         drop(activity);
         return Ok(refusal);
     }
+    // llama-server ignores `suffix` on this route, so the model would never
+    // see the text after the cursor. Other engines and providers may use it.
+    if llama_path == "/v1/completions"
+        && req["suffix"].as_str().is_some_and(|s| !s.is_empty())
+        && local_engine(state, &target).await == Some(Engine::LlamaServer)
+    {
+        return Err(AppError::status(
+            StatusCode::BAD_REQUEST,
+            "suffix is not supported on /v1/completions for this model, so it would be ignored",
+        ));
+    }
     if llama_path == RESPONSES_ROUTE && target.is_remote() {
         strip_llama_fields(&mut req);
         return remote_responses(
