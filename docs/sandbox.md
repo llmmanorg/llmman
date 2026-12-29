@@ -22,8 +22,9 @@ llmman launch codex --model qwen3.8 --sandbox microsandbox -- exec "Explain this
 | `apple-container` | The same, in an Apple `container` VM | macOS on Apple silicon |
 | `microsandbox` | The same, in a microsandbox (`msb`) microVM | Linux with KVM, macOS on Apple silicon |
 | `openshell` | The same, in an NVIDIA OpenShell sandbox, with the workspace uploaded | Wherever the OpenShell gateway runs |
+| `nvx` | The integration from an EROFS/GPT layer, in a Microsoft NVX (`nvx`) OpenVMM microVM | Linux with KVM or MSHV |
 
-Windows is not supported except through `sbx`.
+Windows is not supported except through `sbx`. `nvx` is Linux-only for now.
 
 `--optimizer tk` is refused with every sandbox: its hook runs this
 machine's `llmman`, which a sandbox does not have. See
@@ -65,6 +66,18 @@ as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
   `~/.claude.json` is not shared, because a bind-mounted file cannot be
   replaced by renaming another over it. The integration keeps its own copy
   in the sandbox's home.
+- **nvx** mounts `sandbox_home` separately at `/home/llmman` (or
+  `/home/llmman-sandbox` if the workspace or state overlaps `/home/llmman`),
+  mounts the workspace at its host path, keeps configured guest paths for
+  symlinked state directories while canonicalizing the host source, and
+  refuses state directories that overlap an existing mount without already
+  being exposed at the same path. Because `nvx` rejects nested mounts, `.git` is hidden with
+  `--mount-deny .git` rather than mounted read-only (so `git` commands inside
+  the guest will not see repository history). The workspace's own `.git`
+  (and the directory it points to, if inside the workspace) is hidden. That
+  of a nested repository is not, and as with the image-based sandboxes
+  nothing stops the integration from creating one, so check such a
+  repository before you run `git` in it.
 - **openshell** has no bind mounts by default. The workspace is uploaded
   (skipping `.gitignore`d files), and llmman prints the `openshell sandbox
   download` command that copies the changes back when the integration
@@ -118,6 +131,7 @@ the address the sandbox reaches it at:
 | `apple-container` | `host.container.internal` |
 | `microsandbox` | `host.microsandbox.internal` (with `--net public,host`) |
 | `openshell` | `host.openshell.internal`, which llmman opens in the sandbox's network policy |
+| `nvx` | `192.0.2.1` (with `--net 192.0.2.2/24 --network-profile portable`, guest-to-host only) |
 
 A daemon that `LLMMAN_HOST` points at another machine is reached at that
 address. A loopback daemon with TLS (`https://`) is refused whenever the
@@ -150,6 +164,31 @@ Mac restarts. Run the command again after a restart.
   change the labels of your own files.
 - **microsandbox** mounts with `host-perms=mirror`, so files the
   integration creates get their real permissions on the host.
+- **nvx** boots an EROFS or GPT Linux layer rather than an OCI container
+  image. Set `LLMMAN_NVX_LAYER=<path>,<uuid>` to a layer that has `/usr/bin/env` and the
+  integration CLI installed on `nvx`'s default `PATH`
+  (`/usr/sbin:/usr/bin:/sbin:/bin`, so `/usr/bin` rather than
+  `/usr/local/bin`), optionally `LLMMAN_NVX_LAYER_FORMAT` (`erofs` or `gpt`,
+  defaults to `erofs`), optionally `LLMMAN_NVX_SCRATCH` to an ext4 scratch image
+  (defaults to `--upper ram`), optionally `LLMMAN_NVX_MEMORY_MIB` (for
+  example `1024` for Bun/Node agents, as `nvx` defaults to `256`), and
+  optionally `LLMMAN_NVX_TIMEOUT` in seconds (defaults to `86400` so `nvx`'s
+  `60`s default does not end long runs). By default `nvx` runs
+  the workload as `65534:65534` with `--mount-owner vmm`: host workspace,
+  `sandbox_home`, and state directories must allow writes by that UID, or set
+  `LLMMAN_NVX_WORKLOAD_USER=<uid>:<gid>` to match an account present in the
+  custom layer. Only one `nvx` run per integration can be active at a time, since runs share a writable home. `nvx` gives the workload no TTY, so only headless runs work
+  (pass the prompt after `--`); a terminal stdin is replaced with an empty
+  one. State directories under your home directory are symlinked into the
+  guest `HOME`; for one moved elsewhere (`CODEX_HOME` and the like), llmman
+  sets the integration's config-dir variable where it has one. `nvx` also
+  limits a run to 64 workload arguments, 256 environment variables and 4096
+  bytes for each (64 KiB total), and refuses whitespace, quotes, backslashes,
+  or `=` in a mounted guest target. SQLite WAL databases hang on `nvx`'s `virtio-fs` mounts,
+  so llmman sets `OPENCODE_DB=/tmp/opencode.db` for `opencode` (unless already
+  set in the guest env); session history ends with the VM. Other agents with
+  SQLite WAL databases in mounted directories can still hang. Environment variables are passed through a private `0600` JSON file
+  (`--environment-file`) rather than on the command line.
 - **openshell** creates the sandbox with OpenShell's default filesystem
   policy plus a writable `/home/agent`, since the default hides the
   integration in the image's home. Names are `llm-<time>-<pid>`: the Docker

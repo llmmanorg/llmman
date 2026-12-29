@@ -11,6 +11,8 @@
 //!   at their host paths over a per-integration `HOME`.
 //! - `openshell`: the workspace uploaded to a sandbox that is kept for the
 //!   changes to be downloaded.
+//! - `nvx`: an OpenVMM microVM (`nvx sandbox run`) over an EROFS/GPT layer
+//!   with non-overlapping mounts and guest-to-host networking.
 //!
 //! Launchers write [`agent_server`], the guest's address for the daemon.
 
@@ -42,6 +44,8 @@ pub enum Sandbox {
     Microsandbox,
     /// An NVIDIA OpenShell sandbox
     Openshell,
+    /// A Microsoft NVX (`nvx`) OpenVMM microVM
+    Nvx,
 }
 
 impl Sandbox {
@@ -54,6 +58,7 @@ impl Sandbox {
             Sandbox::AppleContainer => "apple-container",
             Sandbox::Microsandbox => "microsandbox",
             Sandbox::Openshell => "openshell",
+            Sandbox::Nvx => "nvx",
         }
     }
 
@@ -75,11 +80,17 @@ impl Sandbox {
             Sandbox::AppleContainer => "container",
             Sandbox::Microsandbox => "msb",
             Sandbox::Openshell => "openshell",
+            Sandbox::Nvx => "nvx",
         }
     }
 
     fn uses_image(self) -> bool {
-        !matches!(self, Sandbox::Sbx | Sandbox::Seatbelt)
+        !matches!(self, Sandbox::Sbx | Sandbox::Seatbelt | Sandbox::Nvx)
+    }
+
+    /// True whenever the integration binary lives inside the guest rather than on the host PATH.
+    fn runs_in_guest(self) -> bool {
+        self.uses_image() || self == Sandbox::Nvx
     }
 
     /// The guest's name for the host's loopback, if not its own. On Linux
@@ -93,6 +104,7 @@ impl Sandbox {
             Sandbox::AppleContainer => Some(APPLE_HOST_DOMAIN),
             Sandbox::Microsandbox => Some("host.microsandbox.internal"),
             Sandbox::Openshell => Some(OPENSHELL_HOST),
+            Sandbox::Nvx => Some(NVX_GATEWAY),
         }
     }
 }
@@ -107,6 +119,26 @@ const OPENSHELL_HOST: &str = "host.openshell.internal";
 
 /// Overrides [`DEFAULT_IMAGES`].
 const IMAGE_ENV: &str = "LLMMAN_SANDBOX_IMAGE";
+
+const NVX_LAYER_ENV: &str = "LLMMAN_NVX_LAYER";
+const NVX_LAYER_FORMAT_ENV: &str = "LLMMAN_NVX_LAYER_FORMAT";
+const NVX_SCRATCH_ENV: &str = "LLMMAN_NVX_SCRATCH";
+const NVX_GATEWAY: &str = "192.0.2.1";
+const NVX_NET: &str = "192.0.2.2/24";
+const NVX_WORKLOAD_USER_ENV: &str = "LLMMAN_NVX_WORKLOAD_USER";
+const NVX_WORKLOAD_USER: &str = "65534:65534";
+const NVX_MEMORY_ENV: &str = "LLMMAN_NVX_MEMORY_MIB";
+const NVX_TIMEOUT_ENV: &str = "LLMMAN_NVX_TIMEOUT";
+const NVX_DEFAULT_TIMEOUT: &str = "86400";
+const NVX_MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
+const NVX_GUEST_HOME: &str = "/home/llmman";
+const NVX_GUEST_HOME_FALLBACK: &str = "/home/llmman-sandbox";
+// The bounds of nvx's exec request (`protocol/exec.rs` and the 64 KiB control
+// payload). Checked here to fail before a VM boots.
+const NVX_ENV_FILE_MAX_BYTES: usize = 64 * 1024;
+const NVX_MAX_ENV_ENTRIES: usize = 256;
+const NVX_MAX_ARGUMENTS: usize = 64;
+const NVX_MAX_ARGUMENT_BYTES: usize = 4096;
 
 /// Docker Sandboxes' agent images: the agent on `PATH`, `tini` entrypoint.
 const TEMPLATES: &str = "docker.io/docker/sandbox-templates";
@@ -161,12 +193,40 @@ pub enum State {
     Files(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NvxLayerFormat {
+    Erofs,
+    Gpt,
+}
+
+impl NvxLayerFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            NvxLayerFormat::Erofs => "erofs",
+            NvxLayerFormat::Gpt => "gpt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvxConfig {
+    layer_path: PathBuf,
+    layer_uuid: String,
+    layer_format: NvxLayerFormat,
+    scratch: Option<PathBuf>,
+    workload_user: String,
+    memory_mib: Option<u32>,
+    timeout: String,
+    hypervisor: &'static str,
+}
+
 struct Active {
     sandbox: Sandbox,
     integration: String,
     workspace: PathBuf,
     home: PathBuf,
     image: Option<String>,
+    nvx: Option<NvxConfig>,
     state: Vec<State>,
 }
 
@@ -189,7 +249,7 @@ pub fn agent_server() -> String {
 
 /// Whether the image's copy of the integration runs, not the host's.
 pub fn runs_from_image() -> bool {
-    ACTIVE.get().is_some_and(|a| a.sandbox.uses_image())
+    ACTIVE.get().is_some_and(|a| a.sandbox.runs_in_guest())
 }
 
 pub fn active() -> bool {
@@ -237,6 +297,9 @@ pub fn prepare(
         .uses_image()
         .then(|| image(integration, std::env::var(IMAGE_ENV).ok().as_deref()))
         .transpose()?;
+    let nvx = (sandbox == Sandbox::Nvx)
+        .then(nvx_config_from_env)
+        .transpose()?;
     // Only checked here, before the daemon starts: agent_server builds the
     // URL once the port is known.
     agent_server_for(&daemon, sandbox.host_alias(cfg!(target_os = "linux")))?;
@@ -268,6 +331,7 @@ pub fn prepare(
             workspace: workspace(&cwd, &home)?,
             home,
             image,
+            nvx,
             state,
         })
         .map_err(|_| anyhow::anyhow!("a sandbox is already prepared"))
@@ -284,7 +348,7 @@ pub fn run(
 ) -> anyhow::Result<i32> {
     let active = ACTIVE.get().context("no sandbox prepared")?;
     let filtered;
-    let env = if active.sandbox.uses_image() {
+    let env = if active.sandbox.runs_in_guest() {
         filtered = without_path(env);
         &filtered[..]
     } else {
@@ -294,6 +358,7 @@ pub fn run(
         Sandbox::Sbx => anyhow::bail!("--sandbox sbx is not prepared"),
         Sandbox::Seatbelt => run_seatbelt(active, bin, args, env, remove_env),
         Sandbox::Openshell => run_openshell(active, bin, args, env, remove_env),
+        Sandbox::Nvx => run_nvx(active, bin, args, env, remove_env),
         sandbox => {
             let mut plan = plan(active, bin, args, env)?;
             plan.command = unsetting(remove_env, plan.command);
@@ -390,6 +455,16 @@ fn check_host(sandbox: Sandbox, daemon: &str) -> anyhow::Result<()> {
             cfg!(all(target_os = "macos", target_arch = "aarch64")),
             "--sandbox apple-container needs macOS on Apple silicon"
         ),
+        Sandbox::Nvx => {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "--sandbox nvx is supported on Linux only"
+            );
+            anyhow::ensure!(
+                Path::new("/dev/kvm").exists() || Path::new("/dev/mshv").exists(),
+                "--sandbox nvx needs /dev/kvm or /dev/mshv"
+            );
+        }
         _ => {}
     }
     let cli = sandbox.cli();
@@ -1254,8 +1329,715 @@ fn openshell_exec_args(
     args
 }
 
-fn status_code(mut cmd: Command, what: &str) -> anyhow::Result<i32> {
-    cmd.stdin(Stdio::inherit())
+// ---------------------------------------------------------------------------
+// nvx
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvxStateDir {
+    host: PathBuf,
+    guest: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvxMounts {
+    guest_home: &'static str,
+    mounts: Vec<Mount>,
+    deny_git: Vec<PathBuf>,
+    mounted_state: Vec<(usize, String)>,
+}
+
+fn nvx_config_from_env() -> anyhow::Result<NvxConfig> {
+    let raw = std::env::var(NVX_LAYER_ENV).with_context(|| {
+        format!(
+            "--sandbox nvx uses an EROFS or GPT Linux layer rather than OCI images; set {NVX_LAYER_ENV}=<path>,<uuid>"
+        )
+    })?;
+    let (layer_path, layer_uuid) = parse_nvx_layer(&raw)?;
+    anyhow::ensure!(
+        layer_path.is_file(),
+        "{NVX_LAYER_ENV} layer {} does not exist or is not a file",
+        layer_path.display()
+    );
+    let scratch = match std::env::var(NVX_SCRATCH_ENV) {
+        Ok(val) if !val.trim().is_empty() => {
+            let path = PathBuf::from(val.trim());
+            anyhow::ensure!(
+                path.is_file(),
+                "{NVX_SCRATCH_ENV} scratch {} does not exist or is not a file",
+                path.display()
+            );
+            Some(path)
+        }
+        _ => None,
+    };
+    let workload_user = match std::env::var(NVX_WORKLOAD_USER_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_workload_user(&val)?,
+        _ => NVX_WORKLOAD_USER.to_string(),
+    };
+    let memory_mib = match std::env::var(NVX_MEMORY_ENV) {
+        Ok(val) if !val.trim().is_empty() => Some(parse_nvx_memory_mib(&val)?),
+        _ => None,
+    };
+    let timeout = match std::env::var(NVX_TIMEOUT_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_timeout(&val)?,
+        _ => NVX_DEFAULT_TIMEOUT.to_string(),
+    };
+    let layer_format = match std::env::var(NVX_LAYER_FORMAT_ENV) {
+        Ok(val) if !val.trim().is_empty() => parse_nvx_layer_format(&val)?,
+        _ => NvxLayerFormat::Erofs,
+    };
+    Ok(NvxConfig {
+        layer_path,
+        layer_uuid,
+        layer_format,
+        scratch,
+        workload_user,
+        memory_mib,
+        timeout,
+        hypervisor: nvx_hypervisor(
+            Path::new("/dev/kvm").exists(),
+            Path::new("/dev/mshv").exists(),
+        ),
+    })
+}
+
+/// nvx's `auto` means KVM on Linux, so an MSHV-only host has to name it.
+fn nvx_hypervisor(kvm: bool, mshv: bool) -> &'static str {
+    if !kvm && mshv {
+        "mshv"
+    } else {
+        "auto"
+    }
+}
+
+fn parse_nvx_layer_format(raw: &str) -> anyhow::Result<NvxLayerFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "erofs" => Ok(NvxLayerFormat::Erofs),
+        "gpt" => Ok(NvxLayerFormat::Gpt),
+        other => anyhow::bail!("{NVX_LAYER_FORMAT_ENV} must be 'erofs' or 'gpt', not {other:?}"),
+    }
+}
+
+fn parse_nvx_memory_mib(raw: &str) -> anyhow::Result<u32> {
+    let mib: u32 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("{NVX_MEMORY_ENV} {raw:?} must be a positive integer (MiB)"))?;
+    anyhow::ensure!(mib >= 1, "{NVX_MEMORY_ENV} must be at least 1 MiB");
+    Ok(mib)
+}
+
+fn parse_nvx_timeout(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    trimmed
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite() && *s > 0.0 && *s <= NVX_MAX_TIMEOUT_SECS)
+        .with_context(|| {
+            format!(
+                "{NVX_TIMEOUT_ENV} {trimmed:?} must be finite seconds in (0, {NVX_MAX_TIMEOUT_SECS}]"
+            )
+        })?;
+    Ok(trimmed.to_string())
+}
+
+fn parse_nvx_workload_user(raw: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    let (uid_s, gid_s) = raw
+        .split_once(':')
+        .with_context(|| format!("{NVX_WORKLOAD_USER_ENV} must be <uid>:<gid>"))?;
+    let parse_id = |label: &str, part: &str| -> anyhow::Result<u32> {
+        anyhow::ensure!(
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            "{NVX_WORKLOAD_USER_ENV} {label} {part:?} must be decimal digits"
+        );
+        let id: u32 = part
+            .parse()
+            .with_context(|| format!("{NVX_WORKLOAD_USER_ENV} {label} {part:?} out of range"))?;
+        anyhow::ensure!(
+            id != 0 && id != u32::MAX,
+            "{NVX_WORKLOAD_USER_ENV} {label} must be between 1 and {}",
+            u32::MAX - 1
+        );
+        Ok(id)
+    };
+    let uid = parse_id("UID", uid_s)?;
+    let gid = parse_id("GID", gid_s)?;
+    Ok(format!("{uid}:{gid}"))
+}
+
+fn parse_nvx_layer(raw: &str) -> anyhow::Result<(PathBuf, String)> {
+    let (path, uuid) = raw
+        .trim()
+        .rsplit_once(',')
+        .with_context(|| format!("{NVX_LAYER_ENV} must be <path>,<uuid>"))?;
+    let path = path.trim();
+    let uuid = uuid.trim().to_ascii_lowercase();
+    anyhow::ensure!(!path.is_empty(), "{NVX_LAYER_ENV} path must not be empty");
+    // nvx splits `--layer` on every comma.
+    anyhow::ensure!(
+        !path.contains(','),
+        "{NVX_LAYER_ENV} path {path:?} must not contain a comma"
+    );
+    anyhow::ensure!(
+        is_hyphenated_uuid(&uuid),
+        "{NVX_LAYER_ENV} UUID {uuid:?} must be hyphenated 8-4-4-4-12 hex"
+    );
+    Ok((PathBuf::from(path), uuid))
+}
+
+fn is_hyphenated_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Whether the Unix mode bits let `user` (`<uid>:<gid>`) write a directory
+/// owned by `uid`:`gid`. ACLs are not considered.
+#[cfg(unix)]
+fn nvx_can_write(user: &str, uid: u32, gid: u32, mode: u32) -> bool {
+    let Some((user_uid, user_gid)) = user.split_once(':') else {
+        return false;
+    };
+    let needed = if user_uid.parse() == Ok(uid) {
+        0o300
+    } else if user_gid.parse() == Ok(gid) {
+        0o030
+    } else {
+        0o003
+    };
+    mode & needed == needed
+}
+
+/// Warns, rather than leaving the integration to fail with `Permission
+/// denied` inside the guest.
+#[cfg(unix)]
+fn nvx_warn_unwritable(user: &str, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !nvx_can_write(user, meta.uid(), meta.gid(), meta.mode()) {
+        eprintln!(
+            "[llmman] nvx workload user {user} may not be able to write {}; \
+             see {NVX_WORKLOAD_USER_ENV}",
+            dir.display()
+        );
+    }
+}
+
+/// SQLite in WAL mode hangs on `nvx`'s `virtio-fs` mounts, so opencode's
+/// database goes to the guest's own `/tmp` (session history ends with the VM).
+/// Preserves an `OPENCODE_DB` already placed in the guest environment map
+/// (`OPENCODE_DB` is not in `PASSTHROUGH_ENV`).
+fn nvx_redirect_opencode_db(bin: &Path, env: &mut BTreeMap<String, String>) {
+    if bin.file_name() == Some(std::ffi::OsStr::new("opencode")) {
+        env.entry("OPENCODE_DB".to_string())
+            .or_insert_with(|| "/tmp/opencode.db".to_string());
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn nvx_guest_home(workspace: &Path, state: &[NvxStateDir]) -> anyhow::Result<&'static str> {
+    let candidates = [NVX_GUEST_HOME, NVX_GUEST_HOME_FALLBACK];
+    if let Some(home) = candidates.into_iter().find(|home| {
+        let p = Path::new(home);
+        !paths_overlap(workspace, p) && state.iter().all(|s| !paths_overlap(&s.guest, p))
+    }) {
+        return Ok(home);
+    }
+    candidates
+        .into_iter()
+        .find(|home| !paths_overlap(workspace, Path::new(home)))
+        .with_context(|| {
+            format!(
+                "--sandbox nvx workspace {} overlaps both {NVX_GUEST_HOME} and {NVX_GUEST_HOME_FALLBACK}",
+                workspace.display()
+            )
+        })
+}
+
+fn nvx_state_env_var(integration: &str, dir_index: usize) -> Option<&'static str> {
+    match (integration, dir_index) {
+        ("claude", 0) => Some("CLAUDE_CONFIG_DIR"),
+        ("codex", 0) => Some("CODEX_HOME"),
+        ("pi" | "omp", 0) => Some("PI_CODING_AGENT_DIR"),
+        ("cline", 0) => Some("CLINE_DIR"),
+        ("copilot" | "copilot-cli", 0) => Some("COPILOT_HOME"),
+        ("copilot" | "copilot-cli", 1) => Some("GH_CONFIG_DIR"),
+        ("kimi", 0) => Some("KIMI_SHARE_DIR"),
+        ("kimi", 1) => Some("KIMI_CODE_HOME"),
+        ("vibe", 0) => Some("VIBE_HOME"),
+        ("hermes", 0) => Some("HERMES_HOME"),
+        ("openclaw", 0) => Some("OPENCLAW_STATE_DIR"),
+        ("qwen", 0) => Some("QWEN_HOME"),
+        ("grok", 0) => Some("GROK_HOME"),
+        _ => None,
+    }
+}
+
+fn nvx_apply_state_env(
+    integration: &str,
+    mounted_state: &[(usize, String)],
+    env: &mut BTreeMap<String, String>,
+) {
+    for (idx, guest) in mounted_state {
+        if let Some(var) = nvx_state_env_var(integration, *idx) {
+            env.entry(var.to_string()).or_insert_with(|| guest.clone());
+        }
+    }
+}
+
+/// Makes `$HOME/<rel>` in the guest resolve to `target`, where the state dir
+/// is mounted: integrations look under `HOME`, and nvx refuses nested mounts.
+///
+/// The guest can write `sandbox_home`, so never create anything through a
+/// symlink already there: it could point anywhere on the host.
+#[cfg(unix)]
+fn nvx_link_state(sandbox_home: &Path, rel: &Path, target: &Path) -> anyhow::Result<()> {
+    let link = sandbox_home.join(rel);
+    // The agent would read the guest's own copy instead of llmman's.
+    let refuse = |why: &str| {
+        Err(anyhow::anyhow!(
+            "--sandbox nvx cannot link {}: {why}; move it aside and retry",
+            link.display()
+        ))
+    };
+    let mut parent = sandbox_home.to_path_buf();
+    for component in rel.parent().into_iter().flat_map(Path::components) {
+        let std::path::Component::Normal(name) = component else {
+            return refuse("not a plain path under the home directory");
+        };
+        parent.push(name);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return refuse("a parent is not a directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&parent)
+                .with_context(|| format!("create {}", parent.display()))?,
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", parent.display())),
+        }
+    }
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(&link).with_context(|| format!("remove {}", link.display()))?
+        }
+        // Only an empty directory is ours to replace.
+        Ok(meta) if meta.is_dir() => {
+            if std::fs::remove_dir(&link).is_err() {
+                return refuse("a non-empty directory is already there");
+            }
+        }
+        Ok(_) => return refuse("a file is already there"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", link.display())),
+    }
+    std::os::unix::fs::symlink(target, &link).with_context(|| format!("link {}", link.display()))
+}
+
+#[cfg(not(unix))]
+fn nvx_link_state(_: &Path, _: &Path, _: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("--sandbox nvx is supported on Linux only")
+}
+
+fn nvx_mounts(
+    integration: &str,
+    workspace: &Path,
+    sandbox_home: &Path,
+    state: &[NvxStateDir],
+    git_paths: &[PathBuf],
+) -> anyhow::Result<NvxMounts> {
+    anyhow::ensure!(
+        !paths_overlap(workspace, sandbox_home),
+        "--sandbox nvx cannot share overlapping workspace {} and sandbox home {}",
+        workspace.display(),
+        sandbox_home.display()
+    );
+    let guest_home = nvx_guest_home(workspace, state)?;
+    let mut mounts = vec![
+        Mount {
+            host: utf8(sandbox_home)?.to_string(),
+            guest: guest_home.to_string(),
+            read_only: false,
+        },
+        Mount {
+            host: utf8(workspace)?.to_string(),
+            guest: utf8(workspace)?.to_string(),
+            read_only: false,
+        },
+    ];
+    let mut mounted_state = Vec::with_capacity(state.len());
+    for (idx, entry) in state.iter().enumerate() {
+        let host_str = utf8(&entry.host)?;
+        let guest_str = utf8(&entry.guest)?;
+        let overlaps = mounts.iter().any(|existing| {
+            paths_overlap(&entry.host, Path::new(&existing.host))
+                || paths_overlap(&entry.guest, Path::new(&existing.guest))
+        });
+        if overlaps {
+            // Already visible at the same path through an earlier mount.
+            // Same relative offset under both guest target and canonical host
+            // source handles symlinked parents (macOS /var -> /private/var,
+            // Silverblue /home -> /var/home) while rejecting cross-target links.
+            let visible = mounts.iter().any(|m| {
+                entry
+                    .guest
+                    .strip_prefix(&m.guest)
+                    .ok()
+                    .is_some_and(|rel| entry.host.strip_prefix(&m.host).ok() == Some(rel))
+            });
+            if visible {
+                mounted_state.push((idx, guest_str.to_string()));
+                continue;
+            }
+            anyhow::bail!(
+                "--sandbox nvx cannot mount {integration} state directory {} ({}) without overlapping an existing mount",
+                entry.guest.display(),
+                entry.host.display()
+            );
+        }
+        mounts.push(Mount {
+            host: host_str.to_string(),
+            guest: guest_str.to_string(),
+            read_only: false,
+        });
+        mounted_state.push((idx, guest_str.to_string()));
+    }
+    // Git metadata the writable workspace mount would expose. Sorted, so a
+    // path follows its parent: nvx refuses overlapping deny rules.
+    let mut inside: Vec<&PathBuf> = git_paths
+        .iter()
+        .filter(|p| p.as_path() != workspace && p.starts_with(workspace))
+        .collect();
+    inside.sort_unstable();
+    let mut deny_git: Vec<PathBuf> = Vec::new();
+    for path in inside {
+        if !deny_git.iter().any(|d| path.starts_with(d)) {
+            deny_git.push(path.clone());
+        }
+    }
+    Ok(NvxMounts {
+        guest_home,
+        mounts,
+        deny_git,
+        mounted_state,
+    })
+}
+
+fn nvx_mount_spec(guest: &Path, host: &Path, read_only: bool) -> anyhow::Result<String> {
+    let guest = utf8(guest)?;
+    let host = utf8(host)?;
+    anyhow::ensure!(
+        !guest
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ",=\"\\".contains(c)),
+        "--sandbox nvx cannot mount at guest target {guest:?}"
+    );
+    anyhow::ensure!(
+        !host.chars().any(char::is_control),
+        "--sandbox nvx cannot mount host path {host:?}"
+    );
+    let mode = if read_only { "ro" } else { "rw" };
+    Ok(format!("{guest},{host},{mode}"))
+}
+
+fn nvx_env_json(env: &BTreeMap<String, String>) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        env.len() <= NVX_MAX_ENV_ENTRIES,
+        "nvx takes at most {NVX_MAX_ENV_ENTRIES} environment variables"
+    );
+    let mut entries = Vec::with_capacity(env.len());
+    for (k, v) in env {
+        anyhow::ensure!(
+            !k.is_empty() && !k.contains(['=', '\0']),
+            "invalid nvx environment variable name {k:?}"
+        );
+        anyhow::ensure!(
+            !v.contains('\0'),
+            "invalid nvx environment variable value for {k:?}"
+        );
+        let entry = format!("{k}={v}");
+        anyhow::ensure!(
+            entry.len() <= NVX_MAX_ARGUMENT_BYTES,
+            "nvx environment variable {k:?} exceeds {NVX_MAX_ARGUMENT_BYTES} bytes"
+        );
+        entries.push(entry);
+    }
+    let json = serde_json::to_string(&entries)?;
+    anyhow::ensure!(
+        json.len() <= NVX_ENV_FILE_MAX_BYTES,
+        "nvx environment file exceeds {} bytes",
+        NVX_ENV_FILE_MAX_BYTES
+    );
+    Ok(json)
+}
+
+fn nvx_args(
+    config: &NvxConfig,
+    mounts: &NvxMounts,
+    env_file: &Path,
+    workdir: &str,
+    remove_env: &[&str],
+    command: &[String],
+) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        !command.is_empty(),
+        "nvx sandbox requires an entrypoint command"
+    );
+    let mut args = vec![
+        "sandbox".into(),
+        "run".into(),
+        "--hypervisor".into(),
+        config.hypervisor.into(),
+        "--timeout".into(),
+        config.timeout.clone(),
+        "--layer".into(),
+        format!("distro,{},{}", utf8(&config.layer_path)?, config.layer_uuid),
+        "--layer-format".into(),
+        config.layer_format.as_str().into(),
+    ];
+    match &config.scratch {
+        Some(scratch) => args.extend([
+            "--upper".into(),
+            "scratch".into(),
+            "--scratch".into(),
+            utf8(scratch)?.to_string(),
+        ]),
+        None => args.extend(["--upper".into(), "ram".into()]),
+    }
+    args.extend(["--workload-user".into(), config.workload_user.clone()]);
+    if let Some(mib) = config.memory_mib {
+        args.extend(["--memory-mib".into(), mib.to_string()]);
+    }
+    args.extend([
+        "--mount-owner".into(),
+        "vmm".into(),
+        "--net".into(),
+        NVX_NET.into(),
+        "--network-profile".into(),
+        "portable".into(),
+        "--network-egress".into(),
+        "allow".into(),
+        "--network-ingress".into(),
+        "deny".into(),
+    ]);
+    let workspace_guest = mounts.mounts.get(1).map(|m| m.guest.as_str());
+    for m in &mounts.mounts {
+        args.extend([
+            "--mount".into(),
+            nvx_mount_spec(Path::new(&m.guest), Path::new(&m.host), m.read_only)?,
+        ]);
+        // A deny rule applies to the `--mount` before it.
+        if Some(m.guest.as_str()) == workspace_guest {
+            for deny in &mounts.deny_git {
+                args.extend(["--mount-deny".into(), utf8(deny)?.to_string()]);
+            }
+        }
+    }
+    args.extend([
+        "--environment-file".into(),
+        utf8(env_file)?.to_string(),
+        "--inherit-default-environment".into(),
+        "--cwd".into(),
+        {
+            anyhow::ensure!(
+                workdir.starts_with('/')
+                    && workdir.len() <= NVX_MAX_ARGUMENT_BYTES
+                    && !workdir.contains('\0'),
+                "nvx working directory must be an absolute path of at most {NVX_MAX_ARGUMENT_BYTES} bytes without NUL"
+            );
+            workdir.to_string()
+        },
+        "--entrypoint".into(),
+        "/usr/bin/env".into(),
+    ]);
+    let mut workload = Vec::new();
+    for var in remove_env {
+        workload.extend(["-u", var]);
+    }
+    workload.push("--");
+    workload.extend(command.iter().map(String::as_str));
+    // The entrypoint counts towards nvx's limit.
+    anyhow::ensure!(
+        workload.len() < NVX_MAX_ARGUMENTS,
+        "nvx takes at most {NVX_MAX_ARGUMENTS} workload arguments; pass fewer after `--`"
+    );
+    for arg in workload {
+        anyhow::ensure!(
+            !arg.is_empty() && arg.len() <= NVX_MAX_ARGUMENT_BYTES && !arg.contains('\0'),
+            "nvx arguments must be 1 to {NVX_MAX_ARGUMENT_BYTES} bytes without NUL"
+        );
+        args.push(format!("--arg={arg}"));
+    }
+    Ok(args)
+}
+
+fn run_nvx(
+    active: &Active,
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    remove_env: &[&str],
+) -> anyhow::Result<i32> {
+    let sandbox_home = crate::data_root()?
+        .join("sandbox")
+        // Apart from the image sandboxes' homes: this one holds symlinks.
+        .join("nvx")
+        .join(&active.integration);
+    let workdir = std::env::current_dir()?;
+    let _lock = nvx_lock_home(&sandbox_home)?;
+    run_nvx_with(
+        active,
+        Path::new(Sandbox::Nvx.cli()),
+        &sandbox_home,
+        &workdir,
+        bin,
+        args,
+        env,
+        remove_env,
+        |cmd| nvx_status_code(cmd, std::io::stdin().is_terminal()),
+    )
+}
+
+/// Another guest writing the same home could swap a directory for a symlink
+/// while `nvx_link_state` walks it. Held until the returned file drops.
+fn nvx_lock_home(sandbox_home: &Path) -> anyhow::Result<std::fs::File> {
+    // Beside the home, where no guest can reach it.
+    let path = sandbox_home.with_extension("lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.try_lock().map_err(|e| {
+        anyhow::anyhow!(
+            "cannot lock {} (is this integration already running under --sandbox nvx?): {e}",
+            path.display()
+        )
+    })?;
+    Ok(file)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_nvx_with(
+    active: &Active,
+    nvx_bin: &Path,
+    sandbox_home: &Path,
+    workdir: &Path,
+    bin: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    remove_env: &[&str],
+    runner: impl FnOnce(Command) -> anyhow::Result<i32>,
+) -> anyhow::Result<i32> {
+    let config = active.nvx.as_ref().context("no nvx config prepared")?;
+    std::fs::create_dir_all(sandbox_home)
+        .with_context(|| format!("create {}", sandbox_home.display()))?;
+    let sandbox_home = sandbox_home
+        .canonicalize()
+        .with_context(|| format!("resolve {}", sandbox_home.display()))?;
+    let workspace = active
+        .workspace
+        .canonicalize()
+        .with_context(|| format!("resolve {}", active.workspace.display()))?;
+
+    let git_paths = git_metadata_paths(&workspace)?
+        .into_iter()
+        .map(|(host, _)| host)
+        .collect::<Vec<_>>();
+
+    let mut state_dirs = Vec::with_capacity(active.state.len());
+    for entry in &active.state {
+        if let State::Dir(dir) = entry {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            state_dirs.push(NvxStateDir {
+                host: dir
+                    .canonicalize()
+                    .with_context(|| format!("resolve {}", dir.display()))?,
+                guest: dir.clone(),
+            });
+        }
+    }
+
+    let mounts = nvx_mounts(
+        &active.integration,
+        &workspace,
+        &sandbox_home,
+        &state_dirs,
+        &git_paths,
+    )?;
+    #[cfg(unix)]
+    for mount in &mounts.mounts {
+        nvx_warn_unwritable(&config.workload_user, Path::new(&mount.host));
+    }
+    let mut env_map = guest_env(Path::new(mounts.guest_home), env, |name| {
+        std::env::var(name).ok()
+    })?;
+    let mut linked: Vec<&Path> = Vec::new();
+    for (_, guest) in &mounts.mounted_state {
+        let Ok(rel) = Path::new(guest).strip_prefix(&active.home) else {
+            continue;
+        };
+        // A parent's link already reaches it.
+        if !linked.iter().any(|parent| rel.starts_with(parent)) {
+            nvx_link_state(&sandbox_home, rel, Path::new(guest))?;
+            linked.push(rel);
+        }
+    }
+    // Under HOME too: a custom location is not the agent's default.
+    nvx_apply_state_env(&active.integration, &mounts.mounted_state, &mut env_map);
+    nvx_redirect_opencode_db(bin, &mut env_map);
+    let json = nvx_env_json(&env_map)?;
+    let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
+    let workdir = workdir
+        .canonicalize()
+        .with_context(|| format!("resolve {}", workdir.display()))?;
+    let command = guest_command(bin, args)?;
+    let argv = nvx_args(
+        config,
+        &mounts,
+        &env_file,
+        utf8(&workdir)?,
+        remove_env,
+        &command,
+    )?;
+
+    let mut cmd = Command::new(nvx_bin);
+    cmd.args(argv);
+    runner(cmd)
+}
+
+/// nvx streams stdin to the workload, which has no TTY. A terminal never
+/// ends, so an agent reading to EOF would hang until the timeout.
+fn nvx_stdin_is_null(stdin_is_terminal: bool) -> bool {
+    stdin_is_terminal
+}
+
+fn nvx_status_code(cmd: Command, stdin_is_terminal: bool) -> anyhow::Result<i32> {
+    let stdin = if nvx_stdin_is_null(stdin_is_terminal) {
+        eprintln!("[llmman] --sandbox nvx has no TTY: only headless runs work");
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+    status_code_with_stdin(cmd, "nvx", stdin)
+}
+
+fn status_code(cmd: Command, what: &str) -> anyhow::Result<i32> {
+    status_code_with_stdin(cmd, what, Stdio::inherit())
+}
+
+fn status_code_with_stdin(mut cmd: Command, what: &str, stdin: Stdio) -> anyhow::Result<i32> {
+    cmd.stdin(stdin)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let status =
@@ -1282,6 +2064,7 @@ mod tests {
             ("apple-container", Sandbox::AppleContainer),
             ("microsandbox", Sandbox::Microsandbox),
             ("openshell", Sandbox::Openshell),
+            ("nvx", Sandbox::Nvx),
         ] {
             assert_eq!(Sandbox::from_str(value, false).unwrap(), sandbox);
             assert_eq!(sandbox.name(), value);
@@ -1416,6 +2199,9 @@ mod tests {
                 Some(APPLE_HOST_DOMAIN)
             );
             assert_eq!(Sandbox::Openshell.host_alias(linux), Some(OPENSHELL_HOST));
+            assert_eq!(Sandbox::Nvx.host_alias(linux), Some(NVX_GATEWAY));
+            assert!(!Sandbox::Nvx.uses_image());
+            assert!(Sandbox::Nvx.runs_in_guest());
         }
     }
 
@@ -1517,6 +2303,7 @@ mod tests {
                 workspace,
                 home,
                 image: Some("test/image".into()),
+                nvx: None,
                 state: vec![],
             };
             let plan = plan(&active, Path::new("codex"), &[], &[]).unwrap();
@@ -1624,6 +2411,7 @@ mod tests {
             workspace: worktree.clone(),
             home,
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
         assert!(
@@ -1735,6 +2523,7 @@ mod tests {
             workspace: worktree,
             home: dirs::home_dir().unwrap(),
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
         let plan = plan(&active, Path::new("codex"), &[], &[])
@@ -1843,6 +2632,7 @@ mod tests {
             workspace: worktree,
             home: dirs::home_dir().unwrap(),
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
         assert!(
@@ -1876,6 +2666,7 @@ mod tests {
             workspace,
             home,
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
 
@@ -1903,6 +2694,7 @@ mod tests {
             workspace,
             home,
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
 
@@ -1933,6 +2725,7 @@ mod tests {
             workspace,
             home,
             image: Some("test/image".into()),
+            nvx: None,
             state: vec![],
         };
 
@@ -2054,6 +2847,7 @@ mod tests {
             workspace: root.clone(),
             home: root.join("home"),
             image: None,
+            nvx: None,
             state: vec![],
         };
         let remove = [
@@ -2449,6 +3243,631 @@ mod tests {
                 "hi"
             ])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvx_can_write_follows_owner_group_and_other_bits() {
+        assert!(nvx_can_write("1000:1000", 1000, 1000, 0o755));
+        assert!(!nvx_can_write("65534:65534", 1000, 1000, 0o755));
+        assert!(nvx_can_write("65534:1000", 1000, 1000, 0o775));
+        assert!(nvx_can_write("65534:65534", 1000, 1000, 0o757));
+        // The owner's bits apply even when others have more.
+        assert!(!nvx_can_write("1000:1000", 1000, 1000, 0o577));
+    }
+
+    #[test]
+    fn nvx_redirects_only_opencode_db_and_keeps_an_override() {
+        let mut env = BTreeMap::new();
+        nvx_redirect_opencode_db(Path::new("/usr/bin/claude"), &mut env);
+        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode.sh"), &mut env);
+        assert!(env.is_empty());
+        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode"), &mut env);
+        assert_eq!(env["OPENCODE_DB"], "/tmp/opencode.db");
+        env.insert("OPENCODE_DB".to_string(), "/x.db".to_string());
+        nvx_redirect_opencode_db(Path::new("opencode"), &mut env);
+        assert_eq!(env["OPENCODE_DB"], "/x.db");
+    }
+
+    #[test]
+    fn nvx_parses_layers_and_rejects_bad_paths_and_uuids() {
+        assert_eq!(
+            parse_nvx_layer("build/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59").unwrap(),
+            (
+                PathBuf::from("build/ubuntu.erofs"),
+                "f44a5d68-23d4-61bd-a100-d5349270aa59".to_string()
+            )
+        );
+        assert_eq!(
+            parse_nvx_layer(" /tmp/a b/ubuntu.erofs , F44A5D68-23D4-61BD-A100-D5349270AA59 ")
+                .unwrap(),
+            (
+                PathBuf::from("/tmp/a b/ubuntu.erofs"),
+                "f44a5d68-23d4-61bd-a100-d5349270aa59".to_string()
+            )
+        );
+        for bad in [
+            "",
+            "no-comma",
+            ",f44a5d68-23d4-61bd-a100-d5349270aa59",
+            "/tmp/a,b/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59",
+            "ubuntu.erofs,not-a-uuid",
+            "ubuntu.erofs,f44a5d6823d461bda100d5349270aa59",
+            "ubuntu.erofs,zzzzzzzz-23d4-61bd-a100-d5349270aa59",
+        ] {
+            assert!(parse_nvx_layer(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn nvx_mounts_avoid_overlaps_and_deny_git() {
+        let sandbox_home = PathBuf::from("/data/llmman/sandbox/claude");
+        let workspace = PathBuf::from("/home/me/src/repo");
+        let state = [
+            NvxStateDir {
+                host: PathBuf::from("/mnt/claude-real"),
+                guest: PathBuf::from("/home/me/.claude"),
+            },
+            // Overlaps workspace -> must be skipped
+            NvxStateDir {
+                host: PathBuf::from("/home/me/src/repo/subdir"),
+                guest: PathBuf::from("/home/me/src/repo/subdir"),
+            },
+        ];
+
+        let plan = nvx_mounts(
+            "claude",
+            &workspace,
+            &sandbox_home,
+            &state,
+            &["/home/me/src/repo/.git".into()],
+        )
+        .unwrap();
+        assert_eq!(plan.guest_home, NVX_GUEST_HOME);
+        assert_eq!(
+            plan.mounted_state,
+            vec![
+                (0, "/home/me/.claude".to_string()),
+                // Visible through the workspace mount.
+                (1, "/home/me/src/repo/subdir".to_string()),
+            ]
+        );
+        assert_eq!(
+            plan.mounts,
+            vec![
+                Mount {
+                    host: "/data/llmman/sandbox/claude".into(),
+                    guest: NVX_GUEST_HOME.into(),
+                    read_only: false,
+                },
+                Mount {
+                    host: "/home/me/src/repo".into(),
+                    guest: "/home/me/src/repo".into(),
+                    read_only: false,
+                },
+                Mount {
+                    host: "/mnt/claude-real".into(),
+                    guest: "/home/me/.claude".into(),
+                    read_only: false,
+                },
+            ]
+        );
+        assert_eq!(plan.deny_git, vec![PathBuf::from("/home/me/src/repo/.git")]);
+
+        // An overlapping symlink whose guest target is NOT visible fails closed.
+        let symlink_overlap = [NvxStateDir {
+            host: PathBuf::from("/home/me/src/repo/.claude"),
+            guest: PathBuf::from("/home/me/claude-link"),
+        }];
+        assert!(nvx_mounts("claude", &workspace, &sandbox_home, &symlink_overlap, &[]).is_err());
+    }
+
+    #[test]
+    fn nvx_mount_spec_supports_commas_in_host_path_but_not_guest_target() {
+        assert_eq!(
+            nvx_mount_spec(Path::new("/workspace"), Path::new("/tmp/a,b/ws"), false).unwrap(),
+            "/workspace,/tmp/a,b/ws,rw"
+        );
+        assert!(nvx_mount_spec(Path::new("/bad,guest"), Path::new("/tmp/ws"), true).is_err());
+    }
+
+    #[test]
+    fn nvx_args_build_expected_flags_for_ram_and_scratch_uppers() {
+        let mounts = NvxMounts {
+            guest_home: NVX_GUEST_HOME,
+            mounts: vec![
+                Mount {
+                    host: "/data/sandbox/claude".into(),
+                    guest: NVX_GUEST_HOME.into(),
+                    read_only: false,
+                },
+                Mount {
+                    host: "/home/me/app".into(),
+                    guest: "/home/me/app".into(),
+                    read_only: false,
+                },
+            ],
+            deny_git: vec!["/home/me/app/.git".into()],
+            mounted_state: vec![],
+        };
+        let ram_args = nvx_args(
+            &NvxConfig {
+                layer_path: PathBuf::from("/opt/ubuntu.erofs"),
+                layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Erofs,
+                scratch: None,
+                workload_user: NVX_WORKLOAD_USER.into(),
+                memory_mib: None,
+                timeout: NVX_DEFAULT_TIMEOUT.into(),
+                hypervisor: "auto",
+            },
+            &mounts,
+            Path::new("/tmp/env.json"),
+            "/home/me/app",
+            &["TOKEN"],
+            &strings(&["claude", "-p", "--help"]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            ram_args,
+            strings(&[
+                "sandbox",
+                "run",
+                "--hypervisor",
+                "auto",
+                "--timeout",
+                "86400",
+                "--layer",
+                "distro,/opt/ubuntu.erofs,f44a5d68-23d4-61bd-a100-d5349270aa59",
+                "--layer-format",
+                "erofs",
+                "--upper",
+                "ram",
+                "--workload-user",
+                "65534:65534",
+                "--mount-owner",
+                "vmm",
+                "--net",
+                "192.0.2.2/24",
+                "--network-profile",
+                "portable",
+                "--network-egress",
+                "allow",
+                "--network-ingress",
+                "deny",
+                "--mount",
+                "/home/llmman,/data/sandbox/claude,rw",
+                "--mount",
+                "/home/me/app,/home/me/app,rw",
+                "--mount-deny",
+                "/home/me/app/.git",
+                "--environment-file",
+                "/tmp/env.json",
+                "--inherit-default-environment",
+                "--cwd",
+                "/home/me/app",
+                "--entrypoint",
+                "/usr/bin/env",
+                "--arg=-u",
+                "--arg=TOKEN",
+                "--arg=--",
+                "--arg=claude",
+                "--arg=-p",
+                "--arg=--help",
+            ])
+        );
+        assert!(!ram_args.contains(&"--host-loopback".to_string()));
+
+        let scratch_args = nvx_args(
+            &NvxConfig {
+                layer_path: PathBuf::from("/opt/ubuntu.erofs"),
+                layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Gpt,
+                scratch: Some(PathBuf::from("/opt/scratch.ext4")),
+                workload_user: "1000:1000".into(),
+                memory_mib: Some(1024),
+                timeout: "180".into(),
+                hypervisor: "auto",
+            },
+            &mounts,
+            Path::new("/tmp/env.json"),
+            "/home/me/app",
+            &[],
+            &strings(&["claude"]),
+        )
+        .unwrap();
+        assert!(scratch_args
+            .windows(4)
+            .any(|w| { w == ["--upper", "scratch", "--scratch", "/opt/scratch.ext4"] }));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--workload-user", "1000:1000"]));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--memory-mib", "1024"]));
+        assert!(scratch_args.windows(2).any(|w| w == ["--timeout", "180"]));
+        assert!(scratch_args
+            .windows(2)
+            .any(|w| w == ["--layer-format", "gpt"]));
+    }
+
+    #[test]
+    fn nvx_parses_layer_format_and_rejects_unknown() {
+        assert_eq!(
+            parse_nvx_layer_format("erofs").unwrap(),
+            NvxLayerFormat::Erofs
+        );
+        assert_eq!(
+            parse_nvx_layer_format(" GPT ").unwrap(),
+            NvxLayerFormat::Gpt
+        );
+        for bad in ["", "ext4", "qcow2"] {
+            assert!(parse_nvx_layer_format(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nvx_guest_home_avoids_workspace_overlap_and_dsh_refuses_skipped_state() {
+        let sandbox_home = PathBuf::from("/data/llmman/sandbox/dsh");
+        let workspace = PathBuf::from("/home/llmman/project");
+        let dsh_state = [NvxStateDir {
+            host: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
+            guest: PathBuf::from("/home/llmman/.config/llmman/launch/dsh"),
+        }];
+        let plan = nvx_mounts("dsh", &workspace, &sandbox_home, &dsh_state, &[]).unwrap();
+        assert_eq!(plan.guest_home, NVX_GUEST_HOME_FALLBACK);
+        assert_eq!(plan.mounts[0].guest, NVX_GUEST_HOME_FALLBACK);
+
+        let overlapping_dsh = [NvxStateDir {
+            host: PathBuf::from("/data/llmman/sandbox/dsh/nested"),
+            guest: PathBuf::from("/data/llmman/sandbox/dsh/nested"),
+        }];
+        assert!(nvx_mounts("dsh", &workspace, &sandbox_home, &overlapping_dsh, &[]).is_err());
+    }
+
+    #[test]
+    fn nvx_apply_state_env_sets_missing_vars_and_preserves_overrides() {
+        let mut env = BTreeMap::new();
+        nvx_apply_state_env("openclaw", &[(0, "/home/me/.openclaw".into())], &mut env);
+        assert_eq!(env["OPENCLAW_STATE_DIR"], "/home/me/.openclaw");
+
+        let mut hermes = BTreeMap::new();
+        nvx_apply_state_env("hermes", &[(0, "/home/me/.hermes".into())], &mut hermes);
+        assert_eq!(hermes["HERMES_HOME"], "/home/me/.hermes");
+
+        let mut pi = BTreeMap::new();
+        pi.insert("PI_CODING_AGENT_DIR".into(), "/custom/pi".into());
+        nvx_apply_state_env("pi", &[(0, "/home/me/.pi/agent".into())], &mut pi);
+        assert_eq!(pi["PI_CODING_AGENT_DIR"], "/custom/pi");
+
+        let mut kimi = BTreeMap::new();
+        nvx_apply_state_env(
+            "kimi",
+            &[
+                (0, "/home/me/.kimi".into()),
+                (1, "/home/me/.kimi-code".into()),
+            ],
+            &mut kimi,
+        );
+        assert_eq!(kimi["KIMI_SHARE_DIR"], "/home/me/.kimi");
+        assert_eq!(kimi["KIMI_CODE_HOME"], "/home/me/.kimi-code");
+    }
+
+    #[test]
+    fn nvx_parses_memory_mib_and_timeout_and_rejects_invalid() {
+        assert_eq!(parse_nvx_memory_mib("1024").unwrap(), 1024);
+        assert_eq!(parse_nvx_memory_mib(" 512 ").unwrap(), 512);
+        for bad in ["", "0", "-1", "1024m", "999999999999"] {
+            assert!(parse_nvx_memory_mib(bad).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(parse_nvx_timeout("300").unwrap(), "300");
+        assert_eq!(parse_nvx_timeout(" 0.5 ").unwrap(), "0.5");
+        for bad in ["", "0", "-5", "nan", "inf", "1e400", "99999999", "abc"] {
+            assert!(parse_nvx_timeout(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nvx_parses_workload_user_and_rejects_root_or_invalid() {
+        assert_eq!(parse_nvx_workload_user("1000:1000").unwrap(), "1000:1000");
+        assert_eq!(
+            parse_nvx_workload_user(" 65534:65534 ").unwrap(),
+            "65534:65534"
+        );
+        for bad in [
+            "",
+            "1000",
+            "0:1000",
+            "1000:0",
+            "4294967295:1000",
+            "1000:4294967295",
+            "4294967296:1000",
+            "+1000:1000",
+            "root:root",
+            "1000:1000:1000",
+        ] {
+            assert!(
+                parse_nvx_workload_user(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_nvx_passes_private_env_file_rejects_symlink_git_and_returns_exit_code() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let sbx_home = tmp.path().join("sbx-home");
+        let state_real = tmp.path().join("state-real");
+        let state_dir = tmp.path().join("state-link");
+        let trace_args = tmp.path().join("args.txt");
+        let trace_env = tmp.path().join("env.json");
+        let trace_mode = tmp.path().join("mode.txt");
+        let trace_err = tmp.path().join("err.txt");
+        let fake_nvx = tmp.path().join("fake-nvx");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&state_real).unwrap();
+        symlink(&state_real, &state_dir).unwrap();
+
+        let script = format!(
+            "#!/bin/sh\nexec 2>\"{err}\"\nset -eu\nprintf '%s\\n' \"$@\" > \"{args}\"\nenv_file=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--environment-file\" ]; then shift; env_file=\"$1\"; fi\n  shift || true\ndone\nls -la \"$env_file\" >&2\ncp \"$env_file\" \"{env}\"\nprintf '%s' \"$env_file\" > \"{mode}\"\nexit 42\n",
+            err = trace_err.display(),
+            args = trace_args.display(),
+            env = trace_env.display(),
+            mode = trace_mode.display(),
+        );
+        std::fs::write(&fake_nvx, script).unwrap();
+        std::fs::set_permissions(&fake_nvx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let active = Active {
+            sandbox: Sandbox::Nvx,
+            integration: "claude".into(),
+            workspace: ws.clone(),
+            home: tmp.path().join("host-home"),
+            image: None,
+            nvx: Some(NvxConfig {
+                layer_path: tmp.path().join("ubuntu.erofs"),
+                layer_uuid: "f44a5d68-23d4-61bd-a100-d5349270aa59".into(),
+                layer_format: NvxLayerFormat::Erofs,
+                scratch: None,
+                workload_user: "1000:1000".into(),
+                memory_mib: Some(1024),
+                timeout: "180".into(),
+                hypervisor: "auto",
+            }),
+            state: vec![
+                State::Dir(state_dir),
+                State::Dir(tmp.path().join("host-home/.factory")),
+                // Nested: reached through the link above.
+                State::Dir(tmp.path().join("host-home/.factory/sessions")),
+            ],
+        };
+
+        let run_direct = |mut cmd: Command| Ok(cmd.status()?.code().unwrap_or(1));
+        let code = run_nvx_with(
+            &active,
+            &fake_nvx,
+            &sbx_home,
+            &ws,
+            Path::new("/usr/local/bin/claude"),
+            &strings(&["-p", "hi"]),
+            &[("OPENAI_API_KEY".into(), "sk-run-nvx-secret".into())],
+            &["CLEAR_ME"],
+            run_direct,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            42,
+            "fake-nvx stderr: {}",
+            std::fs::read_to_string(&trace_err).unwrap_or_default()
+        );
+
+        let args_text = std::fs::read_to_string(&trace_args).unwrap();
+        assert!(args_text.contains("--entrypoint\n/usr/bin/env\n"));
+        assert!(args_text.contains("--arg=-u\n--arg=CLEAR_ME\n--arg=--\n--arg=claude\n"));
+        assert!(args_text.contains("--workload-user\n1000:1000\n"));
+        assert!(args_text.contains("--memory-mib\n1024\n"));
+        assert!(args_text.contains("--timeout\n180\n"));
+        assert!(args_text.contains("--mount-deny\n"));
+        assert!(args_text.contains("--layer-format\nerofs\n"));
+        let state_mount = format!(
+            "{},{},rw\n",
+            tmp.path().join("state-link").display(),
+            tmp.path()
+                .join("state-real")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        assert!(
+            args_text.contains(&state_mount),
+            "missing {state_mount:?} in {args_text}"
+        );
+        assert!(!args_text.contains("sk-run-nvx-secret"));
+
+        let env_json = std::fs::read_to_string(&trace_env).unwrap();
+        assert!(env_json.contains("OPENAI_API_KEY=sk-run-nvx-secret"));
+        assert!(env_json.contains("HOME=/home/llmman"));
+        assert_eq!(
+            std::fs::read_link(sbx_home.join(".factory")).unwrap(),
+            tmp.path().join("host-home/.factory")
+        );
+        // A value in the developer's own environment wins.
+        let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
+            .unwrap_or_else(|_| tmp.path().join("state-link").display().to_string());
+        assert!(env_json.contains(&format!("CLAUDE_CONFIG_DIR={config_dir}")));
+        let env_file_path = std::fs::read_to_string(&trace_mode).unwrap();
+        let mode = std::fs::metadata(env_file_path.trim())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Replace .git with a symlink and confirm fail-closed refusal
+        let target = tmp.path().join("outside");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::remove_dir_all(ws.join(".git")).unwrap();
+        symlink(&target, ws.join(".git")).unwrap();
+        let err = run_nvx_with(
+            &active,
+            &fake_nvx,
+            &sbx_home,
+            &ws,
+            Path::new("/usr/local/bin/claude"),
+            &[],
+            &[],
+            &[],
+            run_direct,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must not be a symlink"), "{err}");
+    }
+
+    #[test]
+    fn nvx_runs_one_launch_per_home() {
+        let tmp = test_temp_dir("nvx-lock");
+        let home = tmp.join("nvx/claude");
+        let held = nvx_lock_home(&home).unwrap();
+        assert!(nvx_lock_home(&home).is_err());
+        // Not `drop`: a child another test is spawning may still share the
+        // descriptor, which would keep the lock.
+        held.unlock().unwrap();
+        assert!(nvx_lock_home(&home).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn nvx_names_mshv_only_when_kvm_is_missing() {
+        assert_eq!(nvx_hypervisor(true, true), "auto");
+        assert_eq!(nvx_hypervisor(true, false), "auto");
+        assert_eq!(nvx_hypervisor(false, true), "mshv");
+    }
+
+    #[test]
+    fn nvx_nulls_stdin_only_for_a_terminal() {
+        assert!(nvx_stdin_is_null(true));
+        assert!(!nvx_stdin_is_null(false));
+    }
+
+    #[test]
+    fn nvx_denies_git_metadata_inside_the_workspace_once() {
+        let mounts = nvx_mounts(
+            "claude",
+            Path::new("/w"),
+            Path::new("/s"),
+            &[],
+            &[
+                "/w/.git".into(),
+                "/w/meta/worktrees/a".into(),
+                "/w/meta".into(),
+                "/elsewhere/git".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            mounts.deny_git,
+            vec![PathBuf::from("/w/.git"), PathBuf::from("/w/meta")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvx_links_state_under_home_without_following_guest_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("sandbox-home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = Path::new("/host/.config/goose");
+
+        nvx_link_state(&home, Path::new(".config/goose"), target).unwrap();
+        nvx_link_state(&home, Path::new(".config/goose"), target).unwrap();
+        assert_eq!(
+            std::fs::read_link(home.join(".config/goose")).unwrap(),
+            target
+        );
+
+        // A directory in the way fails rather than leaving config unread.
+        std::fs::create_dir_all(home.join(".hermes/data")).unwrap();
+        assert!(nvx_link_state(&home, Path::new(".hermes"), target).is_err());
+
+        // A parent the guest swapped for a symlink is not written through.
+        std::os::unix::fs::symlink(&outside, home.join(".local")).unwrap();
+        assert!(nvx_link_state(&home, Path::new(".local/share/goose"), target).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn nvx_allows_nested_and_duplicate_state_through_symlinked_parents() {
+        let sandbox_home = PathBuf::from("/private/var/sandbox/nvx/droid");
+        let workspace = PathBuf::from("/private/var/ws");
+        let state = [
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory"),
+                host: PathBuf::from("/private/var/folders/me/.factory"),
+            },
+            // Nested under symlinked parent -> visible at same relative offset.
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory/sessions"),
+                host: PathBuf::from("/private/var/folders/me/.factory/sessions"),
+            },
+            // Duplicate symlinked dir -> visible at offset "".
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory"),
+                host: PathBuf::from("/private/var/folders/me/.factory"),
+            },
+        ];
+        let plan = nvx_mounts("droid", &workspace, &sandbox_home, &state, &[]).unwrap();
+        assert_eq!(plan.mounts.len(), 3);
+        assert_eq!(
+            plan.mounted_state,
+            vec![
+                (0, "/var/folders/me/.factory".to_string()),
+                (1, "/var/folders/me/.factory/sessions".to_string()),
+                (2, "/var/folders/me/.factory".to_string()),
+            ]
+        );
+
+        // Symlink inside .factory pointing somewhere else must still fail closed.
+        let escaped = [
+            state[0].clone(),
+            NvxStateDir {
+                guest: PathBuf::from("/var/folders/me/.factory/sub"),
+                host: PathBuf::from("/other/target"),
+            },
+        ];
+        assert!(nvx_mounts("droid", &workspace, &sandbox_home, &escaped, &[]).is_err());
+    }
+
+    #[test]
+    fn nvx_env_json_serializes_entries_and_rejects_bad_keys() {
+        let env = BTreeMap::from([
+            ("HOME".to_string(), NVX_GUEST_HOME.to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
+        ]);
+        let json = nvx_env_json(&env).unwrap();
+        let parsed: Vec<String> = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed,
+            vec!["HOME=/home/llmman", "OPENAI_API_KEY=sk-secret"]
+        );
+
+        let bad = BTreeMap::from([("BAD=KEY".to_string(), "v".to_string())]);
+        assert!(nvx_env_json(&bad).is_err());
+
+        let long = BTreeMap::from([("K".to_string(), "v".repeat(NVX_MAX_ARGUMENT_BYTES))]);
+        assert!(nvx_env_json(&long).is_err());
+        let many = (0..=NVX_MAX_ENV_ENTRIES)
+            .map(|i| (format!("K{i}"), String::new()))
+            .collect();
+        assert!(nvx_env_json(&many).is_err());
     }
 
     #[test]
