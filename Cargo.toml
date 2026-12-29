@@ -1,7 +1,7 @@
 [package]
 name = "llmman"
 # MAJOR.MINOR only: CI replaces PATCH with the commit count before building
-# and publishing (packaging/version.sh), so every commit on main ships as
+# and publishing (packaging/version.sh), so each release ships as
 # e.g. 0.1.324. Bump MAJOR or MINOR here to start a new series; leave PATCH 0.
 version = "0.1.0"
 edition = "2021"
