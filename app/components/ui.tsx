@@ -99,7 +99,7 @@ export function Field({
           spellCheck={false}
           secureTextEntry={secure && !shown}
           {...input}
-          accessibilityHint={error || hint || input.accessibilityHint}
+          accessibilityHint={error || input.accessibilityHint || hint}
           {...(Platform.OS === "web" && error ? ({ "aria-invalid": true } as object) : {})}
           style={[styles.input, { color: c.text }, style]}
         />

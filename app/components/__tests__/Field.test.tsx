@@ -42,3 +42,9 @@ it("keeps error precedence over caller accessibilityHint and aria-invalid", asyn
   expect(input.props["aria-invalid"]).toBe(true);
   expect(input.props.accessibilityHint).toBe("Wrong API key");
 });
+
+it("keeps caller accessibilityHint precedence over hint when there is no error", async () => {
+  await render(<Field label="API key" hint="Optional hint" accessibilityHint="Caller hint" />);
+  const input = screen.getByLabelText("API key");
+  expect(input.props.accessibilityHint).toBe("Caller hint");
+});
