@@ -7,6 +7,8 @@
 //
 // components/Markdown.tsx renders the tree; this file has no React.
 
+import isFullwidthCodePoint from "is-fullwidth-code-point";
+
 export type Inline =
   | { type: "text"; text: string }
   | { type: "br" }
@@ -39,7 +41,13 @@ export function parseMarkdown(source: string): Block[] {
 export function columnWidths(header: string[], rows: string[][]): number[] {
   function visibleLength(nodes: Inline[]): number {
     return nodes.reduce((length, node) => {
-      if (node.type === "text" || node.type === "code") return length + node.text.length;
+      if (node.type === "text" || node.type === "code") {
+        // Full-width glyphs (for example CJK) need about twice the space.
+        for (const character of node.text) {
+          length += isFullwidthCodePoint(character.codePointAt(0)!) ? 2 : character.length;
+        }
+        return length;
+      }
       if (node.type === "br") return length + 1;
       return length + visibleLength(node.children);
     }, 0);

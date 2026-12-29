@@ -78,6 +78,18 @@ describe("column widths", () => {
     );
   });
 
+  it("counts full-width characters in headings, body text and inline code as two", () => {
+    expect(
+      columnWidths(["中文表格測試", "B", "C"], [["short", "`こんにちは世界`", "안녕하세요世界"]]),
+    ).toEqual([112, 128, 128]);
+  });
+
+  it("keeps half-width text narrow and clamps long full-width cells", () => {
+    expect(columnWidths(["A", "B", "C"], [["ｶ".repeat(12), "Ａ".repeat(20), "漢".repeat(12)]])).toEqual([
+      112, 260, 208,
+    ]);
+  });
+
   it("handles short and extra cells without changing the number of columns", () => {
     expect(columnWidths(["A", "B"], [["short"], ["", "", "x".repeat(100)]])).toEqual([90, 90]);
   });
