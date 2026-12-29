@@ -259,6 +259,10 @@ The `model` in a `/v1/chat/completions`, `/v1/completions` or `/v1/responses`
 reply (every streamed chunk too) is the one the client asked for, not the
 path llama-server loaded the weights from.
 
+`suffix` on `/v1/completions` is refused with a 400 for a local model served
+by llama-server, which would ignore it. An empty or `null` one is accepted, and
+a provider or another engine is sent it as it came.
+
 A request bound for a provider loses llama-server's own fields
 (`repeat_penalty`, `top_k`, `min_p`, `chat_template_kwargs`, ...), which
 a strict provider would reject the whole request over; OpenAI's reasoning

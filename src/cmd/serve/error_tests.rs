@@ -285,6 +285,80 @@ async fn an_error_of_an_engine_or_a_provider_is_relayed_as_it_came() {
     }
 }
 
+/// llama-server ignores `suffix` on `/v1/completions`, so a local model it
+/// serves refuses one; another engine and a provider are sent it as it came.
+#[tokio::test]
+async fn completions_refuse_a_suffix_only_for_a_local_llama_server() {
+    let seen = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let app = {
+        let seen = seen.clone();
+        Router::new().fallback(move |axum::Json(body): axum::Json<Value>| async move {
+            seen.lock().unwrap().push(body);
+            axum::Json(json!({ "object": "text_completion", "choices": [] }))
+        })
+    };
+    // Each has a port of its own, by which the daemon tells them apart.
+    let mut ports = Vec::new();
+    for _ in 0..3 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports.push(listener.local_addr().unwrap().port());
+        let app = app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    let _held = HeldCatalog::at(&format!("http://127.0.0.1:{}/v1", ports[2]));
+    let state = test_state();
+    let llama = "docker.io/ai/llama:latest";
+    let vllm = "docker.io/ai/vllm:latest";
+    let provider = "llmman.provider/openai/gpt-6-luna";
+    let local = [(llama, Engine::LlamaServer), (vllm, Engine::Vllm)];
+    for ((model, engine), port) in local.into_iter().zip(ports) {
+        let mut loaded = running_model_fixture_with_engine(engine, None);
+        loaded.port = port;
+        let key = running_key(&state, model);
+        state.0.manager.lock().await.running.insert(key, loaded);
+    }
+
+    // When the llama-server model was last active, once no request holds it.
+    let idle_since = async || loop {
+        let key = running_key(&state, llama);
+        let mgr = state.0.manager.lock().await;
+        let loaded = &mgr.running[&key];
+        if loaded.in_flight == 0 {
+            break loaded.last_active;
+        }
+        drop(mgr);
+        tokio::task::yield_now().await;
+    };
+
+    for stream in [false, true] {
+        let ask = |model: &str, suffix: Value| {
+            let body = json!({ "model": model, "prompt": "a", "suffix": suffix, "stream": stream });
+            call(&state, "POST", "/v1/completions", body.to_string())
+        };
+        let before = idle_since().await;
+        let (status, _, reply) = ask(llama, json!("}")).await;
+        assert_eq!(status, 400);
+        let told = error_text(OpenAi, status, &reply, llama);
+        assert!(told.contains("suffix is not supported"), "{told}");
+        assert!(seen.lock().unwrap().is_empty(), "the engine was asked");
+        assert_eq!(idle_since().await, before, "a refusal is not activity");
+
+        for (model, suffix) in [
+            (llama, json!("")),
+            (llama, Value::Null),
+            (vllm, json!("}")),
+            (provider, json!("}")),
+        ] {
+            let (status, _, reply) = ask(model, suffix.clone()).await;
+            let label = format!("{model} {suffix}: {}", String::from_utf8_lossy(&reply));
+            assert_eq!(status, 200, "{label}");
+            let sent = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(sent.len(), 1, "{label}");
+            assert_eq!(sent[0]["suffix"], suffix, "{label}");
+        }
+    }
+}
+
 /// A registry on loopback: it takes any push whose repository is `ai/kept`,
 /// refuses the others, and holds no model.
 async fn registry() -> String {
