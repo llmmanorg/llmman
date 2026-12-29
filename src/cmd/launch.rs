@@ -691,14 +691,16 @@ pub(crate) fn canonical_integration(name: &str) -> Option<&'static str> {
     integration(name).map(|i| i.name)
 }
 
+/// Other names a launch accepts, with the integration each one means.
+const INTEGRATION_ALIASES: &[(&str, &str)] = &[("copilot-cli", "copilot"), ("muse-code", "muse")];
+
 /// The registry entry for a launch name, after resolving supported aliases.
 fn integration(name: &str) -> Option<&'static Integration> {
     let name = name.to_ascii_lowercase();
-    let canonical = match name.as_str() {
-        "copilot-cli" => "copilot",
-        "muse-code" => "muse",
-        other => other,
-    };
+    let canonical = INTEGRATION_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name.as_str(), |(_, id)| *id);
     INTEGRATIONS.iter().find(|i| i.name == canonical)
 }
 
@@ -806,14 +808,13 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     }
 }
 
-/// Fails, before anything is started or pulled, when `name`'s program is
-/// not there to run, looked up as its launcher will look for it (so an
-/// image-based `--sandbox`, prepared just before, counts as there). Cline
-/// installs itself on demand, and an unknown name is left to the
-/// launcher's own error.
+/// Fails, before anything is started or pulled, when `name` is no
+/// integration or its program is not there to run, looked up as its
+/// launcher will look for it (so an image-based `--sandbox`, prepared just
+/// before, counts as there). Cline installs itself on demand.
 fn check_installed(name: &str) -> anyhow::Result<()> {
     let Some(i) = integration(name) else {
-        return Ok(());
+        return Err(unknown_integration(name));
     };
     if i.name == "cline" || find_integration_binary(i).is_some() {
         return Ok(());
@@ -1104,9 +1105,28 @@ fn check_variant(model: &str, thinking: Option<&Thinking>, variant: &str) -> any
 }
 
 fn unknown_integration(name: &str) -> anyhow::Error {
+    let hint = closest_integration(name)
+        .map(|close| format!(". Did you mean {close:?}?"))
+        .unwrap_or_default();
     anyhow::anyhow!(
-        "unknown integration {name:?}\nRun 'llmman launch' without arguments to list supported integrations."
+        "unknown integration {name:?}{hint}\nRun 'llmman launch' without arguments to list supported integrations."
     )
+}
+
+/// The integration `name` is most likely a slip for, allowing about one
+/// edit per three characters, as provider suggestions do. A slip in an
+/// alias suggests the integration it means.
+fn closest_integration(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let length = name.chars().count();
+    INTEGRATIONS
+        .iter()
+        .map(|i| (i.name, i.name))
+        .chain(INTEGRATION_ALIASES.iter().copied())
+        .map(|(known, id)| (crate::providers::edit_distance(&name, known), known, id))
+        .filter(|(d, known, _)| d * 3 <= length.max(known.len()))
+        .min()
+        .map(|(_, _, id)| id)
 }
 
 /// Integrations whose launcher writes their configuration to files
@@ -1520,12 +1540,40 @@ fn server() -> String {
 mod tests {
     use super::*;
 
-    /// Cline installs itself, and a name launch does not know is left to
-    /// its own error, so neither is refused here whatever is on PATH.
+    /// Cline installs itself, so it is not refused here whatever is on PATH.
     #[test]
-    fn check_installed_leaves_cline_and_unknown_names_alone() {
+    fn check_installed_leaves_cline_alone() {
         assert!(check_installed("cline").is_ok());
-        assert!(check_installed("not-an-integration").is_ok());
+    }
+
+    /// A mistyped name is refused here, before the daemon starts and a model
+    /// is pulled, with the name it is closest to.
+    #[test]
+    fn check_installed_refuses_an_unknown_name_and_suggests_the_closest() {
+        let err = |name: &str| check_installed(name).unwrap_err().to_string();
+        for (typo, meant) in [
+            ("claud", "claude"),
+            ("opencod", "opencode"),
+            ("CLUADE", "claude"),
+            ("copilt-cli", "copilot"),
+            ("muse-cod", "muse"),
+        ] {
+            assert!(
+                err(typo).starts_with(&format!(
+                    "unknown integration {typo:?}. Did you mean {meant:?}?\n"
+                )),
+                "{}",
+                err(typo)
+            );
+        }
+        // The second one is three characters, but twelve bytes.
+        for unlike in ["not-an-integration", "😀😀😀"] {
+            assert!(
+                err(unlike).starts_with(&format!("unknown integration {unlike:?}\n")),
+                "{}",
+                err(unlike)
+            );
+        }
     }
 
     #[test]

@@ -851,7 +851,7 @@ const MAX_SUGGESTION_LEN: usize = 64;
 
 /// Levenshtein distance, two rows at a time. Run over ~180 short ids,
 /// and only once no substring matched.
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0; b.len() + 1];
