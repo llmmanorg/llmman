@@ -136,7 +136,8 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     let configured;
     let args = match args.integration.as_deref() {
         Some(name) => {
-            // An alias launches the integration it names.
+            // An alias launches the integration it names. Resolved once, here:
+            // everything after this sees the registered name only.
             let name = canonical_integration(name).unwrap_or(name);
             let (mut with_defaults, applied) =
                 apply_defaults(args, name, || crate::config::launch_defaults(name))?;
@@ -203,7 +204,6 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     // Before either arm starts the daemon; see `check_model_flag`.
     check_model_flag(name, args.model.as_deref(), &args.extra_args);
     if name.eq_ignore_ascii_case("copilot")
-        || name.eq_ignore_ascii_case("copilot-cli")
         || name.eq_ignore_ascii_case("droid")
         || name.eq_ignore_ascii_case("muse")
         || name.eq_ignore_ascii_case("pool")
@@ -336,17 +336,7 @@ fn integration_key() -> String {
 /// so promising the caller's wins would be false. Move it here if it
 /// turns out to take one.
 const MODEL_FLAG_FORWARDED: &[&str] = &[
-    "claude",
-    "qwen",
-    "goose",
-    "grok",
-    "cline",
-    "omp",
-    "copilot",
-    "copilot-cli",
-    "droid",
-    "muse",
-    "pool",
+    "claude", "qwen", "goose", "grok", "cline", "omp", "copilot", "droid", "muse", "pool",
 ];
 
 /// Says so when a `--model` after `--` is the one an integration in
@@ -371,8 +361,7 @@ fn check_model_flag(integration: &str, model: Option<&str>, extra_args: &[String
 /// claude spell it only `--model`; the other launchers also accept `-m`.
 fn has_forwarded_model_flag(integration: &str, extra_args: &[String]) -> bool {
     let name = integration.to_lowercase();
-    let short =
-        (!matches!(name.as_str(), "copilot" | "copilot-cli" | "claude" | "muse")).then_some("-m");
+    let short = (!matches!(name.as_str(), "copilot" | "claude" | "muse")).then_some("-m");
     MODEL_FLAG_FORWARDED.contains(&name.as_str())
         && has_flag(before_terminator(extra_args), "--model", short)
 }
@@ -447,7 +436,6 @@ fn declares_context_window(integration: &str) -> bool {
             | "muse"
             | "pool"
             | "copilot"
-            | "copilot-cli"
             | "goose"
             | "goose-desktop"
     )
@@ -889,7 +877,6 @@ const VARIANT_SPELLINGS: &[(&str, Option<&str>, &[&str])] = &[
     ("cline", Some("none"), &["low", "medium", "high"]),
     ("aider", Some("none"), EFFORT_LEVELS),
     ("copilot", None, LOW_TO_MAX),
-    ("copilot-cli", None, LOW_TO_MAX),
     ("hermes", Some("none"), EFFORT_LEVELS),
     ("qwen", Some("none"), LOW_TO_MAX),
     ("grok", Some("none"), EFFORT_LEVELS),
@@ -942,7 +929,7 @@ struct Effort<'a> {
 fn effort_args(integration: &str, effort: &str) -> Vec<String> {
     let flags: &[&str] = match integration {
         "claude" | "grok" => &["--effort"],
-        "copilot" | "copilot-cli" => &["--reasoning-effort"],
+        "copilot" => &["--reasoning-effort"],
         "pi" | "omp" | "cline" => &["--thinking"],
         "hermes" => &["--reasoning"],
         // Else aider drops the effort for a model it does not know.
@@ -1057,7 +1044,7 @@ fn launch(
         "omp" => omp::launch_omp(model, reasons, vision, models, extra_args),
         "cline" => cline::launch_cline(model, models, extra_args),
         "aider" => aider::launch_aider(model, api_key, models, extra_args),
-        "copilot" | "copilot-cli" => copilot::launch_copilot(model, api_key, models, extra_args),
+        "copilot" => copilot::launch_copilot(model, api_key, models, extra_args),
         "droid" => droid::launch_droid(model, api_key, vision, models, extra_args),
         "kimi" => kimi::launch_kimi(model, api_key, context_window, models, extra_args),
         "gemini" => gemini::launch_gemini(model, api_key, models, extra_args),
@@ -1178,7 +1165,7 @@ fn sandbox_state(name: &str) -> anyhow::Result<Vec<sandbox::State>> {
         "omp" => vec![Dir(omp::omp_agent_dir()?)],
         "cline" => vec![Dir(cline::cline_dir()?)],
         "aider" => vec![Dir(home.join(".aider"))],
-        "copilot" | "copilot-cli" => vec![
+        "copilot" => vec![
             Dir(env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"))),
             Dir(env_dir("GH_CONFIG_DIR").unwrap_or_else(|| config.join("gh"))),
         ],
@@ -1653,10 +1640,11 @@ mod tests {
     fn copilot_is_the_standalone_model_required_byok_integration() {
         let copilot = INTEGRATIONS.iter().find(|i| i.name == "copilot").unwrap();
         assert_eq!(copilot.binary, "copilot");
-        for id in ["copilot", "copilot-cli"] {
-            assert!(MODEL_FLAG_FORWARDED.contains(&id));
-            assert_eq!(effort_args(id, "high"), ["--reasoning-effort", "high"]);
-        }
+        assert!(MODEL_FLAG_FORWARDED.contains(&"copilot"));
+        assert_eq!(
+            effort_args("copilot", "high"),
+            ["--reasoning-effort", "high"]
+        );
     }
 
     #[test]
@@ -1699,7 +1687,6 @@ mod tests {
             let state = sandbox_state(i.name).unwrap();
             assert!(!state.is_empty(), "{} has no sandbox state", i.name);
         }
-        assert!(sandbox_state("copilot-cli").is_ok());
         assert!(sandbox_state("nope").is_err());
         for id in CONFIGURED_BY_FILE {
             assert!(
@@ -1969,7 +1956,6 @@ mod tests {
         assert!(declares_context_window("claude"));
         // copilot sizes its prompt budget and model list from it
         assert!(declares_context_window("copilot"));
-        assert!(declares_context_window("copilot-cli"));
         assert!(!declares_context_window("aider"));
     }
 
@@ -2629,6 +2615,26 @@ mod tests {
         for argv in [&["opencode", "-m", "x"][..], &["opencode", "-p", "x"]] {
             let args = launch_args(argv);
             apply_defaults(&args, "opencode", || Err("bad file")).expect("not consulted");
+        }
+    }
+
+    /// The checks after `run`'s first lines know registered names only.
+    #[test]
+    fn an_alias_is_launched_as_the_integration_it_names() {
+        for (alias, id) in INTEGRATION_ALIASES {
+            for rest in [
+                &["--variant", "none"][..],
+                &["--variant", "high", "--", "--model", "x"],
+                &["--sandbox", "nvx", "--optimizer", "tk"],
+            ] {
+                let refusal = |name: &str| {
+                    let argv = [&[name, "--model", "m"], rest].concat();
+                    run(&launch_args(&argv)).unwrap_err().to_string()
+                };
+                let expected = refusal(id);
+                assert_eq!(refusal(alias), expected, "{rest:?}");
+                assert_eq!(refusal(&alias.to_uppercase()), expected, "{rest:?}");
+            }
         }
     }
 
