@@ -1,0 +1,12 @@
+# Overlay for AMD GPUs: the ROCm image and the devices llmman itself
+# passes with `--device /dev/kfd --device /dev/dri --group-add video`
+# (docs/backends.md, "In a container"). The host needs the amdgpu driver
+# with `/dev/kfd`.
+services:
+  llmman:
+    image: docker.io/ai/llmman:${LLMMAN_TAG:-server-rocm}
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video

@@ -1,0 +1,15 @@
+# Overlay for NVIDIA GPUs: the CUDA image and the device llmman itself
+# asks for with `--gpus all` (docs/backends.md, "In a container"). The
+# host needs the NVIDIA Container Toolkit
+# (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+# For a CUDA 13 driver, pin the tag: LLMMAN_TAG=server-cuda13.
+services:
+  llmman:
+    image: docker.io/ai/llmman:${LLMMAN_TAG:-server-cuda}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
