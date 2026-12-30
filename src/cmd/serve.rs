@@ -3353,7 +3353,9 @@ async fn resolve_target(
             }
             (ModelPath::SafeTensors(dir), None) => {
                 let family = [&vllm_family_args(dir), tuned_args].concat();
-                let child = spawn_vllm_server(dir, port, model_ref, max_model_len, &family).await?;
+                let (child, tail) =
+                    spawn_vllm_server(dir, port, model_ref, max_model_len, &family).await?;
+                stderr_tail = Some(tail);
                 let pid = child.id();
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }

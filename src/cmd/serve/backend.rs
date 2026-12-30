@@ -1005,8 +1005,19 @@ pub(super) async fn spawn_vllm_server(
     model_name: &str,
     max_model_len: Option<u32>,
     family: &[String],
-) -> anyhow::Result<tokio::process::Child> {
+) -> anyhow::Result<(tokio::process::Child, OutputTail)> {
     let vllm = which_binary("vllm")?;
+    spawn_vllm_binary(&vllm, model_dir, port, model_name, max_model_len, family)
+}
+
+fn spawn_vllm_binary(
+    vllm: &Path,
+    model_dir: &Path,
+    port: u16,
+    model_name: &str,
+    max_model_len: Option<u32>,
+    family: &[String],
+) -> anyhow::Result<(tokio::process::Child, OutputTail)> {
     let args = vllm_serve_args_from_env(
         model_dir.to_str().context("non-UTF-8 model path")?,
         "127.0.0.1",
@@ -1015,10 +1026,7 @@ pub(super) async fn spawn_vllm_server(
         max_model_len,
         family,
     );
-    let mut cmd = grouped_command(&vllm, args);
-    crate::debug_log!("spawning {}: {:?}", vllm.display(), cmd);
-    crate::childproc::spawn_backend(&mut cmd)
-        .with_context(|| format!("spawn vllm from {}", vllm.display()))
+    spawn_piped(grouped_command(vllm, args), vllm, "vllm")
 }
 
 /// Set (`1`/`true`/...) to keep Cosmos3's safety guardrails on under
@@ -2929,6 +2937,56 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         assert_eq!(
             gguf_arm(false, false, false),
             GgufArm::LlamaServer { container: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_vllm_binary_reports_stderr_when_vllm_exits_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        #[cfg(unix)]
+        let script = {
+            let p = dir.path().join("vllm");
+            crate::testscript::write_executable(
+                &p,
+                "#!/bin/sh\n\
+                 echo 'ValueError: Model architectures [UnsupportedForCausalLM] are not supported' >&2\n\
+                 exit 1\n",
+            );
+            p
+        };
+        #[cfg(windows)]
+        let script = {
+            let p = dir.path().join("vllm.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\n\
+                 echo ValueError: Model architectures [UnsupportedForCausalLM] are not supported 1>&2\r\n\
+                 exit /b 1\r\n",
+            )
+            .unwrap();
+            p
+        };
+
+        let (child, tail) =
+            spawn_vllm_binary(&script, &model_dir, 40123, "Qwen/Qwen3-0.6B", None, &[]).unwrap();
+        let pid = child.id();
+        let mut process = ModelProcess::Local(Engine::Vllm, child, pid);
+        let err = wait_for_ready(&Client::new(), 40123, &mut process, Some(&tail))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exited before becoming ready (exit code 1)"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "ValueError: Model architectures [UnsupportedForCausalLM] are not supported"
+            ),
+            "{err}"
         );
     }
 }
