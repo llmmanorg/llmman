@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread::sleep;
+use std::time::Duration;
 use std::{env, fs};
 
 use sha2::{Digest, Sha256};
@@ -30,7 +32,9 @@ fn main() {
 }
 
 /// Fails the build on a download error or a hash mismatch: a tray icon that
-/// is blank or wrong is worse than no build. `curl` is on every target.
+/// is blank or wrong is worse than no build. `curl` is on every target, but
+/// `--retry` skips dropped connections and `--retry-all-errors` needs curl
+/// 7.71 (RHEL 8 has 7.61), so the retry is here.
 fn fetch(asset: &str, sha256: &str, out_dir: &Path) {
     let dst = out_dir.join(asset.trim_start_matches("llmman-desktop-"));
     let hash_ok = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == sha256;
@@ -39,12 +43,15 @@ fn fetch(asset: &str, sha256: &str, out_dir: &Path) {
     }
     let url = format!("{BASE}{asset}");
     let tmp = dst.with_extension("part");
-    let fetched = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--max-time", "60", "-o"])
-        .arg(&tmp)
-        .arg(&url)
-        .status()
-        .is_ok_and(|s| s.success());
+    let fetched = [0, 1, 2, 4].into_iter().any(|delay| {
+        sleep(Duration::from_secs(delay));
+        Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", "-o"])
+            .arg(&tmp)
+            .arg(&url)
+            .status()
+            .is_ok_and(|s| s.success())
+    });
     let bytes = fetched.then(|| fs::read(&tmp).ok()).flatten();
     let _ = fs::remove_file(&tmp);
     let Some(bytes) = bytes else {

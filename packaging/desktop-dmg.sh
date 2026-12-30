@@ -33,7 +33,7 @@ install -m 755 "$llmman" "$app/Contents/MacOS/llmman"
 # makes it and prints the sha256.
 icon="llmman-desktop-icon-512.png:97c10798327876bfe2937ee8c963632e5f777e39016f7fdcedceb3668acf271c"
 src=$work/${icon%:*}
-curl -fsSL --retry 5 -o "$src" "https://github.com/llmmanorg/llmman/releases/download/docs-assets/${icon%:*}" ||
+curl -fsSL --retry 5 --retry-all-errors -o "$src" "https://github.com/llmmanorg/llmman/releases/download/docs-assets/${icon%:*}" ||
 	die "could not download ${icon%:*}"
 printf '%s  %s\n' "${icon#*:}" "$src" | shasum -a 256 -c - >/dev/null ||
 	die "${icon%:*} does not match the sha256 pinned in this script"
