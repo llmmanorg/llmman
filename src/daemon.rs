@@ -1548,10 +1548,13 @@ fn new_pull_bar(total: u64, reference: &str, target: ProgressDrawTarget) -> Prog
 }
 
 /// POSTs `{"model": reference}` to `path` (e.g. "/api/pull" or "/api/push")
-/// on the local daemon and renders each streamed line to stderr as it
-/// arrives: a real byte-level progress bar for any line carrying a nonzero
-/// `total` (see ProgressLine), or a plain status line otherwise — matching
-/// how `llmman transfer`'s own mpb bars render foreground FFI progress.
+/// on the local daemon and renders each streamed line as it arrives: when
+/// stderr is a terminal, a byte-level progress bar for any line carrying a
+/// nonzero `total` (see ProgressLine); when stderr is not a terminal,
+/// periodic plain byte-progress lines on stderr (first update, each new
+/// 10% bucket, a drop of more than one bucket, a newly completed total, or
+/// every 30 seconds). Plain status lines go to stdout — matching how
+/// `llmman transfer`'s own mpb bars render foreground FFI progress.
 ///
 /// One case gets special-cased rather than handed to the animated bar:
 /// llmman's local store is content-addressed, so a very common pull is
@@ -1615,7 +1618,11 @@ pub fn stream_progress_with(
         );
     }
 
-    let mut progress = PullProgress::new(&shown, ProgressDrawTarget::stderr);
+    let mut progress = PullProgress::new(
+        &shown,
+        ProgressDrawTarget::stderr,
+        std::io::stderr().is_terminal(),
+    );
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     for line in std::io::BufReader::new(resp).lines() {
         let line = line.context("read response stream")?;
@@ -1634,11 +1641,19 @@ fn progress_client(carries_token: bool) -> anyhow::Result<reqwest::blocking::Cli
     builder.build().context("build http client")
 }
 
+/// Step and time bounds for plain progress lines when stderr is not a terminal.
+const PLAIN_PROGRESS_STEP_PCT: u64 = 10;
+const PLAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The state [`stream_progress_with`] keeps across a pull/push stream's
 /// lines, apart from the HTTP so it can be fed fake streams.
 struct PullProgress<'a> {
     reference: &'a str,
     draw_target: fn() -> ProgressDrawTarget,
+    stderr_is_tty: bool,
+    last_plain_bucket: Option<u64>,
+    last_plain_total: Option<u64>,
+    last_plain_at: Option<std::time::Instant>,
     saw_success: bool,
     pushed_digest: Option<String>,
     last_status: String,
@@ -1659,10 +1674,18 @@ struct PullProgress<'a> {
 }
 
 impl<'a> PullProgress<'a> {
-    fn new(reference: &'a str, draw_target: fn() -> ProgressDrawTarget) -> Self {
+    fn new(
+        reference: &'a str,
+        draw_target: fn() -> ProgressDrawTarget,
+        stderr_is_tty: bool,
+    ) -> Self {
         Self {
             reference,
             draw_target,
+            stderr_is_tty,
+            last_plain_bucket: None,
+            last_plain_total: None,
+            last_plain_at: None,
             saw_success: false,
             pushed_digest: None,
             last_status: String::new(),
@@ -1672,6 +1695,44 @@ impl<'a> PullProgress<'a> {
             instant_total: None,
             had_bar: false,
         }
+    }
+
+    /// Prints a plain progress line to `err` when stderr is not a terminal,
+    /// at the first byte update and whenever progress crosses a 10% bucket,
+    /// drops by more than one bucket, finishes a new total, or 30s passes.
+    fn maybe_print_plain_progress(
+        &mut self,
+        completed: u64,
+        total: u64,
+        now: std::time::Instant,
+        err: &mut dyn std::io::Write,
+    ) {
+        if self.stderr_is_tty || total == 0 {
+            return;
+        }
+        let pct = (u128::from(completed) * 100 / u128::from(total)) as u64;
+        let bucket = pct / PLAIN_PROGRESS_STEP_PCT;
+        let first = self.last_plain_bucket.is_none();
+        let bucket_changed = self
+            .last_plain_bucket
+            .is_some_and(|last| bucket > last || last > bucket + 1);
+        let total_completed = completed == total && self.last_plain_total != Some(total);
+        let timed_out = self
+            .last_plain_at
+            .is_some_and(|last| now.saturating_duration_since(last) >= PLAIN_PROGRESS_INTERVAL);
+        if !(first || bucket_changed || total_completed || timed_out) {
+            return;
+        }
+        let _ = writeln!(
+            err,
+            "{}: {} of {} ({pct}%)",
+            self.reference,
+            crate::fmt::human_size(completed),
+            crate::fmt::human_size(total),
+        );
+        self.last_plain_bucket = Some(bucket);
+        self.last_plain_total = Some(total);
+        self.last_plain_at = Some(now);
     }
 
     /// Prints the pending "already have it" line, if any.
@@ -1794,6 +1855,7 @@ impl<'a> PullProgress<'a> {
                 .get_or_insert_with(|| new_pull_bar(total, reference, draw_target()));
             pb.set_length(total);
             pb.set_position(completed);
+            self.maybe_print_plain_progress(completed, total, std::time::Instant::now(), err);
             return Ok(());
         }
         // No byte counts on this line: finish/clear any bar in progress
@@ -3910,7 +3972,11 @@ mod tests {
     }
 
     fn pull_stream(reference: &str, lines: &[&str]) -> Pulled {
-        let mut progress = PullProgress::new(reference, ProgressDrawTarget::hidden);
+        pull_stream_with_tty(reference, lines, true)
+    }
+
+    fn pull_stream_with_tty(reference: &str, lines: &[&str], stderr_is_tty: bool) -> Pulled {
+        let mut progress = PullProgress::new(reference, ProgressDrawTarget::hidden, stderr_is_tty);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut bars = Vec::new();
         for line in lines {
@@ -4222,6 +4288,152 @@ mod tests {
         assert_eq!(
             pulled.result.unwrap_err().to_string(),
             "nope:1: pull model manifest: file does not exist"
+        );
+    }
+
+    #[test]
+    fn non_tty_stream_prints_periodic_plain_progress_to_stderr() {
+        const TOTAL: u64 = 1_000_000_000;
+        let mut raw = vec![r#"{"status":"pulling manifest"}"#.to_string()];
+        for pct in 0..=100u64 {
+            let completed = TOTAL * pct / 100;
+            raw.push(format!(
+                r#"{{"status":"pulling","total":{TOTAL},"completed":{completed}}}"#
+            ));
+        }
+        raw.push(r#"{"status":"success"}"#.to_string());
+        let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+
+        let pulled = pull_stream_with_tty("qwen3.8", &refs, false);
+        assert_eq!(pulled.out, "pulling manifest\nsuccess\n");
+        let lines: Vec<&str> = pulled.err.lines().collect();
+        let expected: Vec<String> = (0..=100u64)
+            .step_by(10)
+            .map(|pct| {
+                format!(
+                    "qwen3.8: {} of {} ({pct}%)",
+                    crate::fmt::human_size(TOTAL * pct / 100),
+                    crate::fmt::human_size(TOTAL)
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(pulled.result.is_ok());
+    }
+
+    #[test]
+    fn non_tty_stream_already_complete_prints_no_plain_progress() {
+        let pulled = pull_stream_with_tty(
+            "m:1",
+            &[
+                r#"{"status":"pulling manifest"}"#,
+                r#"{"status":"pulling","total":5000000,"completed":5000000}"#,
+                r#"{"status":"success"}"#,
+            ],
+            false,
+        );
+        assert_eq!(
+            pulled.out,
+            "pulling manifest\nAlready have m:1 (5.0 MB)\nsuccess\n"
+        );
+        assert_eq!(pulled.err, "");
+        assert!(pulled.result.is_ok());
+    }
+
+    #[test]
+    fn tty_stream_prints_no_plain_progress_lines() {
+        const TOTAL: u64 = 1_000_000_000;
+        let mut raw = vec![r#"{"status":"pulling manifest"}"#.to_string()];
+        for pct in 0..=100u64 {
+            let completed = TOTAL * pct / 100;
+            raw.push(format!(
+                r#"{{"status":"pulling","total":{TOTAL},"completed":{completed}}}"#
+            ));
+        }
+        raw.push(r#"{"status":"success"}"#.to_string());
+        let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+
+        let pulled = pull_stream_with_tty("qwen3.8", &refs, true);
+        assert_eq!(pulled.out, "pulling manifest\nsuccess\n");
+        assert_eq!(pulled.err, "");
+        assert!(pulled.result.is_ok());
+    }
+
+    #[test]
+    fn non_tty_progress_prints_after_interval_without_crossing_ten_percent() {
+        let mut progress = PullProgress::new("qwen3.8", ProgressDrawTarget::hidden, false);
+        let mut err = Vec::new();
+        let start = std::time::Instant::now();
+        let total = 4_800_000_000u64;
+
+        progress.maybe_print_plain_progress(0, total, start, &mut err);
+        progress.maybe_print_plain_progress(
+            total / 100,
+            total,
+            start + std::time::Duration::from_secs(29),
+            &mut err,
+        );
+        progress.maybe_print_plain_progress(
+            total * 2 / 100,
+            total,
+            start + std::time::Duration::from_secs(30),
+            &mut err,
+        );
+
+        let printed = String::from_utf8(err).unwrap();
+        assert_eq!(
+            printed,
+            format!(
+                "qwen3.8: 0 B of 4.8 GB (0%)\nqwen3.8: {} of 4.8 GB (2%)\n",
+                crate::fmt::human_size(total * 2 / 100)
+            )
+        );
+    }
+
+    #[test]
+    fn non_tty_progress_prints_after_total_grows_or_progress_drops_without_jitter_spam() {
+        // Total grows when a new layer arrives after the previous total hit 100%.
+        let mut progress = PullProgress::new("m:1", ProgressDrawTarget::hidden, false);
+        let mut err = Vec::new();
+        let now = std::time::Instant::now();
+        for (completed, total) in [(0, 100), (100, 100), (100, 1000), (550, 1000), (1000, 1000)] {
+            progress.maybe_print_plain_progress(completed, total, now, &mut err);
+        }
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "m:1: 0 B of 100 B (0%)\n\
+             m:1: 100 B of 100 B (100%)\n\
+             m:1: 100 B of 1.0 kB (10%)\n\
+             m:1: 550 B of 1.0 kB (55%)\n\
+             m:1: 1.0 kB of 1.0 kB (100%)\n"
+        );
+
+        // Retry drops progress from 90% to 10%, then climbs back to 100%.
+        let mut progress = PullProgress::new("m:1", ProgressDrawTarget::hidden, false);
+        let mut err = Vec::new();
+        for completed in [90, 10, 50, 100] {
+            progress.maybe_print_plain_progress(completed, 100, now, &mut err);
+        }
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "m:1: 90 B of 100 B (90%)\n\
+             m:1: 10 B of 100 B (10%)\n\
+             m:1: 50 B of 100 B (50%)\n\
+             m:1: 100 B of 100 B (100%)\n"
+        );
+
+        // Small boundary jitter (10% -> 9% -> 10%) does not emit extra lines.
+        let mut progress = PullProgress::new("m:1", ProgressDrawTarget::hidden, false);
+        let mut err = Vec::new();
+        for completed in [10, 9, 10] {
+            progress.maybe_print_plain_progress(completed, 100, now, &mut err);
+        }
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "m:1: 10 B of 100 B (10%)\n"
         );
     }
 }
