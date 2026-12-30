@@ -1984,9 +1984,12 @@ async fn embed_via_backend(
             ),
         )
     };
-    if inputs.is_empty() {
+    let task = if inputs.is_empty() {
         inference::note_no_inference();
-    }
+        Task::Other
+    } else {
+        Task::Embed
+    };
     // Before ensure_model, as proxy_openai_passthrough does, so a known
     // MLX model isn't loaded for a request that can't succeed.
     if !crate::providers::is_remote_ref(model_ref) {
@@ -2001,7 +2004,7 @@ async fn embed_via_backend(
         ..LoadOptions::default()
     };
     let (model, target, guard) =
-        ensure_model_for(state, model_ref, Some(headers), opts, Task::Embed).await?;
+        ensure_model_for(state, model_ref, Some(headers), opts, task).await?;
     let loaded = started.elapsed();
     if !target.is_remote() && would_use_mlx(state, &model).await.is_some() {
         return Err(mlx_unsupported(&model));

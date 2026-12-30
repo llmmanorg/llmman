@@ -3013,12 +3013,20 @@ async fn resolve_target(
             return Err(refusal);
         }
     }
+    // Without an architecture we can't look up {arch}.pooling_type.
+    let architecture = gguf_info.as_ref().and_then(|info| info.architecture());
+    if task == Task::Embed && architecture.is_some() && embedding_ctx.is_none() {
+        return Err(AppError::status(
+            StatusCode::BAD_REQUEST,
+            ollama::not_embedding_model(model_ref),
+        ));
+    }
     // A speech model is the speech worker's whatever LLMMAN_GGUF_ENGINE says.
     let ds4 = !speech
         && gguf_goes_to_ds4(
             gguf_engine_from_env(),
             &model_path,
-            gguf_info.as_ref().and_then(|info| info.architecture()),
+            architecture,
             embedding_ctx.is_some(),
             decision,
             backend::ds4_server_on_path,
