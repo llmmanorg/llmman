@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::anthropic::sampling_compat;
 use super::messages::content_text;
+use super::types::{OAIChatRequest, OAIMessage};
 use crate::providers::Wire;
 use crate::reasoning::{apply_to_chat, Facts, Target};
 
@@ -272,6 +273,47 @@ pub fn output_limit_field(provider: &str) -> &'static str {
     }
 }
 
+/// What [`ask_for_json`] adds to the prompt.
+const JSON_INSTRUCTION: &str = "Respond in JSON.";
+
+/// Asks for JSON in the prompt of a JSON-mode request that never mentions it:
+/// OpenAI refuses `json_object` otherwise, and the Anthropic wire has no such
+/// mode. For a provider only; a local engine constrains the output itself.
+///
+/// The instruction joins the first system message, since some models take only
+/// one, or becomes a leading one.
+pub(crate) fn ask_for_json(req: &mut OAIChatRequest) {
+    let json_mode = req
+        .response_format
+        .as_ref()
+        .is_some_and(|format| format["type"] == "json_object");
+    let mentioned = |m: &OAIMessage| {
+        content_text(&m.content)
+            .to_ascii_lowercase()
+            .contains("json")
+    };
+    if !json_mode || req.messages.iter().any(mentioned) {
+        return;
+    }
+    let system = req
+        .messages
+        .iter_mut()
+        .find(|m| matches!(m.role.as_str(), "system" | "developer"));
+    match system.map(|m| &mut m.content) {
+        Some(Value::Array(parts)) => {
+            parts.push(serde_json::json!({ "type": "text", "text": JSON_INSTRUCTION }));
+        }
+        Some(Value::String(text)) if !text.is_empty() => {
+            text.push_str("\n\n");
+            text.push_str(JSON_INSTRUCTION);
+        }
+        Some(empty) => *empty = JSON_INSTRUCTION.into(),
+        None => req
+            .messages
+            .insert(0, OAIMessage::text("system", JSON_INSTRUCTION)),
+    }
+}
+
 /// The provider a chat completion is bound for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upstream<'a> {
@@ -376,6 +418,103 @@ mod tests {
         assert_eq!(output_limit_field("openai"), "max_completion_tokens");
         for provider in ["groq", "openai-compatible", "anthropic", ""] {
             assert_eq!(output_limit_field(provider), "max_tokens", "{provider}");
+        }
+    }
+
+    /// The messages of a request in `format`, after [`ask_for_json`].
+    fn asked_for_json(format: Value, messages: &[(&str, Value)]) -> Value {
+        let mut req = OAIChatRequest {
+            messages: messages
+                .iter()
+                .map(|(role, content)| OAIMessage {
+                    content: content.clone(),
+                    ..OAIMessage::text(*role, "")
+                })
+                .collect(),
+            response_format: (!format.is_null()).then_some(format),
+            ..Default::default()
+        };
+        ask_for_json(&mut req);
+        serde_json::to_value(req.messages).unwrap()
+    }
+
+    #[test]
+    fn json_mode_is_asked_for_in_the_one_system_message() {
+        use serde_json::json;
+        let user = ("user", json!("List three colors"));
+        let asked =
+            |messages: &[(&str, Value)]| asked_for_json(json!({ "type": "json_object" }), messages);
+        assert_eq!(
+            asked(std::slice::from_ref(&user)),
+            json!([
+                { "role": "system", "content": "Respond in JSON." },
+                { "role": "user", "content": "List three colors" }
+            ])
+        );
+        let image = json!({ "type": "image_url", "image_url": { "url": "data:," } });
+        for (role, content, want) in [
+            (
+                "system",
+                json!("Be terse."),
+                json!("Be terse.\n\nRespond in JSON."),
+            ),
+            (
+                "developer",
+                json!("Be terse."),
+                json!("Be terse.\n\nRespond in JSON."),
+            ),
+            ("system", json!(""), json!("Respond in JSON.")),
+            (
+                "system",
+                json!([image]),
+                json!([image, { "type": "text", "text": "Respond in JSON." }]),
+            ),
+        ] {
+            // Wherever it is, it stays the only one.
+            for at in [0, 1] {
+                let mut messages = vec![user.clone()];
+                messages.insert(at, (role, content.clone()));
+                let got = asked(&messages);
+                assert_eq!(got.as_array().unwrap().len(), 2, "{got}");
+                assert_eq!(got[at], json!({ "role": role, "content": want }));
+            }
+        }
+    }
+
+    #[test]
+    fn json_mode_is_asked_for_only_when_no_text_mentions_it() {
+        use serde_json::json;
+        let object = json!({ "type": "json_object" });
+        // Base64 can spell the word; only text counts as a mention.
+        let image = json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,JSON" }
+        });
+        for (format, messages, added) in [
+            (object.clone(), vec![("user", json!("hi"))], true),
+            (object.clone(), vec![("user", json!([image]))], true),
+            (object.clone(), vec![("user", json!("as json"))], false),
+            (object.clone(), vec![("user", json!("as Json"))], false),
+            (
+                object.clone(),
+                vec![("system", json!("Use JSON.")), ("user", json!("hi"))],
+                false,
+            ),
+            (
+                object,
+                vec![("user", json!([image, { "type": "text", "text": "JSON?" }]))],
+                false,
+            ),
+            (
+                json!({ "type": "json_schema", "json_schema": {} }),
+                vec![("user", json!("hi"))],
+                false,
+            ),
+            (Value::Null, vec![("user", json!("hi"))], false),
+        ] {
+            let before = asked_for_json(Value::Null, &messages);
+            let after = asked_for_json(format.clone(), &messages);
+            assert_eq!(after != before, added, "{format} {messages:?}");
         }
     }
 

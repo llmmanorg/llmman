@@ -187,7 +187,9 @@ unload fails with 503 and the model stays listed.
 the way back in), `images` (vision, base64, same as Ollama's own wire
 format), `think`, and `format` (`"json"` or a JSON Schema object, for
 constrained structured output). Any other `format` is refused with a 400;
-`null` and `""` count as none. `/api/generate` takes `system` and
+`null` and `""` count as none. With `"json"`, a hosted model whose messages
+never mention JSON is also told to respond in it, since OpenAI refuses the
+request otherwise. `/api/generate` takes `system` and
 `images` too; `raw`, `suffix` and `template` are refused with a 400,
 since llmman leaves templating to the backend.
 

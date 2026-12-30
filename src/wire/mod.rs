@@ -459,7 +459,10 @@ pub fn translate_request(
         }
         Dialect::Gemini => {
             let request: gemini::GeminiRequest = serde_json::from_value(body.clone())?;
-            let chat = gemini::gemini_oai_request(target.model.clone(), &request)?;
+            let mut chat = gemini::gemini_oai_request(target.model.clone(), &request)?;
+            if target.provider.is_some() {
+                openai::ask_for_json(&mut chat);
+            }
             (serde_json::to_value(chat)?, false)
         }
         Dialect::Ollama => ollama_to_chat(body, target, &mut reply)?,
@@ -542,6 +545,9 @@ fn ollama_to_chat(
         (chat, ollama::Endpoint::Generate, req.stream)
     };
     request.stream_options = Some(json!({ "include_usage": true }));
+    if target.provider.is_some() {
+        openai::ask_for_json(&mut request);
+    }
     reply.ollama = Some(endpoint);
     Ok((serde_json::to_value(request)?, stream))
 }
@@ -1558,6 +1564,59 @@ mod tests {
             assert!(failed, "{dialect:?}");
             let object: Value = serde_json::from_str(&out).unwrap();
             assert!(object.get("error").is_some(), "{dialect:?}: {out}");
+        }
+    }
+
+    /// JSON mode without a schema is also asked for in the prompt, of a
+    /// provider and for the dialects whose clients do not know OpenAI's rule.
+    #[test]
+    fn json_mode_from_gemini_and_ollama_is_asked_of_a_provider_in_the_prompt() {
+        let text = "List three colors";
+        let messages = json!([{ "role": "user", "content": text }]);
+        let object = json!({ "type": "json_object" });
+        for (dialect, body, asked) in [
+            (
+                Dialect::Gemini,
+                json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": text }] }],
+                    "generationConfig": { "responseMimeType": "application/json" },
+                }),
+                true,
+            ),
+            (
+                Dialect::Ollama,
+                json!({ "model": "m", "messages": messages, "format": "json" }),
+                true,
+            ),
+            (
+                Dialect::Ollama,
+                json!({ "model": "m", "prompt": text, "format": "json" }),
+                true,
+            ),
+            (
+                Dialect::OpenAi,
+                json!({ "model": "m", "messages": messages, "response_format": object }),
+                false,
+            ),
+            (
+                Dialect::Responses,
+                json!({ "model": "m", "input": text, "text": { "format": object } }),
+                false,
+            ),
+        ] {
+            let sent = |wire: Wire, target: &Target| {
+                translate_request(dialect, wire, &body, target)
+                    .unwrap()
+                    .body
+            };
+            let hosted = Target::new("up").provider("groq");
+            let chat = sent(Wire::OpenAi, &hosted);
+            assert_eq!(chat["response_format"], object, "{body}");
+            assert_eq!(chat["messages"][0]["role"] == "system", asked, "{chat}");
+            let claude = sent(Wire::Anthropic, &Target::new("up").provider("anthropic"));
+            assert_eq!(claude.get("system").is_some(), asked, "{claude}");
+            let local = sent(Wire::OpenAi, &Target::new("up"));
+            assert_eq!(local["messages"][0]["role"], "user", "{local}");
         }
     }
 
