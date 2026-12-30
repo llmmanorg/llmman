@@ -28,11 +28,15 @@ enum Api {
 
 /// By path, not by route: a 401 or a 404 has no route.
 fn api_of(path: &str) -> Option<Api> {
-    let mut segments = path.trim_start_matches('/').split('/');
+    // A wrong base URL has `/v1` twice, or not at all.
+    let once = path.strip_prefix("/v1").filter(|p| p.starts_with("/v1/"));
+    let mut segments = once.unwrap_or(path).trim_start_matches('/').split('/');
     match (segments.next()?, segments.next()) {
-        ("v1", Some("messages")) => Some(Api::Anthropic),
+        ("v1", Some("messages")) | ("messages", _) => Some(Api::Anthropic),
         // `/audio/*` is `/v1/audio/*` under another name.
-        ("v1" | "audio", _) => Some(Api::OpenAi),
+        ("v1" | "audio" | "chat" | "completions" | "embeddings" | "responses", _) => {
+            Some(Api::OpenAi)
+        }
         ("gemini", _) => Some(Api::Gemini),
         _ => None,
     }

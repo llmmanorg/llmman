@@ -55,15 +55,27 @@ pub(super) async fn handle_page(method: Method, uri: Uri, headers: HeaderMap) ->
     if !is_page(&method, uri.path(), &headers) {
         // `/llmman/*` stays empty: that is how a client tells a route an
         // older daemon lacks from an answer of the route itself.
-        return match first_segment(uri.path()) {
-            "api" | "v1" | "audio" | "gemini" => {
-                AppError::status(StatusCode::NOT_FOUND, format!("no route {}", uri.path()))
-                    .into_response()
-            }
-            _ => StatusCode::NOT_FOUND.into_response(),
+        return match no_route_message(uri.path()) {
+            Some(message) => AppError::status(StatusCode::NOT_FOUND, message).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
         };
     }
     serve_index(&headers).await
+}
+
+fn no_route_message(path: &str) -> Option<String> {
+    match path {
+        "/chat/completions" | "/completions" | "/embeddings" | "/responses" | "/messages" => Some(
+            format!("no route {path}; did you mean /v1{path}? Add /v1 to the base URL"),
+        ),
+        _ if path.starts_with("/v1/v1/") => Some(format!(
+            "no route {path}; the base URL has /v1 twice, remove one"
+        )),
+        _ => match first_segment(path) {
+            "api" | "v1" | "audio" | "gemini" => Some(format!("no route {path}")),
+            _ => None,
+        },
+    }
 }
 
 /// First path segments the daemon's own routes live under. The fallback
@@ -360,7 +372,33 @@ mod tests {
         ] {
             let r = html(reqwest::Method::GET, path).send().await.unwrap();
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+            if path == "/llmman/nope" {
+                assert!(r.bytes().await.unwrap().is_empty());
+            }
         }
+        for path in [
+            "/chat/completions",
+            "/completions",
+            "/embeddings",
+            "/responses",
+            "/messages",
+        ] {
+            let r = html(reqwest::Method::POST, path).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+            let expected =
+                format!("no route {path}; did you mean /v1{path}? Add /v1 to the base URL");
+            assert!(r.text().await.unwrap().contains(&expected), "{path}");
+        }
+        let r = html(reqwest::Method::POST, "/v1/v1/messages")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert!(r
+            .text()
+            .await
+            .unwrap()
+            .contains("no route /v1/v1/messages; the base URL has /v1 twice, remove one"));
         let post = html(reqwest::Method::POST, "/models").send().await.unwrap();
         assert_eq!(post.status(), StatusCode::NOT_FOUND);
         let curl = client.get(format!("{url}/models")).send().await.unwrap();
