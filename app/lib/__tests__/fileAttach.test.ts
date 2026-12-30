@@ -1,5 +1,5 @@
-import { readTextFiles } from "@/lib/fileAttach";
-import { MAX_FILES, MAX_READ_BYTES } from "@/lib/files";
+import { fitTextFiles, readTextFiles } from "@/lib/fileAttach";
+import { MAX_FILES, MAX_READ_BYTES, MAX_TOTAL_CHARS } from "@/lib/files";
 
 jest.mock("expo-document-picker", () => ({ getDocumentAsync: jest.fn() }));
 jest.mock("expo-file-system", () => ({ File: class {} }));
@@ -63,4 +63,28 @@ it("reports a file that cannot be read", async () => {
     },
   ]);
   expect(out.problems).toEqual(["denied"]);
+});
+
+it("reports a file that no longer fits after a concurrent selection fills the last slot", async () => {
+  const picked = await readTextFiles([file("a.txt", "a"), file("b.txt", "b")]);
+  const have = Array(MAX_FILES - 1).fill({ name: "prior.txt", text: "x", bytes: 1, truncated: false });
+  const out = fitTextFiles(picked, have);
+  expect(out.files).toEqual([picked.files[0]]);
+  expect(out.problems).toEqual([expect.stringMatching(/files fit/)]);
+});
+
+it("shares the remaining characters across the selected files and preserves read errors", async () => {
+  const picked = await readTextFiles([
+    file("bad.pdf", ""),
+    file("a.txt", "a"),
+    file("b.txt", "bc"),
+    file("c.txt", "d"),
+  ]);
+  const have = [{ name: "prior.txt", text: "x".repeat(MAX_TOTAL_CHARS - 2), bytes: 1, truncated: false }];
+  const out = fitTextFiles(picked, have);
+  expect(out.files).toEqual([picked.files[0], { name: "b.txt", text: "b", bytes: 2, truncated: true }]);
+  expect(out.problems).toEqual([
+    expect.stringMatching(/bad.pdf/),
+    expect.stringMatching(/c.txt did not fit/),
+  ]);
 });
