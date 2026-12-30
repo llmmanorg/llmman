@@ -2108,6 +2108,50 @@ fn a_mistyped_model_name_is_answered_with_the_stored_one() {
     }
 }
 
+/// `ls --json` prints one array a script can parse, whether or not the store
+/// holds a model.
+#[test]
+fn ls_json_lists_the_store_as_an_array() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    let store = OciStore::open(&store_path).unwrap();
+    let ls = |args: &[&str]| -> serde_json::Value {
+        let out = llmman_with_store(home.path(), &store_path)
+            .args(["ls", "--json"])
+            .args(args)
+            .output()
+            .expect("spawn llmman");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+    };
+    assert_eq!(ls(&[]), serde_json::json!([]));
+
+    store
+        .build(
+            src.path(),
+            "docker.io/test/json:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let image = &store.list().unwrap()[0];
+    let all = ls(&[]);
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["name"], "docker.io/test/json:latest");
+    assert_eq!(all[0]["digest"], image.digest);
+    assert_eq!(all[0]["size"], image.size);
+    let modified = all[0]["modified"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(modified).is_ok());
+    assert_eq!(ls(&["no-such-model"]), serde_json::json!([]));
+}
+
 #[test]
 fn build_honors_source_date_epoch_for_reproducible_manifest() {
     let home = tempfile::tempdir().unwrap();

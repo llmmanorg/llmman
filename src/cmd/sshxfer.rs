@@ -270,8 +270,11 @@ pub fn pull(remote: &Remote, as_name: Option<&str>, ssh: &SshArgs, xfer: &XferAr
     Ok(())
 }
 
-pub fn list(remote: &Remote, ssh: &SshArgs, format: Option<&str>) -> Result<()> {
+pub fn list(remote: &Remote, ssh: &SshArgs, format: Option<&str>, json: bool) -> Result<()> {
     let images = client::listing_images(client::list(remote, &ssh.opts()?)?);
+    if json {
+        return crate::pager::emit("list", &super::list::render_json(&images)?, false);
+    }
     if !images.is_empty() {
         print!("{}", super::list::render_images(&images, format)?);
     }
