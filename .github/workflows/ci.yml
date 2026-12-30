@@ -324,7 +324,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
             -e HOME=/p -e CARGO_TARGET_DIR=/p/target -e GOTOOLCHAIN=local -e GOARCH="$goarch" \
-            -e CARGO_BUILD_JOBS -e RUST_VERSION -e LLMMAN_GIT_DESCRIBE -e LLMMAN_LLAMA_IMAGE_DIGESTS "$image" bash -euxc '
+            -e CARGO_BUILD_JOBS -e RUST_VERSION -e GITHUB_REPOSITORY -e LLMMAN_GIT_DESCRIBE -e LLMMAN_LLAMA_IMAGE_DIGESTS "$image" bash -euxc '
               go=go$(awk "\$1 == \"go\" { print \$2; exit }" go-shim/go.mod)
               url=https://dl.google.com/go/$go.linux-$GOARCH.tar.gz
               . packaging/retry.sh # curl 7.61 here has no --retry-all-errors
@@ -1496,7 +1496,7 @@ jobs:
       - name: Check desktop icon pins
         run: |
           python3 - <<'PY'
-          import hashlib, re, urllib.request
+          import hashlib, os, re, subprocess
           pin = re.compile(r"(llmman-desktop-[\w-]+\.png)\W+(?:sha256\W+)?([0-9a-f]{64})")
           files = ["desktop/build.rs", "packaging/desktop-dmg.sh", "packaging/desktop-msix.ps1", "packaging/homebrew/Formula/llmman-desktop.rb.in"]
           pins = {}
@@ -1507,7 +1507,9 @@ jobs:
           assert set(pins) == made, f"pinned {sorted(pins)}, generate-assets.py makes {sorted(made)}"
           for name, sha in pins.items():
               url = f"https://github.com/llmmanorg/llmman/releases/download/docs-assets/{name}"
-              assert hashlib.sha256(urllib.request.urlopen(url, timeout=60).read()).hexdigest() == sha, f"{name} differs from {url}"
+              out = os.path.join(os.environ["RUNNER_TEMP"], name)
+              subprocess.run(["curl", "-fsSL", "--max-time", "60", "--retry", "3", "--retry-all-errors", "-o", out, url], check=True)
+              assert hashlib.sha256(open(out, "rb").read()).hexdigest() == sha, f"{name} differs from {url}"
           print("OK:", ", ".join(sorted(pins)))
           PY
 
@@ -2451,7 +2453,9 @@ jobs:
           $installDir = Join-Path $env:RUNNER_TEMP 'agy'
           New-Item -ItemType Directory -Force -Path $installDir | Out-Null
           $archivePath = Join-Path $installDir $archive
-          Invoke-WebRequest "https://github.com/google-antigravity/antigravity-cli/releases/download/$env:AGY_VERSION/$archive" -OutFile $archivePath
+          # Not Invoke-WebRequest: its -MaximumRetryCount skips dropped connections.
+          curl.exe --fail --location --retry 3 --retry-all-errors "https://github.com/google-antigravity/antigravity-cli/releases/download/$env:AGY_VERSION/$archive" -o $archivePath
+          if ($LASTEXITCODE -ne 0) { throw "AGY download failed: curl exit $LASTEXITCODE" }
           if ((Get-FileHash $archivePath -Algorithm SHA256).Hash -ne $checksum) {
             throw 'AGY archive checksum mismatch'
           }
@@ -2912,7 +2916,7 @@ jobs:
           venv="$RUNNER_TEMP/sglang-venv"
           echo "fastapi<0.142" > "$RUNNER_TEMP/sglang-constraints.txt"
           export UV_CONSTRAINT="$RUNNER_TEMP/sglang-constraints.txt"
-          git clone --depth 1 --branch "v${SGLANG_VERSION}" https://github.com/sgl-project/sglang.git "$src"
+          packaging/retry.sh -- git clone --depth 1 --branch "v${SGLANG_VERSION}" https://github.com/sgl-project/sglang.git "$src"
           python3 -m venv "$venv"
           "$venv/bin/pip" install --quiet uv
 
@@ -3799,7 +3803,7 @@ jobs:
           # Generated output: on a rejected push, re-sync and regenerate
           # on top rather than rebase.
           for attempt in 1 2 3 4 5; do
-            git fetch --quiet origin "$branch"
+            git fetch --quiet origin "$branch" || { sleep "$((attempt * 3))"; continue; }
             git reset --quiet --hard FETCH_HEAD
 
             # Never downgrade: an older commit's run can be re-run by hand.

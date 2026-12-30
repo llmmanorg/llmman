@@ -20,6 +20,8 @@
 # CI runs this for every release and uploads both files to the release.
 
 set -euo pipefail
+# shellcheck source=packaging/retry.sh
+. "$(dirname -- "$0")/../retry.sh"
 
 die() {
 	printf 'vendor.sh: %s\n' "$@" >&2
@@ -90,7 +92,7 @@ trap 'rm -rf "$STAGE"' EXIT
 # -o keeps the tree clean. GOFLAGS and GOWORK from the caller's environment
 # must not change what is vendored.
 mkdir -p "$STAGE/go-shim"
-(cd "$SOURCE_DIR/go-shim" && GOFLAGS='' GOWORK=off go mod vendor -o "$STAGE/go-shim/vendor")
+(cd "$SOURCE_DIR/go-shim" && GOFLAGS='' GOWORK=off retry -n 3 -- go mod vendor -o "$STAGE/go-shim/vendor")
 [ -f "$STAGE/go-shim/vendor/modules.txt" ] || die "go mod vendor wrote no modules.txt"
 
 # Crates and modules that are bundled: one Provides line each. Cargo.lock
