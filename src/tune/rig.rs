@@ -314,16 +314,17 @@ fn shortage(meminfo: &str, pressure: &str) -> Option<String> {
         .then(|| format!("programs waited for memory {stalled:.0}% of the last minute"))
 }
 
-/// The machine's one-minute load average, where it has one.
+/// The machine's one-minute load average, where it has one. Not on Android:
+/// the `libc` crate has no `getloadavg` there.
 pub fn load_average() -> Option<f64> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let mut load = [0f64; 1];
         // SAFETY: `load` has room for the one sample asked for.
         let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
         (n == 1).then_some(load[0])
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "android"))]
     None
 }
 
