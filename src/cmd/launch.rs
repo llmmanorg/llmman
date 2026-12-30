@@ -1292,10 +1292,10 @@ fn closest_integration(name: &str) -> Option<&'static str> {
 /// Integrations whose launcher writes their configuration to files
 /// under the home directory, rather than handing it over in the
 /// environment and arguments alone. (An integration that writes a file
-/// only for a list to switch among, such as goose, vibe, kimi or aider,
-/// is not one: with nothing to switch to it writes none, which is what
-/// `--sandbox openshell` is given. Gemini CLI reads its base URL only
-/// under a login saved in its home, so it cannot run there at all.)
+/// only for its model list, such as goose, vibe, kimi or aider, is not
+/// one: its starting model fits in those, which is what `--sandbox
+/// openshell` is given. Gemini CLI reads its base URL only under a login
+/// saved in its home, so it cannot run there at all.)
 const CONFIGURED_BY_FILE: &[&str] = &[
     "agy",
     "cline",
