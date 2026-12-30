@@ -716,6 +716,10 @@ installed:
 | `openclaw` | OpenClaw (offered the first 300 models: it reads its list at every start) | yes, but the daemon holds the key (below) |
 | `omp` | OMP coding agent (pulled models only) | no: it stops at startup on a model id that names two vendors, such as `llmman.provider/amazon-bedrock/openai.gpt-5.4` |
 
+You can also use `claude-code`, `gemini-cli`, `antigravity`, `qwen-code`,
+`kimi-code`, `kimi-cli`, `mistral-vibe`, `grok-build`, `hermes-agent` and
+`deepseek-harness` in `llmman launch` and `[launch.<name>]` settings.
+
 Any extra arguments after `--` are forwarded to the integration's own CLI.
 
 `hermes`, `cline`, `pi` and `openclaw` are configured through a file
