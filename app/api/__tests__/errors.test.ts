@@ -12,7 +12,7 @@ it("says llmman's own 401 is a rejected key, not something to retry", async () =
   const out = explain(e, server);
   expect(out).toMatchObject({
     keyRejected: true,
-    title: "studio rejected this phone's API key. Check it against LLMMAN_API_KEYS on the computer.",
+    title: "studio rejected this device's API key. Check it against LLMMAN_API_KEYS on the computer.",
   });
   // The daemon's CLI advice (header names, LLMMAN_API_KEY) stays out of the headline.
   expect(out.title).not.toMatch(/LLMMAN_API_KEY\b|x-api-key|Authorization/);
@@ -29,7 +29,7 @@ it("puts the connection's internals under a plain headline", () => {
     "could not reach http://10.0.0.77:17435: fetch failed: UnexpectedException: The network connection was lost. (at ExpoModulesCore/Promise.swift:56)";
   const out = explain(new ApiError(raw, 0, "network"), server);
   expect(out.title).toBe(
-    "studio isn't answering. Is llmman serve running there, and is this phone on the same network?",
+    "studio isn't answering. Is llmman serve running there, and is this device on the same network?",
   );
   expect(out.title).not.toMatch(/swift|Exception/i);
   expect(out.detail).toBe(raw);
@@ -37,7 +37,7 @@ it("puts the connection's internals under a plain headline", () => {
 
 it("names an unnamed server by host and port", () => {
   expect(explain(new ApiError("x", 0, "timeout"), { url: server.url }).title).toBe(
-    "10.0.0.77:17435 didn't answer in time. Is this phone on the same network?",
+    "10.0.0.77:17435 didn't answer in time. Is this device on the same network?",
   );
 });
 

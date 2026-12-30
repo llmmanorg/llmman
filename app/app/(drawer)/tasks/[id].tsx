@@ -164,7 +164,7 @@ export default function TaskEditor() {
           onChangeText={(time) => setWhen((w) => ({ ...w, time }))}
           placeholder="08:00"
           keyboardType="numbers-and-punctuation"
-          hint="24-hour, in this phone's time zone."
+          hint="24-hour, in this device's time zone."
         />
         {error ? (
           <Text style={{ color: c.danger, fontSize: font.small + 1 }} accessibilityRole="alert">

@@ -40,21 +40,21 @@ export function explain(e: unknown, server: { name?: string; url: string }): Exp
   if (e instanceof ApiError) {
     if (e.unauthorized) {
       return {
-        title: `${name} rejected this phone's API key. Check it against LLMMAN_API_KEYS on the computer.`,
+        title: `${name} rejected this device's API key. Check it against LLMMAN_API_KEYS on the computer.`,
         detail: message,
         keyRejected: true,
       };
     }
     if (e.kind === "network") {
       return {
-        title: `${name} isn't answering. Is llmman serve running there, and is this phone on the same network?`,
+        title: `${name} isn't answering. Is llmman serve running there, and is this device on the same network?`,
         detail: message,
         keyRejected: false,
       };
     }
     if (e.kind === "timeout") {
       return {
-        title: `${name} didn't answer in time. Is this phone on the same network?`,
+        title: `${name} didn't answer in time. Is this device on the same network?`,
         detail: message,
         keyRejected: false,
       };
