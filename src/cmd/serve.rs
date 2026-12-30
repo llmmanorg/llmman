@@ -6500,9 +6500,21 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // stops here, as a second one for a configured port stops at the bind.
     let port_lock = crate::daemon::PortLock::acquire()?;
     let addr = crate::daemon::bind_addr();
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .with_context(|| format!("bind {addr}"))?;
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let holder = tokio::task::spawn_blocking(crate::daemon::identify_server)
+                .await
+                .ok()
+                .flatten();
+            return Err(anyhow::Error::new(e).context(port_in_use_message(
+                &addr,
+                tls.is_some(),
+                holder.as_ref(),
+            )));
+        }
+        Err(e) => return Err(e).with_context(|| format!("bind {addr}")),
+    };
     let port = listener.local_addr().context("listener address")?.port();
     let port_record = port_lock
         .as_ref()
@@ -6692,6 +6704,41 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
             _ = tuner_gone => {}
         }
         eprintln!("llmman serve shutting down");
+    }
+}
+
+/// Explains why `TcpListener::bind(&addr)` hit `AddrInUse`, given what
+/// [`crate::daemon::identify_server`] says of whatever holds the port.
+fn port_in_use_message(
+    addr: &str,
+    tls: bool,
+    holder: Option<&(crate::daemon::DaemonIdentity, bool)>,
+) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    let host_env = if tls {
+        format!("https://{host}:<port>")
+    } else {
+        format!("{host}:<port>")
+    };
+    match holder {
+        Some((id, true)) => {
+            let details = match (id.version(), id.pid()) {
+                (Some(version), Some(pid)) => format!(" (version {version}, pid {pid})"),
+                (Some(version), None) => format!(" (version {version})"),
+                (None, Some(pid)) => format!(" (pid {pid})"),
+                (None, None) => String::new(),
+            };
+            format!("llmman is already running at {scheme}://{addr}{details}")
+        }
+        Some((_, false)) => format!(
+            "{addr} is used by another program; stop it, or choose another port with \
+             LLMMAN_HOST={host_env}"
+        ),
+        None => format!(
+            "{addr} is already in use; stop whatever is listening there, or choose another port \
+             with LLMMAN_HOST={host_env}"
+        ),
     }
 }
 
