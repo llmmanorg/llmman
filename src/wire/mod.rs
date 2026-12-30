@@ -528,6 +528,7 @@ fn ollama_to_chat(
     let (mut request, endpoint, stream) = if body.get("messages").is_some() {
         let req: OllamaChatRequest = serde_json::from_value(body.clone())?;
         ollama::check_think(&req.think)?;
+        ollama::check_format(&req.format)?;
         let chat = ollama::chat_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Chat, req.stream)
     } else {
@@ -536,6 +537,7 @@ fn ollama_to_chat(
             anyhow::bail!("the {field:?} field of /api/generate is not supported");
         }
         ollama::check_think(&req.think)?;
+        ollama::check_format(&req.format)?;
         let chat = ollama::generate_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Generate, req.stream)
     };

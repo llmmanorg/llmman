@@ -9739,6 +9739,44 @@ async fn ollama_think_a_level_the_model_does_not_take_gets_its_default() {
     }
 }
 
+/// A `format` llmman would drop is refused before anything runs; an empty one
+/// is the same as none.
+#[tokio::test(flavor = "multi_thread")]
+async fn ollama_format_neither_json_nor_a_schema_is_a_400() {
+    let standin = RoleStandin::new(None);
+    let base = serve_over("qwen3:0.6b", standin.router.clone()).await;
+    for route in ["/api/chat", "/api/generate"] {
+        let status = |format: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "model": "qwen3:0.6b", "stream": false, "format": format
+            });
+            if route == "/api/chat" {
+                body["messages"] = serde_json::json!([{ "role": "user", "content": "hi" }]);
+            } else {
+                body["prompt"] = serde_json::json!("hi");
+            }
+            let request = stand_in_client().post(format!("{base}{route}")).json(&body);
+            async move {
+                let resp = request.send().await.unwrap();
+                (resp.status(), resp.text().await.unwrap())
+            }
+        };
+
+        let before = standin.requests().len();
+        for bad in [serde_json::json!("JSON"), serde_json::json!(true)] {
+            let (code, text) = status(bad).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{route}: {text}");
+            assert!(text.contains("format must be"), "{route}: {text}");
+        }
+        assert_eq!(standin.requests().len(), before, "{route}");
+
+        for ok in [serde_json::json!(""), serde_json::json!("json")] {
+            let (code, text) = status(ok).await;
+            assert_eq!(code, StatusCode::OK, "{route}: {text}");
+        }
+    }
+}
+
 const ALTERNATION_REFUSAL: &str = "Unable to generate parser for this template. Automatic parser \
      generation failed: Conversation roles must alternate user/assistant/user/assistant/...";
 

@@ -1640,6 +1640,12 @@ fn check_think(think: &Option<serde_json::Value>) -> Result<(), AppError> {
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
 }
 
+/// 400 for a `format` that is neither `"json"` nor a schema object.
+fn check_format(format: &Option<serde_json::Value>) -> Result<(), AppError> {
+    wire_ollama::check_format(format)
+        .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
+}
+
 pub(super) async fn handle_ollama_chat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1651,6 +1657,7 @@ pub(super) async fn handle_ollama_chat(
         req.messages.len()
     );
     check_think(&req.think)?;
+    check_format(&req.format)?;
     if req.messages.is_empty() {
         inference::note_no_inference();
     }
@@ -1797,6 +1804,7 @@ pub(super) async fn handle_ollama_generate(
         req.prompt.len()
     );
     check_think(&req.think)?;
+    check_format(&req.format)?;
     if req.prompt.is_empty() {
         inference::note_no_inference();
     }
