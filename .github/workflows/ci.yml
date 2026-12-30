@@ -327,11 +327,13 @@ jobs:
             -e CARGO_BUILD_JOBS -e RUST_VERSION -e LLMMAN_GIT_DESCRIBE -e LLMMAN_LLAMA_IMAGE_DIGESTS "$image" bash -euxc '
               go=go$(awk "\$1 == \"go\" { print \$2; exit }" go-shim/go.mod)
               url=https://dl.google.com/go/$go.linux-$GOARCH.tar.gz
-              curl -fsSL --retry 5 -o /p/go.tgz "$url"
-              echo "$(curl -fsSL --retry 5 "$url.sha256")  /p/go.tgz" | sha256sum -c -
+              . packaging/retry.sh # curl 7.61 here has no --retry-all-errors
+              retry -n 4 -- curl -fsSL -o /p/go.tgz "$url"
+              retry -n 4 -- curl -fsSL -o /p/go.sha256 "$url.sha256"
+              echo "$(cat /p/go.sha256)  /p/go.tgz" | sha256sum -c -
               tar -C /p -xzf /p/go.tgz
-              curl --proto "=https" --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs |
-                sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+              retry -n 4 -- curl --proto "=https" --tlsv1.2 -fsSL -o /p/rustup.sh https://sh.rustup.rs
+              sh /p/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
               PATH=/p/go/bin:/p/.cargo/bin:$PATH cargo build --release'
           cp "$RUNNER_TEMP/portable/target/release/${{ matrix.binary }}" "dist-docker/${{ matrix.binary }}"
           max="$(objdump -T dist-docker/llmman | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
@@ -803,8 +805,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/portable"
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v "$RUNNER_TEMP/portable:/p" -w /work \
             -e HOME=/p -e CARGO_TARGET_DIR=/p/target -e RUST_VERSION "$image" bash -euxc '
-              curl --proto "=https" --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs |
-                sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+              . packaging/retry.sh # curl 7.61 here has no --retry-all-errors
+              retry -n 4 -- curl --proto "=https" --tlsv1.2 -fsSL -o /p/rustup.sh https://sh.rustup.rs
+              sh /p/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
               PATH=/p/.cargo/bin:$PATH cargo build --release --locked --manifest-path desktop/Cargo.toml'
           bin="$RUNNER_TEMP/portable/target/release/llmman-desktop"
           max="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
@@ -1516,7 +1519,7 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet jsonschema
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/scoop-schema.json" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/scoop-schema.json" \
             https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json
           "$RUNNER_TEMP/venv/bin/python" - "$RUNNER_TEMP/out/scoop/bucket/llmman.json" "$VERSION" "$RUNNER_TEMP/scoop-schema.json" <<'PY'
           import json, sys, jsonschema
@@ -2420,7 +2423,7 @@ jobs:
           esac
           install_dir="$RUNNER_TEMP/agy"
           mkdir -p "$install_dir"
-          curl --fail --location --retry 3 "https://github.com/google-antigravity/antigravity-cli/releases/download/$AGY_VERSION/$archive" -o "$install_dir/$archive"
+          curl --fail --location --retry 3 --retry-all-errors "https://github.com/google-antigravity/antigravity-cli/releases/download/$AGY_VERSION/$archive" -o "$install_dir/$archive"
           cd "$install_dir"
           if command -v sha256sum >/dev/null 2>&1; then
             echo "$checksum  $archive" | sha256sum -c -
@@ -2691,7 +2694,7 @@ jobs:
 
           export LLMMAN_BASE_URL="http://127.0.0.1:8791"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            curl -fsSL --retry 3 -o install.ps1 https://llmmanorg.github.io/install.ps1
+            curl -fsSL --retry 3 --retry-all-errors -o install.ps1 https://llmmanorg.github.io/install.ps1
             pwsh -NoProfile -File install.ps1
             # cygpath -w, not a bare "$LOCALAPPDATA/..." concatenation:
             # this exact value is about to cross into $GITHUB_ENV for the
@@ -2702,7 +2705,7 @@ jobs:
             # forward slashes.
             install_bin=$(cygpath -w "$LOCALAPPDATA/Microsoft/WindowsApps/llmman.exe")
           else
-            curl -fsSL --retry 3 -o install.sh https://llmmanorg.github.io/install.sh
+            curl -fsSL --retry 3 --retry-all-errors -o install.sh https://llmmanorg.github.io/install.sh
             sh install.sh
             install_bin="$HOME/.local/bin/llmman"
             # install.sh itself only prints instructions to add this to
@@ -3644,7 +3647,7 @@ jobs:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
-          code="$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 \
+          code="$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors \
             -H "User-Agent: llmman-ci (github.com/llmmanorg/llmman)" \
             "https://crates.io/api/v1/crates/llmman/$VERSION")"
           case "$code" in

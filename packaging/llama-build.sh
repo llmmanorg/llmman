@@ -14,9 +14,12 @@ v*-b*-*)
 	echo "${build%%-*}"
 	;;
 v*)
-	curl -fsSL --retry 8 \
-		"https://github.com/ggml-org/llama.cpp/releases/download/$pin/nightly-tag.txt" |
-		tr -d '[:space:]'
+	# To a file: a retry would append to what a cut connection left in a pipe.
+	tag="$(mktemp)"
+	trap 'rm -f "$tag"' EXIT
+	curl -fsSL --retry 6 --retry-all-errors -o "$tag" \
+		"https://github.com/ggml-org/llama.cpp/releases/download/$pin/nightly-tag.txt"
+	tr -d '[:space:]' <"$tag"
 	echo
 	;;
 *) echo "$pin" ;;
