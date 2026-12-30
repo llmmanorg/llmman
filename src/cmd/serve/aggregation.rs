@@ -174,14 +174,14 @@ pub(super) fn aggregates(state: &AppState, headers: &HeaderMap) -> bool {
     !state.0.peers.is_empty() && !headers.contains_key(HOP)
 }
 
-/// `GET path` from the peer at `origin`; `None` if it is down, slow or
+/// `GET path` from the peer at `origin`; an error if it is down, slow or
 /// unparseable.
 async fn ask<T: DeserializeOwned>(
     state: &AppState,
     origin: &str,
     path: &str,
     timeout: Duration,
-) -> Option<T> {
+) -> reqwest::Result<T> {
     let sent = hop(
         state.0.client.get(format!("{origin}{path}")),
         state.0.peer_key.as_deref(),
@@ -195,14 +195,13 @@ async fn ask<T: DeserializeOwned>(
         Err(e) => Err(e),
     };
     body.inspect_err(|e| crate::debug_log!("peer {origin}{path}: {e}"))
-        .ok()
 }
 
 /// [`ask`] of every peer at once, as `(origin, body)`, skipping any that
 /// gave no answer.
 pub(super) async fn poll<T: DeserializeOwned>(state: &AppState, path: &str) -> Vec<(String, T)> {
     join_all(state.0.peers.iter().map(|peer| async move {
-        let body = ask(state, peer, path, PEER_TIMEOUT).await?;
+        let body = ask(state, peer, path, PEER_TIMEOUT).await.ok()?;
         Some((peer.clone(), body))
     }))
     .await
@@ -237,8 +236,62 @@ type Sent = HashMap<(usize, String), u32>;
 struct Peer {
     node: Option<Node>,
     asked: Option<Instant>,
+    /// Why `node` is `None`, once it has been asked.
+    failure: Option<Failure>,
     /// This node's requests there when it was asked, which its answer counts.
     sent: HashMap<String, u32>,
+}
+
+/// Why a peer gave no answer, as the server log says it.
+#[derive(Clone, Debug, PartialEq)]
+enum Failure {
+    /// It refused this node's peer key.
+    Key,
+    TimedOut,
+    Other(String),
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(e: reqwest::Error) -> Self {
+        if e.status() == Some(StatusCode::UNAUTHORIZED) {
+            return Self::Key;
+        }
+        if e.is_timeout() {
+            return Self::TimedOut;
+        }
+        if let Some(status) = e.status() {
+            return Self::Other(format!("HTTP status {status}"));
+        }
+        if e.is_decode() {
+            return Self::Other("its answer is not one of llmman's".into());
+        }
+        // The first cause, without the layers that only say a request failed.
+        let e = anyhow::Error::new(e.without_url());
+        let cause = e.root_cause();
+        Self::Other(match cause.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => io.kind().to_string(),
+            _ => cause.to_string(),
+        })
+    }
+}
+
+/// What the server log says when the peer at `origin`, which last failed with
+/// `old`, now fails with `new`; `None` is a peer that answered, or was never
+/// asked. A peer that stays down is not told again when the reason changes, as
+/// the shorter wait of a busy check can turn it into a timeout and back; only
+/// a refused key is, being the one to fix here.
+fn state_change(origin: &str, old: Option<&Failure>, new: Option<&Failure>) -> Option<String> {
+    let says = match (old, new) {
+        (None, None) | (Some(Failure::Key), Some(Failure::Key)) => return None,
+        (Some(_), None) => "is back".to_string(),
+        (_, Some(Failure::Key)) => {
+            "refused this node's key (401); see LLMMAN_PEER_API_KEY".to_string()
+        }
+        (Some(Failure::TimedOut | Failure::Other(_)), Some(_)) => return None,
+        (_, Some(Failure::TimedOut)) => "did not answer in time".to_string(),
+        (_, Some(Failure::Other(why))) => format!("does not answer: {why}"),
+    };
+    Some(format!("peer {origin} {says}"))
 }
 
 impl Peer {
@@ -374,7 +427,8 @@ impl Pool {
     }
 }
 
-/// Asks those of `peers` that `pick` selects, all at once.
+/// Asks those of `peers` that `pick` selects, all at once, and logs those
+/// that went down or came back.
 async fn refresh(
     state: &AppState,
     peers: &mut [Peer],
@@ -384,12 +438,26 @@ async fn refresh(
     let picked = (0..peers.len()).filter(|&i| pick(i, &peers[i]));
     let answers = join_all(picked.map(|i| async move {
         let sent = state.0.pool.sent_to(i);
-        let node = ask(state, &state.0.peers[i], "/llmman/node", timeout).await;
+        let answer = ask(state, &state.0.peers[i], "/llmman/node", timeout).await;
         let asked = Some(Instant::now());
-        (i, Peer { node, asked, sent })
+        let (node, failure) = match answer {
+            Ok(node) => (Some(node), None),
+            Err(e) => (None, Some(e.into())),
+        };
+        let peer = Peer {
+            node,
+            asked,
+            failure,
+            sent,
+        };
+        (i, peer)
     }))
     .await;
     for (i, peer) in answers {
+        let (old, new) = (peers[i].failure.as_ref(), peer.failure.as_ref());
+        if let Some(line) = state_change(&state.0.peers[i], old, new) {
+            eprintln!("[llmman] {line}");
+        }
         peers[i] = peer;
     }
 }
@@ -1407,5 +1475,94 @@ mod tests {
         assert!(starting(&state));
         state.0.pool.cancel_start(M);
         assert!(!starting(&state));
+    }
+
+    #[test]
+    fn a_change_in_a_peers_state_is_told_once() {
+        let down = Failure::Other("connection refused".into());
+        let (slow, key) = (Failure::TimedOut, Failure::Key);
+        for (old, new, says) in [
+            (None, None, None),
+            (
+                None,
+                Some(&down),
+                Some("does not answer: connection refused"),
+            ),
+            (None, Some(&slow), Some("did not answer in time")),
+            (Some(&down), Some(&down), None),
+            (Some(&down), Some(&slow), None),
+            (
+                Some(&down),
+                Some(&key),
+                Some("refused this node's key (401); see LLMMAN_PEER_API_KEY"),
+            ),
+            (Some(&key), Some(&key), None),
+            (Some(&key), Some(&slow), Some("did not answer in time")),
+            (Some(&down), None, Some("is back")),
+            (Some(&key), None, Some("is back")),
+        ] {
+            assert_eq!(
+                state_change("http://spark:17434", old, new),
+                says.map(|says| format!("peer http://spark:17434 {says}")),
+                "{old:?} -> {new:?}"
+            );
+        }
+    }
+
+    /// What is remembered of real peers: one with nothing listening, one that
+    /// never replies, and others by what they reply.
+    #[tokio::test]
+    async fn a_peer_that_gives_no_answer_is_remembered_with_the_reason() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replies = listener.local_addr().unwrap();
+        let reply = |status: StatusCode, body: &'static str| {
+            axum::routing::get(move || async move { (status, body) })
+        };
+        let app = axum::Router::new()
+            .route("/key/llmman/node", reply(StatusCode::UNAUTHORIZED, ""))
+            .route("/old/llmman/node", reply(StatusCode::NOT_FOUND, ""))
+            .route("/other/llmman/node", reply(StatusCode::OK, "<html>"))
+            .route(
+                "/up/llmman/node",
+                axum::routing::get(|| async { Json(Node::default()) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut inner = test_inner(std::env::temp_dir());
+        inner.peer_key = Some("sk-secret".into());
+        inner.peers = vec![
+            format!("http://{closed}"),
+            format!("http://{}", silent.local_addr().unwrap()),
+            format!("http://{replies}/key"),
+            format!("http://{replies}/old"),
+            format!("http://{replies}/other"),
+            format!("http://{replies}/up"),
+        ];
+        let state = AppState(Arc::new(inner));
+        let mut peers = state.0.pool.peers(&state).await;
+        // Long, as Windows takes seconds to give up on a closed port.
+        let long = Duration::from_secs(30);
+        refresh(&state, &mut peers, long, |i, _| i != 1).await;
+        refresh(&state, &mut peers, BUSY_TIMEOUT, |i, _| i == 1).await;
+
+        let failures: Vec<_> = peers.iter().map(|p| p.failure.clone()).collect();
+        let other = |why: &str| Some(Failure::Other(why.into()));
+        assert_eq!(
+            failures,
+            [
+                other("connection refused"),
+                Some(Failure::TimedOut),
+                Some(Failure::Key),
+                other("HTTP status 404 Not Found"),
+                other("its answer is not one of llmman's"),
+                None,
+            ]
+        );
+        assert!(peers[5].node.is_some());
     }
 }

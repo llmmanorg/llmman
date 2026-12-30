@@ -43,7 +43,16 @@ aggregation without editing anything.
 
 The port has to be reachable: a distribution that ships a host firewall
 (Fedora's `firewalld`, say) needs `17434/tcp` opened, or the node is
-silently just not part of anyone's aggregation.
+not part of anyone's aggregation. The server log of a node that asks it
+says so once, and again when it is back:
+
+```
+[llmman] peer http://spark:17434 does not answer: connection refused
+[llmman] peer http://spark:17434 is back
+```
+
+Peers are asked when a request needs them, so the first line can come
+with the first request rather than at startup.
 
 A node does not have to be named by the nodes it names. A laptop can
 list a workstation as a peer without the workstation listing the laptop;
@@ -65,9 +74,9 @@ api_keys = "pool-key"
 ```
 
 on each node is enough. A peer whose key this node does not accept is
-skipped like a peer that is down (`LLMMAN_DEBUG=1` shows the 401). Over
-plain `http://` peers the key crosses the network in cleartext, as
-everything else in the aggregation does; TLS is below.
+skipped like a peer that is down, and the server log says that it
+refused the key. Over plain `http://` peers the key crosses the network
+in cleartext, as everything else in the aggregation does; TLS is below.
 
 For TLS between nodes, each serves a certificate (`LLMMAN_TLS_CERT`/
 `LLMMAN_TLS_KEY`), lists its peers with `https://`, and trusts the
