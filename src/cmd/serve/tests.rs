@@ -35,6 +35,14 @@ fn mediagen_worker_argv_carries_the_pinned_reference_verbatim() {
     );
 }
 
+/// The help is for users, who cannot look up a name in the source.
+#[test]
+fn serve_help_names_no_code() {
+    let mut cmd = ServeArgs::augment_args(clap::Command::new("serve"));
+    let help = cmd.render_long_help().to_string();
+    assert!(!help.contains("::"), "{help}");
+}
+
 #[test]
 fn detached_serve_forwards_configuration_without_detaching_the_child() {
     let args = ServeArgs {

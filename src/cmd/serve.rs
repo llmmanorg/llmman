@@ -223,11 +223,10 @@ pub struct ServeArgs {
     /// Run the engine containers without the hardened flags they get by
     /// default (`--runtime docker`/`podman` only): read-only rootfs with
     /// a tmpfs per engine scratch path, every capability dropped and no
-    /// new privileges; see `container::hardened_args`. Under `bin`/`path`
-    /// there is no container and neither setting has an effect.
-    /// `LLMMAN_NO_HARDENED` is the same switch as an environment
-    /// variable, read once at startup like `LLMMAN_NOHISTORY` (see
-    /// [`hardened_from`]).
+    /// new privileges. Under `bin`/`path` there is no container, so this
+    /// has no effect. `LLMMAN_NO_HARDENED` is the same switch as an
+    /// environment variable, read once at startup.
+    // See container::hardened_args and hardened_from.
     #[arg(long)]
     pub no_hardened: bool,
 

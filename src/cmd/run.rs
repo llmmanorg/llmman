@@ -48,6 +48,8 @@ use settings::Settings;
 
 #[derive(Args, Debug, Clone)]
 pub struct RunArgs {
+    /// Model to chat with, such as `qwen3.5:0.8b` or
+    /// `hf.co/unsloth/Qwen3.5-0.8B-GGUF:latest`.
     #[arg(value_name = "MODEL")]
     pub model: String,
     #[command(flatten)]
@@ -67,31 +69,24 @@ pub struct RunArgs {
     /// the local MODEL. Everything that fits stays on this machine.
     #[arg(long, value_name = "MODEL")]
     pub overflow_model: Option<String>,
-    /// Forwarded as Ollama's own top-level `think` field on every request
-    /// this sends (see cmd::serve::types's think_to_chat_template_kwargs) —
-    /// `--think false` disables a reasoning model's thinking block
-    /// entirely, `--think true` forces it on. Omitted (leaving the
-    /// model's own template default in effect) if not passed at all.
+    /// Turn a reasoning model's thinking on (`--think true`) or off
+    /// (`--think false`). The model decides by default.
+    // Sent as Ollama's top-level `think` field; see
+    // cmd::serve::types::think_to_chat_template_kwargs.
     #[arg(long)]
     pub think: Option<bool>,
     /// Model variant, as opencode's `run --variant`: `none`, `thinking`
     /// or a level (see `llmman show`). Sent as `think`.
     #[arg(long, value_name = "VARIANT", conflicts_with = "think", value_parser = variant_parser())]
     pub variant: Option<String>,
-    /// Forwarded as `options.num_predict` (Ollama's own name for
-    /// llama-server's `max_tokens` — see opt_u32 in cmd::serve::ollama) on every
-    /// request this sends: a hard ceiling on how many tokens a single
-    /// reply may generate, regardless of *why* it might otherwise run
-    /// away (a real, no-stopping-condition-hit degenerate loop, observed
-    /// directly with qwen3.5:0.8b even with `--think false` and a
-    /// repeat_penalty already in effect — see this repo's own git history
-    /// — is not reliably preventable any other way). Omitted (no ceiling
-    /// at all, matching Ollama's own num_predict default of -1) if not
-    /// passed.
+    /// Stop each reply after this many tokens. No limit by default.
+    // Sent as `options.num_predict`, Ollama's name for llama-server's
+    // `max_tokens` (see opt_u32 in cmd::serve::ollama). It also ends a reply
+    // that loops without a stop token, which qwen3.5:0.8b did even with
+    // `--think false` and a repeat_penalty.
     #[arg(long)]
     pub num_predict: Option<u32>,
-    /// Mirrors ollama's own `run --nowordwrap` — opts out of the
-    /// terminal-width word wrap in `wrap_write` below.
+    /// Do not wrap long lines at the width of the terminal.
     #[arg(long)]
     pub nowordwrap: bool,
     /// Image generation models only (see `crate::imagegen`): output
@@ -1202,6 +1197,14 @@ mod tests {
 
     fn think_json(argv: &[&str]) -> serde_json::Value {
         serde_json::to_value(Think::from_args(&parse(argv).unwrap())).unwrap()
+    }
+
+    /// The help is for users, who cannot look up a name in the source.
+    #[test]
+    fn run_help_names_no_code() {
+        let mut cmd = RunArgs::augment_args(clap::Command::new("run"));
+        let help = cmd.render_long_help().to_string();
+        assert!(!help.contains("::"), "{help}");
     }
 
     #[test]
