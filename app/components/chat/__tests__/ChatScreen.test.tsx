@@ -3,6 +3,7 @@ import { FlatList, Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
 import { pickImages } from "@/lib/attachments";
+import type { Phase } from "@/lib/chatStore";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
 import { readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILE_CHARS, MAX_TOTAL_CHARS } from "@/lib/files";
@@ -11,6 +12,13 @@ import type { Dictation } from "@/lib/voice/useDictation";
 
 jest.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+}));
+
+const mockAwake = jest.fn(async (_tag: string) => {});
+const mockAsleep = jest.fn(async (_tag: string) => {});
+jest.mock("expo-keep-awake", () => ({
+  activateKeepAwakeAsync: (tag: string) => mockAwake(tag),
+  deactivateKeepAwake: (tag: string) => mockAsleep(tag),
 }));
 
 const mockRouter = { push: jest.fn(), replace: jest.fn(), navigate: jest.fn() };
@@ -36,6 +44,7 @@ jest.mock("@/lib/voice/useDictation", () => ({
 jest.mock("@/lib/voice/useReadAloud", () => ({ useReadAloud: () => ({ reading: null, toggle: jest.fn() }) }));
 
 const mockSend = jest.fn(async () => {});
+let mockPhase: Phase = "idle";
 let mockConv: { id: string; server: string; model: string; messages: unknown[] };
 jest.mock("@/lib/chatStore", () => ({
   editFrom: jest.fn(),
@@ -45,7 +54,7 @@ jest.mock("@/lib/chatStore", () => ({
   setMediaOptions: jest.fn(),
   setModel: jest.fn(),
   stop: jest.fn(),
-  useConversation: () => ({ conv: mockConv, phase: "idle" }),
+  useConversation: () => ({ conv: mockConv, phase: mockPhase }),
 }));
 
 const mockServer = { id: "s", name: "Home", url: "http://127.0.0.1:17434" };
@@ -101,6 +110,7 @@ beforeEach(() => {
   mockDictation = { ...idleDictation };
   mockActive = mockServer;
   mockFocused = true;
+  mockPhase = "idle";
   mockTaskCount = 0;
   mockMediaKinds = [];
   mockName = "";
@@ -246,6 +256,71 @@ describe("Enter on the web", () => {
     await fireEvent.changeText(field(), "hello");
     expect(await enter({ shiftKey: true })).not.toHaveBeenCalled();
     expect(mockSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("keeping the phone awake", () => {
+  const os = Platform.OS;
+  afterEach(async () => {
+    await cleanup();
+    Platform.OS = os;
+  });
+
+  const show = async (phase: Phase, focused = true) => {
+    mockPhase = phase;
+    mockFocused = focused;
+    return render(<ChatScreen id="a" />);
+  };
+  const change = async (view: Awaited<ReturnType<typeof show>>, phase: Phase, focused = true) => {
+    mockPhase = phase;
+    mockFocused = focused;
+    await view.rerender(<ChatScreen id="a" />);
+  };
+
+  it("starts with the reply and ends with it", async () => {
+    const view = await show("idle");
+    expect(mockAwake).not.toHaveBeenCalled();
+    await change(view, "thinking");
+    await change(view, "streaming");
+    expect(mockAwake.mock.calls).toEqual([["chat-a"]]);
+    expect(mockAsleep).not.toHaveBeenCalled();
+    await change(view, "idle");
+    expect(mockAsleep.mock.calls).toEqual([["chat-a"]]);
+  });
+
+  it("ends when the chat is closed in the middle of a reply", async () => {
+    const view = await show("streaming");
+    expect(mockAsleep).not.toHaveBeenCalled();
+    await view.unmount();
+    expect(mockAsleep.mock.calls).toEqual([["chat-a"]]);
+  });
+
+  it("is off while the chat is hidden behind another screen", async () => {
+    const view = await show("streaming");
+    await change(view, "streaming", false);
+    expect(mockAsleep).toHaveBeenCalledTimes(1);
+    await change(view, "streaming");
+    expect(mockAwake).toHaveBeenCalledTimes(2);
+  });
+
+  it("does nothing in the web UI", async () => {
+    Platform.OS = "web";
+    const g = globalThis as { document?: unknown; window?: unknown };
+    const was = { document: g.document, window: g.window };
+    g.document = g.window = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    const view = await show("streaming");
+    await view.unmount();
+    Object.assign(g, was);
+    expect(mockAwake).not.toHaveBeenCalled();
+    expect(mockAsleep).not.toHaveBeenCalled();
+  });
+
+  it("ignores a phone that refuses", async () => {
+    mockAwake.mockRejectedValueOnce(new Error("no activity"));
+    mockAsleep.mockRejectedValueOnce(new Error("no activity"));
+    const view = await show("streaming");
+    await change(view, "idle");
+    expect(field()).toBeTruthy();
   });
 });
 
