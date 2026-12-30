@@ -31,7 +31,7 @@ pub(super) fn launch_vibe(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("vibe").ok_or_else(|| anyhow::anyhow!("vibe is not installed"))?;
+    let bin = find_on_path("vibe").ok_or_else(|| super::not_installed("vibe"))?;
     let server = server();
     if !models.goes_in_a_file() {
         let mut env = vibe_single_env(model, api_key, &server, context_window);

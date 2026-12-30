@@ -73,7 +73,7 @@ pub(super) fn launch_claude(
     extra_args: &[String],
     optimizer: Optimizer,
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("claude").ok_or_else(|| anyhow::anyhow!("claude is not installed"))?;
+    let bin = find_on_path("claude").ok_or_else(|| super::not_installed("claude"))?;
     let added = optimizer.addition("claude")?;
     let server = added.server.clone().unwrap_or_else(server);
     let session_model = session_model(model, extra_args);

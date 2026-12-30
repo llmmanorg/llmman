@@ -34,8 +34,8 @@ pub(super) fn launch_droid(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = common::find_on_path_or_local_bin("droid")
-        .ok_or_else(|| anyhow::anyhow!("droid is not installed"))?;
+    let bin =
+        common::find_on_path_or_local_bin("droid").ok_or_else(|| super::not_installed("droid"))?;
     let base_url = format!("{}/v1", server());
     let model_id = write_droid_settings(model, &base_url, models)?;
     exec_with_env(

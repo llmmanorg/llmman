@@ -252,8 +252,7 @@ pub(super) fn launch_openclaw(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin =
-        find_on_path("openclaw").ok_or_else(|| anyhow::anyhow!("openclaw is not installed"))?;
+    let bin = find_on_path("openclaw").ok_or_else(|| super::not_installed("openclaw"))?;
 
     if onboarded_config().is_none() {
         // Through run_with_env so a --sandbox onboards the copy it runs.

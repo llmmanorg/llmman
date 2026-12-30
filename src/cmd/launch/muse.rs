@@ -82,8 +82,7 @@ pub(super) fn launch_muse(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path_or_local_bin("muse")
-        .ok_or_else(|| anyhow::anyhow!("muse is not installed"))?;
+    let bin = find_on_path_or_local_bin("muse").ok_or_else(|| super::not_installed("muse"))?;
     let server = server();
     let args_with =
         |catalog: &serde_json::Value| muse_args(model, effort, &server, catalog, extra_args);

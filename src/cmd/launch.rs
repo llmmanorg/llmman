@@ -553,6 +553,7 @@ struct Integration {
     name: &'static str,
     description: &'static str,
     binary: &'static str,
+    install: &'static str,
 }
 
 const INTEGRATIONS: &[Integration] = &[
@@ -560,116 +561,139 @@ const INTEGRATIONS: &[Integration] = &[
         name: "claude",
         description: "Claude Code",
         binary: "claude",
+        install: "https://code.claude.com/docs/en/setup",
     },
     Integration {
         name: "opencode",
         description: "OpenCode",
         binary: "opencode",
+        install: "https://opencode.ai/docs/",
     },
     Integration {
         name: "codex",
         description: "OpenAI Codex CLI",
         binary: "codex",
+        install: "npm install -g @openai/codex",
     },
     Integration {
         name: "pi",
         description: "Pi coding agent",
         binary: "pi",
+        install: "npm install -g @earendil-works/pi-coding-agent",
     },
     Integration {
         name: "omp",
         description: "OMP coding agent",
         binary: "omp",
+        install: "https://github.com/can1357/oh-my-pi",
     },
     Integration {
         name: "cline",
         description: "Cline",
         binary: "cline",
+        install: "npm install -g cline@latest",
     },
     Integration {
         name: "aider",
         description: "Aider AI pair programmer",
         binary: "aider",
+        install: "https://aider.chat/docs/install.html",
     },
     Integration {
         name: "copilot",
         description: "GitHub Copilot CLI",
         binary: "copilot",
+        install: "npm install -g @github/copilot",
     },
     Integration {
         name: "droid",
         description: "Factory Droid CLI",
         binary: "droid",
+        install: "https://docs.factory.ai/cli/getting-started/quickstart",
     },
     Integration {
         name: "kimi",
         description: "Kimi Code CLI",
         binary: "kimi",
+        install: "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html",
     },
     Integration {
         name: "gemini",
         description: "Gemini CLI",
         binary: "gemini",
+        install: "npm install -g @google/gemini-cli",
     },
     Integration {
         name: "agy",
         description: "Google Antigravity CLI",
         binary: "agy",
+        install: "https://antigravity.google/docs/install/",
     },
     Integration {
         name: "hermes",
         description: "Hermes Agent",
         binary: "hermes",
+        install: "https://github.com/NousResearch/hermes-agent",
     },
     Integration {
         name: "openclaw",
         description: "OpenClaw",
         binary: "openclaw",
+        install: "https://docs.openclaw.ai/install",
     },
     Integration {
         name: "qwen",
         description: "Qwen Code",
         binary: "qwen",
+        install: "npm install -g @qwen-code/qwen-code",
     },
     Integration {
         name: "dsh",
         description: "DeepSeek Harness",
         binary: "dsh",
+        install: "npm install -g @deepseek-ai/dsh@latest",
     },
     Integration {
         name: "goose",
         description: "Block goose",
         binary: "goose",
+        install: "https://github.com/aaif-goose/goose",
     },
     Integration {
         name: "goose-desktop",
         description: "Block goose Desktop",
         binary: "goose-desktop",
+        install: "https://github.com/aaif-goose/goose",
     },
     Integration {
         name: "grok",
         description: "Grok Build",
         binary: "grok",
+        install: "https://github.com/xai-org/grok-build",
     },
     Integration {
         name: "docker-agent",
         description: "Docker Agent",
         binary: "docker-agent",
+        install: "https://github.com/docker/docker-agent/releases",
     },
     Integration {
         name: "vibe",
         description: "Mistral Vibe CLI",
         binary: "vibe",
+        install: "https://docs.mistral.ai/vibe/code/cli",
     },
     Integration {
         name: "muse",
         description: "Meta Muse Code",
         binary: "muse",
+        install: "https://dev.meta.ai/products/muse-code",
     },
     Integration {
         name: "pool",
         description: "Poolside Pool",
         binary: "pool",
+        install: "https://docs.poolside.ai/cli/install",
     },
 ];
 
@@ -796,6 +820,28 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     }
 }
 
+/// Error when an integration's binary is missing, with its install hint from
+/// [`INTEGRATIONS`].
+pub(super) fn not_installed(name: &str) -> anyhow::Error {
+    anyhow::anyhow!("{}", not_installed_message(name))
+}
+
+fn not_installed_message(name: &str) -> String {
+    match integration(name) {
+        Some(i) if i.install.starts_with("https://") || i.install.starts_with("http://") => {
+            format!(
+                "{} is not installed. Install it from {}",
+                i.binary, i.install
+            )
+        }
+        Some(i) => format!(
+            "{} is not installed. Install it with: {}",
+            i.binary, i.install
+        ),
+        None => format!("{name} is not installed"),
+    }
+}
+
 /// Fails, before anything is started or pulled, when `name` is no
 /// integration or its program is not there to run, looked up as its
 /// launcher will look for it (so an image-based `--sandbox`, prepared just
@@ -811,7 +857,7 @@ fn check_installed(name: &str) -> anyhow::Result<()> {
         "dsh" => anyhow::bail!("{}", dsh::DSH_MISSING),
         "docker-agent" => Err(docker_agent::docker_agent_missing()),
         "goose-desktop" => Err(goose_desktop::goose_desktop_missing()),
-        _ => anyhow::bail!("{} is not installed", i.binary),
+        _ => Err(not_installed(i.name)),
     }
 }
 
@@ -2647,5 +2693,32 @@ mod tests {
         for i in INTEGRATIONS {
             assert_eq!(canonical_integration(i.name), Some(i.name));
         }
+    }
+
+    #[test]
+    fn every_integration_has_an_install_hint() {
+        for i in INTEGRATIONS {
+            assert!(
+                !i.install.trim().is_empty(),
+                "integration {} is missing an install hint",
+                i.name
+            );
+        }
+    }
+
+    #[test]
+    fn not_installed_message_includes_install_hint() {
+        assert_eq!(
+            not_installed_message("pi"),
+            "pi is not installed. Install it with: npm install -g @earendil-works/pi-coding-agent"
+        );
+        assert_eq!(
+            not_installed_message("claude"),
+            "claude is not installed. Install it from https://code.claude.com/docs/en/setup"
+        );
+        assert_eq!(
+            not_installed_message("opencode"),
+            "opencode is not installed. Install it from https://opencode.ai/docs/"
+        );
     }
 }
