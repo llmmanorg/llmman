@@ -566,9 +566,7 @@ impl Drop for Pending {
             overflowed,
             hybrid: hybrid.map(|h| h.reason.to_string()),
         };
-        if let Err(e) = line.append(&log) {
-            eprintln!("[llmman] warning: usage ledger {}: {e}", log.display());
-        }
+        crate::promptlog::append_later("usage ledger", &log, &line);
     }
 }
 
