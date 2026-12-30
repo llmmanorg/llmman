@@ -27,9 +27,10 @@ One change at a time from the best so far:
 | vLLM, SGLang | the other of the two where it is installed, tensor parallel size over identical GPUs |
 
 Speculative decoding uses the model's own MTP heads, or a
-[draft model](#draft-models) you name. The engine checks every drafted token
-against the model, so it changes the speed and not how likely any reply is. A
-smaller KV cache type can change that: it is tried only with `--lossy-kv`.
+[draft model](#draft-models): the one stored with it, or one you name. The
+engine checks every drafted token against the model, so it changes the speed and
+not how likely any reply is. A smaller KV cache type can change that: it is tried
+only with `--lossy-kv`.
 
 Candidates take turns on the [agent workload](bench.md#the-agent-workload), or
 on your own sessions with `--sessions FILE`. Both sides of a round get the same
@@ -54,7 +55,25 @@ runs to its end even if it exceeds the budget.
 
 ## Draft models
 
-`tune` does not go looking for a draft model. Name it:
+A draft model guesses the next tokens and the model checks them, so replies are
+the same and often faster. Where a GGUF repository on Hugging Face keeps a DFlash
+draft beside the model, `pull`, `transfer`, `build` and `create` store it with the
+model. For a safetensors model, whose draft has a repository of its own, name it:
+
+```sh
+llmman transfer --draft hf.co/owner/model-draft hf.co/owner/model registry.example.com/owner/model:v1
+```
+
+`serve` uses a stored draft model with llama.cpp, at the engine's own draft
+length, and with vLLM only if you set `LLMMAN_BUNDLED_DRAFT=on`, because it is not
+measured there. `off` turns it off for both. If the engine does not start with
+it, or llama.cpp finds that the model, its context and the draft do not all fit
+in free memory, the model is loaded without it and the log says so. Your own
+`--spec-type` or `--speculative-config`, or a tuning profile, wins over it. Older
+versions of llmman ignore it.
+
+`tune` measures the stored draft model at several lengths, and the model without
+it. To try another one, name it:
 
 ```sh
 llmman tune muse-glimmer-1.5 --draft hf.co/unsloth/Muse-Glimmer-1.5-30B-GGUF:dflash

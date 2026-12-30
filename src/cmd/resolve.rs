@@ -20,7 +20,8 @@
 //! additionally carries `"mmproj":"/abs/path"` when a companion
 //! multimodal projector file (see `modelpack::ModelPath::mmproj`'s doc
 //! comment) was found alongside it, plus `"audio_encoder"` and `"speculative_draft"`
-//! paths for a speech-LM decoder's encoder and DFlash2 draft; each is omitted
+//! paths for a speech-LM decoder's encoder and the draft model stored with a
+//! model (a directory for a safetensors one); each is omitted
 //! otherwise. Any
 //! diagnostic output (pull progress, extraction notes) goes to stderr,
 //! same as every other `llmman` subcommand, so stdout stays parseable.
@@ -233,7 +234,8 @@ pub fn run(args: &ResolveArgs) -> anyhow::Result<()> {
             crate::modelpack::resolve_speculative_draft(&store_path, &cache_path, &load_ref)
                 .with_context(|| format!("resolving {reference}"))?
         }
-        _ => None,
+        _ => crate::modelpack::resolve_bundled_draft(&store_path, &cache_path, &desc.digest)
+            .with_context(|| format!("resolving {reference}"))?,
     };
     let out = ResolveOutput {
         reference: &reference,

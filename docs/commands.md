@@ -242,3 +242,7 @@ llmman transfer --license-file ./LICENSE hf.co/owner/model-GGUF registry.example
 Repeating the command pushes nothing until the source or a licence file
 changes. A registry source is copied unchanged, so it does not take the option.
 For `build`, put the licence file in `CONTEXT_DIR`.
+
+`transfer --draft hf.co/owner/model-draft` stores a [draft
+model](tuning.md#draft-models) from another repository with the model. One in the
+model's own GGUF repository is taken along without it.

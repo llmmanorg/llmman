@@ -166,6 +166,12 @@ pub const ROLE_AUDIO_ENCODER: &str = "audio_encoder";
 /// [`ANNOTATION_ROLE`] of the optional DFlash2 draft GGUF; the worker speculates with it when present.
 pub const ROLE_SPECULATIVE_DRAFT: &str = "speculative_draft";
 
+/// Layer annotation of the draft model stored with a model: the path of this
+/// file in it. The layer has no role, file path or title: older versions and
+/// other tools skip it then, where they would take a further GGUF for a part
+/// of the model.
+pub const ANNOTATION_DRAFT: &str = "org.llmman.draft";
+
 /// [`ANNOTATION_ROLE`] of a multimodal projector (`--mmproj`) GGUF; not a diffusion role.
 pub const ROLE_PROJECTOR: &str = "projector";
 
@@ -179,6 +185,7 @@ fn inspect_gguf_layer(
 ) -> Option<(std::ffi::OsString, Result<crate::gguf::Info>, bool)> {
     if layer.media_type != MEDIA_TYPE_MODEL_WEIGHT_RAW
         || layer.annotation(ANNOTATION_ROLE).is_some()
+        || layer.annotation(ANNOTATION_DRAFT).is_some()
     {
         return None;
     }

@@ -256,7 +256,17 @@ pub(super) struct Tail {
     lines: StdMutex<VecDeque<String>>,
     memory: StdMutex<MemoryReport>,
     relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Told when llama-server says that not everything fits in memory.
+    short_of_memory: tokio::sync::Notify,
 }
+
+/// Starts what llama-server logs before it moves layers to the CPU or cuts
+/// the context, with `of … MiB` or `s on all devices` after it.
+const LLAMA_DOES_NOT_FIT: &str = "cannot meet free memory target";
+
+/// llama-server's error on the model itself. A draft model is loaded later
+/// and has its own.
+const LLAMA_MODEL_FAILED: &str = "failed to load model, '";
 
 impl Tail {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, VecDeque<String>>> {
@@ -275,6 +285,9 @@ impl Tail {
     }
 
     fn read_memory(&self, line: &str) {
+        if line.contains(LLAMA_DOES_NOT_FIT) {
+            self.short_of_memory.notify_one();
+        }
         if MemoryReport::reads(line) {
             let mut report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
             report.read(line);
@@ -285,6 +298,18 @@ impl Tail {
     pub(super) fn memory(&self) -> Option<ModelMemory> {
         let report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         report.total()
+    }
+
+    /// Returns once llama-server has said that what it was given does not all
+    /// fit in memory, which it does before it loads anything.
+    pub(super) async fn short_of_memory(&self) {
+        self.short_of_memory.notified().await;
+    }
+
+    /// Whether llama-server failed on the model itself, not its draft model.
+    pub(super) fn model_failed(&self) -> bool {
+        self.lock()
+            .is_ok_and(|lines| lines.iter().any(|l| l.contains(LLAMA_MODEL_FAILED)))
     }
 
     /// Waits up to [`TAIL_DRAIN`] for the relays to reach the end of their pipes.
@@ -313,8 +338,10 @@ struct MemoryReport {
     /// vLLM runs on the CPU, where it words its lines as on a GPU.
     vllm_on_cpu: bool,
     fixed: ModelMemory,
-    /// llama-server's scratch buffers by function and device. It sizes them
-    /// more than once, and the largest is the one kept.
+    /// The llama-server contexts so far: the model's, then a draft model's.
+    contexts: u32,
+    /// llama-server's scratch buffers by context, function and device. It
+    /// sizes them more than once, and the largest is the one kept.
     compute: HashMap<String, (bool, u64)>,
     projector: u64,
     projector_on_cpu: Option<bool>,
@@ -386,8 +413,12 @@ impl MemoryReport {
         self.seen = true;
         // `AMX` is the CPU's matrix unit.
         let host = device.starts_with("CPU") || device.contains("_Host") || device == "AMX";
+        // The first buffer a context reports.
+        if function == "llama_context" && kind == "output" {
+            self.contexts += 1;
+        }
         if kind == "compute" {
-            let key = format!("{function} {device}");
+            let key = format!("{} {function} {device}", self.contexts);
             let largest = self.compute.entry(key).or_insert((host, 0));
             largest.1 = largest.1.max(bytes);
         } else if host {
@@ -1669,6 +1700,20 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
             Some(ModelMemory {
                 gpu: 848 * MIB,
                 cpu: 148 * MIB
+            })
+        );
+        // A draft model has scratch buffers of its own.
+        let draft = "\
+load_tensors:        CUDA0 model buffer size =    50.00 MiB
+llama_context:  CUDA_Host  output buffer size =     1.00 MiB
+sched_reserve:      CUDA0 compute buffer size =    20.00 MiB
+sched_reserve:  CUDA_Host compute buffer size =     8.00 MiB
+sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
+        assert_eq!(
+            read(&format!("{llama}\n{draft}")),
+            Some(ModelMemory {
+                gpu: 918 * MIB,
+                cpu: 157 * MIB
             })
         );
         let log = "\

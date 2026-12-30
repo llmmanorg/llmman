@@ -169,6 +169,11 @@ async fn pull_from_scoped(
             let draft = encoder
                 .as_ref()
                 .and_then(|enc| api::select_speculative_draft(&files, &shards[0], enc));
+            let bundled_draft = if diffusion || encoder.is_some() {
+                None
+            } else {
+                api::select_bundled_draft(&files, &tag)
+            };
             let licenses = api::select_license_files(&files);
             // what a diffusion model takes from other repositories, resolved before
             // anything downloads so the space check covers it too
@@ -190,6 +195,7 @@ async fn pull_from_scoped(
                 .chain(borrowed.iter().map(|(_, b)| &b.file))
                 .chain(mmproj.iter())
                 .chain(encoder.iter())
+                .chain(bundled_draft.iter())
                 .chain(licenses.iter())
                 .collect();
             ensure_room(reference, layout_dir, &wanted)?;
@@ -239,6 +245,11 @@ async fn pull_from_scoped(
                     Layer::OptionalBorrowed(oci::ROLE_SPECULATIVE_DRAFT),
                 ));
             }
+            jobs.extend(
+                bundled_draft
+                    .iter()
+                    .map(|f| Job::new(here, f, Layer::Draft)),
+            );
             jobs.extend(licenses.iter().map(|f| Job::new(here, f, Layer::License)));
             let layers = download_jobs(&fetcher, jobs).await?;
             oci::build_cncf_manifest(
@@ -427,6 +438,8 @@ enum Layer<'a> {
     Borrowed(&'a str),
     /// [`Layer::Borrowed`] whose failure is reported, not fatal.
     OptionalBorrowed(&'a str),
+    /// The draft model to run the model with.
+    Draft,
     License,
 }
 
@@ -495,6 +508,7 @@ async fn download_jobs(fetcher: &Fetcher<'_>, jobs: Vec<Job<'_>>) -> Result<Vec<
                 Layer::Borrowed(role) | Layer::OptionalBorrowed(role) => {
                     d = api::borrowed_layer(d, job.file, role)
                 }
+                Layer::Draft => d = api::draft_layer(d, api::basename(&job.file.path)),
                 Layer::License => d.media_type = oci::MEDIA_TYPE_MODEL_DOC_RAW.to_string(),
             }
             Some(d)
@@ -1142,6 +1156,46 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("no model weight files"), "{err:#}");
         assert!(oci::read_manifest_ref(dir.path(), "hf.co/o/r:latest").is_err());
+    }
+
+    /// The draft is one more layer; without one the manifest is as it was.
+    #[tokio::test]
+    async fn a_pull_stores_the_draft_beside_shards_and_projector() {
+        let shard = crate::gguf::test_split_gguf_bytes;
+        let mut files = vec![
+            ("m-Q4_K_M-00001-of-00002.gguf".to_string(), shard(0, 2)),
+            ("m-Q4_K_M-00002-of-00002.gguf".to_string(), shard(1, 2)),
+            (
+                "mmproj-F16.gguf".to_string(),
+                crate::gguf::test_projector_gguf_bytes(),
+            ),
+        ];
+        let mut stored = Vec::new();
+        for key in ["hf-pull-no-draft", "hf-pull-draft"] {
+            let endpoint = mock_repo_owned(files.clone()).await;
+            let dir = tempfile::tempdir().unwrap();
+            pull_from("hf.co/o/r:latest", dir.path(), key, |_| endpoint.clone())
+                .await
+                .unwrap();
+            let (manifest, _) = oci::read_manifest_and_config(dir.path(), "hf.co/o/r:latest");
+            stored.push(serde_json::to_value(&manifest.layers).unwrap());
+            files.push((
+                "dflash-m-BF16.gguf".to_string(),
+                crate::gguf::test_gguf_bytes_with(&[("dflash.block_size", 16)]),
+            ));
+        }
+        let (without, with) = (
+            stored[0].as_array().unwrap().clone(),
+            stored[1].as_array().unwrap().clone(),
+        );
+        assert_eq!(without.len(), 3);
+        assert_eq!(with[..3], without[..]);
+        assert_eq!(with.len(), 4);
+        assert_eq!(with[3]["mediaType"], oci::MEDIA_TYPE_MODEL_WEIGHT_RAW);
+        assert_eq!(
+            with[3]["annotations"],
+            serde_json::json!({ (oci::ANNOTATION_DRAFT): "dflash-m-BF16.gguf" })
+        );
     }
 
     const NEMO_ASR_NO_GGUF: &[(&str, &[u8])] = &[

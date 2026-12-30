@@ -8800,7 +8800,14 @@ struct FakeLlamaServer {
 
 #[cfg(unix)]
 impl FakeLlamaServer {
+    /// One that does not know `--spec-type`.
     fn new(name: &str) -> Self {
+        let refuse = "echo 'error: invalid argument: --spec-type' >&2; exit 1";
+        Self::with_spec_type(name, refuse)
+    }
+
+    /// One that runs the shell commands `on_spec_type` if given that flag.
+    fn with_spec_type(name: &str, on_spec_type: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = fresh_store_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -8815,7 +8822,7 @@ impl FakeLlamaServer {
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in --selftest) exit 0;; --version) cat '{}'; exit 0;; esac\n\
              echo \"$*\" >> '{}'\n\
-             case \"$*\" in *--spec-type*) echo 'error: invalid argument: --spec-type' >&2; exit 1;; esac\n\
+             case \"$*\" in *--spec-type*) {on_spec_type};; esac\n\
              LLMMAN_FAKE_LLAMA_ARGS=\"$(printf '%s\\n' \"$@\")\" exec '{}' --ignored --exact '{test}'\n",
             version.display(),
             log.display(),
@@ -9118,6 +9125,68 @@ async fn a_draft_model_of_unknown_kind_is_loaded_without_naming_one() {
         assert!(starts[0].contains(flag), "{starts:?}");
     }
     assert!(!starts[0].contains("--spec-type"), "{starts:?}");
+}
+
+/// A model with a draft model beside it is loaded a second time, without the
+/// draft, unless the engine's error is about the model itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_fails_with_the_bundled_draft_is_tried_once_without_it() {
+    if !tuned::uses_bundled_draft(crate::tune::Engine::LlamaServer) {
+        return;
+    }
+    let line = |level, text| format!("echo '0.01.000.000 {level} {text}' >&2");
+    let model_failed = line("E", "srv    load_model: failed to load model, m.gguf");
+    let model_failed = model_failed.replace("m.gguf", "'\\''m.gguf'\\''");
+    let no_room = "common_params_fit_impl: cannot meet free memory target of 1024 MiB, \
+                   need to reduce device memory by 500 MiB";
+    // What the engine does with the draft, and whether each start had it.
+    for (name, with_draft, starts, loads) in [
+        (
+            "draft-refused",
+            "echo 'error: invalid argument: --spec-type' >&2; exit 1".to_string(),
+            &[true, false][..],
+            true,
+        ),
+        // It would go on to load the model with less.
+        ("draft-no-room", line("I", no_room), &[true, false], true),
+        ("draft-fits", ":".to_string(), &[true], true),
+        (
+            "draft-model-broken",
+            format!("{model_failed}; exit 1"),
+            &[true],
+            false,
+        ),
+        (
+            "draft-oom",
+            format!("{}; {model_failed}; exit 1", line("E", "out of memory")),
+            &[true, false],
+            true,
+        ),
+    ] {
+        let fake = FakeLlamaServer::with_spec_type(name, &with_draft);
+        let state = fake.state();
+        let context = fake.dir.join("context");
+        std::fs::create_dir(&context).unwrap();
+        for (file, arch) in [("m.gguf", "llama"), ("dflash-m.gguf", "dflash")] {
+            let arch = [("general.architecture", arch)];
+            let trained = [("llama.context_length", 4096)];
+            let gguf = crate::gguf::test_gguf_bytes_raw(&trained, &arch, &[], &["blk.0.weight"]);
+            std::fs::write(context.join(file), gguf).unwrap();
+        }
+        let model = "example.invalid/with-draft:v1";
+        OciStore::open(&state.0.store_path)
+            .unwrap()
+            .build(&context, model, &Default::default(), true)
+            .unwrap();
+
+        let opts = LoadOptions::default();
+        let loaded = ensure_model_for(&state, model, None, opts, Task::Other).await;
+        let log = std::fs::read_to_string(&fake.log).unwrap();
+        let had_draft: Vec<_> = log.lines().map(|l| l.contains("--spec-type")).collect();
+        assert_eq!(had_draft, starts, "{name}: {log}");
+        assert_eq!(loaded.is_ok(), loads, "{name}");
+    }
 }
 
 /// `num_ctx` is the window a model is loaded with (cut to the trained
