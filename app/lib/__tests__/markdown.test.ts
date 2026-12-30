@@ -133,6 +133,49 @@ describe("inline", () => {
       },
       { type: "text", text: "." },
     ]);
+
+    const link = (url: string) => ({
+      type: "link",
+      url,
+      title: "",
+      image: false,
+      children: [{ type: "text", text: url }],
+    });
+    expect(parseInline("https://e.com/a_(b)")).toEqual([link("https://e.com/a_(b)")]);
+    expect(parseInline("(see https://e.com/a)")).toEqual([
+      { type: "text", text: "(see " },
+      link("https://e.com/a"),
+      { type: "text", text: ")" },
+    ]);
+    expect(parseInline("(https://e.com/a_(b)).")).toEqual([
+      { type: "text", text: "(" },
+      link("https://e.com/a_(b)"),
+      { type: "text", text: ")." },
+    ]);
+    expect(parseInline("<https://e.com/a>")).toEqual([link("https://e.com/a")]);
+    expect(parseInline('See <details> <https://e.com/a_(b(c))>, https://e.com/x.)"')).toEqual([
+      { type: "text", text: "See <details> " },
+      link("https://e.com/a_(b(c))"),
+      { type: "text", text: ", " },
+      link("https://e.com/x"),
+      { type: "text", text: '.)"' },
+    ]);
+    expect(parseInline("<https://e.com/search?q=hello!>")).toEqual([link("https://e.com/search?q=hello!")]);
+    expect(parseInline("<https://e.com/a)>")).toEqual([link("https://e.com/a)")]);
+    expect(parseInline("(https://e.com/a)—next")).toEqual([
+      { type: "text", text: "(" },
+      link("https://e.com/a"),
+      { type: "text", text: ")—next" },
+    ]);
+    expect(parseInline("(https://e.com/a),(https://e.com/b)")).toEqual([
+      { type: "text", text: "(" },
+      link("https://e.com/a"),
+      { type: "text", text: "),(" },
+      link("https://e.com/b"),
+      { type: "text", text: ")" },
+    ]);
+    const empty = "<https://> http://... https://))";
+    expect(parseInline(empty)).toEqual([{ type: "text", text: empty }]);
   });
 
   it("turns images into links and never into image nodes", () => {
@@ -160,6 +203,8 @@ describe("inline", () => {
   it("stays fast on pathological input", () => {
     const start = Date.now();
     parseInline("[".repeat(20000) + "*_~".repeat(5000));
+    parseInline("https://e.com/a_(b)" + ")".repeat(20000));
+    parseInline("(https://e.com/a),".repeat(2000));
     expect(Date.now() - start).toBeLessThan(2000);
   });
 });

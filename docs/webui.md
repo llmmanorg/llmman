@@ -42,6 +42,10 @@ start another chat or open another page.
   _Modify response_ (Shorter, Longer, Simpler, More professional, More casual,
   sent as a follow-up, so the earlier reply stays).
 
+  HTTP and HTTPS addresses in replies become links. Balanced parentheses
+  stay in the address, and Markdown links like `<https://example.com>`
+  display without the angle brackets.
+
   Diffusion models (`/api/show` capabilities `image`, `video` or `audio`
   rather than `completion`) are listed under *Generate* in the same
   picker. With one selected the composer generates instead, as `llmman
