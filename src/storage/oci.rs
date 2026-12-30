@@ -896,6 +896,8 @@ impl OciStore {
         let mut rel_paths: Vec<String> = Vec::new();
         let mut gguf_shards: Vec<(std::ffi::OsString, anyhow::Result<crate::gguf::Info>, bool)> =
             Vec::new();
+        let mut drafts: Vec<(usize, String, anyhow::Result<crate::gguf::Info>)> = Vec::new();
+        let mut has_model_gguf = false;
 
         // One layer per file in deterministic path order (uncompressed tar,
         // or the file itself with raw; filename preserved via annotations).
@@ -936,7 +938,19 @@ impl OciStore {
                     );
                 }
                 let is_mmproj = is_projector || crate::modelpack::is_mmproj_name(&rel);
-                gguf_shards.push((std::ffi::OsString::from(&rel), info, is_mmproj));
+                let name = crate::hf::api::basename(&rel);
+                let is_weights = !is_projector && crate::hf::api::is_weights_gguf(name);
+                let info_ok = info.as_ref().ok();
+                // A stored draft is one file, so a shard is part of a model.
+                let is_shard = info_ok
+                    .and_then(|i| i.metadata.get("split.count"))
+                    .is_some_and(|count| count.as_u64() != Some(1));
+                if is_weights && !is_shard && crate::modelpack::is_draft_gguf(&rel, info_ok) {
+                    drafts.push((layers.len(), rel.clone(), info));
+                } else {
+                    has_model_gguf |= is_weights;
+                    gguf_shards.push((std::ffi::OsString::from(&rel), info, is_mmproj));
+                }
             }
             desc.annotations = Some(annotations);
             layers.push(desc);
@@ -959,6 +973,21 @@ impl OciStore {
             return Err(anyhow!("no files found in {}", src_dir.display()));
         }
 
+        // One draft model beside a model is that model's; by itself, or as one
+        // of several, it is a model like any other.
+        match &drafts[..] {
+            [(layer, rel, _)] if has_model_gguf => {
+                layers[*layer].annotations = Some(std::collections::HashMap::from([(
+                    crate::hf::oci::ANNOTATION_DRAFT.into(),
+                    crate::hf::api::basename(rel).into(),
+                )]));
+            }
+            _ => gguf_shards.extend(
+                drafts
+                    .into_iter()
+                    .map(|(_, rel, info)| (std::ffi::OsString::from(rel), info, false)),
+            ),
+        }
         crate::modelpack::validate_gguf_shards(gguf_shards)?;
 
         let format = crate::modelpack::weight_format(rel_paths.iter().map(String::as_str));
@@ -2398,6 +2427,70 @@ mod tests {
                 .unwrap();
             assert!(store.find(&plain_tag).is_ok());
         }
+    }
+
+    #[test]
+    fn build_marks_the_draft_model_beside_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let gguf = crate::gguf::test_gguf_bytes_with(&[]);
+        let drafts = |files: &[&str], raw| -> Vec<Option<String>> {
+            let ctx = tempfile::tempdir().unwrap();
+            for name in files {
+                fs::write(ctx.path().join(name), &gguf).unwrap();
+            }
+            let desc = store
+                .build(
+                    ctx.path(),
+                    "example.invalid/m:v1",
+                    &std::collections::HashMap::new(),
+                    raw,
+                )
+                .and_then(|_| store.find("example.invalid/m:v1"))
+                .unwrap();
+            let cache = dir.path().join("cache");
+            let found = crate::modelpack::resolve_bundled_draft(store.root(), &cache, &desc.digest)
+                .unwrap();
+            assert_eq!(found.is_some(), files == ["dflash-m.gguf", "m.gguf"]);
+            if let Some(path) = found {
+                assert_eq!(fs::read(path).unwrap(), gguf);
+            }
+            let layers = store.read_manifest(&desc.digest).unwrap().layers;
+            layers
+                .iter()
+                .map(|l| {
+                    let annotations = l.annotations.as_ref()?;
+                    let draft = annotations.get(crate::hf::oci::ANNOTATION_DRAFT)?;
+                    assert_eq!(annotations.len(), 1);
+                    Some(draft.clone())
+                })
+                .collect()
+        };
+        for raw in [false, true] {
+            let draft = Some("dflash-m.gguf".to_string());
+            assert_eq!(drafts(&["dflash-m.gguf", "m.gguf"], raw), [draft, None]);
+            // By itself it is the model.
+            assert_eq!(drafts(&["dflash-m.gguf"], raw), [None]);
+            let with_imatrix = drafts(&["dflash-m.gguf", "imatrix.gguf"], raw);
+            assert_eq!(with_imatrix, [None, None]);
+            assert_eq!(drafts(&["m.gguf"], raw), [None]);
+        }
+
+        // Only the first shard of a split draft says what it is.
+        let ctx = tempfile::tempdir().unwrap();
+        let first = crate::gguf::test_split_primary_gguf_bytes(2, "eagle3", &[], &[], &["a"]);
+        let second = crate::gguf::test_split_sibling_gguf_bytes(1, 2);
+        fs::write(ctx.path().join("m-00001-of-00002.gguf"), first).unwrap();
+        fs::write(ctx.path().join("m-00002-of-00002.gguf"), second).unwrap();
+        let labels = std::collections::HashMap::new();
+        let built = store.build(ctx.path(), "example.invalid/split:v1", &labels, true);
+        built.unwrap();
+
+        // A draft with a header that no model may have is refused too.
+        let bad = crate::gguf::test_gguf_bytes_with(&[("split.count", 0)]);
+        fs::write(ctx.path().join("dflash-m.gguf"), bad).unwrap();
+        let built = store.build(ctx.path(), "example.invalid/bad:v1", &labels, true);
+        assert!(built.is_err());
     }
 
     #[test]

@@ -159,6 +159,7 @@ Environment Variables:
       LLMMAN_LLAMA_ARGS              Extra whitespace-separated arguments ('quote' one to keep its spaces) appended to every llama-server launch; --port/--host are refused (e.g. \"--slot-prompt-similarity 0.5\")
       LLMMAN_NOHISTORY               Do not record prompts for `llmman log`; set for `llmman run`, keep no history of its prompt
       LLMMAN_PROFILES                off: serve every model with the engine's defaults, not the settings `llmman tune` saved for it
+      LLMMAN_BUNDLED_DRAFT           on or off: serve a model with the draft model stored with it (default: on for llama.cpp, off for vLLM)
       LLMMAN_NOUSAGE                 Do not record token usage and cost for `llmman usage`
       LLMMAN_NOPRUNE                 Do not prune model blobs on startup
       LLMMAN_ORIGINS                 A comma separated list of allowed CORS origins
@@ -2903,9 +2904,15 @@ async fn resolve_target(
     // read, so before the layer check a FIFO or a link to `/dev/zero`
     // at the manifest's blob path would stall the load instead of
     // being reported as a mismatch.
-    let size = match mounted {
-        Some(m) => m.size(),
-        None => OciStore::open(&state.0.store_path)?.total_size(&desc),
+    let (size, draft_size) = match mounted {
+        Some(m) => (m.size(), 0),
+        None => {
+            let store = OciStore::open(&state.0.store_path)?;
+            let draft = store
+                .read_manifest(&desc.digest)
+                .map_or(0, |m| crate::modelpack::bundled_draft_size(&m));
+            (store.total_size(&desc).saturating_sub(draft), draft)
+        }
     };
     let digest = desc.digest;
 
@@ -3074,8 +3081,12 @@ async fn resolve_target(
     let user_llama_args = backend::llama_extra_args_from_env();
     let mut llama_extra_args;
     let tunable = !(ds4 || speech || decision || embedding_ctx.is_some());
+    let mut attempt = tuned::Attempt {
+        profile: true,
+        bundled_draft: true,
+    };
     let mut tuned = match tunable {
-        true => tuned::resolve(state, model_ref, &digest, &model_path).await?,
+        true => tuned::resolve(state, model_ref, &digest, &model_path, attempt).await?,
         false => None,
     };
     loop {
@@ -3351,15 +3362,41 @@ async fn resolve_target(
             }
         };
 
-        match wait_for_ready(&state.0.client, port, &mut process, stderr_tail.as_ref()).await {
+        let tail = stderr_tail.as_ref();
+        let default_draft = tuned.as_ref().is_some_and(|t| t.is_draft_by_default());
+        let ready = tokio::select! {
+            biased;
+            // The model would be slower or have less context than without it.
+            () = async { tail.unwrap().short_of_memory().await }, if default_draft && tail.is_some() => {
+                Err(anyhow!("not enough free memory for both"))
+            }
+            ready = wait_for_ready(&state.0.client, port, &mut process, tail) => ready,
+        };
+        match ready {
             Ok(()) => break,
+            // The engine may be too old for this kind of draft model. An error
+            // on the model itself would only come again, unless it is memory.
+            Err(e)
+                if default_draft
+                    && (looks_like_oom(&e.to_string())
+                        || !tail.is_some_and(|t| t.model_failed())) =>
+            {
+                let _ = process.stop_and_wait().await;
+                eprintln!(
+                    "[llmman] {model_ref}: loading it without the draft model stored with it: {e:#}"
+                );
+                attempt.bundled_draft = false;
+                tuned = tuned::resolve(state, model_ref, &digest, &model_path, attempt).await?;
+                port = find_free_port()?;
+            }
             // The engine's defaults may load where a profile's settings do not.
             Err(e) if tuned.as_ref().is_some_and(|t| t.from_profile) => {
                 let _ = process.stop_and_wait().await;
                 eprintln!(
                     "[llmman] {model_ref} failed to load with its tuning profile, retrying without it: {e:#}"
                 );
-                tuned = None;
+                attempt.profile = false;
+                tuned = tuned::resolve(state, model_ref, &digest, &model_path, attempt).await?;
                 port = find_free_port()?;
             }
             Err(e) if tuned.as_ref().is_some_and(|t| t.is_candidate()) => {
@@ -3528,7 +3565,10 @@ async fn resolve_target(
             process,
             port,
             digest,
-            size,
+            size: match &tuned {
+                Some(t) if t.bundled_draft => size + draft_size,
+                _ => size,
+            },
             started_at: now_rfc3339(),
             last_active: Instant::now(),
             last_active_wall: chrono::Utc::now(),

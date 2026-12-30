@@ -14,6 +14,35 @@ use crate::llama_release::LlamaPin;
 use crate::modelpack::ModelPath;
 use crate::tune::{self, Candidate, Engine, Key, Profile, Profiles, Settings, Speculative};
 
+/// `on` or `off`: the user's own word on using the draft model stored with a
+/// model.
+const BUNDLED_DRAFT_VAR: &str = "LLMMAN_BUNDLED_DRAFT";
+
+fn bundled_draft_var() -> Option<bool> {
+    bundled_draft_choice(std::env::var(BUNDLED_DRAFT_VAR).ok().as_deref())
+}
+
+fn bundled_draft_choice(value: Option<&str>) -> Option<bool> {
+    value
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| tune::enabled(Some(v)))
+}
+
+/// Whether `engine` is given a model's bundled draft model when no tuning
+/// profile decides.
+pub(crate) fn uses_bundled_draft(engine: Engine) -> bool {
+    bundled_draft_default(engine, bundled_draft_var())
+}
+
+/// By default only where it was measured to be faster.
+fn bundled_draft_default(engine: Engine, user: Option<bool>) -> bool {
+    match engine {
+        Engine::LlamaServer => user.unwrap_or(true),
+        Engine::Vllm => user.unwrap_or(false),
+        Engine::Sglang => false,
+    }
+}
+
 /// A load as far as its settings depend on it.
 pub(super) struct Load {
     pub model_ref: String,
@@ -48,6 +77,15 @@ pub(super) struct Tuned {
     note: String,
     /// Whether a load that fails may do without it.
     pub from_profile: bool,
+    /// `draft` is the one stored with the model.
+    pub bundled_draft: bool,
+}
+
+/// What a load may still use; one that failed is tried again with less.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Attempt {
+    pub profile: bool,
+    pub bundled_draft: bool,
 }
 
 impl Tuned {
@@ -57,6 +95,11 @@ impl Tuned {
 
     pub fn is_sglang(&self) -> bool {
         self.engine == Engine::Sglang
+    }
+
+    /// Whether the draft model is there only because it came with the model.
+    pub fn is_draft_by_default(&self) -> bool {
+        self.bundled_draft && self.settings.speculative.is_none()
     }
 
     /// A candidate of `llmman tune`'s that must load as it is or not at all.
@@ -103,6 +146,7 @@ pub(super) async fn resolve(
     model_ref: &str,
     digest: &str,
     model: &ModelPath,
+    attempt: Attempt,
 ) -> anyhow::Result<Option<Tuned>> {
     let ociman = state.0.runtime.ociman().await?;
     let llama_server = match model {
@@ -127,32 +171,35 @@ pub(super) async fn resolve(
         user_parallel: state.0.num_parallel.is_some(),
         user_kv_cache_type: state.0.kv_cache_type.is_some(),
     };
-    tokio::task::spawn_blocking(move || load.settings())
+    tokio::task::spawn_blocking(move || load.settings(attempt))
         .await
         .context("tuning profile task panicked")?
 }
 
 impl Load {
-    fn settings(&self) -> anyhow::Result<Option<Tuned>> {
+    fn settings(&self, attempt: Attempt) -> anyhow::Result<Option<Tuned>> {
         let Some(engine) = default_engine(&self.model, self.ociman.is_some()) else {
             return Ok(None);
         };
         if let Some(dir) = tuning_dir() {
-            return self.candidate(&dir).map(Some);
+            return self.candidate(&dir, attempt).map(Some);
         }
-        if !tune::profiles_enabled() {
-            return Ok(None);
+        if attempt.profile && tune::profiles_enabled() {
+            match self.profile(engine, attempt) {
+                Ok(None) => {}
+                Ok(tuned) => return Ok(tuned),
+                Err(e) => eprintln!(
+                    "[llmman] {}: tuning profile not applied: {e:#}",
+                    self.model_ref
+                ),
+            }
         }
-        Ok(self.profile(engine).unwrap_or_else(|e| {
-            eprintln!(
-                "[llmman] {}: tuning profile not applied: {e:#}",
-                self.model_ref
-            );
-            None
-        }))
+        let tuned = self.tuned(engine, Settings::default(), false, attempt)?;
+        // A draft model of a kind not known here comes without a flag in `args`.
+        Ok((tuned.draft.is_some() || !tuned.args.is_empty()).then_some(tuned))
     }
 
-    fn profile(&self, default_engine: Engine) -> anyhow::Result<Option<Tuned>> {
+    fn profile(&self, default_engine: Engine, attempt: Attempt) -> anyhow::Result<Option<Tuned>> {
         let Some(stored) = self
             .profiles
             .find(&self.digest, || tune::Hardware::detect().clone())?
@@ -187,7 +234,7 @@ impl Load {
             .pulled_from
             .map(|from| format!(" from {from}"))
             .unwrap_or_default();
-        let tuned = self.tuned(key.engine, kept, true)?;
+        let tuned = self.tuned(key.engine, kept, true, attempt)?;
         eprintln!(
             "[llmman] {}: applied tuning profile{from}: {}: {}{gain}{}",
             self.model_ref, tuned.engine, tuned.settings, tuned.note
@@ -196,7 +243,7 @@ impl Load {
     }
 
     /// `llmman tune`'s side: loads its candidate and reports what became of it.
-    fn candidate(&self, dir: &Path) -> anyhow::Result<Tuned> {
+    fn candidate(&self, dir: &Path, attempt: Attempt) -> anyhow::Result<Tuned> {
         let bytes = std::fs::read(dir.join(tune::CANDIDATE_FILE)).context("read the candidate")?;
         let Candidate { engine, settings } =
             serde_json::from_slice(&bytes).context("parse the candidate")?;
@@ -205,7 +252,7 @@ impl Load {
         if self.without_user_set(engine, &settings) != settings {
             bail!("your own settings decide this one");
         }
-        let tuned = self.tuned(engine, settings, false)?;
+        let tuned = self.tuned(engine, settings, false, attempt)?;
         // Another engine is tried only where it is installed.
         if default_engine(&self.model, self.ociman.is_some()) == Some(engine) {
             self.pull_missing_image(engine)?;
@@ -224,14 +271,25 @@ impl Load {
         Ok(tuned)
     }
 
-    /// `settings` as flags.
+    /// `settings`, and the bundled draft model by default, as flags.
     fn tuned(
         &self,
         engine: Engine,
         settings: Settings,
         from_profile: bool,
+        attempt: Attempt,
     ) -> anyhow::Result<Tuned> {
-        let draft = self.draft(&settings)?;
+        let mut draft = self.draft(&settings)?;
+        let mut bundled_draft = matches!(
+            &settings.speculative,
+            Some(Speculative::Draft { digest, .. }) if *digest == self.digest
+        );
+        let by_default =
+            settings.speculative.is_none() && attempt.bundled_draft && uses_bundled_draft(engine);
+        if by_default {
+            draft = self.default_draft(engine);
+            bundled_draft = draft.is_some();
+        }
         let mut note = String::new();
         let args = match engine {
             Engine::LlamaServer => {
@@ -247,7 +305,8 @@ impl Load {
                 llama_args(&settings, kind)
             }
             Engine::Vllm => {
-                let draft = match &draft {
+                let draft_dir = draft.as_ref();
+                let draft = match draft_dir {
                     Some(dir) => {
                         let path = match self.ociman {
                             Some(_) => ENGINE_DRAFT_DIR,
@@ -257,13 +316,26 @@ impl Load {
                     }
                     None => None,
                 };
-                vllm_args(&settings, draft)
+                let block = match (&settings.speculative, draft_dir) {
+                    (None, Some(dir)) => {
+                        tune::plan::draft_max_tokens(&ModelPath::SafeTensors(dir.clone()))
+                    }
+                    _ => None,
+                };
+                vllm_args(&settings, draft, block)
             }
             Engine::Sglang => settings
                 .tensor_parallel
                 .map(|n| vec!["--tp-size".into(), n.to_string()])
                 .unwrap_or_default(),
         };
+        if by_default && bundled_draft {
+            eprintln!(
+                "[llmman] {}: using the draft model stored with it{note}; \
+                 {BUNDLED_DRAFT_VAR}=off turns that off",
+                self.model_ref
+            );
+        }
         Ok(Tuned {
             engine,
             settings,
@@ -271,6 +343,7 @@ impl Load {
             args,
             note,
             from_profile,
+            bundled_draft,
         })
     }
 
@@ -360,7 +433,47 @@ impl Load {
         if self.user_kv_cache_type {
             kept.kv_cache_type = None;
         }
+        if bundled_draft_var() == Some(false)
+            && matches!(&kept.speculative, Some(Speculative::Draft { digest, .. }) if *digest == self.digest)
+        {
+            kept.speculative = None;
+        }
         kept
+    }
+
+    /// The draft model stored with the model, unless the user set up
+    /// speculative decoding. One that cannot be used is logged and left out.
+    fn default_draft(&self, engine: Engine) -> Option<PathBuf> {
+        let any = Settings {
+            speculative: Some(Speculative::Off),
+            ..Settings::default()
+        };
+        self.without_user_set(engine, &any).speculative?;
+        match self.stored_draft() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!(
+                    "[llmman] {}: the draft model stored with it is not used: {e:#}",
+                    self.model_ref
+                );
+                None
+            }
+        }
+    }
+
+    fn stored_draft(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(path) = crate::modelpack::resolve_bundled_draft(
+            &self.store_path,
+            &self.cache_path,
+            &self.digest,
+        )?
+        else {
+            return Ok(None);
+        };
+        if path.is_dir() != matches!(self.model, ModelPath::SafeTensors(_)) {
+            bail!("it is in another format than the model");
+        }
+        Ok(Some(path))
     }
 
     /// The draft model's file or directory, from the store only and checked
@@ -372,6 +485,12 @@ impl Load {
         else {
             return Ok(None);
         };
+        if *digest == self.digest {
+            return self
+                .stored_draft()?
+                .map(Some)
+                .context("the model has no draft model stored with it");
+        }
         let desc = crate::storage::OciStore::open(&self.store_path)?
             .find(reference)
             .ok()
@@ -550,15 +669,18 @@ fn llama_args(settings: &Settings, draft_type: Option<&str>) -> Vec<String> {
         set("--cache-type-k", kv.as_str().into());
         set("--cache-type-v", kv.as_str().into());
     }
-    if let Some(speculative) = &settings.speculative {
-        let kind = match speculative {
-            Speculative::Mtp { .. } => Some("draft-mtp"),
-            Speculative::Draft { .. } => draft_type,
-        };
-        if let Some(kind) = kind {
-            set("--spec-type", kind.into());
-        }
-        set("--spec-draft-n-max", speculative.tokens().to_string());
+    let (kind, tokens) = match &settings.speculative {
+        Some(Speculative::Off) => (None, None),
+        Some(Speculative::Mtp { tokens }) => (Some("draft-mtp"), Some(tokens)),
+        Some(Speculative::Draft { tokens, .. }) => (draft_type, Some(tokens)),
+        // The bundled draft model, as long as the engine likes.
+        None => (draft_type, None),
+    };
+    if let Some(kind) = kind {
+        set("--spec-type", kind.into());
+    }
+    if let Some(tokens) = tokens {
+        set("--spec-draft-n-max", tokens.to_string());
     }
     if let Some(n) = settings.parallel {
         set("--parallel", n.to_string());
@@ -585,26 +707,34 @@ fn llama_draft_type(info: &crate::gguf::Info) -> Option<&'static str> {
     })
 }
 
-fn vllm_args(settings: &Settings, draft: Option<(&str, Option<&str>)>) -> Vec<String> {
+/// `block`, what the draft model predicts at once, is used where `settings`
+/// say nothing of a draft model that is there: vLLM wants a number.
+fn vllm_args(
+    settings: &Settings,
+    draft: Option<(&str, Option<&str>)>,
+    block: Option<u32>,
+) -> Vec<String> {
     let mut args = Vec::new();
     let mut set = |flag: &str, value: String| args.extend([flag.to_string(), value]);
     if let Some(n) = settings.tensor_parallel {
         set("--tensor-parallel-size", n.to_string());
     }
-    if let Some(speculative) = &settings.speculative {
-        let mut config = serde_json::json!({"num_speculative_tokens": speculative.tokens()});
-        match (speculative, draft) {
-            (Speculative::Mtp { .. }, _) => config["method"] = "mtp".into(),
-            (Speculative::Draft { .. }, Some((path, method))) => {
-                config["model"] = path.into();
-                if let Some(method) = method {
-                    config["method"] = method.into();
-                }
-            }
-            (Speculative::Draft { .. }, None) => return args,
-        }
-        set("--speculative-config", config.to_string());
+    let mut config = serde_json::json!({});
+    let tokens = settings.speculative.as_ref().map(Speculative::tokens);
+    if let Some(n) = tokens.or(block) {
+        config["num_speculative_tokens"] = n.into();
     }
+    match (&settings.speculative, draft) {
+        (Some(Speculative::Mtp { .. }), _) => config["method"] = "mtp".into(),
+        (Some(Speculative::Draft { .. }) | None, Some((path, method))) => {
+            config["model"] = path.into();
+            if let Some(method) = method {
+                config["method"] = method.into();
+            }
+        }
+        (Some(Speculative::Off | Speculative::Draft { .. }) | None, _) => return args,
+    }
+    set("--speculative-config", config.to_string());
     args
 }
 
@@ -657,7 +787,7 @@ mod tests {
             "--spec-type draft-dflash2 --spec-draft-n-max 6"
         );
         assert_eq!(
-            vllm_args(&all(), None).join(" "),
+            vllm_args(&all(), None, None).join(" "),
             "--tensor-parallel-size 2 \
              --speculative-config {\"num_speculative_tokens\":2,\"method\":\"mtp\"}"
         );
@@ -667,7 +797,7 @@ mod tests {
             "the engine chooses the kind"
         );
         assert!(llama_args(&Settings::default(), None).is_empty());
-        assert!(vllm_args(&Settings::default(), None).is_empty());
+        assert!(vllm_args(&Settings::default(), None, None).is_empty());
     }
 
     #[test]
@@ -693,7 +823,7 @@ mod tests {
     #[test]
     fn a_vllm_draft_names_its_directory_and_method() {
         let config = |method| {
-            let args = vllm_args(&draft(), Some(("/draft", method)));
+            let args = vllm_args(&draft(), Some(("/draft", method)), None);
             serde_json::from_str::<serde_json::Value>(&args[1]).unwrap()
         };
         assert_eq!(
@@ -710,6 +840,122 @@ mod tests {
             Some("dflash")
         );
         assert_eq!(method(serde_json::json!({"model_type": "llama"})), None);
+    }
+
+    #[test]
+    fn a_bundled_draft_is_left_as_long_as_the_engine_likes() {
+        let default = Settings::default();
+        assert_eq!(
+            llama_args(&default, Some("draft-dflash")).join(" "),
+            "--spec-type draft-dflash"
+        );
+        let vllm = |block| {
+            let args = vllm_args(&default, Some(("/draft", Some("dflash"))), block);
+            assert_eq!(args[0], "--speculative-config");
+            serde_json::from_str::<serde_json::Value>(&args[1]).unwrap()
+        };
+        assert_eq!(
+            vllm(Some(15)),
+            serde_json::json!({"model": "/draft", "method": "dflash", "num_speculative_tokens": 15})
+        );
+        assert_eq!(
+            vllm(None),
+            serde_json::json!({"model": "/draft", "method": "dflash"})
+        );
+        let off = Settings {
+            speculative: Some(Speculative::Off),
+            ..Settings::default()
+        };
+        off.validate(Engine::LlamaServer).unwrap();
+        off.validate(Engine::Vllm).unwrap();
+        assert!(llama_args(&off, None).is_empty());
+        assert!(vllm_args(&off, None, None).is_empty());
+    }
+
+    #[test]
+    fn the_users_word_on_bundled_drafts_is_on_off_or_nothing() {
+        assert_eq!(bundled_draft_choice(None), None);
+        assert_eq!(bundled_draft_choice(Some(" ")), None);
+        assert_eq!(bundled_draft_choice(Some("off")), Some(false));
+        assert_eq!(bundled_draft_choice(Some("on")), Some(true));
+        let default = |user| {
+            [Engine::LlamaServer, Engine::Vllm, Engine::Sglang]
+                .map(|engine| bundled_draft_default(engine, user))
+        };
+        assert_eq!(default(None), [true, false, false]);
+        assert_eq!(default(Some(true)), [true, true, false]);
+        assert_eq!(default(Some(false)), [false; 3]);
+    }
+
+    /// Passes with `LLMMAN_BUNDLED_DRAFT` set, too.
+    #[test]
+    fn a_load_uses_the_bundled_draft_unless_it_failed_or_a_setting_says_no() {
+        for (arch, flag) in [
+            ("dflash", &["--spec-type", "draft-dflash"][..]),
+            ("new", &[]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::OciStore::open(dir.path().join("store")).unwrap();
+            let context = dir.path().join("m");
+            std::fs::create_dir(&context).unwrap();
+            let gguf = crate::gguf::test_gguf_bytes_with(&[]);
+            std::fs::write(context.join("m.gguf"), gguf).unwrap();
+            let strings_of = [("general.architecture", arch)];
+            let draft = crate::gguf::test_gguf_bytes_raw(&[], &strings_of, &[], &["blk.0.weight"]);
+            std::fs::write(context.join("dflash-m.gguf"), draft).unwrap();
+            let name = "example.invalid/m:v1";
+            store
+                .build(&context, name, &Default::default(), true)
+                .unwrap();
+            let digest = store.find(name).unwrap().digest;
+            let load = Load {
+                model_ref: name.into(),
+                digest: digest.clone(),
+                model: ModelPath::Gguf(context.join("m.gguf"), None),
+                store_path: store.root().to_path_buf(),
+                profiles: Profiles::at(dir.path().join("profiles")),
+                cache_path: dir.path().join("cache"),
+                ociman: None,
+                llama_server: None,
+                llama_pin: LlamaPin::Default,
+                vllm_version: None,
+                vllm_image: None,
+                sglang_version: None,
+                user_parallel: false,
+                user_kv_cache_type: false,
+            };
+            let attempt = |bundled_draft| Attempt {
+                profile: true,
+                bundled_draft,
+            };
+            let tuned = |speculative, bundled_draft| {
+                let settings = Settings {
+                    speculative: Some(speculative),
+                    ..Settings::default()
+                };
+                load.tuned(Engine::LlamaServer, settings, false, attempt(bundled_draft))
+                    .unwrap()
+            };
+            let default = load.settings(attempt(true)).unwrap();
+            assert_eq!(default.is_some(), uses_bundled_draft(Engine::LlamaServer));
+            if let Some(default) = default {
+                assert!(default.is_draft_by_default() && default.draft().is_some());
+                assert_eq!(default.args, strings(flag), "{arch}");
+            }
+            assert_eq!(load.settings(attempt(false)).unwrap(), None);
+            let off = tuned(Speculative::Off, true);
+            assert!(off.draft().is_none() && !off.bundled_draft && off.args.is_empty());
+            // A profile that names it has it even in a load that gave up on the default.
+            let named = Speculative::Draft {
+                reference: name.into(),
+                digest,
+                tokens: 6,
+            };
+            let named = tuned(named, false);
+            assert!(named.bundled_draft && !named.is_draft_by_default());
+            let length = strings(&["--spec-draft-n-max", "6"]);
+            assert_eq!(named.args, [strings(flag), length].concat());
+        }
     }
 
     #[test]

@@ -37,8 +37,8 @@ pub struct TuneArgs {
     #[arg(long, value_name = "MINUTES", default_value_t = 90, value_parser = clap::value_parser!(u16).range(1..))]
     pub budget: u16,
 
-    /// Also try speculative decoding with this draft model; pulled if it is
-    /// not here
+    /// Try speculative decoding with this draft model, not with the one stored
+    /// with the model, which is tried anyway; pulled if it is not here
     #[arg(long, value_name = "REFERENCE")]
     pub draft: Option<String>,
 
@@ -99,9 +99,23 @@ pub fn run(args: &TuneArgs) -> anyhow::Result<()> {
     let Some(engine) = crate::cmd::serve::tuned::default_engine(&model, false) else {
         bail!("the engine that serves {reference} has no settings to tune");
     };
-    let draft = args.draft.as_deref().map(draft).transpose()?;
+    let bundled = bundled_draft(&reference, &desc, &model)?;
+    let draft_by_default =
+        bundled.is_some() && crate::cmd::serve::tuned::uses_bundled_draft(engine);
+    let draft = match args.draft.as_deref() {
+        Some(named) => Some(draft(named)?),
+        None => bundled,
+    };
     let concurrency = usize::from(args.concurrency);
-    let ladders = Facts::gather(engine, &model, draft, concurrency, args.lossy_kv).ladders();
+    let ladders = Facts::gather(
+        engine,
+        &model,
+        draft,
+        draft_by_default,
+        concurrency,
+        args.lossy_kv,
+    )
+    .ladders();
     let levels = search::levels(args.objective, concurrency);
     let check = search::check_levels(concurrency);
     let default = Candidate {
@@ -229,6 +243,32 @@ fn local(raw: &str) -> anyhow::Result<(String, Descriptor, ModelPath)> {
     let model = resolve_model(store, &cache, &load_ref)
         .with_context(|| format!("resolve model {reference}"))?;
     Ok((reference, desc, model))
+}
+
+/// The draft model stored with the model, named by the model itself.
+fn bundled_draft(
+    reference: &str,
+    desc: &Descriptor,
+    model: &ModelPath,
+) -> anyhow::Result<Option<Draft>> {
+    let (store, cache) = (crate::default_store()?, crate::default_cache()?);
+    let path = match crate::modelpack::resolve_bundled_draft(&store, &cache, &desc.digest) {
+        Ok(Some(path)) if crate::shortnames::is_registry_or_hf_ref(reference) => path,
+        Ok(_) => return Ok(None),
+        Err(e) => {
+            eprintln!("{reference}: its draft model is not tried: {e:#}");
+            return Ok(None);
+        }
+    };
+    let draft = match model {
+        ModelPath::Gguf(..) => ModelPath::Gguf(path, None),
+        _ => ModelPath::SafeTensors(path),
+    };
+    Ok(Some(Draft {
+        max_tokens: draft_max_tokens(&draft),
+        digest: desc.digest.clone(),
+        reference: reference.into(),
+    }))
 }
 
 fn draft(raw: &str) -> anyhow::Result<Draft> {

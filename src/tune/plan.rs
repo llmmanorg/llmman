@@ -28,6 +28,8 @@ pub struct Facts {
     /// The model has multi-token-prediction heads.
     pub mtp: bool,
     pub draft: Option<Draft>,
+    /// The model is served with a draft model unless a setting says not to.
+    pub draft_by_default: bool,
     /// The ways to split the model over this machine's GPUs.
     pub tensor_parallel: Vec<u32>,
     pub concurrency: usize,
@@ -41,6 +43,7 @@ impl Facts {
         engine: Engine,
         model: &ModelPath,
         draft: Option<Draft>,
+        draft_by_default: bool,
         concurrency: usize,
         lossy_kv: bool,
     ) -> Self {
@@ -57,6 +60,7 @@ impl Facts {
             engine,
             mtp: has_mtp_heads(model),
             draft,
+            draft_by_default,
             tensor_parallel: splits(&gpus, heads),
             concurrency,
             lossy_kv,
@@ -101,6 +105,9 @@ impl Facts {
 
     fn speculative(&self) -> Vec<Ladder> {
         let mut ladders = Vec::new();
+        if self.draft_by_default {
+            ladders.push(vec![Change::Speculative(Speculative::Off)]);
+        }
         if let Some(draft) = &self.draft {
             let max = draft.max_tokens.unwrap_or(LARGEST_DRAFT);
             let change = |tokens| {
@@ -196,6 +203,7 @@ mod tests {
             engine,
             mtp: false,
             draft: None,
+            draft_by_default: false,
             tensor_parallel: Vec::new(),
             concurrency: 4,
             lossy_kv: false,
@@ -270,6 +278,18 @@ mod tests {
             ..facts(Engine::LlamaServer)
         };
         assert!(f.ladders().iter().all(|l| !l.is_empty()));
+    }
+
+    #[test]
+    fn a_draft_used_by_default_is_also_tried_without() {
+        let mut f = Facts {
+            draft: draft(None),
+            ..facts(Engine::LlamaServer)
+        };
+        let off = [Change::Speculative(Speculative::Off)];
+        assert!(!f.ladders().iter().any(|l| *l == off));
+        f.draft_by_default = true;
+        assert!(f.ladders().iter().any(|l| *l == off));
     }
 
     #[test]

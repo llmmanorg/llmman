@@ -619,7 +619,15 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
         // A broken default split need not prevent pulling other quants by tag.
         Err(_) => Vec::new(),
     };
-    let projector = hf::api::select_mmproj(files).map_or(0, |f| f.size.max(0) as u64);
+    // What a pull takes along whichever quant is chosen.
+    let companions: u64 = [
+        hf::api::select_mmproj(files),
+        hf::api::select_bundled_draft(files, ""),
+    ]
+    .iter()
+    .flatten()
+    .map(|f| f.size.max(0) as u64)
+    .sum();
     let mut seen = std::collections::HashSet::new();
     let mut variants: Vec<Variant> = files
         .iter()
@@ -633,7 +641,7 @@ fn hugging_face_variants(name: &str, files: &[hf::api::HfFile]) -> Vec<Variant> 
             Some(Variant {
                 name: format!("{name}:{label}"),
                 default: picked.first().map(|f| &f.path) == default.first().map(|f| &f.path),
-                size: Some(size(&picked) + projector),
+                size: Some(size(&picked) + companions),
                 fit: None,
                 tag: label,
                 unsupported: false,

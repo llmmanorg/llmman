@@ -374,7 +374,7 @@ fn is_model_gguf(path: &str) -> bool {
 }
 
 /// True for the GGUF files of a model or of its DFlash draft.
-fn is_weights_gguf(path: &str) -> bool {
+pub(crate) fn is_weights_gguf(path: &str) -> bool {
     let lower = path.to_lowercase();
     crate::modelpack::is_gguf_filename(&lower)
         && !lower.contains("mmproj")
@@ -390,7 +390,7 @@ pub fn is_skipped_gguf(name: &str) -> bool {
 /// `<stem>-Encoder-F16.gguf`.
 const AUDIO_ENCODER_STEM_SUFFIX: &str = "-encoder-f16";
 
-fn basename(path: &str) -> &str {
+pub fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -613,6 +613,20 @@ pub(crate) fn find_quant<T>(
 pub fn draft_quant(tag: &str) -> Option<&str> {
     let (kind, quant) = tag.split_once('-').unwrap_or((tag, ""));
     kind.eq_ignore_ascii_case("dflash").then_some(quant)
+}
+
+/// The draft model to store with the model `tag` selects: the repository's
+/// DFlash GGUF, by the same preference of quants as a model's. `None` where
+/// there is none, or the tag asks for the draft itself.
+pub fn select_bundled_draft(files: &[HfFile], tag: &str) -> Option<HfFile> {
+    if draft_quant(tag).is_some() {
+        return None;
+    }
+    let mut shards = select_gguf(files, "dflash").ok()?;
+    if shards.len() != 1 {
+        return None;
+    }
+    shards.pop()
 }
 
 /// Picks the best GGUF quant from the file listing, returning every
@@ -1034,6 +1048,16 @@ pub fn borrowed_layer(mut d: oci::Descriptor, file: &HfFile, role: &str) -> oci:
         (oci::ANNOTATION_FILEPATH.to_string(), name.to_string()),
         (oci::ANNOTATION_ROLE.to_string(), role.to_string()),
     ]));
+    d
+}
+
+/// The layer of `path`, a file of the draft model stored with a model.
+pub fn draft_layer(mut d: oci::Descriptor, path: &str) -> oci::Descriptor {
+    d.media_type = crate::sources::classify_file(path).to_string();
+    d.annotations = Some(BTreeMap::from([(
+        oci::ANNOTATION_DRAFT.to_string(),
+        path.to_string(),
+    )]));
     d
 }
 
@@ -1792,6 +1816,31 @@ mod tests {
         ];
         let picked = select_gguf(&files, "dflash").unwrap();
         assert_eq!(picked[0].path, "dflash-M-30B-BF16.gguf");
+    }
+
+    #[test]
+    fn a_draft_beside_the_model_is_bundled_with_it() {
+        let files = vec![
+            file("M-30B-Q4_K_M-00001-of-00002.gguf", 60),
+            file("M-30B-Q4_K_M-00002-of-00002.gguf", 40),
+            file("M-30B-Q8_0.gguf", 200),
+            file("dflash-M-30B-BF16.gguf", 20),
+            file("dflash-M-30B-Q4_K_M.gguf", 5),
+            file("mmproj-dflash-M-30B-F16.gguf", 1),
+        ];
+        let got = |tag| select_bundled_draft(&files, tag).map(|f| f.path);
+        for tag in ["", "Q8_0"] {
+            assert_eq!(got(tag).as_deref(), Some("dflash-M-30B-Q4_K_M.gguf"));
+        }
+        // The draft is asked for as the model.
+        assert_eq!(got("dflash"), None);
+        assert!(select_bundled_draft(&files[..3], "").is_none());
+        // What the tag selects is the same with a draft as without.
+        let paths = |files: &[HfFile]| -> Vec<String> {
+            let selected = select_gguf(files, "Q4_K_M").unwrap();
+            selected.into_iter().map(|f| f.path).collect()
+        };
+        assert_eq!(paths(&files), paths(&files[..3]));
     }
 
     #[test]

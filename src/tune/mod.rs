@@ -36,7 +36,7 @@ pub fn profiles_enabled() -> bool {
     enabled(std::env::var(PROFILES_VAR).ok().as_deref())
 }
 
-fn enabled(value: Option<&str>) -> bool {
+pub(crate) fn enabled(value: Option<&str>) -> bool {
     !matches!(
         value.unwrap_or("").trim().to_ascii_lowercase().as_str(),
         "off" | "0" | "false" | "no"
@@ -92,12 +92,15 @@ pub enum Speculative {
         digest: String,
         tokens: u32,
     },
+    /// None, where the default would be the draft model stored with the model.
+    Off,
 }
 
 impl Speculative {
     pub fn tokens(&self) -> u32 {
         match self {
             Speculative::Mtp { tokens } | Speculative::Draft { tokens, .. } => *tokens,
+            Speculative::Off => 0,
         }
     }
 }
@@ -160,6 +163,9 @@ impl Settings {
         let Some(speculative) = &self.speculative else {
             return Ok(());
         };
+        if *speculative == Speculative::Off {
+            return Ok(());
+        }
         check(
             "speculative tokens",
             Some(speculative.tokens()),
@@ -197,6 +203,7 @@ impl std::fmt::Display for Settings {
             parts.push(format!("KV cache {}", kv.as_str()));
         }
         match &self.speculative {
+            Some(Speculative::Off) => parts.push("no draft model".into()),
             Some(Speculative::Mtp { tokens }) => parts.push(format!("MTP heads, {tokens} tokens")),
             Some(Speculative::Draft {
                 reference, tokens, ..

@@ -35,6 +35,13 @@ pub struct TransferArgs {
     #[arg(long = "license-file", value_name = "PATH")]
     pub license_files: Vec<PathBuf>,
 
+    /// Store this HuggingFace model as the draft model of the transferred one,
+    /// which `llmman serve` then uses for speculative decoding. Not needed for
+    /// a GGUF repository with a DFlash draft model of its own: that is
+    /// transferred anyway. For a HuggingFace source only.
+    #[arg(long, value_name = "DRAFT")]
+    pub draft: Option<String>,
+
     #[command(flatten)]
     pub hf_token: super::hf_token::HfTokenArgs,
 }
@@ -93,12 +100,31 @@ pub fn run(args: &TransferArgs) -> anyhow::Result<()> {
                 eprintln!("[llmman] {notice}");
             }
         }
+        let draft = match &args.draft {
+            None => None,
+            Some(_) if !matches!(classified, ClassifiedRef::Hf(_)) => {
+                anyhow::bail!("--draft needs a HuggingFace source, and {source} is none")
+            }
+            Some(draft) => {
+                let draft = crate::shortnames::resolve(draft)?;
+                match crate::hf::classify(&draft).await {
+                    ClassifiedRef::Hf(reference) => {
+                        for notice in crate::verify::check_source(&draft)? {
+                            eprintln!("[llmman] {notice}");
+                        }
+                        Some(reference)
+                    }
+                    _ => anyhow::bail!("--draft {draft} is not a HuggingFace model"),
+                }
+            }
+        };
         match classified {
             ClassifiedRef::Hf(reference) => crate::hf::transfer::transfer(
                 &reference,
                 &destination,
                 hf_token.as_ref().map(|t| t.as_str()),
                 &licenses,
+                draft.as_deref(),
             )
             .await
             .map(|o| (o, true)),

@@ -25,11 +25,14 @@ use crate::ffi::TransferOutcome;
 ///
 /// `token`, when given, is used instead of [`super::token`]. `licenses` are
 /// added to the model, in place of the repo's root files of the same name.
+/// `draft`, another HuggingFace reference, is the draft model to store with
+/// the model, in place of one the repo has.
 pub async fn transfer(
     reference: &str,
     destination: &str,
     token: Option<&str>,
     licenses: &[LicenseFile],
+    draft: Option<&str>,
 ) -> Result<TransferOutcome> {
     #[cfg(feature = "docker")]
     {
@@ -39,6 +42,7 @@ pub async fn transfer(
             destination,
             token.as_deref(),
             licenses,
+            draft,
             super::hf_endpoint,
         )
         .await
@@ -46,6 +50,10 @@ pub async fn transfer(
     }
     #[cfg(not(feature = "docker"))]
     {
+        anyhow::ensure!(
+            draft.is_none(),
+            "--draft needs a llmman built with the `docker` feature"
+        );
         via_temp_pull(reference, destination, token, licenses).await
     }
 }
@@ -117,7 +125,8 @@ mod docker {
         destination: &str,
         token: Option<&str>,
         licenses: &[oci::LicenseFile],
-        endpoint: impl FnOnce(&str) -> String,
+        draft: Option<&str>,
+        endpoint: impl Fn(&str) -> String,
     ) -> Result<super::TransferOutcome> {
         let _guard = progress::DoneGuard(destination);
         let hf = api::parse_hf_ref(reference)?;
@@ -128,7 +137,8 @@ mod docker {
             tag,
             ..
         } = hf.clone();
-        let endpoint = endpoint(&host);
+        let endpoint_of = endpoint;
+        let endpoint = endpoint_of(&host);
         let api_client = super::super::api_client()?;
         let dl_client = super::super::download_client()?;
         let head_client = super::super::head_client()?;
@@ -154,12 +164,38 @@ mod docker {
         files.retain(|f| !licenses.iter().any(|l| l.replaces(&f.path)));
 
         let mut changed = false;
+        // Resolved first: a typo in it should not cost the model's transfer.
+        let given_draft = match draft {
+            Some(reference) => {
+                Some(resolve_draft(&api_client, &endpoint_of, reference, token).await?)
+            }
+            None => None,
+        };
         let diffusion = api::is_diffusion_repo(&files);
         let selected = if diffusion {
             api::select_diffusion_gguf(&files, &tag)
         } else {
             api::select_gguf(&files, &tag)
         };
+        // Before any blob is sent, like the draft's own errors above.
+        if let Some(draft) = &given_draft {
+            let format = match &selected {
+                Ok(_) => Some("gguf"),
+                Err(e) if api::can_fall_back_to_weights(&tag, e) => {
+                    let weights = hf.select_files(&files, super::super::pickle_policy()?)?;
+                    Some(api::non_gguf_format(&weights))
+                }
+                // Returned below.
+                Err(_) => None,
+            };
+            anyhow::ensure!(
+                format.is_none_or(|f| f == draft.format)
+                    && !diffusion
+                    && !api::is_diffusers_repo(&files),
+                "the draft model is {}, which cannot be used with this model",
+                draft.format
+            );
+        }
         let (mut layers, filepath_annotation) = match selected {
             Ok(shards) if diffusion && shards.len() != 1 => {
                 anyhow::bail!("{owner}/{repo}: split diffusion transformers are not supported");
@@ -266,10 +302,28 @@ mod docker {
                     );
                     meta.vision = true;
                 }
-                if let Some(enc) = (!diffusion)
+                let encoder = (!diffusion)
                     .then(|| api::select_audio_encoder(&files, &shards[0]))
-                    .flatten()
-                {
+                    .flatten();
+                if !diffusion && encoder.is_none() && given_draft.is_none() {
+                    if let Some(file) = api::select_bundled_draft(&files, &tag) {
+                        let d = transfer_layer(
+                            &dl_client,
+                            &head_client,
+                            &endpoint,
+                            &owner,
+                            &repo,
+                            &commit,
+                            &file,
+                            token,
+                            &session,
+                            &mut changed,
+                        )
+                        .await?;
+                        layers.push(api::draft_layer(d, &basename(&file.path)));
+                    }
+                }
+                if let Some(enc) = encoder {
                     let d = transfer_layer(
                         &dl_client,
                         &head_client,
@@ -410,6 +464,25 @@ mod docker {
             }
         };
 
+        if let Some(draft) = &given_draft {
+            for file in &draft.files {
+                let d = transfer_layer(
+                    &dl_client,
+                    &head_client,
+                    &draft.endpoint,
+                    &draft.owner,
+                    &draft.repo,
+                    &draft.commit,
+                    file,
+                    token,
+                    &session,
+                    &mut changed,
+                )
+                .await?;
+                layers.push(api::draft_layer(d, &file.path));
+            }
+        }
+
         for file in licenses {
             let desc = file.descriptor();
             changed |= push_bytes(&session, &desc, &file.data)
@@ -429,6 +502,56 @@ mod docker {
         )
         .await?;
         Ok(super::TransferOutcome::new(changed, manifest_digest))
+    }
+
+    /// `transfer --draft`'s model: where its files are, and which.
+    struct GivenDraft {
+        endpoint: String,
+        owner: String,
+        repo: String,
+        commit: String,
+        format: String,
+        files: Vec<HfFile>,
+    }
+
+    async fn resolve_draft(
+        client: &reqwest::Client,
+        endpoint_of: &impl Fn(&str) -> String,
+        reference: &str,
+        token: Option<&str>,
+    ) -> Result<GivenDraft> {
+        let hf = api::parse_hf_ref(reference)?;
+        let endpoint = endpoint_of(&hf.host);
+        let info = hf.model_info(client, &endpoint, token).await?;
+        let commit = info.commit().to_string();
+        let listing =
+            api::fetch_files(client, &endpoint, &hf.owner, &hf.repo, &commit, token).await?;
+        let gguf = api::select_gguf(&listing, &hf.tag).or_else(|e| {
+            // A repository of draft models only has no other GGUF to select.
+            let only_drafts = api::can_fall_back_to_weights(&hf.tag, &e);
+            let draft = only_drafts.then(|| api::select_bundled_draft(&listing, ""));
+            draft.flatten().map(|f| vec![f]).ok_or(e)
+        });
+        let (format, files) = match gguf {
+            Ok(shards) => {
+                anyhow::ensure!(shards.len() == 1, "{reference}: a split draft model");
+                ("gguf".to_string(), shards)
+            }
+            Err(e) if !api::can_fall_back_to_weights(&hf.tag, &e) => return Err(e),
+            Err(_) => {
+                let files = hf.select_files(&listing, super::super::pickle_policy()?)?;
+                (api::non_gguf_format(&files).to_string(), files)
+            }
+        };
+        anyhow::ensure!(!files.is_empty(), "{reference}: no model weight files");
+        Ok(GivenDraft {
+            endpoint,
+            owner: hf.owner,
+            repo: hf.repo,
+            commit,
+            format,
+            files,
+        })
     }
 
     /// Runs jobs on separate tasks, at most `limit` at once; results are in job
@@ -1154,6 +1277,7 @@ mod docker {
                 &format!("{registry}/org/model:v1"),
                 None,
                 licenses,
+                None,
                 |_| format!("http://{repo}/"),
             )
             .await
@@ -1175,6 +1299,95 @@ mod docker {
                 assert_eq!(pushed_layers(&stored), found);
                 assert_eq!(found[1].0, oci::MEDIA_TYPE_MODEL_DOC_RAW);
                 assert_eq!(found[1].1, "LICENSE.md");
+            }
+        }
+
+        /// The `(draft path, digest)` of every draft layer of `org/model:v1`,
+        /// and how many other layers it has.
+        fn pushed_drafts(stored: &Stored) -> (Vec<(String, String)>, usize) {
+            let stored = stored.lock().unwrap();
+            let manifest: oci::Manifest =
+                serde_json::from_slice(&stored["/v2/org/model/manifests/v1"]).unwrap();
+            let drafts: Vec<_> = manifest
+                .layers
+                .iter()
+                .filter_map(|l| {
+                    let path = l.annotation(oci::ANNOTATION_DRAFT)?;
+                    assert!(stored.contains_key(&l.digest), "missing blob {}", l.digest);
+                    assert!(l.annotation(oci::ANNOTATION_FILEPATH).is_none());
+                    Some((path.to_string(), l.digest.clone()))
+                })
+                .collect();
+            let others = manifest.layers.len() - drafts.len();
+            (drafts, others)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_repos_draft_model_is_pushed_with_the_model() {
+            const REPO: &[(&str, &str)] = &[
+                ("model-Q4_K_M.gguf", "w"),
+                ("mmproj-F16.gguf", "p"),
+                ("dflash-BF16.gguf", "d"),
+            ];
+            let (registry, _, stored) = mock_storing_registry(false).await;
+            transfer_to(&registry, &mock_repo(REPO).await, &[]).await;
+            let draft = ("dflash-BF16.gguf".to_string(), desc_of(b"d").digest);
+            assert_eq!(pushed_drafts(&stored), (vec![draft], 2));
+            transfer_to(&registry, &mock_repo(&REPO[..2]).await, &[]).await;
+            assert_eq!(pushed_drafts(&stored), (vec![], 2));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_given_draft_model_is_pushed_whole_and_apart_from_the_model() {
+            const REPO: &[(&str, &str)] = &[("config.json", "{}"), ("model.safetensors", "w")];
+            crate::ffi::ensure_runtime_init();
+            let (registry, _, stored) = mock_storing_registry(false).await;
+            let repo = mock_repo(REPO).await;
+            transfer(
+                "hf.co/org/model:latest",
+                &format!("{registry}/org/model:v1"),
+                None,
+                &[],
+                Some("hf.co/org/model"),
+                |_| format!("http://{repo}/"),
+            )
+            .await
+            .unwrap();
+            let (mut drafts, others) = pushed_drafts(&stored);
+            drafts.sort();
+            let file = |name: &str, body: &[u8]| (name.to_string(), desc_of(body).digest);
+            assert_eq!(
+                drafts,
+                [file("config.json", b"{}"), file("model.safetensors", b"w")]
+            );
+            assert_eq!(others, 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_draft_model_of_another_format_is_refused_before_anything_is_sent() {
+            const GGUF: &[(&str, &str)] = &[("model.gguf", "w")];
+            const SAFETENSORS: &[(&str, &str)] =
+                &[("config.json", "{}"), ("model.safetensors", "w")];
+            crate::ffi::ensure_runtime_init();
+            for (model, draft) in [(GGUF, SAFETENSORS), (SAFETENSORS, GGUF)] {
+                let (registry, _, stored) = mock_storing_registry(false).await;
+                let (model, draft) = (mock_repo(model).await, mock_repo(draft).await);
+                let err = transfer(
+                    "hf.co/org/model:latest",
+                    &format!("{registry}/org/model:v1"),
+                    None,
+                    &[],
+                    Some("huggingface.co/org/model"),
+                    |host| match host {
+                        "hf.co" => format!("http://{model}/"),
+                        _ => format!("http://{draft}/"),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("cannot be used with this model"), "{err}");
+                assert!(stored.lock().unwrap().is_empty());
             }
         }
 

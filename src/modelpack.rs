@@ -156,6 +156,27 @@ fn is_audio_encoder_layer(l: &crate::storage::oci::Descriptor) -> bool {
     layer_role(l) == Some(crate::hf::oci::ROLE_AUDIO_ENCODER)
 }
 
+/// The path of a layer's file in the model's bundled draft model — see
+/// `crate::hf::oci::ANNOTATION_DRAFT`.
+fn draft_filepath(l: &crate::storage::oci::Descriptor) -> Option<&str> {
+    l.annotations
+        .as_ref()?
+        .get(crate::hf::oci::ANNOTATION_DRAFT)
+        .map(String::as_str)
+}
+
+/// Whether a GGUF is a draft model: by its name, as in a pull, or by an
+/// architecture that only drafts have.
+pub(crate) fn is_draft_gguf(name: &str, info: Option<&crate::gguf::Info>) -> bool {
+    crate::hf::api::basename(name)
+        .to_lowercase()
+        .contains("dflash")
+        || matches!(
+            info.and_then(crate::gguf::Info::architecture),
+            Some("dflash" | "dspark" | "eagle3")
+        )
+}
+
 /// Whether the layer is the optional DFlash2 draft (`ROLE_SPECULATIVE_DRAFT`); not a diffusion sidecar.
 fn is_speculative_draft_layer(l: &crate::storage::oci::Descriptor) -> bool {
     layer_role(l) == Some(crate::hf::oci::ROLE_SPECULATIVE_DRAFT)
@@ -1524,6 +1545,64 @@ pub fn resolve_speculative_draft(
     )
 }
 
+/// Where [`TreeScope::Full`] puts a model's bundled draft model.
+const DRAFT_SUBDIR: &str = "draft";
+
+/// The draft model stored with the model of `manifest_digest`: a GGUF file, or
+/// the directory of a safetensors one; `None` if it has none, or the model is
+/// a mounted directory and not in the store.
+pub fn resolve_bundled_draft(
+    store_path: &Path,
+    cache_path: &Path,
+    manifest_digest: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Ok(manifest) = OciStore::open(store_path)?.read_manifest(manifest_digest) else {
+        return Ok(None);
+    };
+    let layers: Vec<_> = manifest
+        .layers
+        .iter()
+        .filter_map(|l| Some((draft_filepath(l)?, l)))
+        .collect();
+    if let Some((_, layer)) = layers.iter().find(|(path, _)| is_gguf_filename(path)) {
+        return extract_gguf_layer(store_path, cache_path, layer)
+            .map(Some)
+            .context("extracting the draft model");
+    }
+    let Some((_, config)) = layers.iter().find(|(path, _)| *path == "config.json") else {
+        return Ok(None);
+    };
+    // Not in the model's own directory, which engines search for weights. A
+    // layer's directory is what `gc` knows, and another model may share the
+    // layer but not the rest of the draft.
+    let root = cache_path
+        .join(digest_hex(&config.digest)?)
+        .join(digest_hex(manifest_digest)?);
+    for (path, layer) in layers {
+        anyhow::ensure!(
+            crate::sources::is_safe_relative_path(path),
+            "unsafe draft model path {path:?}"
+        );
+        cache_layer_file(
+            &raw_blob_path(store_path, layer)?,
+            &root.join(path),
+            layer.size,
+        )
+        .with_context(|| format!("cache {path} of the draft model"))?;
+    }
+    Ok(Some(root))
+}
+
+/// The bytes of `manifest`'s bundled draft model.
+pub fn bundled_draft_size(manifest: &crate::storage::oci::Manifest) -> u64 {
+    manifest
+        .layers
+        .iter()
+        .filter(|l| draft_filepath(l).is_some())
+        .map(|l| l.size)
+        .sum()
+}
+
 /// Whether a split shard 0 header still needs sibling shards read to populate
 /// `reported_parameter_count` or `quantization`. When shard 0 already declares
 /// a non-zero `general.parameter_count` and either carries tensors or a
@@ -2382,7 +2461,16 @@ fn dir_gguf_info_with_reader(
 /// pipeline is refused: the media backend loads it from the store.
 pub fn resolve_model_dir(dir: &Path) -> anyhow::Result<ModelPath> {
     let ggufs = root_ggufs(dir)?;
-    if let Some(primary) = ggufs.iter().find(|p| !is_mmproj_path(p)).or(ggufs.first()) {
+    let is_draft = |p: &PathBuf| {
+        p.file_name()
+            .is_some_and(|n| is_draft_gguf(&n.to_string_lossy(), None))
+    };
+    if let Some(primary) = ggufs
+        .iter()
+        .find(|p| !is_mmproj_path(p) && !is_draft(p))
+        .or_else(|| ggufs.iter().find(|p| !is_mmproj_path(p)))
+        .or(ggufs.first())
+    {
         let mmproj = ggufs.iter().find(|p| is_mmproj_path(p) && *p != primary);
         return Ok(ModelPath::Gguf(primary.clone(), mmproj.cloned()));
     }
@@ -2467,9 +2555,22 @@ fn extract_model_layers(
             continue;
         }
         let paths = match encoding {
+            Encoding::Tar(_) if draft_filepath(layer).is_some() => {
+                if !include_non_servable(idx, layer) {
+                    continue;
+                }
+                let draft_root = root.join(DRAFT_SUBDIR);
+                layers::place_tar_layer(store_path, cache_path, layer, &draft_root)?
+                    .into_iter()
+                    .map(|path| format!("{DRAFT_SUBDIR}/{path}"))
+                    .collect()
+            }
             Encoding::Tar(_) => layers::place_tar_layer(store_path, cache_path, layer, &root)?,
             Encoding::Raw => {
-                let Some(rel_path) = layer_filepath(layer) else {
+                let draft = draft_filepath(layer)
+                    .filter(|_| include_non_servable(idx, layer))
+                    .map(|path| format!("{DRAFT_SUBDIR}/{path}"));
+                let Some(rel_path) = layer_filepath(layer).or(draft.as_deref()) else {
                     continue;
                 };
                 // The annotation is untrusted: "../../id_rsa" would escape the root.
@@ -3762,6 +3863,137 @@ mod tests {
 
     fn manifest_digest(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> String {
         store.write_manifest(manifest).unwrap().digest
+    }
+
+    fn draft_layer(store: &OciStore, path: &str, body: &[u8]) -> crate::storage::oci::Descriptor {
+        let mut layer = store
+            .write_blob("application/vnd.cncf.model.weight.v1.raw", body)
+            .unwrap();
+        layer.annotations = Some(
+            [(
+                crate::hf::oci::ANNOTATION_DRAFT.to_string(),
+                path.to_string(),
+            )]
+            .into(),
+        );
+        layer
+    }
+
+    /// The model is the same with a draft as in a manifest from before there
+    /// were any.
+    #[test]
+    fn a_bundled_gguf_draft_is_found_and_never_part_of_the_model() {
+        let (store, mut m) = manifest_with(vec![]);
+        let shard = crate::gguf::test_split_gguf_bytes;
+        let old = vec![
+            raw_layer(
+                &store,
+                HF_GGUF_MEDIA_TYPE,
+                "m-00001-of-00002.gguf",
+                &shard(0, 2),
+            ),
+            raw_layer(
+                &store,
+                HF_GGUF_MEDIA_TYPE,
+                "m-00002-of-00002.gguf",
+                &shard(1, 2),
+            ),
+            raw_layer(
+                &store,
+                HF_GGUF_MEDIA_TYPE,
+                "mmproj-F16.gguf",
+                &crate::gguf::test_projector_gguf_bytes(),
+            ),
+        ];
+        let body = crate::gguf::test_gguf_bytes_with(&[]);
+        let draft = draft_layer(&store, "dflash-m.gguf", &body);
+        let cache = store.root().join("cache");
+
+        // First, so that an order taken from the layers would show.
+        for with_draft in [false, true] {
+            m.layers = old.clone();
+            if with_draft {
+                m.layers.insert(0, draft.clone());
+            }
+            let (primary, mmproj) = gguf_layers(&m).unwrap();
+            assert_eq!(primary.digest, old[0].digest);
+            assert_eq!(mmproj.unwrap().digest, old[2].digest);
+            assert_eq!(gguf_weight_layers(&m).len(), 2);
+            assert_eq!(manifest_format(&m), Some(ModelFormat::Gguf));
+
+            let digest = manifest_digest(&store, &m);
+            let found = resolve_bundled_draft(store.root(), &cache, &digest).unwrap();
+            assert_eq!(found.is_some(), with_draft);
+            let size = if with_draft { body.len() as u64 } else { 0 };
+            assert_eq!(bundled_draft_size(&m), size);
+            if let Some(path) = found {
+                assert_eq!(std::fs::read(path).unwrap(), body);
+            }
+        }
+        let unknown = format!("sha256:{}", "0".repeat(64));
+        assert_eq!(
+            resolve_bundled_draft(store.root(), &cache, &unknown).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_tar_draft_is_not_at_the_root_of_the_model_tree() {
+        let (store, mut m) = manifest_with(vec![]);
+        let body = crate::gguf::test_gguf_bytes_with(&[]);
+        let mut draft = tar_layer(&store, "weight", "tar", &[("a.gguf", &body)]);
+        draft.annotations = draft_layer(&store, "a.gguf", &body).annotations;
+        let model = tar_layer(&store, "weight", "tar", &[("m.gguf", &body)]);
+        m.layers = vec![draft, model];
+        let digest = manifest_digest(&store, &m);
+        let cache = store.root().join("cache");
+
+        let (_, placed) =
+            extract_model_tree(store.root(), &cache, &digest, &m, TreeScope::Servable).unwrap();
+        assert_eq!(placed, ["m.gguf"]);
+        let (root, placed) =
+            extract_model_tree(store.root(), &cache, &digest, &m, TreeScope::Full).unwrap();
+        assert_eq!(placed, ["draft/a.gguf", "m.gguf"]);
+        let ModelPath::Gguf(primary, None) = resolve_model_dir(&root).unwrap() else {
+            panic!("not a GGUF model");
+        };
+        assert_eq!(primary.file_name().unwrap(), "m.gguf");
+    }
+
+    #[test]
+    fn a_bundled_safetensors_draft_has_a_directory_of_its_own() {
+        const RAW: &str = "application/vnd.cncf.model.weight.v1.raw";
+        const RAW_CONFIG: &str = "application/vnd.cncf.model.weight.config.v1.raw";
+        let (store, mut m) = manifest_with(vec![]);
+        m.layers = vec![
+            raw_layer(&store, RAW_CONFIG, "config.json", b"{}"),
+            raw_layer(&store, RAW, "model.safetensors", b"model"),
+            draft_layer(&store, "config.json", br#"{"dflash_config":{}}"#),
+            draft_layer(&store, "model.safetensors", b"draft"),
+        ];
+        let desc = store.write_manifest(&m).unwrap();
+        let digest = desc.digest.clone();
+        store.tag(desc, "example.invalid/st:v1").unwrap();
+        let cache = store.root().join("cache");
+        let ModelPath::SafeTensors(dir) =
+            resolve_model(store.root(), &cache, "example.invalid/st:v1").unwrap()
+        else {
+            panic!("not a safetensors model");
+        };
+        let draft = resolve_bundled_draft(store.root(), &cache, &digest)
+            .unwrap()
+            .unwrap();
+        assert!(!draft.starts_with(&dir) && !dir.starts_with(&draft));
+        let read = |dir: &Path| std::fs::read(dir.join("model.safetensors")).unwrap();
+        assert_eq!(read(&dir), b"model");
+        assert_eq!(read(&draft), b"draft");
+        assert!(draft.join("config.json").is_file());
+        assert!(!dir.join(DRAFT_SUBDIR).exists());
+
+        // A draft's path is data from the registry.
+        m.layers.push(draft_layer(&store, "../escape", b"x"));
+        let digest = manifest_digest(&store, &m);
+        assert!(resolve_bundled_draft(store.root(), &cache, &digest).is_err());
     }
 
     #[test]
