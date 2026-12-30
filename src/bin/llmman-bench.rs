@@ -25,7 +25,8 @@
 //! that reuse the prefix cache instead of defeating it. That workload and
 //! all measuring are in `llmman::bench`; docs/bench.md has the usage.
 
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -225,6 +226,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
         }
         Workload::Prompt => None,
     };
+    let _output = args.output.as_deref().map(check_output).transpose()?;
     let timeout = Duration::from_secs(args.timeout);
     let endpoint = match &args.url {
         Some(url) => {
@@ -255,7 +257,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
 
     let mut prompt_results = Vec::new();
     let mut agent_results = Vec::new();
-    for raw_model in &args.model {
+    let mut bench = |raw_model: &String| -> anyhow::Result<()> {
         let model = if args.url.is_some() {
             raw_model.clone()
         } else {
@@ -290,12 +292,20 @@ fn run(args: &Args) -> anyhow::Result<()> {
                 eprintln!("[llmman-bench] WARNING: {model} may still be loaded: {e:#}");
             }
         }
-        result?;
+        result
+    };
+    // Stop at the first model that fails, but keep what the others measured.
+    let failure = args
+        .model
+        .iter()
+        .find_map(|model| bench(model).with_context(|| format!("model {model}")).err());
+    if prompt_results.is_empty() && agent_results.is_empty() {
+        return failure.map_or(Ok(()), Err);
     }
 
     let mut out: Box<dyn Write> = match &args.output {
         Some(path) => Box::new(
-            std::fs::OpenOptions::new()
+            OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
@@ -313,6 +323,9 @@ fn run(args: &Args) -> anyhow::Result<()> {
         (Some(_), _) => print_agent_table(&mut out, &agent_results),
     }
     .context("write results")?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
 
     let levels = || agent_results.iter().flat_map(|(_, levels)| levels);
     let errors: usize = levels().map(|l| l.errors).sum();
@@ -324,6 +337,21 @@ fn run(args: &Args) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Fails if `path` cannot be written, without emptying it or leaving a new
+/// file behind. An existing one is returned open: closing a named pipe here
+/// would end it for its reader.
+fn check_output(path: &str) -> anyhow::Result<Option<File>> {
+    match OpenOptions::new().write(true).open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => File::create(path).map(|_| {
+            // The real path, so that a dangling symlink itself stays.
+            let _ = std::fs::canonicalize(path).and_then(std::fs::remove_file);
+            None
+        }),
+        opened => opened.map(Some),
+    }
+    .with_context(|| format!("open --output file {path:?}"))
 }
 
 /// The untimed requests of `--warmup`.
@@ -907,6 +935,27 @@ mod tests {
     fn run_rejects_zero_epochs_before_touching_the_network() {
         let err = run(&args("unused-model", "text", 0)).unwrap_err();
         assert!(err.to_string().contains("--epochs must be at least 1"));
+    }
+
+    #[test]
+    fn run_rejects_an_output_file_it_cannot_open_before_touching_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("out.json");
+        let mut args = args("unused-model", "json", 1);
+        args.output = Some(path.to_str().unwrap().to_string());
+        let err = run(&args).unwrap_err();
+        assert!(err.to_string().contains("open --output file"), "{err:#}");
+    }
+
+    #[test]
+    fn checking_the_output_file_neither_creates_nor_empties_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.json");
+        check_output(path.to_str().unwrap()).unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, "old").unwrap();
+        check_output(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
     }
 
     #[test]

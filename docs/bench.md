@@ -88,6 +88,9 @@ Responses requests are not read.
 the end of a reply (`reply_p50_ms`, `reply_p95_ms`). The exit status is 1
 when a request failed: the level then had less load than it says.
 
+With several models, the first one that fails ends the run. The results of the
+models before it are still written, and the exit status is 1.
+
 vLLM reports cached tokens only with `--enable-prompt-tokens-details`.
 
 ## Comparing engines
