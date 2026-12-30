@@ -253,6 +253,11 @@ const TOKEN_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
 const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(30);
 const RATE_LIMIT_RETRIES: u32 = 2;
 
+/// How often a download is tried, and the wait before the second attempt,
+/// which doubles for each one after it.
+const DOWNLOAD_ATTEMPTS: u32 = 4;
+const DOWNLOAD_RETRY_BASE: Duration = Duration::from_secs(1);
+
 /// The first non-blank of the two token values.
 fn pick_token(github_token: Option<&str>, gh_token: Option<&str>) -> Option<String> {
     [github_token, gh_token]
@@ -1290,7 +1295,7 @@ pub(crate) fn download_to_file(
     label: &str,
     marker: Option<&DownloadMarker>,
 ) -> Result<()> {
-    download_request_to_file(client.get(url), url, dest, label, marker)
+    download_request_to_file(|| client.get(url), url, dest, label, marker)
 }
 
 /// The API URL that serves `asset` of a mirror's release, when the token
@@ -1325,7 +1330,7 @@ fn download_asset(
             marker,
         );
     };
-    download_request_to_file(request(), &url, dest, &asset.name, marker)
+    download_request_to_file(request, &url, dest, &asset.name, marker)
 }
 
 /// The [`asset_api_url`] of `asset` and a maker of requests for its bytes,
@@ -1356,16 +1361,74 @@ fn asset_api_request<'a>(
     Some((url, request))
 }
 
+/// Why [`download_once`] failed.
+enum DownloadError {
+    /// The connection or the server failed, which another attempt may not meet.
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+impl From<anyhow::Error> for DownloadError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Permanent(err)
+    }
+}
+
+/// Downloads what the request that `build` makes answers with to `dest`, from
+/// the start again, up to [`DOWNLOAD_ATTEMPTS`] times, after a transient error.
 fn download_request_to_file(
-    request: reqwest::blocking::RequestBuilder,
+    build: impl Fn() -> reqwest::blocking::RequestBuilder,
     url: &str,
     dest: &Path,
     label: &str,
     marker: Option<&DownloadMarker>,
 ) -> Result<()> {
-    let mut resp = request.send().with_context(|| format!("download {url}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("download {url} returned {}", resp.status());
+    let mut attempt = 1;
+    loop {
+        let err = match download_once(build(), url, dest, label, marker) {
+            Ok(()) => return Ok(()),
+            Err(DownloadError::Transient(err)) if attempt < DOWNLOAD_ATTEMPTS => err,
+            Err(DownloadError::Transient(err) | DownloadError::Permanent(err)) => return Err(err),
+        };
+        let delay = DOWNLOAD_RETRY_BASE * (1 << (attempt - 1));
+        attempt += 1;
+        let status = format!(
+            "download of {label} was interrupted, trying again in {}s (attempt {attempt} of {DOWNLOAD_ATTEMPTS})",
+            delay.as_secs()
+        );
+        eprintln!("[llmman] {err:#}");
+        eprintln!("[llmman] {status}");
+        if let Some(marker) = marker {
+            marker.set_status(&status);
+        }
+        std::thread::sleep(delay);
+    }
+}
+
+fn download_once(
+    request: reqwest::blocking::RequestBuilder,
+    url: &str,
+    dest: &Path,
+    label: &str,
+    marker: Option<&DownloadMarker>,
+) -> Result<(), DownloadError> {
+    let mut resp = request.send().map_err(|err| {
+        let transient = !err.is_builder() && !err.is_redirect();
+        let err = anyhow::Error::new(err).context(format!("download {url}"));
+        if transient {
+            DownloadError::Transient(err)
+        } else {
+            DownloadError::Permanent(err)
+        }
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err = anyhow!("download {url} returned {status}");
+        return Err(if status.is_server_error() {
+            DownloadError::Transient(err)
+        } else {
+            DownloadError::Permanent(err)
+        });
     }
     let total = resp.content_length().unwrap_or(0);
     let mut file = create_new_file(dest)?;
@@ -1373,7 +1436,11 @@ fn download_request_to_file(
     let mut downloaded = 0u64;
     let mut last_logged = Instant::now();
     loop {
-        let n = resp.read(&mut buf).context("read download stream")?;
+        // A body shorter than its content-length is an error here, too.
+        let n = resp
+            .read(&mut buf)
+            .context("read download stream")
+            .map_err(DownloadError::Transient)?;
         if n == 0 {
             break;
         }
@@ -3163,10 +3230,15 @@ mod tests {
                 }
                 seen.push(String::from_utf8_lossy(&request).into_owned());
                 let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+                // A length of its own cuts the body short.
+                let length = if extra.contains("content-length:") {
+                    String::new()
+                } else {
+                    format!("content-length: {}\r\n", body.len())
+                };
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
+                     {length}connection: close\r\n\r\n{body}"
                 );
                 conn.write_all(response.as_bytes()).unwrap();
             }
@@ -3188,6 +3260,66 @@ mod tests {
     }
 
     const TOO_MANY: &str = "429 Too Many Requests";
+
+    /// Downloads from a server that gives `replies` with a marker: the result,
+    /// the file, the marker's last text and a handle yielding the requests seen.
+    fn download_from(
+        replies: Vec<Reply>,
+    ) -> (
+        Result<()>,
+        String,
+        String,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (dest, marker_path) = (dir.path().join("a.zip"), dir.path().join(".downloading"));
+        let marker = DownloadMarker::create_at(marker_path.clone());
+        let (base, seen) = serve_script(replies);
+        let url = format!("{base}/a.zip");
+        let result = download_to_file(&local_client(), &url, &dest, "a.zip", Some(&marker));
+        (
+            result,
+            std::fs::read_to_string(&dest).unwrap_or_default(),
+            std::fs::read_to_string(&marker_path).unwrap(),
+            seen,
+        )
+    }
+
+    #[test]
+    fn a_download_that_the_server_fails_or_cuts_short_starts_again() {
+        for first in [
+            reply("503 Service Unavailable", &[], "busy, try again later"),
+            reply("200 OK", &["content-length: 100"], "only the start of it"),
+        ] {
+            let (result, file, status, seen) =
+                download_from(vec![first, reply("200 OK", &[], "whole")]);
+            result.unwrap();
+            assert_eq!((file.as_str(), seen.join().unwrap().len()), ("whole", 2));
+            assert_eq!(
+                status,
+                "download of a.zip was interrupted, trying again in 1s (attempt 2 of 4)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_that_is_not_there_is_asked_for_once() {
+        let (result, _, status, seen) = download_from(vec![reply("404 Not Found", &[], "")]);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("returned 404"), "{err}");
+        assert_eq!((status.as_str(), seen.join().unwrap().len()), ("", 1));
+    }
+
+    #[test]
+    fn a_download_gives_up_after_the_last_attempt() {
+        let (result, _, _, seen) = download_from(vec![
+            reply("502 Bad Gateway", &[], "");
+            DOWNLOAD_ATTEMPTS as usize
+        ]);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("returned 502"), "{err}");
+        assert_eq!(seen.join().unwrap().len(), DOWNLOAD_ATTEMPTS as usize);
+    }
 
     #[test]
     fn a_short_rate_limit_is_waited_out_and_retried() {
