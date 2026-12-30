@@ -94,10 +94,10 @@ pub fn run(args: &LoginArgs) -> anyhow::Result<()> {
     if hf::is_hf_host(&server) {
         let token = match &args.token {
             Some(t) => t.clone(),
-            None => {
-                eprint!("Token (from https://huggingface.co/settings/tokens): ");
-                read_line_stdin()?
-            }
+            None => logins::prompt(
+                "Token (from https://huggingface.co/settings/tokens): ",
+                true,
+            )?,
         };
         let username = hf::login(token.trim())?;
         println!("Login succeeded for {server} (user: {username})");
@@ -134,28 +134,16 @@ pub fn run(args: &LoginArgs) -> anyhow::Result<()> {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!("cannot perform an interactive login from a non-TTY device");
             }
-            eprint!("Username: ");
-            read_line_stdin()?
+            logins::prompt("Username: ", false)?
         }
     };
     let password = match &args.password {
         Some(p) => p.clone(),
-        None => {
-            eprint!("Password: ");
-            read_line_stdin()?
-        }
+        None => logins::prompt("Password: ", true)?,
     };
     ffi::login(&server, &username, &password)?;
     println!("Login succeeded for {server}");
     Ok(())
-}
-
-/// Read a line from stdin, trimming the trailing newline.
-/// Does not suppress echo — callers wanting a TTY UX should pipe through a helper.
-fn read_line_stdin() -> anyhow::Result<String> {
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
 }
 
 /// `llmman login --provider <id>`: see [`crate::logins`].
