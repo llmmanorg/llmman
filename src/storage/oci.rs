@@ -436,6 +436,15 @@ impl OciStore {
         out
     }
 
+    /// The stored reference names alone. Unlike [`list`](Self::list) this reads
+    /// no manifest blob; an entry without a name is left out.
+    pub fn ref_names(&self) -> Vec<String> {
+        self.list_refs()
+            .iter()
+            .filter_map(|desc| stored_ref_name(desc).map(str::to_owned))
+            .collect()
+    }
+
     /// Like [`list_refs`], but aborts on the first unreadable subtree or
     /// unparsable pointer file instead of silently skipping it. Required by
     /// the destructive GC path ([`crate::storage::gc::referenced_digests`]):
@@ -1132,7 +1141,7 @@ pub fn parse_id(raw: &str) -> Option<String> {
 /// Whether `reference` names a source, not a taggable registry reference: an
 /// absolute path, a URI, or on Windows a drive-letter `.torrent` path. Its text
 /// is the name, whatever `:` or `@` it holds.
-fn is_opaque(reference: &str) -> bool {
+pub(crate) fn is_opaque(reference: &str) -> bool {
     is_opaque_on(reference, cfg!(windows))
 }
 

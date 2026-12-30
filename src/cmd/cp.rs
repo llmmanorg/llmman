@@ -36,7 +36,8 @@ pub fn run(args: &CpArgs) -> anyhow::Result<()> {
 
     let store_root = crate::default_store()?;
     let store = OciStore::open(&store_root)?;
-    copy(&store, &crate::default_cache()?, &source, &destination)?;
+    copy(&store, &crate::default_cache()?, &source, &destination)
+        .map_err(|e| crate::cmd::with_not_found_hint(e, &store, crate::cmd::LIST_HINT))?;
     println!("copied '{}' to '{}'", args.source, args.destination);
     Ok(())
 }
