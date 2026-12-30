@@ -145,9 +145,11 @@ Environment Variables:
       LLMMAN_MAX_LOADED_MODELS       Maximum number of loaded models (default: unbounded)
       LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
       LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
+      LLMMAN_RANGE_STREAMS           Connections used to download one large file over plain HTTP (default 4, at most 16; 0 or 1: one)
       LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
       LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics: 1 or 0 (default: on a loopback bind or with API keys)
       LLMMAN_MODELS                  The path to the models directory
+      LLMMAN_MODEL_DIRS              Comma-separated NAME=/absolute/directory models to serve where they are, without importing them
       LLMMAN_NUM_PARALLEL            Maximum number of parallel requests per model (GGUF only; default: llama-server's auto, one for embedding models)
       LLMMAN_MLX_LM_VERSION          Exact mlx-lm release to install on macOS (default: PyPI's current)
       LLMMAN_SAFETENSORS_ENGINE      Engine for safetensors models: vllm or sglang (default: mlx_lm.server on macOS, installed at startup; else vllm)
@@ -161,10 +163,20 @@ Environment Variables:
       LLMMAN_PROFILES                off: serve every model with the engine's defaults, not the settings `llmman tune` saved for it
       LLMMAN_BUNDLED_DRAFT           on or off: serve a model with the draft model stored with it (default: on for llama.cpp, off for vLLM)
       LLMMAN_NOUSAGE                 Do not record token usage and cost for `llmman usage`
-      LLMMAN_NOPRUNE                 Do not prune model blobs on startup
+      LLMMAN_NOPRUNE                 Do not prune unused model blobs, on startup or after `llmman rm`, which then frees no disk space
       LLMMAN_ORIGINS                 A comma separated list of allowed CORS origins
       LLMMAN_PEERS                   A comma separated list of peer daemons ([scheme://]host[:port]) to pool hardware with (overrides [aggregation] in llmman.conf)
       LLMMAN_REGISTRY_MIRRORS        A comma separated list of Docker Hub mirrors ([scheme://]host[:port]) to try before docker.io (overrides [registries.\"docker.io\"] in llmman.conf)
+      LLMMAN_PULL_PICKLE             allow or deny pickle weights (.bin, .pt, .pth) in a Hugging Face pull or transfer (default: allow; overrides [pull] in llmman.conf)
+      LLMMAN_VERIFY                  Signature verification of models from a container registry: off, warn or enforce (overrides [verify] in llmman.conf, which still supplies the keys)
+      LLMMAN_VERIFY_SOURCES          allow or deny sources without signatures, such as Hugging Face; deny refuses them only where LLMMAN_VERIFY or [verify] sets enforce (default: allow; overrides [verify] in llmman.conf)
+      LLMMAN_VERIFY_LAYERS           Re-hash stored layers when a model loads: off, warn or enforce (overrides [verify] in llmman.conf)
+      LLMMAN_TORRENT_LISTEN          Accept inbound torrent connections: off, on or a port (default: off; overrides [torrent] in llmman.conf)
+      LLMMAN_TORRENT_SEED            Seconds to keep sharing after a torrent download (default 0; needs LLMMAN_TORRENT_LISTEN or [torrent] listen)
+      LLMMAN_TORRENT_DHT             Find torrent peers through the DHT: on or off (default: on)
+      LLMMAN_SEARCH_PROVIDER         Web search provider, or empty to turn search off (overrides [search] in llmman.conf)
+      LLMMAN_SEARCH_FETCH            Who fetches a web page: direct (llmman itself), off or a search service that fetches pages, such as tavily (overrides [search] in llmman.conf)
+      LLMMAN_SEARCH_<ID>_URL         Server or proxy for one search service, such as LLMMAN_SEARCH_SEARXNG_URL (overrides [search.<id>] in llmman.conf)
       LLMMAN_SCHED_SPREAD            Always schedule model across all GPUs
       LLMMAN_FLASH_ATTENTION         Enable flash attention
       LLMMAN_KV_CACHE_TYPE           Quantization type for the K/V cache (default: f16)
@@ -176,6 +188,7 @@ Environment Variables:
       LLMMAN_VLLM_OMNI_GUARDRAILS    Keep a Diffusers-layout model's vLLM-Omni safety guardrails on (default: off)
       LLMMAN_TMPDIR                  Staging directory for llama-server release downloads
       LLMMAN_LLAMA_CPP_REPO          GitHub <owner>/<repo> to download llama.cpp release assets from (default ggml-org/llama.cpp); a mirror tags build b12359 as llama.cpp-b12359 and has no `latest`
+      GITHUB_TOKEN / GH_TOKEN        GitHub token for llama.cpp release lookups, sent to api.github.com only (raises its rate limit)
       LLMMAN_NO_AUTOSTART            Client commands never start a daemon: they fail when no server answers
       LLAMA_ARG_FIT                  Enable llama.cpp automatic fit of unset memory options (default \"on\")
       LLAMA_ARG_FIT_TARGET           Target free VRAM margin per device for llama.cpp fit (MiB)
