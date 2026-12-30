@@ -10675,6 +10675,101 @@ async fn a_decision_model_refuses_to_generate_or_embed() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// An embeddings request for a chat GGUF must not displace a loaded model.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_gguf_refuses_embeddings_before_loading() {
+    let fake = FakeLlamaServer::new("embed-cold");
+    let state = fake.state_with("chat", &[], &[], |inner| inner.max_loaded_models = 1);
+    let idle = running_model_fixture(None, Duration::ZERO, 0);
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert("idle".into(), idle);
+
+    let model = "docker.io/ai/chat:latest";
+    let base = serve_router(state.clone()).await;
+    let client = stand_in_client();
+    for (route, field) in [
+        ("/v1/embeddings", "input"),
+        ("/api/embed", "input"),
+        ("/api/embeddings", "prompt"),
+    ] {
+        let resp = client
+            .post(format!("{base}{route}"))
+            .json(&serde_json::json!({"model": model, (field): "hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(!fake.log.exists(), "{route} started llama-server");
+        assert!(state.0.manager.lock().await.running.contains_key("idle"));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let error = &body["error"];
+        assert_eq!(
+            error.get("message").unwrap_or(error),
+            &ollama::not_embedding_model(model)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_ollama_embedding_requests_load_a_chat_gguf() {
+    let client = stand_in_client();
+    let model = "docker.io/ai/chat:latest";
+    for (route, field, output) in [
+        ("/api/embed", "input", "embeddings"),
+        ("/api/embeddings", "prompt", "embedding"),
+    ] {
+        let fake = FakeLlamaServer::new("embed-load-only");
+        let state = fake.state_with("chat", &[], &[], |_| {});
+        let base = serve_router(state.clone()).await;
+        // Load the model, then refresh its keep-alive while it is running.
+        for minutes in [30, 10] {
+            let resp = client
+                .post(format!("{base}{route}"))
+                .json(&serde_json::json!({
+                    "model": model, (field): "", "keep_alive": format!("{minutes}m")
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{route}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body[output], serde_json::json!([]), "{route}");
+            let mgr = state.0.manager.lock().await;
+            assert_eq!(
+                mgr.running[model].keep_alive,
+                Some(Duration::from_secs(minutes * 60))
+            );
+        }
+        assert_eq!(fake.ctx_sizes().len(), 1, "{route}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedding_request_loads_a_gguf_with_a_pooling_type() {
+    let fake = FakeLlamaServer::new("embed-pooling");
+    let state = fake.state_with("embed", &[("llama.pooling_type", 1)], &[], |_| {});
+    let (_, target, _guard) = ensure_model_for(
+        &state,
+        "docker.io/ai/embed",
+        None,
+        LoadOptions::default(),
+        Task::Embed,
+    )
+    .await
+    .expect("an embedding model should load");
+    assert!(matches!(target, Target::Local(_)));
+    let args = std::fs::read_to_string(&fake.log).unwrap();
+    assert!(args.split_whitespace().any(|arg| arg == "--embeddings"));
+}
+
 /// A cold decision model is refused before anything is evicted or spawned.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_model_is_refused_before_it_loads() {

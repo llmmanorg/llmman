@@ -209,8 +209,12 @@ chunk carries Ollama's counts and durations (`prompt_eval_count`,
 `/api/embed` and `/api/embeddings` work with any GGUF embedding model
 (one with a pooling type, e.g. `embeddinggemma`, `nomic-embed-text`):
 `llama-server` is started with `--embeddings` for it, so `/v1/embeddings`
-works too. If a local engine returns `501` for a model that cannot produce
-embeddings, all three routes return `400` and suggest an embedding model.
+works too. An empty `input` on `/api/embed` or an empty `prompt` on
+`/api/embeddings` loads the model without computing embeddings.
+When asked to compute embeddings for a GGUF with a known architecture but
+no pooling type, all three routes return `400` before loading it or evicting
+another model. They also return `400` and suggest an embedding model if a
+local engine returns `501`.
 `/api/embed` and `/v1/embeddings` honour `dimensions`: each vector
 is cut to that many values and re-normalised. An input longer than the
 model's context is cut to it by `/api/embed` (unless `truncate` is `false`)
