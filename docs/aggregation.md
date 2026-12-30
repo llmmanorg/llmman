@@ -52,7 +52,9 @@ says so once, and again when it is back:
 ```
 
 Peers are asked when a request needs them, so the first line can come
-with the first request rather than at startup.
+with the first request rather than at startup. Listing models
+(`/api/tags`, `/api/ps`, `/v1/models`) asks them too, but logs neither
+line.
 
 A node does not have to be named by the nodes it names. A laptop can
 list a workstation as a peer without the workstation listing the laptop;
@@ -73,7 +75,7 @@ request it forwards, so the simplest pool shares one key set:
 api_keys = "pool-key"
 ```
 
-on each node is enough. A peer whose key this node does not accept is
+on each node is enough. A peer that does not accept this node's key is
 skipped like a peer that is down, and the server log says that it
 refused the key. Over plain `http://` peers the key crosses the network
 in cleartext, as everything else in the aggregation does; TLS is below.
