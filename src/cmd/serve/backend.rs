@@ -1439,18 +1439,15 @@ pub(super) fn load_timeout_from_env() -> Option<Duration> {
     }
 }
 
-/// Reuses [`parse_keep_alive_str`]'s duration syntax, but unlike
-/// keep_alive, a zero value also means "forever" here (matches
-/// `OLLAMA_LOAD_TIMEOUT`'s documented behavior). Unlike a plain
-/// delegation, a leading `-` is only treated as "forever" once the
-/// magnitude after it actually parses as a duration —
-/// `parse_keep_alive_str`'s own dash-prefix shortcut accepts any
-/// `"-..."` unconditionally, which would otherwise make a typo like
-/// `LLMMAN_LOAD_TIMEOUT=-garbage` disable the timeout forever instead of
-/// falling back to the documented default.
+/// Load timeouts use keep-alive syntax, except zero also means "forever".
+/// A negative number of seconds must still have a representable magnitude
+/// here, so e.g. `-inf` does not silently disable the timeout.
 pub(super) fn parse_load_timeout(value: &str) -> Option<Option<Duration>> {
     let trimmed = value.trim();
     if let Some(magnitude) = trimmed.strip_prefix('-') {
+        if magnitude.starts_with(['+', '-']) || magnitude.starts_with(char::is_whitespace) {
+            return None;
+        }
         return parse_keep_alive_str(magnitude).map(|_| None);
     }
     Some(match parse_keep_alive_str(trimmed)? {
@@ -2046,6 +2043,7 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         // OLLAMA_LOAD_TIMEOUT documents 0 as meaning "wait forever", same
         // as any negative value.
         assert_eq!(parse_load_timeout("0"), Some(None));
+        assert_eq!(parse_load_timeout("-0"), Some(None));
         assert_eq!(parse_load_timeout("-1"), Some(None));
         assert_eq!(parse_load_timeout("-10m"), Some(None));
     }
@@ -2058,6 +2056,11 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         // silently disable the timeout forever.
         assert_eq!(parse_load_timeout("-garbage"), None);
         assert_eq!(parse_load_timeout("-"), None);
+        assert_eq!(parse_load_timeout("--1"), None);
+        assert_eq!(parse_load_timeout("--bad"), None);
+        assert_eq!(parse_load_timeout("-+1"), None);
+        assert_eq!(parse_load_timeout("- 5m"), None);
+        assert_eq!(parse_load_timeout("-inf"), None);
     }
 
     #[test]

@@ -103,9 +103,6 @@ pub(super) fn secs_to_keep_alive(secs: f64) -> Option<Option<Duration>> {
 /// documentation and SDKs actually produce.
 pub(crate) fn parse_keep_alive_str(s: &str) -> Option<Option<Duration>> {
     let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
     // f64's own FromStr also accepts "inf"/"infinity"/"nan" (any case) as
     // a bare number — secs_to_keep_alive (not a raw `Duration::
     // from_secs_f64`) is what keeps those from panicking instead of just
@@ -113,14 +110,14 @@ pub(crate) fn parse_keep_alive_str(s: &str) -> Option<Option<Duration>> {
     if let Ok(secs) = s.parse::<f64>() {
         return secs_to_keep_alive(secs);
     }
-    if s.starts_with('-') {
-        // A negative duration string (e.g. "-1m") — Ollama treats any
-        // negative keep_alive as "forever" regardless of unit.
-        return Some(None);
+    // A leading minus only means "never" on a valid duration. Parse the
+    // units once, without allowing another sign on the magnitude.
+    let negative_magnitude = s.strip_prefix('-');
+    let mut rest = negative_magnitude.unwrap_or(s);
+    if rest.is_empty() {
+        return None;
     }
     let mut total = Duration::ZERO;
-    let mut rest = s;
-    let mut matched_any = false;
     while !rest.is_empty() {
         let digits_end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -153,9 +150,8 @@ pub(crate) fn parse_keep_alive_str(s: &str) -> Option<Option<Duration>> {
         let component = Duration::try_from_secs_f64(secs).ok()?;
         total = total.checked_add(component)?;
         rest = tail;
-        matched_any = true;
     }
-    matched_any.then_some(Some(total))
+    Some(negative_magnitude.is_none().then_some(total))
 }
 
 /// A new id for each runner loaded, so a guard can tell its own runner from a
@@ -428,11 +424,28 @@ mod tests {
         // unload", matching Ollama's own keep_alive: -1 convention.
         assert_eq!(parse_keep_alive_str("-1"), Some(None));
         assert_eq!(parse_keep_alive_str("-5m"), Some(None));
+        assert_eq!(parse_keep_alive_str(" -1h30m "), Some(None));
+        assert_eq!(parse_keep_alive_str("-0"), Some(Some(Duration::ZERO)));
+        assert_eq!(parse_keep_alive_str("-0m"), Some(None));
         // Unparseable input falls back (via the caller, resolve_keep_alive)
         // to the daemon default, signaled here by an outer None.
         assert_eq!(parse_keep_alive_str("not-a-duration"), None);
         assert_eq!(parse_keep_alive_str(""), None);
         assert_eq!(parse_keep_alive_str("10x"), None);
+    }
+
+    #[test]
+    fn negative_keep_alive_requires_a_duration_after_the_sign() {
+        for bad in [
+            "-", "-garbage", "-1x", "-1h30", "--1", "--5m", "-+1", "- 5m",
+        ] {
+            assert_eq!(parse_keep_alive_str(bad), None, "{bad}");
+            assert_eq!(
+                resolve_keep_alive(&Some(serde_json::json!(bad))),
+                default_keep_alive(),
+                "{bad}"
+            );
+        }
     }
 
     /// Regression test: `f64`'s own `FromStr` accepts "inf"/"infinity"/
