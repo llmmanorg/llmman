@@ -3601,7 +3601,7 @@ async fn enforce_max_loaded_models_evicts_nothing_but_still_reserves_when_unboun
             running_model_fixture(None, Duration::from_secs(0), 0),
         );
     }
-    let mut guard = enforce_max_loaded_models(&state, 0)
+    let mut guard = enforce_max_loaded_models(&state, "wanted", 0)
         .await
         .expect("unbounded admits every load");
     {
@@ -3619,7 +3619,9 @@ async fn enforce_max_loaded_models_evicts_nothing_but_still_reserves_when_unboun
 #[tokio::test(flavor = "multi_thread")]
 async fn releasing_a_reservation_into_the_lock_leaves_no_double_counted_window() {
     let state = test_state();
-    let mut guard = enforce_max_loaded_models(&state, 0).await.unwrap();
+    let mut guard = enforce_max_loaded_models(&state, "wanted", 0)
+        .await
+        .unwrap();
 
     let mut mgr = state.0.manager.lock().await;
     mgr.running.insert(
@@ -3654,7 +3656,7 @@ async fn enforce_max_loaded_models_evicts_the_least_recently_active_idle_model_f
 
     // Already at the cap (2 running, max_loaded 2) — a caller about
     // to insert a third must first free exactly one slot.
-    assert!(enforce_max_loaded_models(&state, 2).await.is_ok());
+    assert!(enforce_max_loaded_models(&state, "wanted", 2).await.is_ok());
 
     let mgr = state.0.manager.lock().await;
     assert_eq!(mgr.running.len(), 1);
@@ -3680,7 +3682,9 @@ async fn enforce_max_loaded_models_reserves_its_own_slot_when_evicting() {
         );
     }
 
-    let guard = enforce_max_loaded_models(&state, 1).await.unwrap();
+    let guard = enforce_max_loaded_models(&state, "wanted", 1)
+        .await
+        .unwrap();
     let mgr = state.0.manager.lock().await;
     assert_eq!(mgr.running.len(), 0, "the sole idle model must be evicted");
     assert_eq!(
@@ -3709,7 +3713,9 @@ async fn eviction_stops_the_evicted_models_container_before_returning() {
         .running
         .insert("victim".into(), victim);
 
-    let guard = enforce_max_loaded_models(&state, 1).await.unwrap();
+    let guard = enforce_max_loaded_models(&state, "wanted", 1)
+        .await
+        .unwrap();
 
     assert!(ended(container), "the evicted container is still running");
     drop(guard);
@@ -3851,7 +3857,9 @@ async fn eviction_fails_when_the_victims_container_cannot_be_confirmed_gone() {
         .running
         .insert("victim".into(), victim);
 
-    let err = enforce_max_loaded_models(&state, 1).await.unwrap_err();
+    let err = enforce_max_loaded_models(&state, "wanted", 1)
+        .await
+        .unwrap_err();
 
     assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
     assert!(state.0.manager.lock().await.running.contains_key("victim"));
@@ -3950,13 +3958,28 @@ async fn enforce_max_loaded_models_rejects_with_503_when_every_loaded_model_is_b
         );
     }
 
-    let err = enforce_max_loaded_models(&state, 1)
+    let err = enforce_max_loaded_models(&state, "wanted", 1)
         .await
         .expect_err("every model at/over the cap is busy, so this must reject");
     assert_eq!(err.1, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        err.0.to_string(),
+        "cannot load wanted now: LLMMAN_MAX_LOADED_MODELS is 1 and busy-1 is busy. \
+         Try again when it is done, or raise the limit."
+    );
 
     // Nothing evicted — a busy model must survive.
     assert_eq!(state.0.manager.lock().await.running.len(), 1);
+}
+
+#[test]
+fn the_busy_error_names_every_busy_model_in_alphabetical_order() {
+    let busy = ["b".to_string(), "c".to_string(), "a".to_string()];
+    assert_eq!(
+        every_model_busy_error("wanted", 3, busy.iter()),
+        "cannot load wanted now: LLMMAN_MAX_LOADED_MODELS is 3 and a, b, c are busy. \
+         Try again when one of them is done, or raise the limit."
+    );
 }
 
 /// Regression test: a second concurrent load of a *different* model
@@ -3967,11 +3990,13 @@ async fn enforce_max_loaded_models_rejects_with_503_when_every_loaded_model_is_b
 #[tokio::test(flavor = "multi_thread")]
 async fn enforce_max_loaded_models_reserves_a_pending_slot_for_an_in_flight_load() {
     let state = test_state();
-    let guard1 = enforce_max_loaded_models(&state, 1).await.unwrap();
+    let guard1 = enforce_max_loaded_models(&state, "wanted", 1)
+        .await
+        .unwrap();
     assert_eq!(state.0.manager.lock().await.pending_loads, 1);
 
     let state2 = state.clone();
-    let second = tokio::spawn(async move { enforce_max_loaded_models(&state2, 1).await });
+    let second = tokio::spawn(async move { enforce_max_loaded_models(&state2, "wanted", 1).await });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -8900,7 +8925,7 @@ async fn the_slot_a_retired_model_frees_is_kept_for_its_replacement() {
     let reserved = retire_for_context(&state, &key, Some(4096)).await.unwrap();
     let competitor = {
         let state = state.clone();
-        tokio::spawn(async move { enforce_max_loaded_models(&state, 1).await })
+        tokio::spawn(async move { enforce_max_loaded_models(&state, "wanted", 1).await })
     };
     sleep(Duration::from_millis(300)).await;
     assert!(!competitor.is_finished(), "it must not take the room");

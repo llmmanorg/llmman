@@ -1852,6 +1852,27 @@ fn reserve_free_slot(
     free.then(|| PendingLoadGuard::reserve(state, mgr))
 }
 
+/// What a client reads when `model_ref` cannot load because each of the
+/// `busy` models is serving a request. Sorted, so the text does not change
+/// with the map's order.
+fn every_model_busy_error<'a>(
+    model_ref: &str,
+    max_loaded: usize,
+    busy: impl Iterator<Item = &'a String>,
+) -> String {
+    let mut busy: Vec<&str> = busy.map(String::as_str).collect();
+    busy.sort_unstable();
+    let (are, done) = match busy.len() {
+        1 => ("is", "it is"),
+        _ => ("are", "one of them is"),
+    };
+    format!(
+        "cannot load {model_ref} now: LLMMAN_MAX_LOADED_MODELS is {max_loaded} and {} {are} busy. \
+         Try again when {done} done, or raise the limit.",
+        busy.join(", ")
+    )
+}
+
 /// Reserves a loaded-model slot for a brand-new load, enforcing
 /// `LLMMAN_MAX_LOADED_MODELS` (`0` = unbounded). Counts
 /// `running.len() + pending_loads`, holding the reservation until the
@@ -1867,6 +1888,7 @@ fn reserve_free_slot(
 /// be freed.
 async fn enforce_max_loaded_models(
     state: &AppState,
+    model_ref: &str,
     max_loaded: usize,
 ) -> Result<PendingLoadGuard, AppError> {
     loop {
@@ -1891,9 +1913,7 @@ async fn enforce_max_loaded_models(
         let Some(victim) = victim else {
             return Err(AppError::status(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "max loaded models ({max_loaded}) reached, and every loaded model is busy — try again"
-                ),
+                every_model_busy_error(model_ref, max_loaded, mgr.running.keys()),
             ));
         };
         // Reserve this caller's own slot atomically with removing the
@@ -3054,7 +3074,7 @@ async fn resolve_target(
                 reserve_free_slot(state, &mut mgr, state.0.max_loaded_models)
                     .ok_or_else(|| aggregation::refuse_replica(model_ref))?
             }
-            None => enforce_max_loaded_models(state, state.0.max_loaded_models).await?,
+            None => enforce_max_loaded_models(state, model_ref, state.0.max_loaded_models).await?,
         },
     };
     // OOM retry loop — on a llama-server load that fails with a
