@@ -846,6 +846,25 @@ pub(super) fn llama_sets_parallel(extra: &[String], inherits_env: bool) -> bool 
         .any(|flag| llama_sets(extra, flag, env))
 }
 
+/// What to say when `LLMMAN_NUM_PARALLEL` is `n` and a safetensors model was
+/// loaded on `engine`, which does not take it: the engine's own limit, unless
+/// the variable for its arguments, split by `extra_args`, already sets that.
+pub(super) fn num_parallel_note(
+    engine: Engine,
+    n: u32,
+    extra_args: impl Fn(&str) -> Vec<String>,
+) -> Option<String> {
+    let note = "LLMMAN_NUM_PARALLEL is for llama-server only";
+    let (name, var, flag) = match engine {
+        Engine::Vllm => ("vLLM", VLLM_ARGS_VAR, "--max-num-seqs"),
+        Engine::Sglang => ("SGLang", SGLANG_ARGS_VAR, "--max-running-requests"),
+        Engine::Mlx => return Some(note.to_string()),
+        Engine::LlamaServer | Engine::VllmOmni | Engine::Ds4 | Engine::Speech => return None,
+    };
+    (!super::tuned::sets_any(&extra_args(var), &[flag]))
+        .then(|| format!("{note}; for {name} use {var}='{flag} {n}'"))
+}
+
 /// Appends `extra` (a split `LLMMAN_*_ARGS`), then `--port port --host
 /// host`. vllm, sglang and ds4-server keep each flag's last value, so
 /// llmman's win however `extra` spells them (argparse takes abbreviations).
@@ -2855,6 +2874,50 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         assert!(sets(""));
         // A llama-server that does not inherit the environment.
         assert!(!llama_sets(&[], "--reasoning-budget", None));
+    }
+
+    #[test]
+    fn num_parallel_names_the_limit_of_an_engine_that_does_not_take_it() {
+        // The other engine's variable must not count, so only `var` is set.
+        let note = |engine, var: &str, args: &str| {
+            num_parallel_note(engine, 8, |asked| match asked == var {
+                true => split_quoted_args(Some(args)).unwrap(),
+                false => Vec::new(),
+            })
+        };
+        let vllm = "LLMMAN_NUM_PARALLEL is for llama-server only; \
+                    for vLLM use LLMMAN_VLLM_ARGS='--max-num-seqs 8'";
+        let sglang = "LLMMAN_NUM_PARALLEL is for llama-server only; \
+                      for SGLang use LLMMAN_SGLANG_ARGS='--max-running-requests 8'";
+        for (engine, var, args, want) in [
+            (Engine::Vllm, VLLM_ARGS_VAR, "", Some(vllm)),
+            (Engine::Vllm, VLLM_ARGS_VAR, "--tp 2", Some(vllm)),
+            (Engine::Vllm, VLLM_ARGS_VAR, "--max-num-seqs 4", None),
+            (Engine::Vllm, VLLM_ARGS_VAR, "--max_num_seqs=4", None),
+            (
+                Engine::Vllm,
+                SGLANG_ARGS_VAR,
+                "--max-num-seqs 4",
+                Some(vllm),
+            ),
+            (Engine::Sglang, SGLANG_ARGS_VAR, "", Some(sglang)),
+            (
+                Engine::Sglang,
+                SGLANG_ARGS_VAR,
+                "--max-running-requests 4",
+                None,
+            ),
+            (
+                Engine::Mlx,
+                VLLM_ARGS_VAR,
+                "",
+                Some("LLMMAN_NUM_PARALLEL is for llama-server only"),
+            ),
+            (Engine::LlamaServer, VLLM_ARGS_VAR, "", None),
+        ] {
+            let got = note(engine, var, args);
+            assert_eq!(got.as_deref(), want, "{engine:?} {var}={args}");
+        }
     }
 
     #[test]

@@ -3074,7 +3074,9 @@ async fn resolve_target(
     // retries below can't start multiplying by it partway through.
     let num_parallel =
         effective_num_parallel(ctx_size, state.0.num_parallel, embedding_ctx.is_some());
-    if state.0.num_parallel.is_some() && num_parallel != state.0.num_parallel {
+    // A safetensors engine never takes it: see num_parallel_note.
+    let takes_parallel = !matches!(&model_path, ModelPath::SafeTensors(_));
+    if takes_parallel && state.0.num_parallel.is_some() && num_parallel != state.0.num_parallel {
         eprintln!(
             "[llmman] {model_ref}: no explicit ctx-size to scale, ignoring LLMMAN_NUM_PARALLEL for this load"
         );
@@ -3523,6 +3525,12 @@ async fn resolve_target(
         }
     }
     eprintln!("[llmman] {model_ref} ready on port {port}");
+    if let Some(n) = state.0.num_parallel {
+        let note = backend::num_parallel_note(process.engine(), n, backend::extra_args_from_env);
+        if let Some(note) = note {
+            eprintln!("[llmman] {model_ref}: {note}");
+        }
+    }
 
     // See RunningModel::backend_model_path.
     let backend_model_path = match process.engine() {
