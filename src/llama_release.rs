@@ -1402,6 +1402,12 @@ fn download_request_to_file(
             marker.set_status(&status);
         }
         std::thread::sleep(delay);
+        if let Some(marker) = marker {
+            marker.set_status(&format!(
+                "downloading {}",
+                download_progress_text(label, 0, 0)
+            ));
+        }
     }
 }
 
@@ -3262,13 +3268,13 @@ mod tests {
     const TOO_MANY: &str = "429 Too Many Requests";
 
     /// Downloads from a server that gives `replies` with a marker: the result,
-    /// the file, the marker's last text and a handle yielding the requests seen.
+    /// the file, each text the marker had and a handle yielding the requests seen.
     fn download_from(
         replies: Vec<Reply>,
     ) -> (
         Result<()>,
         String,
-        String,
+        Vec<String>,
         std::thread::JoinHandle<Vec<String>>,
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -3276,13 +3282,24 @@ mod tests {
         let marker = DownloadMarker::create_at(marker_path.clone());
         let (base, seen) = serve_script(replies);
         let url = format!("{base}/a.zip");
-        let result = download_to_file(&local_client(), &url, &dest, "a.zip", Some(&marker));
-        (
-            result,
-            std::fs::read_to_string(&dest).unwrap_or_default(),
-            std::fs::read_to_string(&marker_path).unwrap(),
-            seen,
-        )
+        let mut statuses: Vec<String> = Vec::new();
+        let result = std::thread::scope(|scope| {
+            let download = scope
+                .spawn(|| download_to_file(&local_client(), &url, &dest, "a.zip", Some(&marker)));
+            loop {
+                let over = download.is_finished();
+                let status = std::fs::read_to_string(&marker_path).unwrap();
+                if !status.is_empty() && statuses.last() != Some(&status) {
+                    statuses.push(status);
+                }
+                if over {
+                    return download.join().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let file = std::fs::read_to_string(&dest).unwrap_or_default();
+        (result, file, statuses, seen)
     }
 
     #[test]
@@ -3291,23 +3308,26 @@ mod tests {
             reply("503 Service Unavailable", &[], "busy, try again later"),
             reply("200 OK", &["content-length: 100"], "only the start of it"),
         ] {
-            let (result, file, status, seen) =
+            let (result, file, statuses, seen) =
                 download_from(vec![first, reply("200 OK", &[], "whole")]);
             result.unwrap();
             assert_eq!((file.as_str(), seen.join().unwrap().len()), ("whole", 2));
             assert_eq!(
-                status,
-                "download of a.zip was interrupted, trying again in 1s (attempt 2 of 4)"
+                statuses,
+                [
+                    "download of a.zip was interrupted, trying again in 1s (attempt 2 of 4)",
+                    "downloading a.zip: 0 B"
+                ]
             );
         }
     }
 
     #[test]
     fn a_download_that_is_not_there_is_asked_for_once() {
-        let (result, _, status, seen) = download_from(vec![reply("404 Not Found", &[], "")]);
+        let (result, _, statuses, seen) = download_from(vec![reply("404 Not Found", &[], "")]);
         let err = result.unwrap_err().to_string();
         assert!(err.contains("returned 404"), "{err}");
-        assert_eq!((status.as_str(), seen.join().unwrap().len()), ("", 1));
+        assert_eq!((statuses.len(), seen.join().unwrap().len()), (0, 1));
     }
 
     #[test]
