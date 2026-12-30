@@ -155,7 +155,6 @@ const SBX_AGENTS: &[(&str, &str)] = &[
     ("claude", "claude"),
     ("codex", "codex"),
     ("copilot", "copilot"),
-    ("copilot-cli", "copilot"),
     ("docker-agent", "docker-agent"),
     ("gemini", "gemini"),
     ("opencode", "opencode"),
@@ -1569,8 +1568,8 @@ fn nvx_state_env_var(integration: &str, dir_index: usize) -> Option<&'static str
         ("codex", 0) => Some("CODEX_HOME"),
         ("pi" | "omp", 0) => Some("PI_CODING_AGENT_DIR"),
         ("cline", 0) => Some("CLINE_DIR"),
-        ("copilot" | "copilot-cli", 0) => Some("COPILOT_HOME"),
-        ("copilot" | "copilot-cli", 1) => Some("GH_CONFIG_DIR"),
+        ("copilot", 0) => Some("COPILOT_HOME"),
+        ("copilot", 1) => Some("GH_CONFIG_DIR"),
         ("kimi", 0) => Some("KIMI_SHARE_DIR"),
         ("kimi", 1) => Some("KIMI_CODE_HOME"),
         ("vibe", 0) => Some("VIBE_HOME"),
@@ -2133,7 +2132,7 @@ mod tests {
     #[test]
     fn sbx_maps_integrations_to_its_agents_and_refuses_the_rest() {
         assert_eq!(sbx_agent("Claude").unwrap(), "claude");
-        assert_eq!(sbx_agent("copilot-cli").unwrap(), "copilot");
+        assert_eq!(sbx_agent("copilot").unwrap(), "copilot");
         let err = sbx_agent("aider").unwrap_err().to_string();
         assert!(err.contains("sbx has no aider agent"), "{err}");
     }
