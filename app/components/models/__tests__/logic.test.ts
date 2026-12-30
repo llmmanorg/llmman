@@ -12,6 +12,7 @@ import {
   fitSentence,
   formatBytes,
   formatCount,
+  heldModel,
   holds,
   holdsRef,
   infoHashOf,
@@ -152,10 +153,19 @@ describe("the local store", () => {
   it("holds a variant exactly, or a default as :latest", () => {
     const tag = docker.variants.find((v) => v.tag === "0.8b")!;
     expect(holds(tag, local)).toBe(true);
+    expect(heldModel(tag, local)?.id).toBe("docker.io/ai/qwen3.5:0.8b");
     const latest = docker.variants.find((v) => v.default)!;
     expect(holds(latest, local)).toBe(false);
+    expect(heldModel(latest, local)).toBeUndefined();
     expect(holds({ ...variant("Q4_K_M", 1, true) }, [{ id: "hf.co/o/r:latest" }])).toBe(true);
+    expect(heldModel({ ...variant("Q4_K_M", 1, true) }, [{ id: "hf.co/o/r:latest" }])?.id).toBe(
+      "hf.co/o/r:latest",
+    );
+    expect(
+      heldModel(variant("Q4_K_M", 1, true), [{ id: "hf.co/o/r:latest" }, { id: "hf.co/o/r:Q4_K_M" }])?.id,
+    ).toBe("hf.co/o/r:Q4_K_M");
     expect(holds({ ...variant("Q4_K_M", 1, false) }, [{ id: "hf.co/o/r:latest" }])).toBe(false);
+    expect(heldModel({ ...variant("Q4_K_M", 1, false) }, [{ id: "hf.co/o/r:latest" }])).toBeUndefined();
   });
 
   it("groups local models by repo", () => {

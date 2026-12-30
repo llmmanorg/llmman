@@ -18,7 +18,7 @@ import {
   fitSentence,
   formatBytes,
   formatCount,
-  holds,
+  heldModel,
   chosenVariant,
   localOf,
   registryName,
@@ -34,7 +34,9 @@ import { PullPanel } from "@/components/models/PullViews";
 import { VariantLine } from "@/components/models/VariantLine";
 import { Readme } from "@/components/models/Readme";
 import { Button } from "@/components/ui";
+import { useModels as useChatModels } from "@/lib/ModelsContext";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
+import { useOpenChat } from "@/lib/useOpenChat";
 
 /** Repository `name`'s card: its own screen on phones, the right pane on wide screens. */
 export function ModelCardView({ name }: { name: string }) {
@@ -228,12 +230,39 @@ function Body({ name, info, chosen }: { name: string; info: ModelCard; chosen: V
 function PullAction({ name, chosen }: { name: string; chosen: Variant }) {
   const c = useTheme();
   const { startPull, pull, local } = useModelsTab();
+  const chat = useChatModels();
+  const openChat = useOpenChat();
   const hf = useHfToken();
   if (pullOf(pull, name)) return null;
-  const have = holds(chosen, local);
+  const installed = heldModel(chosen, local);
+  const have = !!installed;
+  const usable = installed ? chat.local.find((m) => m.id === installed.id) : undefined;
+  const generates = !!usable?.kinds.length;
   const busy = !!pull && !pull.error && !pull.done;
+  const onComputer = `${chosen.tag} is on this computer`;
+
+  if (usable) {
+    return (
+      <View style={styles.action}>
+        <Button
+          title={generates ? "Generate" : "Chat"}
+          onPress={() => openChat(usable.id)}
+          icon={
+            <Icon
+              name={generates ? { ios: "photo", android: "image" } : { ios: "bubble.left", android: "chat" }}
+              size={18}
+              color={c.onAccent}
+            />
+          }
+          accessibilityHint={usable.id}
+        />
+        <Muted>{onComputer}</Muted>
+      </View>
+    );
+  }
+
   const title = have
-    ? `${chosen.tag} is on this computer`
+    ? onComputer
     : `Pull ${chosen.tag}${chosen.size ? ` · ${formatBytes(chosen.size)}` : ""}`;
   return (
     <View style={styles.action}>
@@ -257,7 +286,9 @@ function PullAction({ name, chosen }: { name: string; chosen: Variant }) {
         }
         accessibilityHint={busy && pull ? `Another pull is running: ${pull.ref}` : chosen.name}
       />
-      {busy && pull ? <Muted>{`Waiting for the pull of ${shortName(pull.ref)} to finish.`}</Muted> : null}
+      {!have && busy && pull ? (
+        <Muted>{`Waiting for the pull of ${shortName(pull.ref)} to finish.`}</Muted>
+      ) : null}
     </View>
   );
 }
