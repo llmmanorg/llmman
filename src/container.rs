@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 
 use crate::cmd::serve::llama_log;
@@ -118,7 +118,8 @@ fn gpu_gate(
 }
 
 /// How long [`ContainerManager::probe`] waits on `docker info`/`podman
-/// info` before treating the engine as unusable.
+/// info` before treating the engine as unusable, and [`image_id`] on an
+/// `image inspect`.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Runs `cmd`, killing it after `timeout` (`Ok(None)`); `std::process`
@@ -530,6 +531,80 @@ fn image_for(
     }
 }
 
+/// Exactly which image `engine` runs here, for a tuning profile: its name and
+/// tag without the registry and path, which may be private, and its digest.
+/// Fails when the image is not here yet.
+pub(crate) fn image_identity(
+    ociman: ContainerManager,
+    engine: ContainerEngine,
+    llama_pin: &LlamaPin,
+    version: Option<&str>,
+    vllm_image: Option<&str>,
+) -> Result<String> {
+    let image = image_for(engine, llama_pin, version, vllm_image)?;
+    if let Some(identity) = pinned_image_identity(&image) {
+        return Ok(identity);
+    }
+    let Some(id) = image_id(ociman, &image)? else {
+        bail!(
+            "image {image} is not here yet; `{} pull {image}` gets it",
+            ociman.binary()
+        );
+    };
+    Ok(format!("{}@{id}", image_name(&image)))
+}
+
+/// The ID of a local image; `None` when it is not here.
+fn image_id(ociman: ContainerManager, image: &str) -> Result<Option<String>> {
+    use std::io::Read;
+
+    let cli = ociman.binary();
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", image])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let context = || format!("run {cli} image inspect");
+    let mut child = crate::childproc::spawn(&mut cmd).with_context(context)?;
+    let status = wait_with_timeout(&mut child, PROBE_TIMEOUT)?;
+    let Some(status) = status else {
+        bail!("{cli} image inspect did not answer within {PROBE_TIMEOUT:?}");
+    };
+    // Read at the end: an ID always fits in the pipe.
+    let mut id = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_string(&mut id).with_context(context)?;
+    }
+    let id = id.trim();
+    let found = status.success() && !id.is_empty();
+    Ok(found.then(|| id.to_string()))
+}
+
+/// [`pull_image`], unless the image is here.
+pub(crate) fn pull_missing_image(
+    ociman: ContainerManager,
+    engine: ContainerEngine,
+    llama_pin: &LlamaPin,
+    version: Option<&str>,
+    vllm_image: Option<&str>,
+) -> Result<()> {
+    let image = image_for(engine, llama_pin, version, vllm_image)?;
+    if image_id(ociman, &image)?.is_some() {
+        return Ok(());
+    }
+    pull_image(ociman, engine, llama_pin, version, vllm_image)
+}
+
+fn image_name(image: &str) -> &str {
+    let name = image.split('@').next().unwrap_or(image);
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+fn pinned_image_identity(image: &str) -> Option<String> {
+    let (_, digest) = image.split_once('@')?;
+    Some(format!("{}@{digest}", image_name(image)))
+}
+
 /// Runs `llama-server` inside a container: `docker run --rm --init -t`
 /// (or `podman run` with the same flags), auto-selecting the image for
 /// whatever [`detect_backend`] found. Returns the running child process
@@ -902,7 +977,11 @@ pub struct LlamaOptions<'a> {
     /// on unless `--no-hardened`.
     pub hardened: bool,
 
-    /// The split `LLMMAN_LLAMA_ARGS`, after every flag above.
+    /// `--model-draft <path>`: a tuning profile's draft model.
+    pub draft: Option<&'a Path>,
+
+    /// A tuning profile's flags, then the split `LLMMAN_LLAMA_ARGS`, after
+    /// every flag above.
     pub extra_args: &'a [String],
 }
 
@@ -936,6 +1015,7 @@ pub fn spawn(
     );
     let (model_dir, model_file) = mount_split(model_path, "model")?;
     let mmproj = mmproj_path.map(|p| mount_split(p, "mmproj")).transpose()?;
+    let draft = opts.draft.map(|p| mount_split(p, "draft")).transpose()?;
     let user = opts
         .hardened
         .then(|| HardenedUser::resolve(ociman, Some(Path::new(&model_dir))))
@@ -946,6 +1026,7 @@ pub fn spawn(
         &model_dir,
         &model_file,
         mmproj.as_ref().map(|(d, f)| (d.as_str(), f.as_str())),
+        draft.as_ref().map(|(d, f)| (d.as_str(), f.as_str())),
         crate::cmd::serve::LLAMA_CPP_ENV_PASSTHROUGH_VARS,
         opts,
         user.as_ref(),
@@ -968,8 +1049,8 @@ fn mount_split(path: &Path, what: &str) -> Result<(String, String)> {
 
 /// [`spawn`]'s argv, split out so the flags are testable without an
 /// engine. `mmproj` is the mmproj's `(mount dir, file name)`, mounted
-/// as its own `/mmproj` volume. `user` is the [`HardenedUser`] the
-/// caller resolved for the store, if any.
+/// as its own `/mmproj` volume, and `draft` the same for the draft model.
+/// `user` is the [`HardenedUser`] the caller resolved for the store, if any.
 #[allow(clippy::too_many_arguments)]
 fn llama_run_args(
     backend: GpuBackend,
@@ -977,6 +1058,7 @@ fn llama_run_args(
     model_dir: &str,
     model_file: &str,
     mmproj: Option<(&str, &str)>,
+    draft: Option<(&str, &str)>,
     passthrough_vars: &[&str],
     opts: LlamaOptions<'_>,
     user: Option<&HardenedUser>,
@@ -994,6 +1076,7 @@ fn llama_run_args(
         threads,
         cpus,
         hardened,
+        draft: _,
         extra_args,
     } = opts;
     let engine_args = backend.engine_args();
@@ -1018,6 +1101,10 @@ fn llama_run_args(
         args.push("-v".into());
         args.push(format!("{dir}:/mmproj:ro"));
     }
+    if let Some((dir, _)) = draft {
+        args.push("-v".into());
+        args.push(format!("{dir}:{ENGINE_DRAFT_DIR}:ro"));
+    }
     args.push(image);
     args.extend([
         "-m".into(),
@@ -1030,6 +1117,10 @@ fn llama_run_args(
     if let Some((_, file)) = mmproj {
         args.push("--mmproj".into());
         args.push(format!("/mmproj/{file}"));
+    }
+    if let Some((_, file)) = draft {
+        args.push("--model-draft".into());
+        args.push(format!("{ENGINE_DRAFT_DIR}/{file}"));
     }
     if let Some(n) = ctx_size {
         args.push("--ctx-size".into());
@@ -1252,6 +1343,9 @@ fn engine_scratch_tmpfs(
 
 /// Where a vLLM or SGLang container sees the model directory (read-only).
 const ENGINE_MODEL_DIR: &str = "/models";
+
+/// Where any engine's container sees the draft model's directory (read-only).
+pub(crate) const ENGINE_DRAFT_DIR: &str = "/draft";
 
 /// The writable paths a hardened vLLM or SGLang container needs: the
 /// vLLM cache root and RPC sockets (`/root/.cache`, `/tmp`), Triton's
@@ -1641,12 +1735,14 @@ impl ContainerEngine {
 /// launcher from the in-container model dir and bind address. The
 /// engine's own env vars (`VLLM_*` / `SGLANG_*`) are forwarded, as a local
 /// child would inherit them, plus the Hub token variables. `vllm_image`
-/// is `--vllm-image`; the GPU flags still follow the host probe.
+/// is `--vllm-image`; the GPU flags still follow the host probe. `draft` is
+/// a draft model's directory, mounted at [`ENGINE_DRAFT_DIR`].
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_engine(
     ociman: ContainerManager,
     engine: ContainerEngine,
     model_dir: &Path,
+    draft: Option<&Path>,
     version: Option<&str>,
     vllm_image: Option<&str>,
     port: u16,
@@ -1678,7 +1774,7 @@ pub fn spawn_engine(
     let user = hardened
         .then(|| HardenedUser::resolve(ociman, Some(Path::new(&model_dir))))
         .flatten();
-    let prefix = run_args(
+    let mut prefix = run_args(
         backend.engine_args(),
         port,
         &vars,
@@ -1687,6 +1783,10 @@ pub fn spawn_engine(
         user.as_ref(),
         ENGINE_TMPFS,
     );
+    if let Some(dir) = draft {
+        let dir = mount_source(dir)?;
+        prefix.extend(["-v".into(), format!("{dir}:{ENGINE_DRAFT_DIR}:ro")]);
+    }
     run(
         ociman,
         engine_run_args(
@@ -3460,6 +3560,7 @@ mod tests {
             threads: None,
             cpus: Some(2.0),
             hardened,
+            draft: None,
             extra_args: &[],
         };
         let argv = |backend: GpuBackend, hardened| {
@@ -3468,6 +3569,7 @@ mod tests {
                 backend.image_ref(&LlamaPin::Latest),
                 "/cache/blobs",
                 "sha256-abc",
+                None,
                 None,
                 &[],
                 opts(hardened),
@@ -3744,6 +3846,7 @@ mod tests {
             threads,
             cpus,
             hardened: false,
+            draft: None,
             extra_args: &[],
         };
         let image = "ghcr.io/ggml-org/llama.cpp:server";
@@ -3753,6 +3856,7 @@ mod tests {
                 image.into(),
                 "/cache/blobs",
                 "sha256-abc",
+                None,
                 None,
                 &[],
                 o,
@@ -3773,6 +3877,51 @@ mod tests {
     }
 
     #[test]
+    fn llama_container_gets_the_draft_model_read_only() {
+        let opts = LlamaOptions {
+            port: 8080,
+            ctx_size: None,
+            flash_attention: None,
+            kv_cache_type: None,
+            context_shift: true,
+            split_mode: None,
+            num_parallel: None,
+            embeddings: false,
+            batch_size: None,
+            threads: None,
+            cpus: None,
+            hardened: false,
+            draft: None,
+            extra_args: &[],
+        };
+        let args = llama_run_args(
+            GpuBackend::Cpu,
+            "ghcr.io/ggml-org/llama.cpp:server".into(),
+            "/cache/blobs",
+            "sha256-abc",
+            None,
+            Some(("/cache/drafts", "sha256-def")),
+            &[],
+            opts,
+            None,
+        );
+        let has = |pair: [&str; 2]| args.windows(2).any(|w| w == pair);
+        assert!(has(["-v", "/cache/drafts:/draft:ro"]), "{args:?}");
+        assert!(has(["--model-draft", "/draft/sha256-def"]), "{args:?}");
+    }
+
+    #[test]
+    fn an_image_identity_leaves_out_the_registry() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            pinned_image_identity(&format!("registry.example.com:5000/me/vllm:v1@{digest}")),
+            Some(format!("vllm:v1@{digest}"))
+        );
+        assert_eq!(pinned_image_identity("vllm/vllm-openai:v1"), None);
+        assert_eq!(image_name("vllm/vllm-openai:v1"), "vllm-openai:v1");
+    }
+
+    #[test]
     fn llama_container_ends_with_the_extra_args() {
         let opts = LlamaOptions {
             port: 8080,
@@ -3787,6 +3936,7 @@ mod tests {
             threads: Some(2),
             cpus: None,
             hardened: false,
+            draft: None,
             extra_args: &["--slot-prompt-similarity".into(), "0.5".into()],
         };
         let args = llama_run_args(
@@ -3794,6 +3944,7 @@ mod tests {
             "ghcr.io/ggml-org/llama.cpp:server".into(),
             "/cache/blobs",
             "sha256-abc",
+            None,
             None,
             &[],
             opts,
@@ -3815,6 +3966,7 @@ mod tests {
             "ghcr.io/ggml-org/llama.cpp:server".into(),
             "/cache/blobs",
             "sha256-abc",
+            None,
             None,
             &[],
             LlamaOptions {
@@ -3879,6 +4031,7 @@ mod tests {
             threads: None,
             cpus: None,
             hardened: true,
+            draft: None,
             extra_args: &[],
         };
         let argv = |backend: GpuBackend| {
@@ -3887,6 +4040,7 @@ mod tests {
                 backend.image_ref(&LlamaPin::Latest),
                 "/cache/blobs",
                 "sha256-abc",
+                None,
                 None,
                 &[],
                 opts,

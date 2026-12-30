@@ -1,0 +1,795 @@
+//! What a load adds to an engine's own defaults: the settings of a matching
+//! tuning profile (`crate::tune`), or under `llmman tune` those of the
+//! candidate it measures, as that engine's flags. Whatever the user set
+//! through a flag, a variable or llmman.conf stays theirs.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+
+use super::backend::{self, SafetensorsEngine};
+use super::AppState;
+use crate::container::{ContainerEngine, ContainerManager, ENGINE_DRAFT_DIR};
+use crate::llama_release::LlamaPin;
+use crate::modelpack::ModelPath;
+use crate::tune::{self, Candidate, Engine, Key, Profile, Profiles, Settings, Speculative};
+
+/// A load as far as its settings depend on it.
+pub(super) struct Load {
+    pub model_ref: String,
+    pub digest: String,
+    pub model: ModelPath,
+    pub store_path: PathBuf,
+    pub profiles: Profiles,
+    pub cache_path: PathBuf,
+    pub ociman: Option<ContainerManager>,
+    /// The local binary, when no container runs llama-server.
+    pub llama_server: Option<PathBuf>,
+    pub llama_pin: LlamaPin,
+    pub vllm_version: Option<String>,
+    pub vllm_image: Option<String>,
+    pub sglang_version: Option<String>,
+    /// `LLMMAN_NUM_PARALLEL` and `LLMMAN_KV_CACHE_TYPE` are set.
+    pub user_parallel: bool,
+    pub user_kv_cache_type: bool,
+}
+
+/// What a load adds to the engine's defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Tuned {
+    engine: Engine,
+    settings: Settings,
+    /// The draft model's GGUF file or directory.
+    draft: Option<PathBuf>,
+    /// The engine's flags. llama-server's for the draft model goes with
+    /// `LlamaOptions::draft`.
+    pub args: Vec<String>,
+    /// More to say about it in the log.
+    note: String,
+    /// Whether a load that fails may do without it.
+    pub from_profile: bool,
+}
+
+impl Tuned {
+    pub fn draft(&self) -> Option<&Path> {
+        self.draft.as_deref()
+    }
+
+    pub fn is_sglang(&self) -> bool {
+        self.engine == Engine::Sglang
+    }
+
+    /// A candidate of `llmman tune`'s that must load as it is or not at all.
+    /// The defaults may still be made to fit, as for any load.
+    pub fn is_candidate(&self) -> bool {
+        !self.from_profile && tuning_dir().is_some() && !self.settings.is_default()
+    }
+}
+
+fn tuning_dir() -> Option<PathBuf> {
+    std::env::var_os(tune::TUNE_DIR_VAR).map(PathBuf::from)
+}
+
+/// Resolves when the `llmman tune` this server is private to has ended, even
+/// killed: standard input is a pipe it holds open. Never for another server.
+pub(super) fn tuner_gone() -> impl std::future::Future<Output = ()> + Send + 'static {
+    closed(tuning_dir().map(|_| std::io::stdin()))
+}
+
+/// Resolves at the end of `input`; never without one.
+fn closed(
+    input: Option<impl std::io::Read + Send + 'static>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let (gone, ended) = tokio::sync::oneshot::channel();
+    if let Some(mut input) = input {
+        // A thread of its own: the runtime would wait for a read to return.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut input, &mut std::io::sink());
+            let _ = gone.send(());
+        });
+    }
+    async move {
+        if ended.await.is_err() {
+            std::future::pending().await
+        }
+    }
+}
+
+/// The settings for a load of a GGUF model on llama-server or a safetensors
+/// one; `None` leaves the engine as it was. Fails only for `llmman tune`: a
+/// profile that cannot be used is logged and left out.
+pub(super) async fn resolve(
+    state: &AppState,
+    model_ref: &str,
+    digest: &str,
+    model: &ModelPath,
+) -> anyhow::Result<Option<Tuned>> {
+    let ociman = state.0.runtime.ociman().await?;
+    let llama_server = match model {
+        ModelPath::Gguf(..) if ociman.is_none() => {
+            Some(state.0.runtime.local_llama_server_bin().await?)
+        }
+        _ => None,
+    };
+    let load = Load {
+        model_ref: model_ref.into(),
+        digest: digest.into(),
+        model: model.clone(),
+        store_path: state.0.store_path.clone(),
+        profiles: state.0.profiles.clone(),
+        cache_path: state.0.cache_path.clone(),
+        ociman,
+        llama_server,
+        llama_pin: state.0.llama_cpp_version.clone(),
+        vllm_version: state.0.vllm_version.clone(),
+        vllm_image: state.0.vllm_image.clone(),
+        sglang_version: state.0.sglang_version.clone(),
+        user_parallel: state.0.num_parallel.is_some(),
+        user_kv_cache_type: state.0.kv_cache_type.is_some(),
+    };
+    tokio::task::spawn_blocking(move || load.settings())
+        .await
+        .context("tuning profile task panicked")?
+}
+
+impl Load {
+    fn settings(&self) -> anyhow::Result<Option<Tuned>> {
+        let Some(engine) = default_engine(&self.model, self.ociman.is_some()) else {
+            return Ok(None);
+        };
+        if let Some(dir) = tuning_dir() {
+            return self.candidate(&dir).map(Some);
+        }
+        if !tune::profiles_enabled() {
+            return Ok(None);
+        }
+        Ok(self.profile(engine).unwrap_or_else(|e| {
+            eprintln!(
+                "[llmman] {}: tuning profile not applied: {e:#}",
+                self.model_ref
+            );
+            None
+        }))
+    }
+
+    fn profile(&self, default_engine: Engine) -> anyhow::Result<Option<Tuned>> {
+        let Some(stored) = self
+            .profiles
+            .find(&self.digest, || tune::Hardware::detect().clone())?
+        else {
+            return Ok(None);
+        };
+        let Profile {
+            key,
+            settings,
+            measured,
+            ..
+        } = stored.profile;
+        self.check_engine(key.engine)?;
+        let version = self.engine_version(key.engine)?;
+        if key.version != version {
+            bail!(
+                "it was measured on {}, and this is {version}; run `llmman tune {}` again",
+                key.version,
+                self.model_ref
+            );
+        }
+        let kept = self.without_user_set(key.engine, &settings);
+        if kept.is_default() && key.engine == default_engine {
+            bail!("your own settings replace all of it");
+        }
+        let gain = if kept == settings {
+            format!(" ({:+.0}% when measured)", measured.gain_percent)
+        } else {
+            " (the rest is set by you)".into()
+        };
+        let from = stored
+            .pulled_from
+            .map(|from| format!(" from {from}"))
+            .unwrap_or_default();
+        let tuned = self.tuned(key.engine, kept, true)?;
+        eprintln!(
+            "[llmman] {}: applied tuning profile{from}: {}: {}{gain}{}",
+            self.model_ref, tuned.engine, tuned.settings, tuned.note
+        );
+        Ok(Some(tuned))
+    }
+
+    /// `llmman tune`'s side: loads its candidate and reports what became of it.
+    fn candidate(&self, dir: &Path) -> anyhow::Result<Tuned> {
+        let bytes = std::fs::read(dir.join(tune::CANDIDATE_FILE)).context("read the candidate")?;
+        let Candidate { engine, settings } =
+            serde_json::from_slice(&bytes).context("parse the candidate")?;
+        settings.validate(engine)?;
+        self.check_engine(engine)?;
+        if self.without_user_set(engine, &settings) != settings {
+            bail!("your own settings decide this one");
+        }
+        let tuned = self.tuned(engine, settings, false)?;
+        // Another engine is tried only where it is installed.
+        if default_engine(&self.model, self.ociman.is_some()) == Some(engine) {
+            self.pull_missing_image(engine)?;
+        }
+        let key = Key {
+            model: self.digest.clone(),
+            engine,
+            version: self.engine_version(engine)?,
+            hardware: tune::Hardware::detect().clone(),
+        };
+        crate::fsutil::write_atomic(
+            &dir.join(tune::LOADED_FILE),
+            &serde_json::to_vec_pretty(&key)?,
+        )
+        .context("report the loaded candidate")?;
+        Ok(tuned)
+    }
+
+    /// `settings` as flags.
+    fn tuned(
+        &self,
+        engine: Engine,
+        settings: Settings,
+        from_profile: bool,
+    ) -> anyhow::Result<Tuned> {
+        let draft = self.draft(&settings)?;
+        let mut note = String::new();
+        let args = match engine {
+            Engine::LlamaServer => {
+                let kind = draft.as_deref().and_then(|path| {
+                    let info = crate::gguf::read_info(path).unwrap_or_default();
+                    let kind = llama_draft_type(&info);
+                    if kind.is_none() {
+                        let arch = info.architecture().unwrap_or_default();
+                        note = format!("; draft model of unknown kind {arch:?}, left to {engine}");
+                    }
+                    kind
+                });
+                llama_args(&settings, kind)
+            }
+            Engine::Vllm => {
+                let draft = match &draft {
+                    Some(dir) => {
+                        let path = match self.ociman {
+                            Some(_) => ENGINE_DRAFT_DIR,
+                            None => dir.to_str().context("non-UTF-8 draft model path")?,
+                        };
+                        Some((path, vllm_draft_method(&model_config(dir))))
+                    }
+                    None => None,
+                };
+                vllm_args(&settings, draft)
+            }
+            Engine::Sglang => settings
+                .tensor_parallel
+                .map(|n| vec!["--tp-size".into(), n.to_string()])
+                .unwrap_or_default(),
+        };
+        Ok(Tuned {
+            engine,
+            settings,
+            draft,
+            args,
+            note,
+            from_profile,
+        })
+    }
+
+    /// Whether `engine`, chosen by a profile, may serve this model.
+    fn check_engine(&self, engine: Engine) -> anyhow::Result<()> {
+        let default = default_engine(&self.model, self.ociman.is_some());
+        if default == Some(engine) {
+            return Ok(());
+        }
+        if default == Some(Engine::LlamaServer) || engine == Engine::LlamaServer {
+            bail!("{engine} does not serve this model's format");
+        }
+        if backend::safetensors_engine_from_env() != SafetensorsEngine::Auto {
+            bail!(
+                "it is for {engine}, and {} chooses another engine",
+                backend::SAFETENSORS_ENGINE_VAR
+            );
+        }
+        // Another engine would not get them.
+        if let Some(var) = default.map(args_var) {
+            if !backend::extra_args_from_env(var).is_empty() {
+                bail!("it is for {engine}, and {var} is set for another engine");
+            }
+        }
+        let choice = match engine {
+            Engine::Sglang => SafetensorsEngine::Sglang,
+            _ => SafetensorsEngine::Vllm,
+        };
+        backend::check_safetensors_layout(&self.model_ref, &self.model, choice)
+    }
+
+    /// Exactly which build of `engine` this load runs.
+    fn engine_version(&self, engine: Engine) -> anyhow::Result<String> {
+        let Some(ociman) = self.ociman else {
+            return match (engine, &self.llama_server) {
+                (Engine::LlamaServer, Some(bin)) => reported_version(bin, "--version"),
+                (Engine::LlamaServer, None) => bail!("no llama-server"),
+                (Engine::Vllm, _) => reported_version(&backend::which_binary("vllm")?, "--version"),
+                (Engine::Sglang, _) => {
+                    reported_version(&backend::which_binary("sglang")?, "version")
+                }
+            };
+        };
+        let (container_engine, version) = self.container_engine(engine);
+        crate::container::image_identity(
+            ociman,
+            container_engine,
+            &self.llama_pin,
+            version,
+            self.vllm_image.as_deref(),
+        )
+    }
+
+    /// What `engine` is in a container, and the version the user chose.
+    fn container_engine(&self, engine: Engine) -> (ContainerEngine, Option<&str>) {
+        match engine {
+            Engine::LlamaServer => (ContainerEngine::LlamaServer, None),
+            Engine::Vllm => (ContainerEngine::Vllm, self.vllm_version.as_deref()),
+            Engine::Sglang => (ContainerEngine::Sglang, self.sglang_version.as_deref()),
+        }
+    }
+
+    fn pull_missing_image(&self, engine: Engine) -> anyhow::Result<()> {
+        let Some(ociman) = self.ociman else {
+            return Ok(());
+        };
+        let (container_engine, version) = self.container_engine(engine);
+        crate::container::pull_missing_image(
+            ociman,
+            container_engine,
+            &self.llama_pin,
+            version,
+            self.vllm_image.as_deref(),
+        )
+    }
+
+    fn without_user_set(&self, engine: Engine, settings: &Settings) -> Settings {
+        let env: fn(&str) -> bool = match engine {
+            Engine::LlamaServer => |v| std::env::var_os(v).is_some(),
+            Engine::Vllm | Engine::Sglang => |_| false,
+        };
+        let args = backend::extra_args_from_env(args_var(engine));
+        let mut kept = without_user_flags(settings, &args, env);
+        if self.user_parallel {
+            kept.parallel = None;
+        }
+        if self.user_kv_cache_type {
+            kept.kv_cache_type = None;
+        }
+        kept
+    }
+
+    /// The draft model's file or directory, from the store only and checked
+    /// like the model itself.
+    fn draft(&self, settings: &Settings) -> anyhow::Result<Option<PathBuf>> {
+        let Some(Speculative::Draft {
+            reference, digest, ..
+        }) = &settings.speculative
+        else {
+            return Ok(None);
+        };
+        let desc = crate::storage::OciStore::open(&self.store_path)?
+            .find(reference)
+            .ok()
+            .with_context(|| {
+                format!("its draft model is not here; `llmman pull {reference}` gets it")
+            })?;
+        if desc.digest != *digest {
+            bail!(
+                "it was measured with draft model {reference} at {digest}, and the one here is {}",
+                desc.digest
+            );
+        }
+        let mut notices = super::check_stored(&self.store_path, reference, &desc.digest)
+            .with_context(|| format!("check draft model {reference}"))?;
+        let (load_ref, more) = super::verify_layers_found(&self.store_path, reference, &desc)
+            .with_context(|| format!("verify layers of {reference}"))?;
+        notices.extend(more);
+        for notice in notices {
+            eprintln!("[llmman] {notice}");
+        }
+        let draft = crate::modelpack::resolve_model(&self.store_path, &self.cache_path, &load_ref)
+            .with_context(|| format!("resolve draft model {reference}"))?;
+        match (&self.model, draft) {
+            (ModelPath::Gguf(..), ModelPath::Gguf(path, _))
+            | (ModelPath::SafeTensors(_), ModelPath::SafeTensors(path)) => Ok(Some(path)),
+            _ => bail!("draft model {reference} is in another format than the model"),
+        }
+    }
+}
+
+/// The engine that serves `model` without a profile; `None` for one that has
+/// nothing to tune.
+pub(crate) fn default_engine(model: &ModelPath, contained: bool) -> Option<Engine> {
+    match model {
+        ModelPath::Gguf(..) => Some(Engine::LlamaServer),
+        ModelPath::SafeTensors(dir) if !contained && backend::use_mlx_for_safetensors_dir(dir) => {
+            None
+        }
+        ModelPath::SafeTensors(_) => Some(match backend::safetensors_engine_from_env() {
+            SafetensorsEngine::Sglang => Engine::Sglang,
+            SafetensorsEngine::Auto | SafetensorsEngine::Vllm => Engine::Vllm,
+        }),
+        _ => None,
+    }
+}
+
+/// The variable with the user's own arguments for `engine`.
+fn args_var(engine: Engine) -> &'static str {
+    match engine {
+        Engine::LlamaServer => backend::LLAMA_ARGS_VAR,
+        Engine::Vllm => backend::VLLM_ARGS_VAR,
+        Engine::Sglang => backend::SGLANG_ARGS_VAR,
+    }
+}
+
+/// The ways to split a model with `heads` attention heads over `gpus` GPUs.
+pub(crate) fn tensor_parallel_sizes(gpus: usize, heads: u64) -> Vec<u32> {
+    [2u32, 4, 8]
+        .into_iter()
+        .filter(|n| *n as usize <= gpus && heads > 0 && heads.is_multiple_of(u64::from(*n)))
+        .collect()
+}
+
+/// `config.json` of a safetensors directory; null if there is none.
+pub(crate) fn model_config(dir: &Path) -> serde_json::Value {
+    std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn attention_heads(config: &serde_json::Value) -> Option<u64> {
+    ["/num_attention_heads", "/text_config/num_attention_heads"]
+        .iter()
+        .find_map(|key| config.pointer(key)?.as_u64())
+}
+
+/// What a local engine says it is, on whichever stream, one line.
+fn reported_version(bin: &Path, arg: &str) -> anyhow::Result<String> {
+    let output = crate::childproc::output(std::process::Command::new(bin).arg(arg))
+        .with_context(|| format!("run {} {arg}", bin.display()))?;
+    let text = [output.stdout, output.stderr]
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .join("\n");
+    version_line(&text).with_context(|| format!("{} {arg} reports no version", bin.display()))
+}
+
+/// llama-server prints `version: 1.2.0 (abcdef)` between other lines, vllm
+/// only the number, after any warnings.
+fn version_line(text: &str) -> Option<String> {
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find(|l| l.contains("version: "))
+        .or_else(|| lines().rfind(|l| l.starts_with(|c: char| c.is_ascii_digit())))
+        .map(str::to_owned)
+}
+
+const TENSOR_PARALLEL_FLAGS: &[&str] = &["--tensor-parallel-size", "-tp", "--tp-size", "--tp"];
+
+/// Whether `args` holds one of `flags`, as `--flag`, `--flag=value` or, as
+/// Python's engines allow, `--flag_name`.
+fn sets_any(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        let name = arg.split('=').next().unwrap_or(arg).replace('_', "-");
+        flags.contains(&name.as_str())
+    })
+}
+
+/// `settings` without what the user's own `args`, or variables `env` knows,
+/// decide.
+fn without_user_flags(settings: &Settings, args: &[String], env: fn(&str) -> bool) -> Settings {
+    // vLLM's and SGLang's file of flags, which any flag here would override.
+    if sets_any(args, &["--config"]) {
+        return Settings::default();
+    }
+    let mut kept = settings.clone();
+    let user = |flags: &[&str], vars: &[&str]| sets_any(args, flags) || vars.iter().any(|v| env(v));
+    // The slots share the context, so a context or slot flag of the user's
+    // decides both.
+    if backend::llama_sets_slot_context(args, false)
+        || user(
+            &[],
+            &[
+                "LLAMA_ARG_CTX_SIZE",
+                "LLAMA_ARG_N_PARALLEL",
+                "LLAMA_ARG_KV_UNIFIED",
+                "LLAMA_ARG_KV_UNIFIED_PER_SLOT",
+            ],
+        )
+    {
+        kept.parallel = None;
+    }
+    if user(&["-b", "--batch-size"], &["LLAMA_ARG_BATCH"]) {
+        kept.batch = None;
+    }
+    if user(&["-ub", "--ubatch-size"], &["LLAMA_ARG_UBATCH"]) {
+        kept.ubatch = None;
+    }
+    if user(
+        &["-ctk", "--cache-type-k", "-ctv", "--cache-type-v"],
+        &["LLAMA_ARG_CACHE_TYPE_K", "LLAMA_ARG_CACHE_TYPE_V"],
+    ) {
+        kept.kv_cache_type = None;
+    }
+    if user(TENSOR_PARALLEL_FLAGS, &[]) {
+        kept.tensor_parallel = None;
+    }
+    // Any flag of the kind: half of a user's setup and half of ours is neither.
+    if user(
+        &["-md", "-hfd", "-hfrd", "-ngld", "-devd", "-sc"],
+        &[
+            "LLAMA_ARG_SPEC_TYPE",
+            "LLAMA_ARG_SPEC_DRAFT_MODEL",
+            "LLAMA_ARG_SPEC_DRAFT_HF_REPO",
+            "LLAMA_ARG_SPEC_DRAFT_N_MAX",
+        ],
+    ) || args.iter().any(|arg| {
+        let name = arg.split('=').next().unwrap_or(arg);
+        name.starts_with("--spec") || (name.starts_with("--") && name.contains("draft"))
+    }) {
+        kept.speculative = None;
+    }
+    kept
+}
+
+fn llama_args(settings: &Settings, draft_type: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut set = |flag: &str, value: String| args.extend([flag.to_string(), value]);
+    if let Some(n) = settings.batch {
+        set("--batch-size", n.to_string());
+    }
+    if let Some(n) = settings.ubatch {
+        set("--ubatch-size", n.to_string());
+    }
+    if let Some(kv) = settings.kv_cache_type {
+        set("--cache-type-k", kv.as_str().into());
+        set("--cache-type-v", kv.as_str().into());
+    }
+    if let Some(speculative) = &settings.speculative {
+        let kind = match speculative {
+            Speculative::Mtp { .. } => Some("draft-mtp"),
+            Speculative::Draft { .. } => draft_type,
+        };
+        if let Some(kind) = kind {
+            set("--spec-type", kind.into());
+        }
+        set("--spec-draft-n-max", speculative.tokens().to_string());
+    }
+    if let Some(n) = settings.parallel {
+        set("--parallel", n.to_string());
+        // As with llama-server's own slot count, one agent may use the whole
+        // context while the others are idle.
+        args.push("--kv-unified".into());
+    }
+    args
+}
+
+/// `--spec-type` for a draft GGUF, from its header. `None` for a kind not
+/// known here: without the flag llama-server decides from the file itself.
+fn llama_draft_type(info: &crate::gguf::Info) -> Option<&'static str> {
+    let has = |part: &str| info.tensor_names.iter().any(|name| name.contains(part));
+    Some(match info.architecture() {
+        Some("dflash") if info.u64("dflash.selector_rank").is_some() => "draft-dflash2",
+        Some("dflash") => "draft-dflash",
+        Some("dspark") => "draft-dspark",
+        Some("eagle3") => "draft-eagle3",
+        // A language model of its own. llama-server would load it and not
+        // use it unless told to.
+        _ if has("token_embd.") && !has(".nextn.") => "draft-simple",
+        _ => return None,
+    })
+}
+
+fn vllm_args(settings: &Settings, draft: Option<(&str, Option<&str>)>) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut set = |flag: &str, value: String| args.extend([flag.to_string(), value]);
+    if let Some(n) = settings.tensor_parallel {
+        set("--tensor-parallel-size", n.to_string());
+    }
+    if let Some(speculative) = &settings.speculative {
+        let mut config = serde_json::json!({"num_speculative_tokens": speculative.tokens()});
+        match (speculative, draft) {
+            (Speculative::Mtp { .. }, _) => config["method"] = "mtp".into(),
+            (Speculative::Draft { .. }, Some((path, method))) => {
+                config["model"] = path.into();
+                if let Some(method) = method {
+                    config["method"] = method.into();
+                }
+            }
+            (Speculative::Draft { .. }, None) => return args,
+        }
+        set("--speculative-config", config.to_string());
+    }
+    args
+}
+
+/// vLLM's name for a draft model's method where it would otherwise guess it
+/// from the path; `None` where it reads it from the draft's config.
+fn vllm_draft_method(config: &serde_json::Value) -> Option<&'static str> {
+    config.get("dflash_config").map(|_| "dflash")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tune::KvCacheType;
+
+    fn all() -> Settings {
+        Settings {
+            parallel: Some(8),
+            batch: Some(4096),
+            ubatch: Some(4096),
+            kv_cache_type: Some(KvCacheType::Q8),
+            speculative: Some(Speculative::Mtp { tokens: 2 }),
+            tensor_parallel: Some(2),
+        }
+    }
+
+    fn draft() -> Settings {
+        Settings {
+            speculative: Some(Speculative::Draft {
+                reference: "hf.co/org/repo:dflash".into(),
+                digest: crate::tune::tests::digest('b'),
+                tokens: 6,
+            }),
+            ..Settings::default()
+        }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn settings_become_the_engines_own_flags() {
+        assert_eq!(
+            llama_args(&all(), None).join(" "),
+            "--batch-size 4096 --ubatch-size 4096 --cache-type-k q8_0 --cache-type-v q8_0 \
+             --spec-type draft-mtp --spec-draft-n-max 2 --parallel 8 --kv-unified"
+        );
+        assert_eq!(
+            llama_args(&draft(), Some("draft-dflash2")).join(" "),
+            "--spec-type draft-dflash2 --spec-draft-n-max 6"
+        );
+        assert_eq!(
+            vllm_args(&all(), None).join(" "),
+            "--tensor-parallel-size 2 \
+             --speculative-config {\"num_speculative_tokens\":2,\"method\":\"mtp\"}"
+        );
+        assert_eq!(
+            llama_args(&draft(), None).join(" "),
+            "--spec-draft-n-max 6",
+            "the engine chooses the kind"
+        );
+        assert!(llama_args(&Settings::default(), None).is_empty());
+        assert!(vllm_args(&Settings::default(), None).is_empty());
+    }
+
+    #[test]
+    fn a_draft_of_unknown_kind_is_left_to_the_engine() {
+        let kind = |arch: &str, keys: &[(&str, u32)], tensors: &[&str]| {
+            let strings = [("general.architecture", arch)];
+            let bytes = crate::gguf::test_gguf_bytes_raw(keys, &strings, &[], tensors);
+            llama_draft_type(&crate::gguf::read_info_bytes(&bytes).unwrap())
+        };
+        let head = &["blk.0.attn_q.weight"][..];
+        let model = &["token_embd.weight", "blk.0.attn_q.weight"][..];
+        let mtp = &["token_embd.weight", "blk.9.nextn.eh_proj.weight"][..];
+        assert_eq!(kind("dflash", &[], head), Some("draft-dflash"));
+        let ranked = [("dflash.selector_rank", 8)];
+        assert_eq!(kind("dflash", &ranked, head), Some("draft-dflash2"));
+        assert_eq!(kind("eagle3", &[], model), Some("draft-eagle3"));
+        assert_eq!(kind("llama", &[], model), Some("draft-simple"));
+        assert_eq!(kind("something-new", &[], head), None);
+        assert_eq!(kind("llama", &[], mtp), None);
+        assert_eq!(llama_draft_type(&Default::default()), None, "unreadable");
+    }
+
+    #[test]
+    fn a_vllm_draft_names_its_directory_and_method() {
+        let config = |method| {
+            let args = vllm_args(&draft(), Some(("/draft", method)));
+            serde_json::from_str::<serde_json::Value>(&args[1]).unwrap()
+        };
+        assert_eq!(
+            config(Some("dflash")),
+            serde_json::json!({"model": "/draft", "method": "dflash", "num_speculative_tokens": 6})
+        );
+        assert_eq!(
+            config(None),
+            serde_json::json!({"model": "/draft", "num_speculative_tokens": 6})
+        );
+        let method = |config| vllm_draft_method(&config);
+        assert_eq!(
+            method(serde_json::json!({"dflash_config": {"block_size": 16}})),
+            Some("dflash")
+        );
+        assert_eq!(method(serde_json::json!({"model_type": "llama"})), None);
+    }
+
+    #[test]
+    fn a_users_flag_or_variable_beats_the_profile() {
+        let none = |_: &str| false;
+        assert_eq!(without_user_flags(&all(), &[], none), all());
+        type Drop = fn(&mut Settings);
+        let cases: &[(&[&str], Drop)] = &[
+            (&["-np", "2"], |s| s.parallel = None),
+            (&["--ctx-size=8192"], |s| s.parallel = None),
+            (&["-b", "512"], |s| s.batch = None),
+            (&["--ubatch-size", "512"], |s| s.ubatch = None),
+            (&["-ctk", "f16"], |s| s.kv_cache_type = None),
+            (&["--spec-type", "none"], |s| s.speculative = None),
+            (&["-sc", "{}"], |s| s.speculative = None),
+            (&["--hf-repo-draft", "a/b"], |s| s.speculative = None),
+            (&["--gpu-layers-draft=0"], |s| s.speculative = None),
+            (&["--config", "mine.yaml"], |s| *s = Settings::default()),
+            (&["--alias=--draft", "draft"], |_| {}),
+            (&["--speculative-config.method", "mtp"], |s| {
+                s.speculative = None
+            }),
+            (&["--tensor_parallel_size=4"], |s| s.tensor_parallel = None),
+            (&["--tp", "4"], |s| s.tensor_parallel = None),
+            (&["--temp", "0"], |_| {}),
+        ];
+        for (args, change) in cases {
+            let mut expected = all();
+            change(&mut expected);
+            assert_eq!(
+                without_user_flags(&all(), &strings(args), none),
+                expected,
+                "{args:?}"
+            );
+        }
+        let kept = without_user_flags(&all(), &[], |v| {
+            v == "LLAMA_ARG_UBATCH" || v == "LLAMA_ARG_SPEC_TYPE"
+        });
+        assert_eq!((kept.ubatch, kept.speculative), (None, None));
+        assert_eq!(kept.batch, Some(4096));
+    }
+
+    #[tokio::test]
+    async fn a_private_server_ends_with_the_pipe_and_no_other_does() {
+        use futures::FutureExt;
+        closed(Some(std::io::empty())).await;
+        assert!(closed(None::<std::io::Empty>).now_or_never().is_none());
+    }
+
+    #[test]
+    fn versions_are_read_from_any_of_the_engines_outputs() {
+        assert_eq!(
+            version_line("\nload_backend: loaded CPU\nversion: 1.2.0 (abc1234)\nbuilt with cc\n")
+                .as_deref(),
+            Some("version: 1.2.0 (abc1234)")
+        );
+        assert_eq!(
+            version_line("WARNING something\n0.33.0\n").as_deref(),
+            Some("0.33.0")
+        );
+        assert_eq!(
+            version_line("sglang version: 0.5.19\n").as_deref(),
+            Some("sglang version: 0.5.19")
+        );
+        assert_eq!(version_line("usage: engine\n"), None);
+    }
+
+    #[test]
+    fn heads_are_found_in_a_multimodal_config_too() {
+        let heads = |config| attention_heads(&config);
+        assert_eq!(
+            heads(serde_json::json!({"num_attention_heads": 32})),
+            Some(32)
+        );
+        assert_eq!(
+            heads(serde_json::json!({"text_config": {"num_attention_heads": 16}})),
+            Some(16)
+        );
+        assert_eq!(heads(serde_json::Value::Null), None);
+        assert_eq!(tensor_parallel_sizes(5, 32), [2, 4]);
+        assert!(tensor_parallel_sizes(1, 32).is_empty());
+    }
+}

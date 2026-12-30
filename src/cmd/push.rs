@@ -78,12 +78,18 @@ pub fn run(args: &PushArgs) -> anyhow::Result<()> {
                 "cannot sign {reference}: the daemon did not report which manifest it pushed"
             )
         })?;
-        let key = key
-            .to_str()
-            .context("signing key path is not valid UTF-8")?;
-        let signed = crate::ffi::sign(&reference, digest, key, &crate::verify::signing_password())
-            .with_context(|| format!("sign {reference}"))?;
-        println!("Signed {reference} ({signed}) with {key}");
+        sign(&reference, digest, key)?;
     }
+    Ok(())
+}
+
+/// `--sign-key`'s part, once `digest` is in the registry.
+pub(super) fn sign(reference: &str, digest: &str, key: &std::path::Path) -> anyhow::Result<()> {
+    let key = key
+        .to_str()
+        .context("signing key path is not valid UTF-8")?;
+    let signed = crate::ffi::sign(reference, digest, key, &crate::verify::signing_password())
+        .with_context(|| format!("sign {reference}"))?;
+    println!("Signed {reference} ({signed}) with {key}");
     Ok(())
 }

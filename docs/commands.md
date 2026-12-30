@@ -24,6 +24,8 @@ reference; this is the one-line summary of each subcommand.
 | `rm`      | Remove a local image |
 | `show`    | Show a local model's architecture, parameters, license, and template |
 | `verify`  | Check a registry model's signatures against trusted public keys |
+| `tune`    | Measure a few engine settings for a model on this machine and save the fastest as a profile (see [tuning.md](tuning.md)) |
+| `profile` | `list`, `show`, `rm`, `push` and `pull` the profiles `tune` saves ([tuning.md](tuning.md#profiles)) |
 | `scan`    | Statically scan a model (GGUF, safetensors, pickle, sidecar files) for hidden malware and payloads, without running anything; pulls a model not in the store unless `--no-pull`; `--json`, `--fail-on` (see [scan.md](scan.md)) |
 | `hub`     | `hub serve` runs llmman-hub, a registry that speaks the OCI Distribution and Hugging Face Hub APIs over one deduplicating store, serves ordinary container images too, scans and signs what it stores; `hub push` and `hub pull` move only the chunks the other side lacks; `hub copy SRC DST` copies an image from any registry, every platform; `hub gc`, `fsck`, `reindex`, `stats` and `rescan` operate it (see [hub.md](hub.md)) |
 | `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in) or (`--search`) a [web search](web-search.md) service; `--param KEY=VALUE` passes a method its settings |
@@ -150,6 +152,7 @@ Every command and API that takes a model reads it by one rule:
 | `unsloth/Qwen4-35B-A3B-GGUF` (one slash, no host) | Hugging Face: `hf.co/unsloth/Qwen4-35B-A3B-GGUF` |
 | `registry.example.com/org/model:tag` | That registry, as written |
 | `hf://owner/repo` | Hugging Face, even without a slash |
+| `hf.co/owner/repo:dflash` | The DFlash [draft model](tuning.md#draft-models) in that repository; `dflash-Q8_0` names a quant |
 | `owner/repo:Q4_K_M@7ae5576…`, `hf.co/owner/repo@main` | Hugging Face at that commit, branch or tag ([details](verification.md#pin-a-hugging-face-commit)) |
 | `ms://`, `ngc://`, `s3://`, `gs://`, an absolute path | That source, as written ([credentials](configuration.md#model-source-credentials)) |
 | `magnet:?xt=urn:btih:…`, `torrent://<hash>` | BitTorrent ([details](torrent.md)) |

@@ -1191,7 +1191,7 @@ pub(crate) fn signal_group(pid: u32, force: bool) -> bool {
 /// fast-fail path free of the grace sleep.
 ///
 /// `grace` bounds the wait, which ends early once `exited` returns true.
-fn stop_group(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
+pub(crate) fn stop_group(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
     if signal_group(pid, false) {
         let deadline = std::time::Instant::now() + grace;
         while !exited() && std::time::Instant::now() < deadline {
@@ -1268,7 +1268,7 @@ fn check_child_startup(
 /// The last few lines of the daemon's log, formatted for appending to an
 /// error message; empty if there's no log path, just a pointer to the
 /// path if the file is unreadable or has no content.
-fn log_tail(log_path: Option<&std::path::Path>) -> String {
+pub(crate) fn log_tail(log_path: Option<&std::path::Path>) -> String {
     let Some(path) = log_path else {
         return String::new();
     };
@@ -1288,13 +1288,13 @@ fn log_tail(log_path: Option<&std::path::Path>) -> String {
 /// foreground process group (e.g. Ctrl-C in an interactive shell) don't
 /// also terminate the daemon.
 #[cfg(unix)]
-fn detach(cmd: &mut Command) {
+pub(crate) fn detach(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
 #[cfg(windows)]
-fn detach(cmd: &mut Command) {
+pub(crate) fn detach(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

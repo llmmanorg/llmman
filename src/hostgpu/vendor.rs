@@ -14,7 +14,7 @@ use std::os::raw::c_char;
 
 use libloading::{Library, Symbol};
 
-use super::{igpu_enabled, HostGpu};
+use super::{igpu_enabled, GpuDevice, HostGpu};
 
 // ---------------------------------------------------------------------------
 // Dynamic library loading — one candidate list per backend/OS, mirroring
@@ -87,6 +87,7 @@ fn open_vulkan_lib() -> Option<Library> {
 // ---------------------------------------------------------------------------
 
 const CUDA_SUCCESS: i32 = 0;
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: i32 = 18;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 
@@ -98,13 +99,11 @@ fn cuda_major_from_driver_version(driver_version: i32) -> u32 {
     (driver_version / 1000).max(0) as u32
 }
 
-/// `Some((kind, total_vram_bytes))` if at least one CUDA device is
-/// present. Sums every visible device's memory (via
-/// `cuDeviceTotalMem_v2`), not just device 0's, so a multi-GPU host's
-/// combined VRAM weighs it correctly in aggregation (see
-/// `hostgpu::memory_bytes`) — matching `detect_vulkan_inner`'s existing
-/// multi-device summation below.
-pub(super) fn detect_cuda() -> Option<(HostGpu, u64)> {
+/// `Some((kind, devices))` if at least one CUDA device is present: every
+/// visible device, not just device 0, so a multi-GPU host's combined VRAM
+/// weighs it correctly in aggregation (see `hostgpu::memory_bytes`) —
+/// matching `detect_vulkan_inner`'s existing multi-device summation below.
+pub(super) fn detect_cuda() -> Option<(HostGpu, Vec<GpuDevice>)> {
     let lib = open_cuda_lib()?;
     unsafe {
         let cu_driver_get_version: Symbol<unsafe extern "C" fn(*mut i32) -> i32> =
@@ -125,13 +124,16 @@ pub(super) fn detect_cuda() -> Option<(HostGpu, u64)> {
             return None;
         }
 
-        let mut vram: u64 = 0;
+        let mut devices = Vec::new();
         if let (Ok(cu_device_get), Ok(cu_device_get_attribute)) = (
             lib.get::<unsafe extern "C" fn(*mut i32, i32) -> i32>(b"cuDeviceGet\0"),
             lib.get::<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>(b"cuDeviceGetAttribute\0"),
         ) {
             let cu_device_total_mem = lib
                 .get::<unsafe extern "C" fn(*mut u64, i32) -> i32>(b"cuDeviceTotalMem_v2\0")
+                .ok();
+            let cu_device_get_name = lib
+                .get::<unsafe extern "C" fn(*mut c_char, i32, i32) -> i32>(b"cuDeviceGetName\0")
                 .ok();
             for index in 0..count {
                 let mut device: i32 = 0;
@@ -152,12 +154,23 @@ pub(super) fn detect_cuda() -> Option<(HostGpu, u64)> {
                 );
                 crate::debug_log!("CUDA device {index} compute capability: {major}.{minor}");
 
+                let mut integrated: i32 = 0;
+                cu_device_get_attribute(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device);
+                let mut memory: u64 = 0;
                 if let Some(cu_device_total_mem) = &cu_device_total_mem {
-                    let mut bytes: u64 = 0;
-                    if cu_device_total_mem(&mut bytes, device) == CUDA_SUCCESS {
-                        vram += bytes;
+                    if cu_device_total_mem(&mut memory, device) != CUDA_SUCCESS {
+                        memory = 0;
                     }
                 }
+                devices.push(GpuDevice {
+                    name: device_name(|buf, len| {
+                        cu_device_get_name
+                            .as_ref()
+                            .is_some_and(|get| get(buf, len, device) == CUDA_SUCCESS)
+                    }),
+                    memory,
+                    integrated: integrated != 0,
+                });
             }
         }
 
@@ -165,9 +178,21 @@ pub(super) fn detect_cuda() -> Option<(HostGpu, u64)> {
             HostGpu::Cuda {
                 major: cuda_major_from_driver_version(driver_version),
             },
-            vram,
+            devices,
         ))
     }
+}
+
+/// The name `get` writes into a C buffer of the given length, or "" when it
+/// reports a failure.
+fn device_name(get: impl FnOnce(*mut c_char, i32) -> bool) -> String {
+    let mut buf = [0u8; 256];
+    if !get(buf.as_mut_ptr().cast(), buf.len() as i32) {
+        return String::new();
+    }
+    std::ffi::CStr::from_bytes_until_nul(&buf)
+        .map(|name| name.to_string_lossy().trim().to_string())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -182,10 +207,8 @@ pub(super) fn detect_cuda() -> Option<(HostGpu, u64)> {
 
 const HIP_SUCCESS: i32 = 0;
 
-/// `Some(total_vram_bytes)` if at least one HIP device is present, `None`
-/// if not. Sums every device's memory rather than just device 0's — see
-/// `detect_cuda`'s doc comment.
-pub(super) fn detect_rocm() -> Option<u64> {
+/// Every HIP device, `None` if there is none.
+pub(super) fn detect_rocm() -> Option<Vec<GpuDevice>> {
     let lib = open_hip_lib()?;
     unsafe {
         let hip_get_device_count = lib
@@ -196,22 +219,34 @@ pub(super) fn detect_rocm() -> Option<u64> {
             return None;
         }
 
-        let mut vram: u64 = 0;
+        let mut devices = Vec::new();
         if let (Ok(hip_set_device), Ok(hip_mem_get_info)) = (
             lib.get::<unsafe extern "C" fn(i32) -> i32>(b"hipSetDevice\0"),
             lib.get::<unsafe extern "C" fn(*mut u64, *mut u64) -> i32>(b"hipMemGetInfo\0"),
         ) {
+            let hip_device_get_name = lib
+                .get::<unsafe extern "C" fn(*mut c_char, i32, i32) -> i32>(b"hipDeviceGetName\0")
+                .ok();
             for index in 0..count {
                 if hip_set_device(index) != HIP_SUCCESS {
                     continue;
                 }
                 let (mut free, mut total): (u64, u64) = (0, 0);
-                if hip_mem_get_info(&mut free, &mut total) == HIP_SUCCESS {
-                    vram += total;
+                if hip_mem_get_info(&mut free, &mut total) != HIP_SUCCESS {
+                    total = 0;
                 }
+                devices.push(GpuDevice {
+                    name: device_name(|buf, len| {
+                        hip_device_get_name
+                            .as_ref()
+                            .is_some_and(|get| get(buf, len, index) == HIP_SUCCESS)
+                    }),
+                    memory: total,
+                    integrated: false,
+                });
             }
         }
-        Some(vram)
+        Some(devices)
     }
 }
 

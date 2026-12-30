@@ -370,11 +370,15 @@ const QUANT_PREFERENCE: &[&str] = &[
 /// True for GGUF files that are primary model weights (not mmproj
 /// projectors, imatrix importance files or DFlash drafts).
 fn is_model_gguf(path: &str) -> bool {
+    is_weights_gguf(path) && !path.to_lowercase().contains("dflash")
+}
+
+/// True for the GGUF files of a model or of its DFlash draft.
+fn is_weights_gguf(path: &str) -> bool {
     let lower = path.to_lowercase();
     crate::modelpack::is_gguf_filename(&lower)
         && !lower.contains("mmproj")
         && !lower.contains("imatrix")
-        && !lower.contains("dflash")
 }
 
 /// True for a GGUF name that [`select_gguf`] never takes as the model (mmproj, imatrix, DFlash).
@@ -604,11 +608,29 @@ pub(crate) fn find_quant<T>(
         .map(|(_, f)| f)
 }
 
+/// The quant in a tag that asks for the repository's DFlash draft model and
+/// not its model: `dflash` (the quant is empty then) or `dflash-Q8_0`.
+pub fn draft_quant(tag: &str) -> Option<&str> {
+    let (kind, quant) = tag.split_once('-').unwrap_or((tag, ""));
+    kind.eq_ignore_ascii_case("dflash").then_some(quant)
+}
+
 /// Picks the best GGUF quant from the file listing, returning every
 /// shard of a multi-part split together. `tag` is the user-supplied
-/// quantization hint (e.g. "Q4_K_M") or empty for auto.
+/// quantization hint (e.g. "Q4_K_M") or empty for auto; see also
+/// [`draft_quant`].
 pub fn select_gguf(files: &[HfFile], tag: &str) -> Result<Vec<HfFile>> {
-    let mut models = primary_ggufs(files);
+    let (mut models, tag) = match draft_quant(tag) {
+        Some(quant) => {
+            let is_draft = |f: &&HfFile| {
+                f.kind == "file"
+                    && is_weights_gguf(&f.path)
+                    && f.path.to_lowercase().contains("dflash")
+            };
+            (files.iter().filter(is_draft).collect(), quant)
+        }
+        None => (primary_ggufs(files), tag),
+    };
     if models.is_empty() {
         anyhow::bail!(NoGgufFiles);
     }
@@ -1747,6 +1769,29 @@ mod tests {
         )];
         let err = select_gguf(&files, "").unwrap_err();
         assert!(err.to_string().contains("no GGUF model files"), "{err:#}");
+    }
+
+    #[test]
+    fn select_gguf_takes_a_draft_only_for_a_tag_that_says_so() {
+        let files = vec![
+            file("M-30B-Q4_K_M.gguf", 100),
+            file("dflash-M-30B-BF16.gguf", 20),
+            file("dflash-M-30B-Q8_0.gguf", 10),
+        ];
+        let got = |tag| select_gguf(&files, tag).unwrap()[0].path.clone();
+        assert_eq!(got(""), "M-30B-Q4_K_M.gguf");
+        assert_eq!(got("dflash"), "dflash-M-30B-Q8_0.gguf");
+        assert_eq!(got("DFlash-BF16"), "dflash-M-30B-BF16.gguf");
+        assert!(select_gguf(&files, "dflash-Q4_K_M").is_err());
+        assert!(select_gguf(&files[..1], "dflash").is_err());
+
+        let files = vec![
+            file("dflash-M-30B-BF16.gguf", 20),
+            file("dflash-M-30B-imatrix.gguf", 5),
+            file("dflash-M-30B-mmproj.gguf", 5),
+        ];
+        let picked = select_gguf(&files, "dflash").unwrap();
+        assert_eq!(picked[0].path, "dflash-M-30B-BF16.gguf");
     }
 
     #[test]

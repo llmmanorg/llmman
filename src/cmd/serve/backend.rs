@@ -222,7 +222,7 @@ pub(super) fn use_mlx_for_safetensors_dir(dir: &Path) -> bool {
 /// A free port, never one of the last [`RECENT_PORTS`] handed out: the
 /// listener is dropped before the backend binds, so concurrent loads could
 /// otherwise share one.
-pub(super) fn find_free_port() -> anyhow::Result<u16> {
+pub(crate) fn find_free_port() -> anyhow::Result<u16> {
     static RECENT: StdMutex<VecDeque<u16>> = StdMutex::new(VecDeque::new());
     for _ in 0..1024 {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -497,6 +497,7 @@ pub(super) async fn spawn_llama_server(
         // `hardened` is a container `run` flag.
         cpus: _,
         hardened: _,
+        draft,
         extra_args,
     } = opts;
     let mut cmd = tokio::process::Command::new(bin);
@@ -516,6 +517,12 @@ pub(super) async fn spawn_llama_server(
         cmd.args([
             "--mmproj",
             mmproj.to_str().context("non-UTF-8 mmproj path")?,
+        ]);
+    }
+    if let Some(draft) = draft {
+        cmd.args([
+            "--model-draft",
+            draft.to_str().context("non-UTF-8 draft model path")?,
         ]);
     }
     // `ctx_size` is already the effective value (see
@@ -931,7 +938,8 @@ pub(super) fn check_safetensors_layout(
     }
 }
 
-/// [`vllm_serve_args`], then `family` (see [`vllm_family_args`]), then
+/// [`vllm_serve_args`], then `family` (see [`vllm_family_args`], and a tuning
+/// profile's flags), then
 /// `LLMMAN_VLLM_ARGS`, `--port` and `--host` (see [`append_extra_args`]).
 /// Shared with `container::spawn_engine`, which passes its `/models` mount
 /// and `0.0.0.0`.
@@ -965,6 +973,7 @@ pub(super) async fn spawn_vllm_server(
     port: u16,
     model_name: &str,
     max_model_len: Option<u32>,
+    family: &[String],
 ) -> anyhow::Result<tokio::process::Child> {
     let vllm = which_binary("vllm")?;
     let args = vllm_serve_args_from_env(
@@ -973,7 +982,7 @@ pub(super) async fn spawn_vllm_server(
         port,
         model_name,
         max_model_len,
-        &vllm_family_args(model_dir),
+        family,
     );
     let mut cmd = grouped_command(&vllm, args);
     crate::debug_log!("spawning {}: {:?}", vllm.display(), cmd);
@@ -1098,18 +1107,21 @@ pub(super) fn sglang_serve_args(
 }
 
 /// [`sglang_serve_args`] plus `--enable-metrics` under `LLMMAN_METRICS=1`,
-/// `LLMMAN_SGLANG_ARGS`, `--port` and `--host` (see [`append_extra_args`]).
+/// `tuned` (a tuning profile's flags), `LLMMAN_SGLANG_ARGS`, `--port` and
+/// `--host` (see [`append_extra_args`]).
 pub(super) fn sglang_serve_args_from_env(
     model_dir: &str,
     host: &str,
     port: u16,
     model_name: &str,
     context_length: Option<u32>,
+    tuned: &[String],
 ) -> Vec<String> {
     let mut args = sglang_serve_args(model_dir, model_name, context_length);
     if super::metrics_forced_from_env() {
         args.push("--enable-metrics".into());
     }
+    args.extend(tuned.iter().cloned());
     append_extra_args(&mut args, extra_args_from_env(SGLANG_ARGS_VAR), host, port);
     args
 }
@@ -1121,6 +1133,7 @@ pub(super) async fn spawn_sglang_server(
     port: u16,
     model_name: &str,
     context_length: Option<u32>,
+    tuned: &[String],
 ) -> anyhow::Result<(tokio::process::Child, OutputTail)> {
     let sglang = which_binary("sglang").map_err(|e| {
         anyhow!(
@@ -1135,6 +1148,7 @@ pub(super) async fn spawn_sglang_server(
         port,
         model_name,
         context_length,
+        tuned,
     ));
     spawn_piped(grouped_command(&sglang, args), &sglang, "sglang")
 }
@@ -1373,7 +1387,7 @@ pub(super) fn mlx_source(runtime: super::runtime::Runtime) -> Option<crate::mlx_
     }
 }
 
-fn which_binary(name: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn which_binary(name: &str) -> anyhow::Result<PathBuf> {
     crate::find_on_path(name).ok_or_else(|| anyhow::anyhow!("{name} not found on PATH"))
 }
 
@@ -2323,7 +2337,8 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
                     host,
                     41234,
                     "m",
-                    Some(4096)
+                    Some(4096),
+                    &[],
                 )),
                 expect(host)
             );
@@ -2359,7 +2374,7 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
         };
         pair(&|dir, host| vllm_serve_args_from_env(dir, host, 8000, "m", Some(4096), &[]));
         pair(&|dir, host| vllm_omni_serve_args_from_env(dir, host, 8000, "m"));
-        pair(&|dir, host| sglang_serve_args_from_env(dir, host, 30000, "m", Some(4096)));
+        pair(&|dir, host| sglang_serve_args_from_env(dir, host, 30000, "m", Some(4096), &[]));
     }
 
     /// Each builder puts its `LLMMAN_*_ARGS` before llmman's `--port` and
@@ -2403,7 +2418,8 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
                 "127.0.0.1",
                 41234,
                 "m",
-                None
+                None,
+                &[],
             )),
             expected
         );
@@ -2422,7 +2438,7 @@ sched_reserve:      CUDA0 compute buffer size =   300.00 MiB";
         let _env = EXTRA_ARGS_ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let sglang = || sglang_serve_args_from_env("/m", "127.0.0.1", 41234, "m", None);
+        let sglang = || sglang_serve_args_from_env("/m", "127.0.0.1", 41234, "m", None, &[]);
         let count = |args: Vec<String>, flag: &str| args.iter().filter(|a| *a == flag).count();
         for (enabled, llama_args, expected) in [
             ("", "--cache-ram 1", 0),
