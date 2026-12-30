@@ -9390,6 +9390,109 @@ async fn a_draft_model_of_unknown_kind_is_loaded_without_naming_one() {
     assert!(!starts[0].contains("--spec-type"), "{starts:?}");
 }
 
+/// Stores a model with a draft model beside it, and returns its name.
+#[cfg(unix)]
+fn store_with_draft(fake: &FakeLlamaServer, state: &AppState) -> &'static str {
+    let context = fake.dir.join("context");
+    std::fs::create_dir(&context).unwrap();
+    for (file, arch) in [("m.gguf", "llama"), ("dflash-m.gguf", "dflash")] {
+        let arch = [("general.architecture", arch)];
+        let keys = [("llama.context_length", 4096), ("dflash.block_size", 16)];
+        let gguf = crate::gguf::test_gguf_bytes_raw(&keys, &arch, &[], &["blk.0.weight"]);
+        std::fs::write(context.join(file), gguf).unwrap();
+    }
+    let model = "example.invalid/with-draft:v1";
+    OciStore::open(&state.0.store_path)
+        .unwrap()
+        .build(&context, model, &Default::default(), true)
+        .unwrap();
+    model
+}
+
+/// Not a test: one load of a model with a bundled draft, in the environment
+/// the test below gives this process. Prints llama-server's arguments.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "entered by the test below, not a test of its own"]
+async fn load_with_a_bundled_draft_child() {
+    let fake = FakeLlamaServer::with_spec_type("user-draft-flags", ":");
+    let state = fake.state();
+    let model = store_with_draft(&fake, &state);
+    let opts = LoadOptions::default();
+    let loaded = ensure_model_for(&state, model, None, opts, Task::Other).await;
+    assert!(loaded.is_ok());
+    let log = std::fs::read_to_string(&fake.log).unwrap();
+    println!("\nstarted with {log}");
+}
+
+/// The user's own draft length goes with the bundled draft model; their own
+/// kind of speculation replaces it, and the log says so.
+#[cfg(unix)]
+#[test]
+fn a_users_draft_length_keeps_the_bundled_draft_and_a_kind_does_not() {
+    const ARGS: &str = "LLMMAN_LLAMA_ARGS";
+    let length = "LLAMA_ARG_SPEC_DRAFT_N_MAX";
+    let child = format!(
+        "{}::load_with_a_bundled_draft_child",
+        module_path!().split_once("::").unwrap().1
+    );
+    for (var, value, lengths, left_out_by) in [
+        (ARGS, "--spec-draft-n-max 6", 1, None),
+        // llama-server reads it itself; a flag would override it.
+        (length, "6", 0, None),
+        (ARGS, "--spec-type none", 0, Some("--spec-type")),
+        (
+            "LLAMA_ARG_SPEC_TYPE",
+            "none",
+            0,
+            Some("LLAMA_ARG_SPEC_TYPE"),
+        ),
+        (
+            "LLMMAN_BUNDLED_DRAFT",
+            "off",
+            0,
+            Some("LLMMAN_BUNDLED_DRAFT=off"),
+        ),
+    ] {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            let set = name.to_string_lossy();
+            if set.starts_with("LLAMA_ARG_") || set.starts_with("LLMMAN_") {
+                run.env_remove(&name);
+            }
+        }
+        let out = run
+            .args(["--ignored", "--exact", &child, "--nocapture"])
+            .env(var, value)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let what = format!("{var}={value}\n{stdout}\n{stderr}");
+        assert!(out.status.success(), "{what}");
+        let starts: Vec<_> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("started with "))
+            .collect();
+        let [args] = starts[..] else { panic!("{what}") };
+        let count = |flag| args.split_whitespace().filter(|a| *a == flag).count();
+        let bundled = usize::from(left_out_by.is_none());
+        assert_eq!(count("--model-draft"), bundled, "{what}");
+        assert_eq!(
+            args.matches("--spec-type draft-dflash").count(),
+            bundled,
+            "{what}"
+        );
+        assert_eq!(count("--spec-draft-n-max"), lengths, "{what}");
+        let said: Vec<_> = stderr
+            .lines()
+            .filter_map(|l| l.split_once(" is left out because of "))
+            .map(|(_, flag)| flag)
+            .collect();
+        assert_eq!(said, Vec::from_iter(left_out_by), "{what}");
+    }
+}
+
 /// A model with a draft model beside it is loaded a second time, without the
 /// draft, unless the engine's error is about the model itself.
 #[cfg(unix)]
@@ -9429,19 +9532,7 @@ async fn a_load_that_fails_with_the_bundled_draft_is_tried_once_without_it() {
     ] {
         let fake = FakeLlamaServer::with_spec_type(name, &with_draft);
         let state = fake.state();
-        let context = fake.dir.join("context");
-        std::fs::create_dir(&context).unwrap();
-        for (file, arch) in [("m.gguf", "llama"), ("dflash-m.gguf", "dflash")] {
-            let arch = [("general.architecture", arch)];
-            let trained = [("llama.context_length", 4096)];
-            let gguf = crate::gguf::test_gguf_bytes_raw(&trained, &arch, &[], &["blk.0.weight"]);
-            std::fs::write(context.join(file), gguf).unwrap();
-        }
-        let model = "example.invalid/with-draft:v1";
-        OciStore::open(&state.0.store_path)
-            .unwrap()
-            .build(&context, model, &Default::default(), true)
-            .unwrap();
+        let model = store_with_draft(&fake, &state);
 
         let opts = LoadOptions::default();
         let loaded = ensure_model_for(&state, model, None, opts, Task::Other).await;
