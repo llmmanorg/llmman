@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(windows, test))]
 use std::process::Command;
 
-use super::goose::{goose_env, goose_session_env, GooseLimits};
+use super::goose::{goose_config_dir, goose_env, goose_session_env, GooseLimits};
 use super::sandbox;
 use super::{accepts_prompt, env_dir, exec_with_env, find_on_path, find_on_path_unless, server};
 
@@ -37,12 +37,11 @@ pub(super) fn goose_desktop_env<'a>(
 }
 
 /// goose-desktop: [`super::goose::launch_goose`]'s environment, pointed at the desktop
-/// app. Configured through the environment alone, so nothing is written
-/// and a `goose configure` provider survives the launch.
+/// app. Configured through the environment and a provider file removed
+/// when the app exits, so a `goose configure` provider survives the launch.
 ///
 /// Verified against Goose Desktop 1.52.0: the launched process carries
-/// these variables, a prompt typed into it reaches the daemon, and
-/// neither the launch nor the conversation touches `~/.config/goose`.
+/// these variables, and a prompt typed into it reaches the daemon.
 ///
 /// On macOS that is all of it: 1.52.0 takes no single-instance lock
 /// there, so two launches make two processes, each with the environment
@@ -101,18 +100,31 @@ pub(super) fn launch_goose_desktop(
     .yielding_to(|name| std::env::var(name));
     let speech = std::env::var(TRANSCRIPTION_MODEL_ENV).ok();
     let speech = speech.as_deref().filter(|_| sandbox::active());
-    // The desktop app drives the same goose, so it reads the same provider
-    // file; dictation alone, or one model, has none.
-    let env = if !models.offers_choice() {
-        goose_desktop_env(model, api_key, &host, speech, &limits)
-    } else {
-        let mut env = goose_session_env(model, api_key, models, &host, &limits);
-        // Dictation reads these whatever the chat provider is.
-        env.extend([("OPENAI_API_KEY", api_key), ("OPENAI_HOST", host.as_str())]);
-        env.extend(speech.map(|m| (TRANSCRIPTION_MODEL_ENV, m)));
-        env
-    };
+    let config = goose_config_dir();
+    let env = goose_desktop_session_env(config, model, api_key, models, &host, speech, &limits);
     exec_with_env(&bin, extra_args, &env)
+}
+
+/// What the desktop app is handed. It drives the same goose, so it reads the
+/// same provider file; dictation alone, or a sandbox that sees no file, has
+/// none.
+fn goose_desktop_session_env<'a>(
+    config_dir: anyhow::Result<PathBuf>,
+    model: &'a str,
+    api_key: &'a str,
+    models: &ModelList,
+    host: &'a str,
+    speech_model: Option<&'a str>,
+    limits: &'a GooseLimits,
+) -> Vec<(&'a str, &'a str)> {
+    if !models.goes_in_a_file() {
+        return goose_desktop_env(model, api_key, host, speech_model, limits);
+    }
+    let mut env = goose_session_env(config_dir, model, api_key, models, host, limits);
+    // Dictation reads these whatever the chat provider is.
+    env.extend([("OPENAI_API_KEY", api_key), ("OPENAI_HOST", host)]);
+    env.extend(speech_model.map(|m| (TRANSCRIPTION_MODEL_ENV, m)));
+    env
 }
 
 /// What a probe for a running Goose Desktop found.
@@ -662,6 +674,7 @@ fn goose_desktop_fallback(home: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::super::goose::goose_fallback;
+    use super::super::models::ModelEntry;
     use super::*;
 
     /// The environment the desktop target hands over. Both launchers call
@@ -702,6 +715,56 @@ mod tests {
             goose_desktop_env("", "k", host, Some("speech"), &limits)[2],
             ("OPENAI_TRANSCRIPTION_MODEL", "speech")
         );
+    }
+
+    /// One pulled model is a list of one: the app gets the provider file and the model's limits,
+    /// and dictation its endpoint. Dictation alone has no list, and no file.
+    #[test]
+    fn a_list_of_one_gets_a_provider_file_and_dictation_alone_does_not() {
+        let host = "http://127.0.0.1:17434";
+        let root = super::super::test_temp_dir("goose-desktop-one");
+        let config = root.join("config");
+        let limits = GooseLimits::new("goose-desktop", "m", &[], Some(32_768), Some(4096));
+        let session = |model, models: &ModelList| {
+            let speech = Some("speech");
+            goose_desktop_session_env(
+                Ok(config.clone()),
+                model,
+                "k",
+                models,
+                host,
+                speech,
+                &limits,
+            )
+        };
+
+        assert_eq!(
+            session("", &ModelList::default()),
+            goose_desktop_env("", "k", host, Some("speech"), &limits)
+        );
+        assert!(!config.exists());
+
+        let one = ModelList::of(vec![ModelEntry::unlisted("m")]);
+        let provider = format!("llmman-{}", std::process::id());
+        assert_eq!(
+            session("m", &one),
+            [
+                ("GOOSE_PROVIDER", provider.as_str()),
+                ("LLMMAN_API_KEY", "k"),
+                ("GOOSE_MODEL", "m"),
+                ("GOOSE_CONTEXT_LIMIT", "32768"),
+                ("GOOSE_MAX_TOKENS", "4096"),
+                ("OPENAI_API_KEY", "k"),
+                ("OPENAI_HOST", host),
+                ("OPENAI_TRANSCRIPTION_MODEL", "speech"),
+            ]
+        );
+        let path = config
+            .join("custom_providers")
+            .join(format!("llmman-goose-{}.json", std::process::id()));
+        assert!(path.is_file());
+        super::super::models::finish_file(&path);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `Goose.exe` and the CLI's `goose.exe` are one name to Windows, so

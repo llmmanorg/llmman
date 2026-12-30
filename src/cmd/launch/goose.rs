@@ -34,7 +34,7 @@ pub(super) fn launch_goose(
     let host = server();
     let limits = GooseLimits::new("goose", model, extra_args, context_window, max_output)
         .yielding_to(|name| std::env::var(name));
-    let env = goose_session_env(model, api_key, models, &host, &limits);
+    let env = goose_session_env(goose_config_dir(), model, api_key, models, &host, &limits);
     exec_with_env(&bin, extra_args, &env)
 }
 
@@ -46,26 +46,28 @@ fn goose_provider_id() -> &'static str {
     ID.get_or_init(|| format!("llmman-{}", std::process::id()))
 }
 
-/// What goose is handed: the plain `openai` provider for a launch with nothing to switch to, else a
-/// provider file holding every model (removed when the launch ends). A file that cannot be written
-/// does not stop the launch: it says so and starts on its one model.
+/// What goose is handed: a provider file in `config_dir` holding every model (removed when the
+/// launch ends), or the plain `openai` provider where there is no list or no file can be seen (see
+/// [`ModelList::goes_in_a_file`]). A file that cannot be written does not stop the launch: it says
+/// so and starts on its one model.
 pub(super) fn goose_session_env<'a>(
+    config_dir: anyhow::Result<PathBuf>,
     model: &'a str,
     api_key: &'a str,
     models: &ModelList,
     host: &'a str,
     limits: &'a GooseLimits,
 ) -> Vec<(&'a str, &'a str)> {
-    if !models.offers_choice() {
+    if !models.goes_in_a_file() {
         return goose_env(model, api_key, host, limits);
     }
-    let written = goose_config_dir().and_then(|dir| write_provider_file(&dir, models, host));
-    env_after_writing(written, model, api_key, host, limits)
+    let written = config_dir.and_then(|dir| write_provider_file(&dir, models, host));
+    env_after_writing(written, model, api_key, models, host, limits)
 }
 
 /// The window and reply ceiling goose is told of the one model it runs, in the variables it reads
-/// them from; without them it assumes a window of its own for a model it does not know. A list
-/// carries a window per row in its provider file instead, and goose takes no per-row ceiling:
+/// them from; without them it assumes a window of its own for a model it does not know. With
+/// several models only the provider file's rows carry a window, and goose takes no per-row ceiling:
 /// these would apply to every row. Empty when the caller forwards another model, whose limits are
 /// not these; a variable the caller set itself is theirs ([`Self::yielding_to`]).
 #[derive(Default)]
@@ -113,7 +115,7 @@ impl GooseLimits {
         self
     }
 
-    fn env(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    fn env(&self) -> impl Iterator<Item = (&str, &str)> {
         [
             ("GOOSE_CONTEXT_LIMIT", &self.context),
             ("GOOSE_MAX_TOKENS", &self.output),
@@ -138,11 +140,18 @@ fn env_after_writing<'a>(
     written: anyhow::Result<()>,
     model: &'a str,
     api_key: &'a str,
+    models: &ModelList,
     host: &'a str,
     limits: &'a GooseLimits,
 ) -> Vec<(&'a str, &'a str)> {
     match written {
-        Ok(()) => goose_listed_env(goose_provider_id(), model, api_key),
+        Ok(()) => {
+            let mut env = goose_listed_env(goose_provider_id(), model, api_key);
+            if !models.offers_choice() {
+                env.extend(limits.env());
+            }
+            env
+        }
         Err(error) => {
             eprintln!(
                 "llmman: goose: cannot write its provider file ({error:#}); \
@@ -369,9 +378,45 @@ mod tests {
         let env = goose_env("m", "k", "http://h", &some);
         assert_eq!(get(&env, "GOOSE_CONTEXT_LIMIT"), Some("8192"));
         assert_eq!(get(&env, "GOOSE_MAX_TOKENS"), None);
-        // A list's rows carry their own windows: no global override.
-        let list = goose_listed_env("llmman-1", "m", "k");
-        assert_eq!(get(&list, "GOOSE_CONTEXT_LIMIT"), None);
+        // Several rows carry their own windows: no global override.
+        let env = env_after_writing(Ok(()), "m", "k", &list(), "http://h", &limits);
+        assert_eq!(get(&env, "GOOSE_CONTEXT_LIMIT"), None);
+        assert_eq!(get(&env, "GOOSE_MAX_TOKENS"), None);
+    }
+
+    /// One pulled model is a list of one: in the provider file like a longer list, with the limits
+    /// that are its alone. No model, no file.
+    #[test]
+    fn a_list_of_one_gets_a_provider_file_and_keeps_its_limits() {
+        let root = super::super::test_temp_dir("goose-one");
+        let config = root.join("config");
+        let one = ModelList::of(list().entries()[..1].to_vec());
+        let limits = GooseLimits::new("goose", "m", &[], Some(32_768), Some(4096));
+        let session = |models: &ModelList| {
+            goose_session_env(Ok(config.clone()), "m", "k", models, "http://h", &limits)
+        };
+
+        let plain = goose_env("m", "k", "http://h", &limits);
+        assert_eq!(session(&ModelList::default()), plain);
+        assert!(!config.exists());
+
+        let mut expected = goose_listed_env(goose_provider_id(), "m", "k");
+        expected.extend([
+            ("GOOSE_CONTEXT_LIMIT", "32768"),
+            ("GOOSE_MAX_TOKENS", "4096"),
+        ]);
+        assert_eq!(session(&one), expected);
+        let path = config
+            .join("custom_providers")
+            .join(format!("llmman-goose-{}.json", std::process::id()));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            goose_provider_document(goose_provider_id(), &one, "http://h")
+        );
+        super::super::models::finish_file(&path);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A limit the caller set itself is theirs, even with nothing of llmman's to declare.
@@ -434,15 +479,14 @@ mod tests {
         assert!(declared(&new("goose-desktop", &["--model", "x"])));
         // Each way the one model's env is built carries the same rule.
         let none = new("goose", &["--model", "x"]);
-        let list = list();
-        let one = ModelList::of(list.entries()[..1].to_vec());
+        let one = ModelList::of(list().entries()[..1].to_vec());
         assert_eq!(
-            goose_session_env("m", "k", &one, "http://h", &none),
-            goose_env("m", "k", "http://h", &GooseLimits::default())
+            env_after_writing(Ok(()), "m", "k", &one, "http://h", &none),
+            goose_listed_env(goose_provider_id(), "m", "k")
         );
         let failed = Err(anyhow::anyhow!("no"));
         assert_eq!(
-            env_after_writing(failed, "m", "k", "http://h", &none),
+            env_after_writing(failed, "m", "k", &one, "http://h", &none),
             goose_env("m", "k", "http://h", &GooseLimits::default())
         );
     }
@@ -505,12 +549,12 @@ mod tests {
         let written = write_provider_file(&blocker.join("config"), &list(), "http://h");
         assert!(written.is_err());
         let limits = GooseLimits::new("goose", "m", &[], Some(32_768), None);
-        let env = env_after_writing(written, "m", "k", "http://h", &limits);
+        let env = env_after_writing(written, "m", "k", &list(), "http://h", &limits);
         assert_eq!(env, goose_env("m", "k", "http://h", &limits));
         assert!(env.contains(&("GOOSE_CONTEXT_LIMIT", "32768")));
         let written = write_provider_file(&root.join("config"), &list(), "http://h");
         assert!(written.is_ok());
-        let env = env_after_writing(written, "m", "k", "http://h", &limits);
+        let env = env_after_writing(written, "m", "k", &list(), "http://h", &limits);
         assert_eq!(env, goose_listed_env(goose_provider_id(), "m", "k"));
         super::super::models::finish_file(
             &root
