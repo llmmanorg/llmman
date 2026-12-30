@@ -17,22 +17,24 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type TextInputInstance,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { remoteRef, splitRemoteRef } from "@/api/client";
 import { explain } from "@/api/errors";
 import { Icon } from "@/components/Icon";
+import { ErrorBox } from "@/components/models/ErrorBox";
 import { formatBytes } from "@/components/models/logic";
 import { useWide } from "@/components/shell/Header";
 import { Notice } from "@/components/ui";
 import { alert } from "@/lib/alert";
-import { getConversationState, setEffort, setModel, useConversation } from "@/lib/chatStore";
+import { setEffort, setModel, useConversation } from "@/lib/chatStore";
 import { KIND_LABELS, type MediaKind } from "@/lib/media";
 import { effortLabel, hostedName } from "@/lib/modelName";
 import { pickerAnchor, popoverFrame } from "@/lib/pickerAnchor";
 import { choosable, selectedLocation, step } from "@/lib/pickerLocation";
-import { useModels } from "@/lib/ModelsContext";
+import { useModels, useProviderLists } from "@/lib/ModelsContext";
 import { useServers } from "@/lib/ServersContext";
 import { font, radius, readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
 
@@ -40,6 +42,7 @@ type Row =
   | { kind: "local"; id: string; loaded: boolean; size?: number }
   | { kind: "media"; id: string; loaded: boolean; kinds: MediaKind[]; size?: number }
   | { kind: "provider"; id: string; name: string; count: number; open: boolean; loading: boolean }
+  | { kind: "error"; id: string; error: Error }
   | { kind: "hosted"; ref: string; model: string; name?: string };
 
 /** A list older than this is fetched again when the picker opens, as the web UI's is. */
@@ -55,14 +58,13 @@ export default function ModelPicker() {
   const { conversation } = useLocalSearchParams<{ conversation?: string }>();
   const m = useModels();
   const [query, setQuery] = useState("");
-  // The chosen hosted model's provider starts open, so its effort levels show under it.
-  const [open, setOpen] = useState<Set<string>>(() => {
-    const chosen = splitRemoteRef(conversation ? getConversationState(conversation).conv?.model : undefined);
-    return new Set(chosen ? [chosen.provider] : []);
-  });
-  const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
+  const conv = useConversation(conversation).conv;
+  const current = conversation ? conv?.model : m.selected;
+  const remote = splitRemoteRef(current);
+  const { open, toggle, load } = useProviderLists(remote?.provider, !!conversation);
   const [unloading, setUnloading] = useState<string | null>(null);
   // The row the arrow keys are on (web).
+  const search = useRef<TextInputInstance>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const q = query.trim().toLowerCase();
 
@@ -89,15 +91,16 @@ export default function ModelPicker() {
     for (const p of m.providers) {
       const models = (p.models ?? []).filter((x) => matches(remoteRef(p.id, x.id), x.id));
       const isOpen = open.has(p.id) || (!!q && models.length > 0);
-      if (q && !models.length && !p.name.toLowerCase().includes(q)) continue;
+      if (q && !models.length && !p.error && !p.name.toLowerCase().includes(q)) continue;
       hosted.push({
         kind: "provider",
         id: p.id,
         name: p.name,
         count: p.count,
         open: isOpen,
-        loading: loadingProvider === p.id,
+        loading: !!p.loading,
       });
+      if (isOpen && p.error && !p.loading) hosted.push({ kind: "error", id: p.id, error: p.error });
       if (isOpen)
         for (const x of models)
           hosted.push({
@@ -113,7 +116,7 @@ export default function ModelPicker() {
     return out;
     // `matches` reads `q` and the names, which follow these.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [m.local, m.providers, q, open, loadingProvider, m.displayName]);
+  }, [m.local, m.providers, q, open, m.displayName]);
 
   const choose = (ref: string) => {
     m.select(ref);
@@ -132,34 +135,13 @@ export default function ModelPicker() {
     }
   };
 
-  const toggle = async (id: string) => {
-    const next = new Set(open);
-    if (next.has(id)) next.delete(id);
-    else {
-      next.add(id);
-      if (m.providers.find((p) => p.id === id)?.models === null) {
-        setLoadingProvider(id);
-        await m.loadProvider(id);
-        setLoadingProvider(null);
-      }
-    }
-    setOpen(next);
-  };
-
-  const conv = useConversation(conversation).conv;
-  const current = conversation ? conv?.model : m.selected;
   const generating = m.mediaKinds(current ?? "").length > 0;
   const hasMedia = m.local.some((l) => l.kinds.length);
 
   // A hosted model's thinking levels, from its provider's model list
   // (fetched here if the picker has not opened that provider yet).
-  const remote = splitRemoteRef(current);
   const provider = remote ? m.providers.find((p) => p.id === remote.provider) : undefined;
   const levels = provider?.models?.find((x) => x.id === remote?.model)?.thinking ?? [];
-  const { loadProvider } = m;
-  useEffect(() => {
-    if (provider && provider.models === null) void loadProvider(provider.id);
-  }, [provider, loadProvider]);
 
   // The chosen hosted model's thinking levels, right under its row: they are its own setting.
   const effortRow =
@@ -217,6 +199,8 @@ export default function ModelPicker() {
       const { rows: all, focus: at } = latest.current;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
+        // Move keyboard navigation back to the filter, whose Enter chooses the highlight.
+        search.current?.focus();
         const next = step(
           all.map((r) => r.ref),
           at,
@@ -231,18 +215,11 @@ export default function ModelPicker() {
             viewPosition: 0.5,
             animated: false,
           });
-      } else if (e.key === "Enter" && at) {
-        // Not the filter's own Enter as well: one choice, one close.
-        e.preventDefault();
-        e.stopPropagation();
-        choose(at);
       }
     };
     // Capture: the filter field would otherwise keep the arrows to itself.
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-    // `choose` only reads what does not change while the picker is open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const goTo = (path: "/providers" | "/models") => {
@@ -271,6 +248,7 @@ export default function ModelPicker() {
     <View style={[styles.head, { borderBottomColor: c.border }]}>
       <View style={[styles.searchRow, readable]}>
         <TextInput
+          ref={search}
           value={query}
           onChangeText={(t) => {
             setQuery(t);
@@ -397,6 +375,13 @@ export default function ModelPicker() {
           </View>
         }
         renderItem={({ item }) => {
+          if (item.kind === "error") {
+            return (
+              <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.sm }}>
+                <ErrorBox error={item.error} onRetry={() => void load(item.id)} />
+              </View>
+            );
+          }
           if (item.kind === "provider") {
             return (
               <Pressable

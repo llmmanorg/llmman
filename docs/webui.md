@@ -22,7 +22,8 @@ start another chat or open another page.
 - **Chat** — a conversation with any model the daemon can reach. The
   model picker lists the local store (`/v1/models`, with which ones are
   loaded) and every hosted provider the daemon holds a usable key for
-  (`/llmman/providers`; see [providers.md](providers.md)). Replies stream
+  (`/llmman/providers`; see [providers.md](providers.md)). If a provider's list
+  fails to load, choose **Try again** or reopen that provider. Replies stream
   over `/v1/chat/completions`; a model's reasoning, when it emits any,
   is shown collapsed above the answer. Each chat keeps unsent text, images and
   files in memory while you switch chats. Images and files still loading stay
