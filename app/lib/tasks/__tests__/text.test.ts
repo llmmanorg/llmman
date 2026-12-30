@@ -2,10 +2,15 @@ import { routeFor } from "@/lib/tasks/route";
 import { dateLabel, previewOf, runTitle } from "@/lib/tasks/text";
 
 it("titles a run '<task> · <date>'", () => {
-  const at = new Date(2026, 11, 7, 8, 0).getTime();
+  const date = new Date(2026, 11, 7, 8, 0);
+  const at = date.getTime();
+  const monthDay = { month: "short", day: "numeric" } as const;
   expect(runTitle({ title: "Morning news" }, at, at)).toBe(`Morning news · ${dateLabel(at, at)}`);
-  expect(dateLabel(at, at)).toMatch(/Dec/);
-  expect(dateLabel(at, new Date(2027, 0, 1).getTime())).toMatch(/2026/);
+  // The label is in the system's language, so don't expect English here.
+  expect(dateLabel(at, at)).toBe(date.toLocaleDateString(undefined, monthDay));
+  expect(dateLabel(at, new Date(2027, 0, 1).getTime())).toBe(
+    date.toLocaleDateString(undefined, { ...monthDay, year: "numeric" }),
+  );
 });
 
 it("previews a reply as one plain line, cut with an ellipsis", () => {
