@@ -474,8 +474,8 @@ Qwen Code, Gemini CLI, Grok Build, AGY, DeepSeek Harness, Docker Agent,
 Mistral Vibe, Meta Muse Code, Poolside Pool, goose, goose Desktop, ...) and whether
 each is installed. Installing an
 integration is up to you; llmman only execs what is already on your
-machine, except that a missing Cline can be installed with npm after an
-interactive confirmation. `dsh` runs under `npx` when it isn't installed
+machine, except that a missing Cline, Codex, Copilot, Gemini, Pi or Qwen can be
+installed with npm after an interactive confirmation. `dsh` runs under `npx` when it isn't installed
 globally. Any extra arguments after `--` are forwarded to the integration's
 own CLI. OMP is offered the pulled models only (`--provider` is refused for it). Short names work wherever a model reference is accepted.
 

@@ -340,6 +340,30 @@ fn launch_reports_a_missing_agent_before_starting_or_pulling_anything() {
     assert!(!stderr.contains("pull"), "stderr: {stderr}");
 }
 
+/// npm-installed agents offer to install via npm before starting the daemon;
+/// when neither the agent nor npm is on PATH, they point to Node.js first.
+#[test]
+fn launch_npm_agent_without_npm_reports_nodejs_guidance_before_pulling() {
+    for (agent, canonical) in [("codex", "codex"), ("copilot-cli", "copilot")] {
+        let (ok, stderr) = launch_with_empty_path(
+            &format!("launch-{agent}"),
+            &[agent, "--model", "ai/smollm2"],
+        );
+        assert!(!ok, "{agent} stderr: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "{canonical} is not installed and npm is not on PATH"
+            )),
+            "{agent} stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("https://nodejs.org/"),
+            "{agent} stderr: {stderr}"
+        );
+        assert!(!stderr.contains("pull"), "{agent} stderr: {stderr}");
+    }
+}
+
 /// claude yields to a `--model` after `--`, so a `--variant` checked
 /// against llmman's `--model` is refused before anything starts.
 #[test]
