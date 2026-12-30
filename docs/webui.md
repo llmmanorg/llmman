@@ -24,7 +24,9 @@ start another chat or open another page.
   loaded) and every hosted provider the daemon holds a usable key for
   (`/llmman/providers`; see [providers.md](providers.md)). Replies stream
   over `/v1/chat/completions`; a model's reasoning, when it emits any,
-  is shown collapsed above the answer. The home screen is a new chat. **+**
+  is shown collapsed above the answer. Each chat keeps unsent text, images and
+  files in memory while you switch chats. Sending the message, deleting the chat
+  or reloading the page clears the draft. The home screen is a new chat. **+**
   offers Camera, Photos, Files and, with a media model, _Create image or
   video_. The field grows to about five lines, then scrolls; empty it shows a
   microphone and **Live**, with text Send, while a reply is written Stop. A
