@@ -48,8 +48,9 @@ use settings::Settings;
 
 #[derive(Args, Debug, Clone)]
 pub struct RunArgs {
-    /// Model to chat with, such as `qwen3.5:0.8b` or
-    /// `hf.co/unsloth/Qwen3.5-0.8B-GGUF:latest`.
+    /// Model to chat with, such as `qwen3.5:0.8b`,
+    /// `hf.co/unsloth/Qwen3.5-0.8B-GGUF:latest`, an absolute local model
+    /// directory, or a provider's model id under `--provider`.
     #[arg(value_name = "MODEL")]
     pub model: String,
     #[command(flatten)]
