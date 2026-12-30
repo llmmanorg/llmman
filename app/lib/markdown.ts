@@ -260,7 +260,26 @@ function leading(line: string): number {
 // ---- Inline -----------------------------------------------------------
 
 const SAFE_URL = /^(https?:|mailto:)/i;
-const AUTOLINK = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/i;
+const AUTOLINK = /^https?:\/\/(?=[^\s<>()])/i;
+
+function matchAutolink(text: string, wrapped: boolean): string | null {
+  const prefix = AUTOLINK.exec(text);
+  if (!prefix) return null;
+  let end = prefix[0].length;
+  let depth = 0;
+  for (; end < text.length; end++) {
+    const c = text[end]!;
+    if (/[\s<>]/.test(c)) break;
+    if (!wrapped && c === ")") {
+      if (depth === 0) break;
+      depth--;
+    } else if (c === "(") depth++;
+  }
+  // Angle brackets delimit the entire address, including any final punctuation.
+  if (wrapped) return text[end] === ">" ? text.slice(0, end) : null;
+  while (end > prefix[0].length && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
+  return end > prefix[0].length ? text.slice(0, end) : null;
+}
 
 /** Whether the app may open `url` (http, https, mailto). */
 export function isSafeUrl(url: string): boolean {
@@ -345,18 +364,20 @@ export function parseInline(text: string): Inline[] {
     }
 
     // Autolinks.
-    if ((c === "h" || c === "H") && (i === 0 || /[\s(<]/.test(text[i - 1]!))) {
-      const m = AUTOLINK.exec(text.slice(i));
-      if (m) {
+    const wrapped = c === "<";
+    if (wrapped || ((c === "h" || c === "H") && (i === 0 || /[\s(<]/.test(text[i - 1]!)))) {
+      const start = wrapped ? i + 1 : i;
+      const url = matchAutolink(text.slice(start), wrapped);
+      if (url) {
         flush();
         out.push({
           type: "link",
-          url: m[0],
+          url,
           title: "",
-          children: [{ type: "text", text: m[0] }],
+          children: [{ type: "text", text: url }],
           image: false,
         });
-        i += m[0].length;
+        i = start + url.length + (wrapped ? 1 : 0);
         continue;
       }
     }
