@@ -254,6 +254,9 @@ pub(super) type OutputTail = Arc<Tail>;
 #[derive(Default)]
 pub(super) struct Tail {
     lines: StdMutex<VecDeque<String>>,
+    /// The line being written to stdout and the one to stderr: SGLang ends its
+    /// progress bar only when it is full.
+    unfinished: StdMutex<[String; 2]>,
     memory: StdMutex<MemoryReport>,
     relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Told when llama-server says that not everything fits in memory.
@@ -282,6 +285,11 @@ impl Tail {
             }
             buf.push_back(line);
         }
+    }
+
+    fn set_unfinished(&self, to_stderr: bool, line: &str) {
+        let mut unfinished = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        line.clone_into(&mut unfinished[usize::from(to_stderr)]);
     }
 
     fn read_memory(&self, line: &str) {
@@ -483,9 +491,27 @@ fn spawn_tail_relay(
         let mut bytes = Vec::new();
         // Not `lines()`, which stops at invalid UTF-8: llama-server cuts
         // the model metadata it logs in the middle of a character.
-        while let Ok(1..) = reader.read_until(b'\n', &mut bytes).await {
-            let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+        loop {
+            let (read, ended) = match reader.fill_buf().await {
+                Ok([]) | Err(_) if bytes.is_empty() => break,
+                Ok([]) | Err(_) => (0, true),
+                Ok(new) => {
+                    let end = new.iter().position(|b| *b == b'\n');
+                    bytes.extend_from_slice(&new[..end.unwrap_or(new.len())]);
+                    (end.map_or(new.len(), |end| end + 1), end.is_some())
+                }
+            };
+            reader.consume(read);
+            if !ended {
+                if filter.is_none() {
+                    let state = bytes.strip_suffix(b"\r").unwrap_or(&bytes);
+                    let state = state.rsplit(|b| *b == b'\r').next().unwrap_or(state);
+                    tail.set_unfinished(to_stderr, &String::from_utf8_lossy(state));
+                }
+                continue;
+            }
+            tail.set_unfinished(to_stderr, "");
+            let line = bytes.strip_suffix(b"\r").unwrap_or(&bytes);
             let line = String::from_utf8_lossy(line).into_owned();
             bytes.clear();
             if filter.as_mut().is_some_and(|f| f.hides(&line)) {
@@ -1538,6 +1564,70 @@ fn unknown_projector(detail: &str) -> Option<&str> {
     rest.split_whitespace().next()
 }
 
+/// How many of the engine's last lines a load timeout quotes.
+const TIMEOUT_TAIL_LINES: usize = 3;
+
+/// A load that ran into `LLMMAN_LOAD_TIMEOUT`. Its own type because it quotes
+/// the engine's output: a line there that reads like a failed allocation must
+/// not get a load that was only slow retried (see [`failed_for_memory`]).
+#[derive(Debug)]
+struct LoadTimedOut(String);
+
+impl std::fmt::Display for LoadTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadTimedOut {}
+
+impl LoadTimedOut {
+    fn new(port: u16, limit: Duration, last_output: Option<&str>) -> Self {
+        let secs = limit.as_secs();
+        let limit = match limit.subsec_nanos() {
+            0 if secs > 0 && secs.is_multiple_of(3600) => format!("{}h", secs / 3600),
+            0 if secs > 0 && secs.is_multiple_of(60) => format!("{}m", secs / 60),
+            _ => format!("{limit:?}"),
+        };
+        let mut message = format!(
+            "inference server on port {port} did not become ready within {limit}. \
+             Set LLMMAN_LOAD_TIMEOUT (for example 1h) on llmman serve to wait longer."
+        );
+        if let Some(output) = last_output {
+            message.push_str(" Last output: ");
+            message.push_str(output);
+        }
+        Self(message)
+    }
+}
+
+/// Whether a load failed because memory ran out, going by its error.
+pub(super) fn failed_for_memory(e: &anyhow::Error) -> bool {
+    !e.is::<LoadTimedOut>() && super::config::looks_like_oom(&e.to_string())
+}
+
+/// The last `max` lines of `tail` on one line, `None` when there are none.
+fn last_output(tail: Option<&OutputTail>, max: usize) -> Option<String> {
+    let tail = tail?;
+    let lines = tail.lock().ok()?;
+    let unfinished = tail.unfinished.lock().ok()?;
+    // A progress bar starts each of its states with a carriage return, which
+    // in a terminal would write over the start of our message.
+    let shown = |line: &String| {
+        let line = line.trim_end().rsplit('\r').next().unwrap_or_default();
+        (!line.is_empty()).then(|| line.to_string())
+    };
+    let mut last: Vec<_> = unfinished
+        .iter()
+        .rev()
+        .chain(lines.iter().rev())
+        .filter_map(shown)
+        .take(max)
+        .collect();
+    last.reverse();
+    (!last.is_empty()).then(|| last.join(" | "))
+}
+
 /// Polls `process`'s readiness endpoint ([`Engine::ready_path`]) until
 /// ready, bailing out early if `process` itself exits first (so a
 /// crash-on-startup doesn't hang the caller for the whole deadline).
@@ -1559,19 +1649,20 @@ pub(super) async fn wait_for_ready(
     loop {
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|r| r.is_zero()) {
-            return Err(anyhow!(
-                "inference server on port {port} did not become ready within {:?}",
-                load_timeout.unwrap_or_default()
-            ));
+            // Still running, so its output has no end to wait for.
+            let output = last_output(stderr_tail, TIMEOUT_TAIL_LINES);
+            return Err(LoadTimedOut::new(
+                port,
+                load_timeout.unwrap_or_default(),
+                output.as_deref(),
+            )
+            .into());
         }
         if !process.is_alive() {
             if let Some(tail) = stderr_tail {
                 tail.drained().await;
             }
-            let detail = stderr_tail.and_then(|t| {
-                let lines = t.lock().ok()?;
-                (!lines.is_empty()).then(|| lines.iter().cloned().collect::<Vec<_>>().join(" | "))
-            });
+            let detail = last_output(stderr_tail, TAIL_LINES);
             let status = process
                 .exit_status()
                 .map(|s| crate::exit_status::describe(&s));
@@ -1894,6 +1985,82 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
             err,
             "inference server on port 1 exited before becoming ready (exit code 3)"
         );
+    }
+
+    #[test]
+    fn a_load_timeout_names_the_setting_and_the_last_output() {
+        let message =
+            |secs, output| LoadTimedOut::new(40123, Duration::from_secs(secs), output).to_string();
+        assert_eq!(
+            message(1200, Some("Loading safetensors checkpoint shards: 60%")),
+            "inference server on port 40123 did not become ready within 20m. \
+             Set LLMMAN_LOAD_TIMEOUT (for example 1h) on llmman serve to wait longer. \
+             Last output: Loading safetensors checkpoint shards: 60%"
+        );
+        assert_eq!(
+            message(90, None),
+            "inference server on port 40123 did not become ready within 90s. \
+             Set LLMMAN_LOAD_TIMEOUT (for example 1h) on llmman serve to wait longer."
+        );
+        assert!(message(7200, None).contains("within 2h."));
+    }
+
+    #[test]
+    fn only_the_last_lines_are_quoted() {
+        let tail = OutputTail::default();
+        assert_eq!(last_output(None, 3), None);
+        assert_eq!(last_output(Some(&tail), 3), None);
+        for line in ["a", "b", "c", "d"] {
+            tail.lock().unwrap().push_back(line.into());
+        }
+        assert_eq!(last_output(Some(&tail), 3).as_deref(), Some("b | c | d"));
+        assert_eq!(
+            last_output(Some(&tail), TAIL_LINES).as_deref(),
+            Some("a | b | c | d")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_progress_bar_is_quoted_as_it_stands() {
+        use tokio::io::AsyncWriteExt as _;
+        let tail = OutputTail::default();
+        let [mut stdout, mut stderr] = [false, true].map(|to_stderr| {
+            let (pipe, output) = tokio::io::duplex(256);
+            spawn_tail_relay(output, tail.clone(), to_stderr, None);
+            pipe
+        });
+        for (to_stderr, written, quoted) in [
+            // vLLM ends each state, SGLang only the last one.
+            (true, "\rvLLM:  50%\n", "vLLM:  50%"),
+            (true, "\rvLLM: 100%\n\n", "vLLM:  50% | vLLM: 100%"),
+            (
+                true,
+                "\rSGLang:   0%",
+                "vLLM:  50% | vLLM: 100% | SGLang:   0%",
+            ),
+            (false, "a", "vLLM: 100% | a | SGLang:   0%"),
+            (true, "\rSGLang:  60%", "vLLM: 100% | a | SGLang:  60%"),
+            (false, "b\n", "vLLM: 100% | ab | SGLang:  60%"),
+            (true, "\rSGLang: 100%\n", "vLLM: 100% | ab | SGLang: 100%"),
+        ] {
+            let pipe = if to_stderr { &mut stderr } else { &mut stdout };
+            pipe.write_all(written.as_bytes()).await.unwrap();
+            let shown = async {
+                while last_output(Some(&tail), 3).as_deref() != Some(quoted) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
+            assert!(shown.is_ok(), "{:?}", last_output(Some(&tail), 3));
+        }
+    }
+
+    #[test]
+    fn a_slow_load_is_not_taken_for_one_out_of_memory() {
+        let line = "failed to allocate CUDA0 buffer";
+        assert!(failed_for_memory(&anyhow!(line)));
+        let slow = LoadTimedOut::new(1, Duration::from_secs(1200), Some(line));
+        assert!(!failed_for_memory(&slow.into()));
     }
 
     #[test]
