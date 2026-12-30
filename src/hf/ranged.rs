@@ -260,6 +260,7 @@ async fn segment(
                     attempt + 1,
                     client::MAX_ATTEMPTS
                 );
+                super::progress::interrupted(label, attempt + 1, delay);
                 tokio::time::sleep(delay).await;
             }
         }

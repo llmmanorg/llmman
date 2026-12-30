@@ -650,6 +650,7 @@ async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> 
     let mut last_err: Option<anyhow::Error> = None;
     let mut next_delay = None;
     let mut ranged_failed = false;
+    let mut attempts = 0;
     let digest = 'attempts: {
         for attempt in 0..super::client::MAX_ATTEMPTS {
             if let Some(delay) = next_delay.take() {
@@ -658,6 +659,7 @@ async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> 
                     attempt + 1,
                     super::client::MAX_ATTEMPTS
                 );
+                progress::interrupted(&label, attempt + 1, delay);
                 tokio::time::sleep(delay).await;
             }
             // A fresh file each attempt, not a reopen: File::create
@@ -666,6 +668,7 @@ async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> 
             // (Progress reporting isn't undone on a retry — a retried
             // file's bar may briefly look ahead of itself; a cosmetic
             // wrinkle only, not worth this migration's added complexity.)
+            attempts = attempt + 1;
             let got = match &req.xet {
                 // Xet: written and hashed as it arrives (see XetPull::download).
                 Some(xet) => fetcher
@@ -744,13 +747,7 @@ async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> 
             }
         }
         // tmp_guard's drop removes tmp_path.
-        return Err(last_err.unwrap()).with_context(|| {
-            format!(
-                "download {} failed after {} attempts",
-                file.path,
-                super::client::MAX_ATTEMPTS
-            )
-        });
+        return Err(last_err.unwrap()).with_context(|| download_failed(&file.path, attempts));
     };
 
     let dest_dir = layout_dir.join("blobs").join("sha256");
@@ -794,6 +791,15 @@ fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+/// The context of a download's last error: how often it was tried, unless
+/// that was once.
+fn download_failed(path: &str, attempts: u32) -> String {
+    match attempts {
+        1 => format!("download {path} failed"),
+        _ => format!("download {path} failed after {attempts} attempts"),
+    }
 }
 
 #[cfg(test)]
@@ -1640,6 +1646,61 @@ mod tests {
         let progress = progress::poll(progress_key);
         let size = body.len() as i64;
         assert_eq!((progress.completed, progress.total), (size, size));
+    }
+
+    /// A Hub whose `model.gguf` answers GET with `statuses` in turn, then with 200.
+    async fn failing_hub(statuses: &'static [u16]) -> String {
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move |method: axum::http::Method| {
+            let nth = match method {
+                axum::http::Method::GET => served.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                _ => usize::MAX,
+            };
+            let status = statuses.get(nth).copied().unwrap_or(200);
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), "weights") }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn a_retried_download_tells_the_pull_and_a_refused_one_counts_no_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        oci::ensure_layout(dir.path()).unwrap();
+        let key = "hf-pull-retried-download";
+        progress::reset(key, "pulling");
+        let file = lfs_file("model.gguf", 7, None);
+
+        let hub = failing_hub(&[503]).await;
+        progress::scoped(key, true, layer_of(&hub, &file, dir.path(), key))
+            .await
+            .unwrap();
+        let heard = progress::take_notices(key);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(
+            heard[0].starts_with("download of model.gguf was interrupted, trying again in ")
+                && heard[0].ends_with("s (attempt 2 of 8)"),
+            "{heard:?}"
+        );
+
+        let hub = failing_hub(&[403]).await;
+        let err = progress::scoped(key, true, layer_of(&hub, &file, dir.path(), key))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "download model.gguf failed");
+        assert!(progress::take_notices(key).is_empty());
+        progress::done(key);
+    }
+
+    #[test]
+    fn a_failed_download_names_the_attempts_it_made() {
+        assert_eq!(download_failed("m.gguf", 1), "download m.gguf failed");
+        assert_eq!(
+            download_failed("m.gguf", 8),
+            "download m.gguf failed after 8 attempts"
+        );
     }
 
     const XET_HASH: &str = "d684593ed0cf033c7deef1eb122c2ba4302bf77551d8f8481e5ab5174444a642";

@@ -144,6 +144,24 @@ pub fn rate_limited(delay: Duration) {
     });
 }
 
+/// Notices the pull of this task that the download `label` names broke off,
+/// and that `attempt` starts after `delay`. A rate limit has just had its own
+/// notice, which holds this one back (see [`notify`]).
+pub fn interrupted(label: &str, attempt: u32, delay: Duration) {
+    let _ = CURRENT.try_with(|(key, _)| {
+        notify(key, interrupted_notice(label, attempt, delay));
+    });
+}
+
+fn interrupted_notice(label: &str, attempt: u32, delay: Duration) -> String {
+    let file = label.strip_prefix("Pulling ").unwrap_or(label);
+    let secs = delay.as_secs_f64().ceil() as u64;
+    let of = super::client::MAX_ATTEMPTS;
+    format!(
+        "download of {file} was interrupted, trying again in {secs}s (attempt {attempt} of {of})"
+    )
+}
+
 /// The wait and, for an anonymous client, how to authenticate.
 fn rate_limit_notice(delay: Duration, authenticated: bool) -> String {
     let secs = delay.as_secs_f64().ceil() as u64;
@@ -272,6 +290,37 @@ mod tests {
         assert!(take_notices(other).is_empty());
         done(mine);
         done(other);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_reports_the_file_the_wait_and_the_attempt() {
+        let key = "test::interrupted";
+        reset(key, "pulling");
+        scoped(key, true, async {
+            interrupted("Pulling model.gguf", 2, Duration::from_millis(3_100));
+            interrupted("Pulling model.gguf", 2, Duration::from_millis(3_200)); // another part
+        })
+        .await;
+        assert_eq!(
+            take_notices(key),
+            ["download of model.gguf was interrupted, trying again in 4s (attempt 2 of 8)"]
+        );
+        done(key);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_not_also_called_an_interruption() {
+        let key = "test::rate_limited_then_interrupted";
+        reset(key, "pulling");
+        scoped(key, true, async {
+            rate_limited(Duration::from_secs(5));
+            interrupted("Pulling model.gguf", 2, Duration::from_secs(5));
+        })
+        .await;
+        let heard = take_notices(key);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("rate limited"), "{heard:?}");
+        done(key);
     }
 
     #[test]
