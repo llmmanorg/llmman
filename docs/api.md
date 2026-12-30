@@ -63,6 +63,8 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+For a runnable version with a local model, see [chat.py](../examples/python/chat.py).
+
 ### OpenAI JavaScript
 
 This one streams the reply as it arrives:
@@ -344,6 +346,9 @@ llama-server's router it never loads a model (`autoload` is ignored): a GET
 that started one is one any web page could send.
 
 ## OpenAI API notes
+
+The [Python examples](../examples/python/) show how to stream a reply,
+call a function and find the closest sentence with embeddings.
 
 `/v1/responses` implements the OpenAI Responses API (the dialect
 [OpenAI Codex](https://github.com/openai/codex) requires), including
