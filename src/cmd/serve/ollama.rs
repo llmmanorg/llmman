@@ -1996,7 +1996,7 @@ async fn embed_via_backend(
     use futures::TryStreamExt as _;
     let calls: Vec<_> = inputs
         .iter()
-        .map(|text| embed_one(state, &target, &wire_model, text, truncate))
+        .map(|text| embed_one(state, &target, &model, &wire_model, text, truncate))
         .collect();
     let results: Vec<(Vec<f32>, u64)> = futures::stream::iter(calls)
         .buffered(EMBED_CONCURRENCY)
@@ -2019,6 +2019,10 @@ pub(super) fn is_embedding_overflow(error: &str) -> bool {
     error.contains("too large")
 }
 
+pub(super) fn not_embedding_model(model: &str) -> String {
+    format!("{model} is not an embedding model; use one such as embeddinggemma or nomic-embed-text")
+}
+
 /// How many of one `/api/embed` request's inputs are in flight at once.
 const EMBED_CONCURRENCY: usize = 8;
 
@@ -2030,19 +2034,17 @@ const EMBED_CONCURRENCY: usize = 8;
 async fn embed_one(
     state: &AppState,
     target: &Target,
+    model: &str,
     wire_model: &str,
     text: &str,
     truncate: bool,
 ) -> Result<(Vec<f32>, u64), AppError> {
-    match post_embeddings(&state.0.client, target, wire_model, text).await {
-        Ok(ok) => Ok(ok),
-        Err((status, body)) if truncate && !target.is_remote() && status.is_server_error() => {
-            let Target::Local(port) = target else {
-                return Err(AppError(
-                    anyhow!("{} {status}: {body}", target.describe()),
-                    remote_status(target, status),
-                ));
-            };
+    let result = post_embeddings(&state.0.client, target, wire_model, text).await;
+    // A 501 means the model cannot embed even a shorter input.
+    let result = match (target, result) {
+        (Target::Local(port), Err((status, body)))
+            if truncate && status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED =>
+        {
             let limit = query_context_length(&state.0.client, *port)
                 .await
                 .ok_or_else(|| anyhow!("{} {status}: {body}", target.describe()))?;
@@ -2057,15 +2059,15 @@ async fn embed_one(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 ));
             }
-            post_embeddings(&state.0.client, target, wire_model, &truncated)
-                .await
-                .map_err(|(status, body)| {
-                    AppError(
-                        anyhow!("{} {status}: {body}", target.describe()),
-                        remote_status(target, status),
-                    )
-                })
+            post_embeddings(&state.0.client, target, wire_model, &truncated).await
         }
+        (_, other) => other,
+    };
+    match result {
+        Ok(ok) => Ok(ok),
+        Err((StatusCode::NOT_IMPLEMENTED, _)) if matches!(target, Target::Local(_)) => Err(
+            AppError::status(StatusCode::BAD_REQUEST, not_embedding_model(model)),
+        ),
         // Ollama's 400 for `truncate: false`; llama-server reports the
         // overflow as a 500.
         Err((status, body))
