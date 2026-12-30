@@ -105,9 +105,10 @@ use ollama::{
 };
 use openai::{
     handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
-    handle_openai_model, handle_openai_models, handle_openai_speech, handle_openai_systemone,
-    handle_openai_transcriptions, handle_openai_translations, handle_openai_video_get,
-    handle_openai_videos, handle_tts, local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
+    handle_openai_model, handle_openai_models, handle_openai_rerank, handle_openai_speech,
+    handle_openai_systemone, handle_openai_transcriptions, handle_openai_translations,
+    handle_openai_video_get, handle_openai_videos, handle_tts, local_engine,
+    TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
 use relay::proxy;
 pub use runtime::Runtime;
@@ -2989,6 +2990,7 @@ async fn resolve_target(
     let trained_ctx = gguf_info.as_ref().and_then(gguf_trained_ctx);
     // `Some` marks an embedding model; see embedding_model_ctx.
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
+    let reranker = gguf_info.as_ref().is_some_and(|info| info.is_reranker());
     // Both refused before anything is evicted or spawned.
     let decision = gguf_info.as_ref().is_some_and(|info| info.is_decision());
     // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
@@ -3170,6 +3172,7 @@ async fn resolve_target(
             split_mode,
             num_parallel,
             embeddings: embedding_ctx.is_some(),
+            reranking: reranker,
             batch_size: whole_prompt_batch(
                 embedding_ctx.is_some(),
                 decision,
@@ -5853,6 +5856,7 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         .route("/v1/models", get(handle_openai_models))
         .route("/v1/models/*model", get(handle_openai_model))
         .route("/v1/embeddings", post(handle_openai_embeddings))
+        .route("/v1/rerank", post(handle_openai_rerank))
         .route(
             "/v1/systemone",
             post(handle_openai_systemone).layer(DefaultBodyLimit::max(GENERATION_BODY_LIMIT_BYTES)),

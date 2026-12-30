@@ -65,8 +65,8 @@ llmman's own:
 
 ## Inference requests
 
-These cover chat, completions, responses, messages and embeddings on every
-API llmman speaks, whichever engine or provider answers.
+These cover chat, completions, responses, messages, embeddings and reranking on
+every API llmman speaks, whichever engine or provider answers.
 
 `target` is where a request went: `local`, `peer` (another
 [aggregation](aggregation.md) node), `hosted` (a provider) or `none` (it

@@ -47,6 +47,14 @@ async fn engine(uri: axum::http::Uri, Json(request): Json<Value>) -> Response {
         }
         return Json(reply).into_response();
     }
+    if uri.path() == "/v1/rerank" {
+        let mut reply =
+            json!({ "object": "list", "results": [{ "index": 0, "relevance_score": 0.9 }] });
+        if !told("UNCOUNTED") {
+            reply["usage"] = json!({ "prompt_tokens": 10, "total_tokens": 10 });
+        }
+        return Json(reply).into_response();
+    }
     let completions = uri.path() == "/v1/completions";
     let mut end = json!({ "id": "c", "model": "m", "choices": [] });
     if !told("UNCOUNTED") {
@@ -149,6 +157,7 @@ fn request(route: &str, model: &str, text: &str, stream: bool) -> (String, Value
             json!({ "model": model, "input": text, "stream": stream })
         }
         "/api/embeddings" => json!({ "model": model, "prompt": text }),
+        "/v1/rerank" => json!({ "model": model, "query": text, "documents": ["a"] }),
         "gemini" => {
             let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
             let method = match stream {
@@ -257,9 +266,14 @@ async fn every_route_counts_the_engines_tokens_and_times_them() {
 }
 
 #[tokio::test]
-async fn embeddings_count_their_prompt_and_time_no_token() {
+async fn embeddings_and_reranking_count_their_prompt_and_time_no_token() {
     let daemon = Daemon::new().await;
-    for route in ["/v1/embeddings", "/api/embed", "/api/embeddings"] {
+    for route in [
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/api/embed",
+        "/api/embeddings",
+    ] {
         let model = model_for("embedded", route, false);
         daemon.load(&model).await;
         let reply = daemon.ask(route, &model, "hi", false).send().await.unwrap();
@@ -281,6 +295,7 @@ async fn a_reply_without_usage_is_counted_as_one() {
         ("/v1/chat/completions", true),
         ("/v1/chat/completions", false),
         ("/v1/embeddings", false),
+        ("/v1/rerank", false),
         ("/api/embed", false),
         ("/api/embeddings", false),
     ] {

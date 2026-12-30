@@ -7,7 +7,7 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | API | Endpoints |
 |-----|-----------|
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version`, `/api/web_search`, `/api/web_fetch` ([web-search.md](web-search.md)) |
-| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
+| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
@@ -559,6 +559,27 @@ decoder time).
 
 Realtime sessions take their turn between the 4 s blocks of a long file being
 transcribed, so a file does not starve them.
+
+`/v1/rerank` sorts `documents` by how well each one answers a `query`, with a
+reranker: a GGUF whose `<arch>.pooling_type` is `4`, such as
+`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`. The header decides, never the name
+of the model. `llama-server` is started with `--reranking` for it, in place of
+`--embeddings`, and the request goes to
+[its own route](https://github.com/ggml-org/llama.cpp/tree/master/tools/server#post-reranking-rerank-documents-according-to-a-given-query):
+
+```sh
+curl http://127.0.0.1:17434/v1/rerank -H 'Content-Type: application/json' -d '{
+  "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF",
+  "query": "What is the capital of France?",
+  "documents": ["Berlin is in Germany.", "Paris is the capital of France."],
+  "top_n": 2
+}'
+```
+
+The reply has a `relevance_score` for the `index` of each document, the best
+first, and at most `top_n` of them. A local model on `llama-server` that is not
+a reranker gets a `400` that says so. A reranker is loaded as an embedding model
+is, so `LLMMAN_EMBEDDING_CONTEXT_LENGTH` sets its context.
 
 `/v1/systemone` answers typed questions about a `state` with a decision model
 (a GGUF with a `<arch>.decision.type`, such as Clef), with a probability for
