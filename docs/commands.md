@@ -11,7 +11,7 @@ Use `llmman <command> --help` for details on a specific command.
 | `pull`    | Pull a model from a registry or HuggingFace, or from another machine that runs llmman over ssh (`llmman pull user@host:gemma4`; `--as NAME`, `--dry-run`, see [ssh.md](ssh.md)); `--hf-token`/`--hf-token-file` give this pull a token for a gated or private repository ([configuration.md](configuration.md#hugging-face-token)); `run`, `launch` and `transfer` take them too |
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)) |
-| `ps`      | List models currently loaded |
+| `ps`      | List models currently loaded; `--json` for scripts |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
 | `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
