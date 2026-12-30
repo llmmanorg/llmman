@@ -68,9 +68,15 @@ llmman transfer --draft hf.co/owner/model-draft hf.co/owner/model registry.examp
 length, and with vLLM only if you set `LLMMAN_BUNDLED_DRAFT=on`, because it is not
 measured there. `off` turns it off for both. If the engine does not start with
 it, or llama.cpp finds that the model, its context and the draft do not all fit
-in free memory, the model is loaded without it and the log says so. Your own
-`--spec-type` or `--speculative-config`, or a tuning profile, wins over it. Older
+in free memory, the model is loaded without it and the log says so. Older
 versions of llmman ignore it.
+
+A tuning profile wins over the stored draft model, and so does your own choice of
+a draft model or kind of speculation, such as `--model-draft`, `--spec-type` or
+`--speculative-config`: the stored one is left out, and the log names the flag.
+With llama.cpp, a flag that only says how a draft is used, such as
+`--spec-draft-n-max 6` in `LLMMAN_LLAMA_ARGS`, keeps the stored one and sets that
+for it.
 
 `tune` measures the stored draft model at several lengths, and the model without
 it. To try another one, name it:
@@ -104,8 +110,10 @@ for other hardware. If the engine does not start with a profile, that load uses
 the defaults.
 
 Your own flag, variable or `llmman.conf` value always wins over the same setting
-in a profile. A profile does not switch between vLLM and SGLang while
-`LLMMAN_VLLM_ARGS` or `LLMMAN_SGLANG_ARGS` is set for the engine it would replace.
+in a profile. Any draft flag of yours, even only a length, replaces a profile's
+MTP or draft model setting. A profile does not switch between vLLM and SGLang
+while `LLMMAN_VLLM_ARGS` or `LLMMAN_SGLANG_ARGS` is set for the engine it would
+replace.
 
 ## Sharing a profile
 

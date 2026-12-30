@@ -284,8 +284,7 @@ impl Load {
             &settings.speculative,
             Some(Speculative::Draft { digest, .. }) if *digest == self.digest
         );
-        let by_default =
-            settings.speculative.is_none() && attempt.bundled_draft && uses_bundled_draft(engine);
+        let by_default = settings.speculative.is_none() && attempt.bundled_draft;
         if by_default {
             draft = self.default_draft(engine);
             bundled_draft = draft.is_some();
@@ -421,11 +420,7 @@ impl Load {
     }
 
     fn without_user_set(&self, engine: Engine, settings: &Settings) -> Settings {
-        let env: fn(&str) -> bool = match engine {
-            Engine::LlamaServer => |v| std::env::var_os(v).is_some(),
-            Engine::Vllm | Engine::Sglang => |_| false,
-        };
-        let args = backend::extra_args_from_env(args_var(engine));
+        let (args, env) = user_flags(engine);
         let mut kept = without_user_flags(settings, &args, env);
         if self.user_parallel {
             kept.parallel = None;
@@ -441,14 +436,26 @@ impl Load {
         kept
     }
 
-    /// The draft model stored with the model, unless the user set up
-    /// speculative decoding. One that cannot be used is logged and left out.
+    /// The draft model stored with the model, unless the user chose otherwise.
+    /// One that is left out for that, or cannot be used, is logged.
     fn default_draft(&self, engine: Engine) -> Option<PathBuf> {
-        let any = Settings {
-            speculative: Some(Speculative::Off),
-            ..Settings::default()
+        let choice = if uses_bundled_draft(engine) {
+            let (args, env) = user_flags(engine);
+            speculation_choice(&args, env)
+        } else if engine != Engine::Sglang && bundled_draft_var() == Some(false) {
+            Some(format!("{BUNDLED_DRAFT_VAR}=off"))
+        } else {
+            return None;
         };
-        self.without_user_set(engine, &any).speculative?;
+        if let Some(choice) = choice {
+            if self.has_stored_draft() {
+                eprintln!(
+                    "[llmman] {}: the draft model stored with it is left out because of {choice}",
+                    self.model_ref
+                );
+            }
+            return None;
+        }
         match self.stored_draft() {
             Ok(path) => path,
             Err(e) => {
@@ -459,6 +466,12 @@ impl Load {
                 None
             }
         }
+    }
+
+    fn has_stored_draft(&self) -> bool {
+        crate::storage::OciStore::open(&self.store_path)
+            .and_then(|store| store.read_manifest(&self.digest))
+            .is_ok_and(|m| crate::modelpack::bundled_draft_size(&m) > 0)
     }
 
     fn stored_draft(&self) -> anyhow::Result<Option<PathBuf>> {
@@ -588,15 +601,61 @@ fn version_line(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The user's own arguments for `engine`, and whether it inherits a variable.
+fn user_flags(engine: Engine) -> (Vec<String>, fn(&str) -> bool) {
+    let env: fn(&str) -> bool = match engine {
+        Engine::LlamaServer => |v| std::env::var_os(v).is_some(),
+        Engine::Vllm | Engine::Sglang => |_| false,
+    };
+    (backend::extra_args_from_env(args_var(engine)), env)
+}
+
 const TENSOR_PARALLEL_FLAGS: &[&str] = &["--tensor-parallel-size", "-tp", "--tp-size", "--tp"];
 
-/// Whether `args` holds one of `flags`, as `--flag`, `--flag=value` or, as
-/// Python's engines allow, `--flag_name`.
+/// The flag in `--flag`, `--flag=value` or, as the engines allow, `--flag_name`.
+fn flag_name(arg: &str) -> String {
+    arg.split('=').next().unwrap_or(arg).replace('_', "-")
+}
+
 fn sets_any(args: &[String], flags: &[&str]) -> bool {
-    args.iter().any(|arg| {
-        let name = arg.split('=').next().unwrap_or(arg).replace('_', "-");
-        flags.contains(&name.as_str())
-    })
+    args.iter()
+        .any(|arg| flags.contains(&flag_name(arg).as_str()))
+}
+
+/// llama-server's short flags for how a draft model is used.
+const SHORT_DRAFT_USE_FLAGS: &[&str] = &[
+    "-td", "-tbd", "-Cd", "-Crd", "-Cbd", "-Crbd", "-ctkd", "-ctvd", "-otd", "-cmoed", "-ncmoed",
+    "-devd", "-ngld",
+];
+
+/// Whether `flag` only says how a draft model is used: its length, threshold,
+/// device and the like.
+fn is_draft_use(flag: &str) -> bool {
+    SHORT_DRAFT_USE_FLAGS.contains(&flag)
+        || (flag.starts_with("--")
+            && flag.contains("draft")
+            // vLLM's and SGLang's, where one flag sets up all of it.
+            && !flag.starts_with("--speculative")
+            && !["model", "hf"].iter().any(|part| flag.contains(part)))
+}
+
+/// The user's flag or variable that chooses the draft model or the kind of
+/// speculation, or switches it off.
+fn speculation_choice(args: &[String], env: fn(&str) -> bool) -> Option<String> {
+    let chooses = |flag: &String| {
+        ["--config", "-md", "-hfd", "-hfrd", "-sc"].contains(&flag.as_str())
+            || ((flag.starts_with("--spec") || (flag.starts_with("--") && flag.contains("draft")))
+                && !is_draft_use(flag))
+    };
+    let vars = [
+        "LLAMA_ARG_SPEC_TYPE",
+        "LLAMA_ARG_SPEC_DRAFT_MODEL",
+        "LLAMA_ARG_SPEC_DRAFT_HF_REPO",
+    ];
+    args.iter()
+        .map(|arg| flag_name(arg))
+        .find(chooses)
+        .or_else(|| vars.into_iter().find(|v| env(v)).map(String::from))
 }
 
 /// `settings` without what the user's own `args`, or variables `env` knows,
@@ -638,19 +697,14 @@ fn without_user_flags(settings: &Settings, args: &[String], env: fn(&str) -> boo
     if user(TENSOR_PARALLEL_FLAGS, &[]) {
         kept.tensor_parallel = None;
     }
-    // Any flag of the kind: half of a user's setup and half of ours is neither.
-    if user(
-        &["-md", "-hfd", "-hfrd", "-ngld", "-devd", "-sc"],
-        &[
-            "LLAMA_ARG_SPEC_TYPE",
-            "LLAMA_ARG_SPEC_DRAFT_MODEL",
-            "LLAMA_ARG_SPEC_DRAFT_HF_REPO",
-            "LLAMA_ARG_SPEC_DRAFT_N_MAX",
-        ],
-    ) || args.iter().any(|arg| {
-        let name = arg.split('=').next().unwrap_or(arg);
-        name.starts_with("--spec") || (name.starts_with("--") && name.contains("draft"))
-    }) {
+    // Half of a user's setup and half of a profile's is neither. A draft length
+    // does not turn on what the profile found slower, though.
+    let uses_draft = || {
+        args.iter().any(|arg| is_draft_use(&flag_name(arg))) || env("LLAMA_ARG_SPEC_DRAFT_N_MAX")
+    };
+    if speculation_choice(args, env).is_some()
+        || (kept.speculative != Some(Speculative::Off) && uses_draft())
+    {
         kept.speculative = None;
     }
     kept
@@ -972,7 +1026,9 @@ mod tests {
             (&["--spec-type", "none"], |s| s.speculative = None),
             (&["-sc", "{}"], |s| s.speculative = None),
             (&["--hf-repo-draft", "a/b"], |s| s.speculative = None),
+            (&["--spec-draft-n-max", "6"], |s| s.speculative = None),
             (&["--gpu-layers-draft=0"], |s| s.speculative = None),
+            (&["-ctkd", "q8_0"], |s| s.speculative = None),
             (&["--config", "mine.yaml"], |s| *s = Settings::default()),
             (&["--alias=--draft", "draft"], |_| {}),
             (&["--speculative-config.method", "mtp"], |s| {
@@ -996,6 +1052,67 @@ mod tests {
         });
         assert_eq!((kept.ubatch, kept.speculative), (None, None));
         assert_eq!(kept.batch, Some(4096));
+    }
+
+    #[test]
+    fn only_a_choice_of_draft_or_kind_replaces_the_bundled_draft() {
+        let none = |_: &str| false;
+        let off = Settings {
+            speculative: Some(Speculative::Off),
+            ..Settings::default()
+        };
+        for (args, choice) in [
+            (&[][..], None),
+            (&["--spec-draft-n-max", "6"], None),
+            (&["--spec_draft_n_max=6"], None),
+            (&["--spec-draft-n-min", "2", "--draft-p-min", "0.5"], None),
+            (&["--spec-draft-p-split", "0.2"], None),
+            (&["--no-spec-draft-backend-sampling"], None),
+            (&["-ngld", "0", "-devd", "none"], None),
+            (&["--gpu-layers-draft=0", "-ctkd", "q8_0"], None),
+            (&["--alias=--spec-type", "draft"], None),
+            (&["-md", "d.gguf"], Some("-md")),
+            (&["--model-draft", "d.gguf"], Some("--model-draft")),
+            (&["--spec_draft_model=d"], Some("--spec-draft-model")),
+            (&["-hfd", "a/b"], Some("-hfd")),
+            (&["--spec-draft-hf", "a/b"], Some("--spec-draft-hf")),
+            (&["--hf-repo-draft", "a/b"], Some("--hf-repo-draft")),
+            (
+                &["--spec-draft-n-max", "6", "--spec-type", "none"],
+                Some("--spec-type"),
+            ),
+            (&["--spec-default"], Some("--spec-default")),
+            (
+                &["--spec-ngram-mod-n-max", "64"],
+                Some("--spec-ngram-mod-n-max"),
+            ),
+            (&["-sc", "{}"], Some("-sc")),
+            (
+                &["--speculative-config.draft_tensor_parallel_size", "1"],
+                Some("--speculative-config.draft-tensor-parallel-size"),
+            ),
+            (&["--config", "mine.yaml"], Some("--config")),
+        ] {
+            let args = strings(args);
+            assert_eq!(
+                speculation_choice(&args, none).as_deref(),
+                choice,
+                "{args:?}"
+            );
+            // A profile without speculative decoding stays so, too.
+            let kept = without_user_flags(&off, &args, none).speculative;
+            assert_eq!(kept.is_some(), choice.is_none(), "{args:?}");
+        }
+        assert_eq!(
+            speculation_choice(&[], |v| v == "LLAMA_ARG_SPEC_TYPE").as_deref(),
+            Some("LLAMA_ARG_SPEC_TYPE")
+        );
+        let length: fn(&str) -> bool = |v| v == "LLAMA_ARG_SPEC_DRAFT_N_MAX";
+        assert_eq!(speculation_choice(&[], length), None);
+        // Containers get it too.
+        assert!(backend::LLAMA_CPP_ENV_PASSTHROUGH_VARS.contains(&"LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+        assert_eq!(without_user_flags(&off, &[], length), off);
+        assert_eq!(without_user_flags(&all(), &[], length).speculative, None);
     }
 
     #[tokio::test]

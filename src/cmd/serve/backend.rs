@@ -1604,6 +1604,7 @@ pub const LLAMA_CPP_ENV_PASSTHROUGH_VARS: &[&str] = &[
     "LLAMA_ARG_FIT_TARGET",
     "LLAMA_ARG_THREADS",
     "LLAMA_ARG_N_GPU_LAYERS",
+    "LLAMA_ARG_SPEC_DRAFT_N_MAX",
 ];
 
 /// If `model_ref` would be served by `Engine::Mlx` were it loaded right
