@@ -47,7 +47,13 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
     let reference = crate::cmd::local_model(&args.model)?;
     let store_path = crate::default_store()?;
     let store = OciStore::open(&store_path)?;
-    let desc = store.find(&reference)?;
+    let desc = store.find(&reference).map_err(|e| {
+        crate::cmd::with_not_found_hint(
+            e,
+            &store,
+            "`llmman list` shows the models you have; `llmman pull` downloads one.",
+        )
+    })?;
     let manifest = store.read_manifest(&desc.digest)?;
 
     let cache_path = crate::default_cache()?;

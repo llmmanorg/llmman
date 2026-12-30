@@ -2063,6 +2063,51 @@ fn stored_models_are_named_by_the_id_ls_shows() {
     assert!(run(&["rm", &id[..6]]).starts_with("Removed docker.io/test/by-id:latest"));
 }
 
+/// A mistyped name is answered with the stored one it is close to. Only
+/// `show` offers a download, as `rm` and `cp` act on what is stored.
+#[test]
+fn a_mistyped_model_name_is_answered_with_the_stored_one() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(
+            src.path(),
+            "docker.io/ai/qwen3:latest",
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    for args in [
+        vec!["show", "qwen3:lates"],
+        vec!["rm", "qwen3:lates"],
+        vec!["cp", "qwen3:lates", "copy:v1"],
+    ] {
+        let out = llmman_with_store(home.path(), &store_path)
+            .args(&args)
+            .output()
+            .expect("spawn llmman");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "image not found: docker.io/ai/qwen3:lates\n\
+                 Did you mean docker.io/ai/qwen3:latest?\n\
+                 `llmman list` shows the models you have"
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("llmman pull"),
+            args[0] == "show",
+            "{stderr}"
+        );
+    }
+}
+
 #[test]
 fn build_honors_source_date_epoch_for_reproducible_manifest() {
     let home = tempfile::tempdir().unwrap();

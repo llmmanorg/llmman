@@ -54,6 +54,7 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
                 any_removed = true;
             }
             Err(e) => {
+                let e = crate::cmd::with_not_found_hint(e, &store, crate::cmd::LIST_HINT);
                 eprintln!("Error removing {}: {}", reference, e);
                 any_err = true;
             }

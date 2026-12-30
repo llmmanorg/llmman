@@ -69,3 +69,157 @@ pub fn local_model_with(
         None => Ok(resolved?),
     }
 }
+
+/// Where to look after a mistyped name, for [`with_not_found_hint`].
+pub const LIST_HINT: &str = "`llmman list` shows the models you have.";
+
+/// `err` with what to try next when it is the store's
+/// [`NotFound`](crate::storage::oci::NotFound): the closest stored names and
+/// the commands in `next`. Any other error is returned as it is.
+pub fn with_not_found_hint(
+    err: anyhow::Error,
+    store: &crate::storage::OciStore,
+    next: &str,
+) -> anyhow::Error {
+    let Some(crate::storage::oci::NotFound(name)) = err.downcast_ref() else {
+        return err;
+    };
+    let stored = store.ref_names();
+    let close = closest_names(name, stored.iter().map(String::as_str));
+    let hint = if close.is_empty() {
+        String::new()
+    } else {
+        format!("\nDid you mean {}?", close.join(", "))
+    };
+    anyhow::anyhow!("{err}{hint}\n{next}")
+}
+
+/// The at most three `stored` references `name` is most likely a slip for.
+/// Only the model's own name has to be close, allowing about one edit per
+/// three characters as provider suggestions do: a registry or a tag in common
+/// says nothing about the model, and a differing one should not hide it. Among
+/// equally close names, the closest whole reference comes first.
+fn closest_names<'a>(name: &str, stored: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    use crate::providers::edit_distance;
+    fn model(reference: &str) -> &str {
+        // A path or URI has no tag, and may end in a slash.
+        let repo = if crate::storage::oci::is_opaque(reference) {
+            reference.trim_end_matches('/')
+        } else {
+            crate::storage::repo_name(reference)
+        };
+        repo.rsplit('/').next().unwrap_or(repo)
+    }
+    let name = name.to_ascii_lowercase();
+    let mut ranked: Vec<(usize, usize, &str)> = stored
+        .filter_map(|reference| {
+            let known = reference.to_ascii_lowercase();
+            let (a, b) = (model(&name), model(&known));
+            let distance = edit_distance(a, b);
+            (distance * 3 <= a.chars().count().max(b.chars().count()))
+                .then(|| (distance, edit_distance(&name, &known), reference))
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().take(3).map(|(.., r)| r).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{oci::NotFound, OciStore};
+
+    /// The message for `name` in a store holding `stored`.
+    fn hint(name: &str, stored: &[&str]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path().join("context");
+        std::fs::create_dir_all(&context).unwrap();
+        std::fs::write(
+            context.join("model.gguf"),
+            crate::gguf::test_gguf_bytes_with(&[]),
+        )
+        .unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        for reference in stored {
+            store
+                .build(&context, reference, &Default::default(), true)
+                .unwrap();
+        }
+        with_not_found_hint(store.find(name).unwrap_err(), &store, LIST_HINT).to_string()
+    }
+
+    #[test]
+    fn a_missing_model_is_answered_with_the_closest_stored_names() {
+        let qwen = "docker.io/ai/qwen3:latest";
+        let hf = "hf.co/unsloth/Qwen3-8B-GGUF:latest";
+        let stored = [qwen, hf, "docker.io/ai/gemma4:latest"];
+        for (typed, meant) in [
+            // A slip in the tag, the name, and the registry or owner.
+            ("docker.io/ai/qwen3:lates", qwen),
+            ("docker.io/ai/qwn3:latest", qwen),
+            ("hf.co/unslot/Qwen3-8B-GGUF:latest", hf),
+            ("docker.io/ai/qwen3-8b-gguf", hf),
+            ("docker.io/ai/qwen3@sha256:aaaa", qwen),
+        ] {
+            assert_eq!(
+                hint(typed, &stored),
+                format!("image not found: {typed}\nDid you mean {meant}?\n{LIST_HINT}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_model_with_no_close_name_is_answered_without_one() {
+        // The registry, owner and tag in common do not make a name close.
+        for stored in [&["docker.io/ai/gemma4:latest"][..], &[]] {
+            assert_eq!(
+                hint("docker.io/ai/phi4:latest", stored),
+                format!("image not found: docker.io/ai/phi4:latest\n{LIST_HINT}")
+            );
+        }
+    }
+
+    #[test]
+    fn at_most_three_names_are_suggested_closest_first() {
+        // Not in order of closeness; `a/qwen3:v3456` is close too, but fourth.
+        let stored = ["a/qwen3:v3456", "a/qwen3:v345", "a/qwen3:v3", "a/qwen3:v12"];
+        assert_eq!(
+            closest_names("a/qwen3:v1", stored.into_iter()),
+            ["a/qwen3:v12", "a/qwen3:v3", "a/qwen3:v345"]
+        );
+    }
+
+    #[test]
+    fn closeness_counts_characters_not_bytes() {
+        // Two edits apart: too many for two characters, though not for the
+        // six bytes they take.
+        assert!(closest_names("a/模型", ["a/qw"].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn a_path_or_uri_is_compared_by_its_last_component() {
+        let stored = [
+            "s3://bucket/models/gemma4/",
+            "s3://bucket/models/phi4-mini:v2",
+            "/models/gemma4/",
+        ];
+        let close = |name| closest_names(name, stored.into_iter());
+        // The empty text after a trailing slash is not a name in common.
+        assert!(close("s3://bucket/models/phi4/").is_empty());
+        assert!(close("/models/phi4/").is_empty());
+        // Nor is what follows a `:` a tag.
+        assert!(close("s3://bucket/models/phi4-mini:experimental").is_empty());
+        assert_eq!(close("s3://bucket/models/gema4/"), [stored[0], stored[2]]);
+        assert_eq!(close("/models/gema4"), [stored[2], stored[0]]);
+    }
+
+    #[test]
+    fn only_a_missing_model_gets_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path()).unwrap();
+        let other = with_not_found_hint(anyhow::anyhow!("disk full"), &store, LIST_HINT);
+        assert_eq!(other.to_string(), "disk full");
+        let missing = with_not_found_hint(NotFound("m".into()).into(), &store, LIST_HINT);
+        assert_ne!(missing.to_string(), "image not found: m");
+    }
+}
