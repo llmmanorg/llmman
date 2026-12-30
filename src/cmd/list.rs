@@ -31,6 +31,10 @@ pub struct ListArgs {
     /// Available fields: .ID, .Digest, .Name, .Repository, .Tag, .Size, .Modified
     #[arg(long, value_name = "TEMPLATE")]
     pub format: Option<String>,
+    /// Print a JSON array with the name, digest, size in bytes and
+    /// modification time of each image
+    #[arg(long, conflicts_with_all = ["format", "provider"])]
+    pub json: bool,
     /// List the models this hosted provider serves (openai, anthropic,
     /// openrouter, …) instead of local images. See `llmman providers`.
     #[arg(
@@ -54,7 +58,7 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         .transpose()?
         .flatten()
     {
-        return super::sshxfer::list(&remote, &args.ssh, args.format.as_deref());
+        return super::sshxfer::list(&remote, &args.ssh, args.format.as_deref(), args.json);
     }
     args.ssh
         .refuse_for_registry(&super::sshxfer::XferArgs::default(), None, false)?;
@@ -74,6 +78,10 @@ pub fn run(args: &ListArgs) -> anyhow::Result<()> {
         // validation error instead of silently matching nothing and
         // printing an empty table.
         images.retain(|i| matches_filter(&i.reference, filter));
+    }
+
+    if args.json {
+        return crate::pager::emit("list", &render_json(&images)?, false);
     }
 
     if images.is_empty() {
@@ -109,6 +117,26 @@ pub(crate) fn render_images(
         writeln!(&mut out, "{}", render_format(template, img)?)?;
     }
     Ok(out)
+}
+
+/// `images` as the JSON array of `--json`, `[]` when there are none.
+pub(crate) fn render_json(images: &[ImageSummary]) -> anyhow::Result<String> {
+    let images: Vec<_> = images
+        .iter()
+        .map(|img| {
+            let modified = img.modified_at.map(|t| {
+                chrono::DateTime::<chrono::Utc>::from(t)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
+            serde_json::json!({
+                "name": img.reference,
+                "digest": img.digest,
+                "size": img.size,
+                "modified": modified,
+            })
+        })
+        .collect();
+    Ok(format!("{}\n", serde_json::to_string_pretty(&images)?))
 }
 
 /// The NAME / ID / SIZE / MODIFIED table `llmman list` prints, also used for
@@ -317,6 +345,25 @@ mod tests {
             size: 1_500_000_000,
             modified_at: None,
         }
+    }
+
+    #[test]
+    fn render_json_has_bytes_and_a_timestamp_or_null() {
+        let mut dated = sample();
+        dated.modified_at = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+        let out: serde_json::Value =
+            serde_json::from_str(&render_json(&[sample(), dated]).unwrap()).unwrap();
+        assert_eq!(
+            out[0],
+            serde_json::json!({
+                "name": "unsloth/Qwen3.5-0.8B:latest",
+                "digest": "sha256:0123456789abcdef0123456789abcdef",
+                "size": 1_500_000_000u64,
+                "modified": null,
+            })
+        );
+        assert_eq!(out[1]["modified"], "1970-01-02T00:00:00Z");
+        assert_eq!(render_json(&[]).unwrap(), "[]\n");
     }
 
     #[test]
