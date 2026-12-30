@@ -1,5 +1,5 @@
 use clap::Args;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 use crate::fmt::{human_size, relative_time_rfc3339, short_id, until_rfc3339};
@@ -9,6 +9,9 @@ pub struct PsArgs {
     /// Do not pipe output into a pager
     #[arg(long)]
     pub no_pager: bool,
+    /// Print the models as JSON
+    #[arg(long)]
+    pub json: bool,
     /// Only show models whose reference starts with this prefix
     #[arg(value_name = "PREFIX")]
     pub prefix: Option<String>,
@@ -26,7 +29,8 @@ struct PsResponse {
     models: Vec<PsModel>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
 struct PsModel {
     name: String,
     digest: String,
@@ -71,6 +75,10 @@ pub fn run(args: &PsArgs) -> anyhow::Result<()> {
         .filter(|m| args.prefix.as_deref().is_none_or(|p| m.name.starts_with(p)))
         .collect();
     models.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if args.json {
+        return crate::pager::emit("ps", &ps_json(&models)?, false);
+    }
 
     // Always print the header, even with zero rows — matches `ollama ps`,
     // which unconditionally renders its table (unlike `llmman list`, which
@@ -178,6 +186,11 @@ fn node_label(node: Option<&str>) -> &str {
     node.split_once("://").map_or(node, |(_, rest)| rest)
 }
 
+/// `--json`: the same fields as `/api/ps`, in camelCase as `usage --json`.
+fn ps_json(models: &[PsModel]) -> anyhow::Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(models)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +200,49 @@ mod tests {
         assert_eq!(node_label(None), "local");
         assert_eq!(node_label(Some("http://spark:17434")), "spark:17434");
         assert_eq!(node_label(Some("asahi:17434")), "asahi:17434");
+    }
+
+    /// Reads `/api/ps` as `run` does, then prints it as `--json` does.
+    fn round_trip(api_ps: &str) -> serde_json::Value {
+        let resp: PsResponse = serde_json::from_str(api_ps).unwrap();
+        serde_json::from_str(&ps_json(&resp.models).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ps_json_renames_the_fields_on_output_only() {
+        let out = round_trip(
+            r#"{"models":[{"name":"m","digest":"sha256:1","size":10,"processor":"CPU",
+                "context_length":4096,"started_at":"2026-09-06T11:34:56Z",
+                "expires_at":"2026-09-06T11:39:56Z","node":"http://spark:17434"}]}"#,
+        );
+        assert_eq!(
+            out,
+            serde_json::json!([{
+                "name": "m",
+                "digest": "sha256:1",
+                "size": 10,
+                "processor": "CPU",
+                "contextLength": 4096,
+                "startedAt": "2026-09-06T11:34:56Z",
+                "expiresAt": "2026-09-06T11:39:56Z",
+                "node": "http://spark:17434",
+            }])
+        );
+    }
+
+    #[test]
+    fn ps_json_keeps_missing_values_as_null() {
+        let out = round_trip(
+            r#"{"models":[{"name":"m","digest":"sha256:1","size":10,"processor":"CPU",
+                "started_at":"2026-09-06T11:34:56Z"}]}"#,
+        );
+        for key in ["contextLength", "expiresAt", "node"] {
+            assert_eq!(out[0].get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+    }
+
+    #[test]
+    fn ps_json_prints_an_empty_list() {
+        assert_eq!(ps_json(&[]).unwrap(), "[]\n");
     }
 }
