@@ -14,7 +14,7 @@ use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{
     DefaultBodyLimit, FromRequest, MatchedPath, Path as UrlPath, Query, Request, State,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -826,7 +826,14 @@ impl IntoResponse for AppError {
         let message = format!("{:#}", self.0);
         let body = Json(serde_json::json!({ "error": message }));
         // `apierror::shape` rewrites the body where another API is served.
-        (self.1, Extension(apierror::Own(message)), body).into_response()
+        let mut response = (self.1, Extension(apierror::Own(message)), body).into_response();
+        if self.1 == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                RETRY_AFTER,
+                HeaderValue::from_static(crate::speech::server::RETRY_AFTER_SECONDS),
+            );
+        }
+        response
     }
 }
 

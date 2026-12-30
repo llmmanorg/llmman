@@ -127,6 +127,31 @@ async fn a_body_a_route_cannot_use_is_a_400_in_the_shape_of_its_api() {
     }
 }
 
+/// A client is told when to come back, whichever API's error it reads.
+#[tokio::test]
+async fn only_a_503_says_when_to_try_again() {
+    async fn refuse(
+        UrlPath(path): UrlPath<String>,
+        Query(q): Query<Vec<(String, u16)>>,
+    ) -> AppError {
+        AppError::status(StatusCode::from_u16(q[0].1).unwrap(), path)
+    }
+    let app = Router::new()
+        .route("/*path", post(refuse))
+        .layer(middleware::from_fn(apierror::shape));
+    for path in ["/api/chat", "/v1/chat/completions", "/v1/messages"] {
+        for (status, wait) in [(503, Some("5")), (400, None), (500, None)] {
+            let request = axum::http::Request::post(format!("{path}?status={status}"))
+                .body(Body::empty())
+                .unwrap();
+            let reply = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status().as_u16(), status, "{path}");
+            let sent = reply.headers().get("retry-after");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), wait, "{path} {status}");
+        }
+    }
+}
+
 /// What has no handler to refuse it: no such route, method or key, and a
 /// body past the limit.
 #[tokio::test]

@@ -272,6 +272,9 @@ An error the daemon makes itself has the shape its route's clients read:
 An unknown `/llmman/*` route, or a session to close that is not open, is a `404`
 with no body.
 
+A `503` of the daemon's own, such as a full queue, has a `Retry-After` header with the
+seconds to wait.
+
 An error from a provider or an engine is relayed as it came, unless the request
 had to be translated for it: then its answer is the text of an error in the
 route's own shape. `/v1/responses` relays a `4xx`, and any error of a local
