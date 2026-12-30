@@ -208,6 +208,9 @@ fn main() {
         hostgpu::probe_subprocess_main();
     }
 
+    // Before any of our threads or HTTP clients: it changes the environment.
+    daemon::bypass_proxy_for_loopback();
+
     // Must happen before any other call into the `ffi` module, from every
     // process that links the Go shim in — both this CLI's own process and
     // the detached `llmman serve` daemon it spawns (a separate process,

@@ -79,8 +79,7 @@ pub(super) fn daemon_no_proxy_env(server: &str) -> Vec<(&'static str, String)> {
     )
 }
 
-/// Tools read either spelling, so both get the host; a spelling that is
-/// unset or empty inherits the other's entries.
+/// [`crate::daemon::no_proxy_env`] for the host of the URL `server`.
 fn no_proxy_env(
     server: &str,
     upper: Option<&str>,
@@ -92,28 +91,7 @@ fn no_proxy_env(
     }) else {
         return Vec::new();
     };
-    [("NO_PROXY", upper, lower), ("no_proxy", lower, upper)]
-        .into_iter()
-        .map(|(name, own, other)| {
-            let inherited = [own, other]
-                .into_iter()
-                .flatten()
-                .map(|list| list.trim().trim_end_matches(','))
-                .find(|list| !list.is_empty());
-            let value = match inherited {
-                Some(list)
-                    if list
-                        .split(',')
-                        .any(|e| e.trim().eq_ignore_ascii_case(&host)) =>
-                {
-                    list.to_string()
-                }
-                Some(list) => format!("{list},{host}"),
-                None => host.clone(),
-            };
-            (name, value)
-        })
-        .collect()
+    crate::daemon::no_proxy_env(&[&host], upper, lower)
 }
 
 /// Writes `contents` to `path`, and its directory, unless it already holds

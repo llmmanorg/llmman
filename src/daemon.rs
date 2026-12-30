@@ -1434,6 +1434,62 @@ pub fn disable_std_handle_inheritance() {
     win_handles::disable_std_handle_inheritance();
 }
 
+/// Keeps requests to this machine away from a proxy, which cannot reach it:
+/// adds the loopback names to `NO_PROXY` and `no_proxy`, for this process and
+/// those it starts. On Windows, only where the environment sets up the proxy
+/// or its exceptions. Must be called in `main()` before any of our threads or
+/// HTTP clients exist.
+pub fn bypass_proxy_for_loopback() {
+    // On Windows, reqwest reads the system's proxy exceptions only while
+    // `NO_PROXY` is unset: do not hide them when the system names the proxy.
+    let proxy_in_env = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if cfg!(windows) && !proxy_in_env {
+        return;
+    }
+    for (name, value) in no_proxy_env(
+        &["127.0.0.1", "localhost", "::1"],
+        std::env::var("NO_PROXY").ok().as_deref(),
+        std::env::var("no_proxy").ok().as_deref(),
+    ) {
+        std::env::set_var(name, value);
+    }
+}
+
+/// `NO_PROXY`/`no_proxy` with `hosts` added to their values `upper` and
+/// `lower`. Tools read either spelling, so both get the hosts; a spelling that
+/// is unset or empty inherits the other's entries. A lone `*` already covers
+/// every host, and curl and Python know it only on its own.
+pub(crate) fn no_proxy_env(
+    hosts: &[&str],
+    upper: Option<&str>,
+    lower: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    [("NO_PROXY", upper, lower), ("no_proxy", lower, upper)]
+        .into_iter()
+        .map(|(name, own, other)| {
+            let mut list = [own, other]
+                .into_iter()
+                .flatten()
+                .map(|list| list.trim().trim_end_matches(','))
+                .find(|list| !list.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            for host in hosts {
+                if list == "*" || list.split(',').any(|e| e.trim().eq_ignore_ascii_case(host)) {
+                    continue;
+                }
+                if !list.is_empty() {
+                    list.push(',');
+                }
+                list.push_str(host);
+            }
+            (name, list)
+        })
+        .collect()
+}
+
 /// A single line of Ollama's streamed NDJSON progress protocol (see
 /// api.ProgressResponse) — status text plus an optional error, and
 /// either our own aggregate total/completed byte counts across the whole
@@ -2594,6 +2650,32 @@ fn encode_path_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_proxy_gains_the_missing_hosts_and_keeps_the_rest() {
+        let all = "127.0.0.1,localhost,::1";
+        let after_a = "a.test,127.0.0.1,localhost,::1";
+        let after_b = "b.test,127.0.0.1,localhost,::1";
+        let merged = "LOCALHOST, a.test,127.0.0.1,::1";
+        for (upper, lower, want_upper, want_lower) in [
+            (None, None, all, all),
+            (Some(""), Some(" "), all, all),
+            (Some("a.test"), None, after_a, after_a),
+            (None, Some("b.test"), after_b, after_b),
+            (Some("a.test,"), Some("b.test"), after_a, after_b),
+            (Some("LOCALHOST, a.test"), None, merged, merged),
+            (Some(all), Some("*"), all, "*"),
+        ] {
+            assert_eq!(
+                no_proxy_env(&["127.0.0.1", "localhost", "::1"], upper, lower),
+                [
+                    ("NO_PROXY", want_upper.to_string()),
+                    ("no_proxy", want_lower.to_string())
+                ],
+                "{upper:?} {lower:?}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
