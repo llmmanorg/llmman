@@ -5695,6 +5695,61 @@ async fn handle_delete_rejects_an_invalid_ref_with_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// Deleting a loaded model stops it, whether it is named with its tag,
+/// without one or by digest. A failed delete, and other models, are left alone.
+#[tokio::test]
+async fn handle_delete_unloads_only_the_deleted_model() {
+    let deleted = "docker.io/ai/deleted:latest";
+    let other = "docker.io/ai/other:latest";
+    let state = test_state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    let running = || async {
+        let mut keys: Vec<String> = (state.0.manager.lock().await.running.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+    let delete = |model: String| {
+        let state = state.clone();
+        async move {
+            let req = OllamaDeleteRequest { model, name: None };
+            handle_delete(State(state), Json(req))
+                .await
+                .into_response()
+                .status()
+        }
+    };
+    for spelling in ["docker.io/ai/deleted", deleted, "digest"] {
+        store_one_model(
+            &store,
+            "deleted",
+            "application/vnd.cncf.model.weight.v1.raw",
+            "model.gguf",
+            b"weights",
+        );
+        for key in [deleted, other] {
+            let fixture = running_model_fixture(None, Duration::ZERO, 0);
+            let mut mgr = state.0.manager.lock().await;
+            mgr.running.insert(key.into(), fixture);
+        }
+
+        let missing = delete("docker.io/ai/missing".into()).await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        assert_eq!(running().await, [deleted, other]);
+
+        let model = match spelling {
+            "digest" => {
+                let digest = store.find(deleted).unwrap().digest;
+                format!("docker.io/ai/deleted@{digest}")
+            }
+            tag => tag.to_owned(),
+        };
+        assert_eq!(delete(model).await, StatusCode::OK, "{spelling}");
+        assert_eq!(running().await, [other], "{spelling}");
+    }
+}
+
 /// Stores `docker.io/ai/{name}:latest` in `store` as one model whose
 /// single layer is `(media_type, filepath, blob)`.
 fn store_one_model(store: &OciStore, name: &str, media_type: &str, filepath: &str, blob: &[u8]) {

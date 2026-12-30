@@ -1252,7 +1252,11 @@ pub(super) async fn handle_delete(
     let model_ref = crate::shortnames::resolve(requested).map_err(AppError::bad_request)?;
     let store = OciStore::open(&state.0.store_path)?;
     match store.remove(&model_ref) {
-        Ok(_) => Ok(StatusCode::OK),
+        Ok(removed) => {
+            // By the name that went: for a digest, that is its tag.
+            evict_running(&state, &removed, |_| true).await;
+            Ok(StatusCode::OK)
+        }
         Err(e) if e.is::<crate::storage::oci::NotFound>() => Err(AppError::status(
             StatusCode::NOT_FOUND,
             format!("model '{requested}' not found"),
@@ -1314,16 +1318,25 @@ async fn copy_blocking(
 
 /// Drops a loaded model whose tag `/api/copy` or `/api/create` just
 /// pointed at other content, so the next request loads that content.
-/// Keys are compared tag-defaulted, since a runner may be keyed `m:latest`
-/// for a tag written as `m`. In-flight requests on the old content are
-/// cut, as an explicit `keep_alive: 0` unload cuts them.
 async fn evict_if_retagged(state: &AppState, reference: &str, digest: &str) {
+    evict_running(state, reference, |m| m.digest != digest).await;
+}
+
+/// Stops the running model named `reference` if it is `stale`.
+/// Keys are compared tag-defaulted, since a runner may be keyed `m:latest`
+/// for a tag written as `m`. In-flight requests on it are cut, as an
+/// explicit `keep_alive: 0` unload cuts them.
+async fn evict_running(
+    state: &AppState,
+    reference: &str,
+    stale: impl Fn(&super::RunningModel) -> bool,
+) {
     let want = crate::storage::default_tag(reference);
     let mut mgr = state.0.manager.lock().await;
     let stale: Vec<String> = mgr
         .running
         .iter()
-        .filter(|(k, m)| m.digest != digest && crate::storage::default_tag(k) == want)
+        .filter(|(k, m)| stale(m) && crate::storage::default_tag(k) == want)
         .map(|(k, _)| k.clone())
         .collect();
     let mut unloaded = Vec::new();
