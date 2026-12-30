@@ -3572,13 +3572,6 @@ async fn resolve_target(
             }
         }
     }
-    eprintln!("[llmman] {model_ref} ready on port {port}");
-    if let Some(n) = state.0.num_parallel {
-        let note = backend::num_parallel_note(process.engine(), n, backend::extra_args_from_env);
-        if let Some(note) = note {
-            eprintln!("[llmman] {model_ref}: {note}");
-        }
-    }
 
     // See RunningModel::backend_model_path.
     let backend_model_path = match process.engine() {
@@ -3633,6 +3626,21 @@ async fn resolve_target(
             configured_window
         ),
     );
+    eprintln!(
+        "[llmman] {}",
+        ready_line(
+            model_ref,
+            port,
+            parallel_slots,
+            reported_context(&model_facts)
+        )
+    );
+    if let Some(n) = state.0.num_parallel {
+        let note = backend::num_parallel_note(process.engine(), n, backend::extra_args_from_env);
+        if let Some(note) = note {
+            eprintln!("[llmman] {model_ref}: {note}");
+        }
+    }
     let mut mgr = state.0.manager.lock().await;
     let runner_id = sched::next_runner_id();
     mgr.running.insert(
@@ -3677,6 +3685,30 @@ async fn resolve_target(
         Target::Local(port),
         ActivityGuard::for_runner(state, model_ref, runner_id),
     ))
+}
+
+/// The context each request gets, as the backend reported it in `facts`
+/// ([`resolve_model_facts`]). Not the configured window: the user's own
+/// backend arguments can override that one.
+fn reported_context(facts: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    facts
+        .get("context_length")
+        .or_else(|| facts.get("meta")?.get("n_ctx"))?
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+/// The log line for a finished load: how many requests the model serves at
+/// once and the context each of them gets, leaving out what is not known.
+fn ready_line(model_ref: &str, port: u16, slots: Option<u32>, context: Option<u64>) -> String {
+    let slots = slots.map(|n| format!("{n} slot{}", if n == 1 { "" } else { "s" }));
+    let context = context.map(|n| format!("context {n}"));
+    let known: Vec<String> = slots.into_iter().chain(context).collect();
+    let line = format!("{model_ref} ready on port {port}");
+    if known.is_empty() {
+        return line;
+    }
+    format!("{line} ({})", known.join(", "))
 }
 
 /// The window for local budgeting and the fields to show in `/v1/models`.
