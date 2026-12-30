@@ -531,7 +531,7 @@ pub fn server_alive() -> bool {
 /// The daemon's self-identity from GET /api/version, which tells a llmman
 /// daemon from another server such as Ollama.
 #[derive(Deserialize)]
-struct DaemonIdentity {
+pub(crate) struct DaemonIdentity {
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
@@ -541,7 +541,7 @@ struct DaemonIdentity {
 }
 
 impl DaemonIdentity {
-    fn version(&self) -> Option<&str> {
+    pub(crate) fn version(&self) -> Option<&str> {
         self.version.as_deref().filter(|v| !v.is_empty())
     }
 
@@ -549,9 +549,13 @@ impl DaemonIdentity {
         self.exe.as_deref().filter(|exe| !exe.is_empty())
     }
 
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid.filter(|&pid| pid > 0)
+    }
+
     /// Any nonzero pid counts: a containerised daemon reports pid 1.
     fn is_llmman(&self) -> bool {
-        self.version().is_some() && self.exe().is_some() && self.pid.is_some_and(|pid| pid > 0)
+        self.version().is_some() && self.exe().is_some() && self.pid().is_some()
     }
 }
 
@@ -643,7 +647,15 @@ fn is_llmman_daemon(identity: &DaemonIdentity, probe: impl FnOnce() -> bool) -> 
 /// (down, or behind API keys) is not known to be foreign. `llmman run` asks
 /// to send a bare model name as typed.
 pub fn server_is_foreign() -> bool {
-    daemon_identity().is_ok_and(|identity| !is_llmman_daemon(&identity, llmman_api_answers))
+    identify_server().is_some_and(|(_, is_llmman)| !is_llmman)
+}
+
+/// Who answers at `LLMMAN_HOST`, and whether it is a llmman daemon. `None`
+/// when it cannot be asked.
+pub(crate) fn identify_server() -> Option<(DaemonIdentity, bool)> {
+    let identity = daemon_identity().ok()?;
+    let is_llmman = is_llmman_daemon(&identity, llmman_api_answers);
+    Some((identity, is_llmman))
 }
 
 /// Whether `body`, from `GET /llmman/providers`, is a llmman daemon's:

@@ -12696,3 +12696,61 @@ async fn a_mounted_native_layout_directory_goes_to_vllm() {
     assert!(!msg.contains("holds no model"), "{msg}");
     let _ = std::fs::remove_dir_all(&state.0.store_path);
 }
+
+#[test]
+fn port_in_use_message_names_running_llmman_other_program_or_unclear_listener() {
+    let holder = |body: &str, is_llmman: bool| -> (crate::daemon::DaemonIdentity, bool) {
+        let identity = serde_json::from_str(body).expect("valid DaemonIdentity JSON");
+        (identity, is_llmman)
+    };
+
+    let running = holder(
+        r#"{"version":"0.1.571","exe":"/bin/llmman","pid":12345}"#,
+        true,
+    );
+    assert_eq!(
+        port_in_use_message("127.0.0.1:17434", false, Some(&running)),
+        "llmman is already running at http://127.0.0.1:17434 (version 0.1.571, pid 12345)"
+    );
+    assert_eq!(
+        port_in_use_message("127.0.0.1:17434", true, Some(&running)),
+        "llmman is already running at https://127.0.0.1:17434 (version 0.1.571, pid 12345)"
+    );
+
+    // Older llmman daemons may send no pid, or only a version.
+    let no_pid = holder(r#"{"version":"0.1.350"}"#, true);
+    assert_eq!(
+        port_in_use_message("127.0.0.1:17434", false, Some(&no_pid)),
+        "llmman is already running at http://127.0.0.1:17434 (version 0.1.350)"
+    );
+
+    // Another server answering /api/version without llmman's identity (e.g. Ollama).
+    let ollama = holder(r#"{"version":"0.40.13"}"#, false);
+    assert_eq!(
+        port_in_use_message("127.0.0.1:17434", false, Some(&ollama)),
+        "127.0.0.1:17434 is used by another program; stop it, or choose another port with \
+         LLMMAN_HOST=127.0.0.1:<port>"
+    );
+    assert_eq!(
+        port_in_use_message("[::1]:17434", false, Some(&ollama)),
+        "[::1]:17434 is used by another program; stop it, or choose another port with \
+         LLMMAN_HOST=[::1]:<port>"
+    );
+
+    // Unclear answer (e.g. an authenticated llmman refusing /api/version, or a non-HTTP server):
+    // neutral wording without claiming it is another program.
+    let unclear = port_in_use_message("127.0.0.1:17434", false, None);
+    assert_eq!(
+        unclear,
+        "127.0.0.1:17434 is already in use; stop whatever is listening there, or choose another \
+         port with LLMMAN_HOST=127.0.0.1:<port>"
+    );
+    assert!(!unclear.contains("another program"), "{unclear}");
+    assert!(!unclear.contains("llmman is already running"), "{unclear}");
+
+    let unclear_tls = port_in_use_message("127.0.0.1:17434", true, None);
+    assert!(
+        unclear_tls.contains("LLMMAN_HOST=https://127.0.0.1:<port>"),
+        "{unclear_tls}"
+    );
+}
