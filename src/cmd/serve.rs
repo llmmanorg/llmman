@@ -5757,6 +5757,9 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         .route("/", get(webui::handle_root))
         .route("/ui/*path", get(webui::handle_asset))
         .fallback(webui::handle_page)
+        // Liveness for load balancers and uptime tools; needs no key
+        .route("/health", get(handle_health))
+        .route("/v1/health", get(handle_health))
         // llama.cpp-compatible props endpoint (router mode)
         .route("/props", get(handle_props))
         // llmman's own API — see handle_llmman_providers
@@ -5909,6 +5912,12 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         .layer(cors_layer())
         .merge(metrics_router(metrics).layer(require_key()))
         .with_state(app_state)
+}
+
+/// `GET /health`: the daemon answers. Open to anyone (`auth::require_key`), so
+/// it says nothing else about the server, and it loads no model.
+async fn handle_health() -> impl IntoResponse {
+    Json(serde_json::json!({"status": "ok"}))
 }
 
 async fn method_not_allowed() -> AppError {

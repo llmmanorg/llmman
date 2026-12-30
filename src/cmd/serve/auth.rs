@@ -143,7 +143,8 @@ pub(super) enum Caller {
 /// `GET /`, `/ui/*` and the UI's pages (`webui::is_page`) are exempt: the
 /// web UI's own files carry nothing, and the page has to load before it
 /// can ask for a key. So is `POST /llmman/pair`: a phone redeeming a
-/// code has no credential yet.
+/// code has no credential yet. So are `/health` and `/v1/health`: the
+/// probes that ask have no key, and the answer tells nothing.
 pub(super) async fn require_key(
     State(state): State<AppState>,
     mut req: Request,
@@ -151,7 +152,7 @@ pub(super) async fn require_key(
 ) -> Response {
     let policy = &state.0.auth;
     let devices = &state.0.devices;
-    if is_ui_asset(&req) || is_pair_redeem(&req) {
+    if is_ui_asset(&req) || is_pair_redeem(&req) || is_health(&req) {
         return next.run(req).await;
     }
     // Neither is configured: nothing to recognize or strip.
@@ -204,10 +205,21 @@ fn is_pair_redeem(req: &Request) -> bool {
     req.method() == axum::http::Method::POST && req.uri().path() == "/llmman/pair"
 }
 
+/// HEAD too: axum answers it through the same `get` route.
+fn is_get(req: &Request) -> bool {
+    matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    )
+}
+
+fn is_health(req: &Request) -> bool {
+    is_get(req) && matches!(req.uri().path(), "/health" | "/v1/health")
+}
+
 fn is_ui_asset(req: &Request) -> bool {
     let path = req.uri().path();
-    // HEAD too: axum answers it through the same `get` route.
-    (matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+    (is_get(req)
         && (path == "/" || path.starts_with("/ui/")))
         // Unrouted only: a route outside every API prefix is still the API.
         || (req.extensions().get::<MatchedPath>().is_none()

@@ -7553,6 +7553,47 @@ async fn a_keyed_daemon_refuses_everything_but_its_own_page_without_the_key() {
     }
 }
 
+/// Probes carry no key. Only `GET` and `HEAD` of the two exact paths are open.
+#[tokio::test]
+async fn health_needs_no_key_and_opens_nothing_else() {
+    let client = Client::new();
+    let open = serve_router(keyed_state(&[])).await;
+    let keyed = serve_router(keyed_state(&["k1"])).await;
+    for url in [&open, &keyed] {
+        for path in ["/health", "/v1/health"] {
+            let r = client.get(format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let body: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(body, serde_json::json!({"status": "ok"}));
+            let r = client.head(format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "HEAD {path}");
+        }
+    }
+    for (method, path) in [
+        ("GET", "/api/version"),
+        ("GET", "/health/x"),
+        ("GET", "/healthz"),
+        ("GET", "/v1/health/x"),
+        ("POST", "/health"),
+        ("POST", "/v1/health"),
+    ] {
+        let r = client
+            .request(method.parse().unwrap(), format!("{keyed}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // Not a page of the web UI either, for a browser.
+    let r = client
+        .get(format!("{open}/health/x"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
 /// A browser's preflight carries no credential; refusing it would make
 /// every cross-origin page fail before it could send the key.
 #[tokio::test]
