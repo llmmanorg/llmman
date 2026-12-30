@@ -12,10 +12,11 @@ Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
+| Health check | `/health`, `/v1/health`: `{"status":"ok"}` while the server runs, without an API key |
 | Prometheus | `/metrics` (on a loopback address or with API keys; `LLMMAN_METRICS` forces it on or off) |
 
-Every route but the web UI's own files requires an API key when the
-daemon has any configured; see [Authentication](#authentication).
+Every route but the health check and the web UI's own files requires an API
+key when the daemon has any configured; see [Authentication](#authentication).
 
 Use it as a drop-in Ollama server:
 
@@ -847,7 +848,8 @@ A paired device's token ([pairing devices](#pairing-devices)) is
 presented the same way. Anything else is a `401` with `WWW-Authenticate:
 Bearer realm="llmman"` and an error body in the route's
 [own shape](#errors).
-`POST /llmman/pair` is exempt, since a phone redeeming a code has no
+`GET`/`HEAD` of `/health` and `/v1/health` are exempt, for load balancers and
+uptime tools. `POST /llmman/pair` is exempt, since a phone redeeming a code has no
 credential yet, and so are `GET`/`HEAD` of `/`, `/ui/*` and the web UI's
 own routes (an unrouted path, outside the API prefixes, from a client
 that accepts HTML), so the page can load and ask its user for the key;

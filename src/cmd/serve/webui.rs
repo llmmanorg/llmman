@@ -83,7 +83,7 @@ fn no_route_message(path: &str) -> Option<String> {
 /// a newer daemon, `/metrics` while it is off) stays a 404 for its client
 /// rather than a page of HTML.
 const API_SEGMENTS: &[&str] = &[
-    "api", "v1", "llmman", "ui", "gemini", "audio", "props", "metrics",
+    "api", "v1", "llmman", "ui", "gemini", "audio", "props", "metrics", "health",
 ];
 
 /// Whether a request is a browser loading a page of the UI: a `GET` or
