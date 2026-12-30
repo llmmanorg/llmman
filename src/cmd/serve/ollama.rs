@@ -1250,6 +1250,11 @@ pub(super) async fn handle_delete(
     refuse_mounted(&state, requested, "removed")?;
     // See handle_show: resolve the same way handle_pull stored it.
     let model_ref = crate::shortnames::resolve(requested).map_err(AppError::bad_request)?;
+    // As in `unload_model`: a load in flight registers its runner first, so
+    // the eviction below sees it.
+    let load_id =
+        super::load_identity(&state.0.store_path, &model_ref).map_err(AppError::bad_request)?;
+    let _guard = super::acquire_load_lock(&load_id).await;
     let store = OciStore::open(&state.0.store_path)?;
     match store.remove(&model_ref) {
         Ok(removed) => {

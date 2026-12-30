@@ -5750,6 +5750,47 @@ async fn handle_delete_unloads_only_the_deleted_model() {
     }
 }
 
+/// A delete waits for a load of the same model, so the runner that load
+/// registers is stopped too.
+#[tokio::test]
+async fn handle_delete_waits_for_a_load_in_flight() {
+    let key = "docker.io/ai/delete-while-loading:latest";
+    let state = test_state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    store_one_model(
+        &store,
+        "delete-while-loading",
+        "application/vnd.cncf.model.weight.v1.raw",
+        "model.gguf",
+        b"weights",
+    );
+    let loading = acquire_load_lock(&load_identity(&state.0.store_path, key).unwrap()).await;
+    let req = OllamaDeleteRequest {
+        model: key.into(),
+        name: None,
+    };
+    let delete = tokio::spawn({
+        let state = state.clone();
+        async move {
+            handle_delete(State(state), Json(req))
+                .await
+                .into_response()
+                .status()
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+    assert!(!delete.is_finished(), "the delete must wait for the load");
+    assert!(store.find(key).is_ok(), "nothing is removed before that");
+
+    let fixture = running_model_fixture(None, Duration::ZERO, 0);
+    let mut mgr = state.0.manager.lock().await;
+    mgr.running.insert(key.into(), fixture);
+    drop(mgr);
+    drop(loading);
+    assert_eq!(delete.await.unwrap(), StatusCode::OK);
+    assert!(state.0.manager.lock().await.running.is_empty());
+}
+
 /// Stores `docker.io/ai/{name}:latest` in `store` as one model whose
 /// single layer is `(media_type, filepath, blob)`.
 fn store_one_model(store: &OciStore, name: &str, media_type: &str, filepath: &str, blob: &[u8]) {
