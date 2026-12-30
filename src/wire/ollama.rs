@@ -390,6 +390,16 @@ pub fn check_think(think: &Option<serde_json::Value>) -> anyhow::Result<()> {
     }
 }
 
+/// The 400 for a `format` that [`format_to_response_format`] would drop. An
+/// empty string is accepted as absent, since some clients always send the field.
+pub fn check_format(format: &Option<serde_json::Value>) -> anyhow::Result<()> {
+    match format {
+        None | Some(serde_json::Value::Null | serde_json::Value::Object(_)) => Ok(()),
+        Some(serde_json::Value::String(s)) if s.is_empty() || s == "json" => Ok(()),
+        Some(_) => anyhow::bail!("format must be \"json\" or a JSON Schema object"),
+    }
+}
+
 /// The chat completion for an `/api/chat` request. `think` is the request's
 /// after the model's own levels are applied ([`crate::reasoning::resolve_think`]).
 pub fn chat_request(
@@ -492,6 +502,32 @@ pub fn generate_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_format_accepts_json_a_schema_and_absent_values_only() {
+        let schema = serde_json::json!({ "type": "object", "properties": {} });
+        for ok in [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!("json")),
+            Some(schema),
+        ] {
+            assert!(check_format(&ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            serde_json::json!("JSON"),
+            serde_json::json!("{\"type\":\"object\"}"),
+            serde_json::json!(true),
+            serde_json::json!(["json"]),
+        ] {
+            let error = check_format(&Some(bad.clone())).expect_err(&bad.to_string());
+            assert_eq!(
+                error.to_string(),
+                "format must be \"json\" or a JSON Schema object"
+            );
+        }
+    }
 
     /// Regression test: llama-server's SSE stream signals "done" twice per
     /// response, once on the chunk carrying a real `finish_reason`, then

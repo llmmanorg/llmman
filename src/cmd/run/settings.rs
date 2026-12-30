@@ -117,7 +117,7 @@ pub(super) fn split_word(text: &str) -> (&str, &str) {
 }
 
 /// `--format` and `/set format`: `json`, or a schema as a JSON object. The
-/// daemon takes anything else as no format at all.
+/// daemon refuses anything else.
 pub(super) fn parse_format(text: &str) -> Result<Value, String> {
     if text == "json" {
         return Ok(text.into());

@@ -89,7 +89,8 @@ unload fails with 503 and the model stays listed.
 `message.tool_calls` with their `id`, and matched to `tool_call_id` on
 the way back in), `images` (vision, base64, same as Ollama's own wire
 format), `think`, and `format` (`"json"` or a JSON Schema object, for
-constrained structured output). `/api/generate` takes `system` and
+constrained structured output). Any other `format` is refused with a 400;
+`null` and `""` count as none. `/api/generate` takes `system` and
 `images` too; `raw`, `suffix` and `template` are refused with a 400,
 since llmman leaves templating to the backend.
 
