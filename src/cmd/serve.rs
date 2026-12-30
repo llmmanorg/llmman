@@ -167,14 +167,16 @@ Environment Variables:
       LLMMAN_ORIGINS                 A comma separated list of allowed CORS origins
       LLMMAN_PEERS                   A comma separated list of peer daemons ([scheme://]host[:port]) to pool hardware with (overrides [aggregation] in llmman.conf)
       LLMMAN_REGISTRY_MIRRORS        A comma separated list of Docker Hub mirrors ([scheme://]host[:port]) to try before docker.io (overrides [registries.\"docker.io\"] in llmman.conf)
-      LLMMAN_PULL_PICKLE             allow or deny pickle weights in a pull (overrides [pull] in llmman.conf)
-      LLMMAN_VERIFY                  Signature verification of every model: off, warn or enforce (overrides [verify] in llmman.conf, which still supplies the keys)
-      LLMMAN_VERIFY_SOURCES          allow or deny sources whose signatures cannot be checked (overrides [verify] in llmman.conf)
+      LLMMAN_PULL_PICKLE             allow or deny pickle weights (.bin, .pt, .pth) in a Hugging Face pull (default: allow; overrides [pull] in llmman.conf)
+      LLMMAN_VERIFY                  Signature verification of models from a container registry: off, warn or enforce (overrides [verify] in llmman.conf, which still supplies the keys)
+      LLMMAN_VERIFY_SOURCES          allow or deny sources without signatures, such as Hugging Face; deny refuses them only under enforce (default: allow; overrides [verify] in llmman.conf)
       LLMMAN_VERIFY_LAYERS           Re-hash stored layers when a model loads: off, warn or enforce (overrides [verify] in llmman.conf)
       LLMMAN_TORRENT_LISTEN          Accept inbound torrent connections: off, on or a port (default: off; overrides [torrent] in llmman.conf)
       LLMMAN_TORRENT_SEED            Seconds to keep sharing after a torrent download (default 0; needs LLMMAN_TORRENT_LISTEN)
       LLMMAN_TORRENT_DHT             Find torrent peers through the DHT: on or off (default: on)
       LLMMAN_SEARCH_PROVIDER         Web search provider, or empty to turn search off (overrides [search] in llmman.conf)
+      LLMMAN_SEARCH_FETCH            Who fetches a web page: direct (llmman itself), off or a search service (overrides [search] in llmman.conf)
+      LLMMAN_SEARCH_<ID>_URL         Server or proxy for one search service, such as LLMMAN_SEARCH_SEARXNG_URL (overrides [search.<id>] in llmman.conf)
       LLMMAN_SCHED_SPREAD            Always schedule model across all GPUs
       LLMMAN_FLASH_ATTENTION         Enable flash attention
       LLMMAN_KV_CACHE_TYPE           Quantization type for the K/V cache (default: f16)

@@ -131,6 +131,8 @@ fn help_lists_the_documented_environment_variables() {
         "LLMMAN_MODEL_DIRS",
         "LLMMAN_RANGE_STREAMS",
         "LLMMAN_SEARCH_PROVIDER",
+        "LLMMAN_SEARCH_FETCH",
+        "LLMMAN_SEARCH_<ID>_URL",
         "LLMMAN_TORRENT_LISTEN",
         "LLMMAN_TORRENT_SEED",
         "LLMMAN_TORRENT_DHT",
