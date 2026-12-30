@@ -3,6 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread::sleep;
+use std::time::Duration;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -708,8 +710,10 @@ const BLANK_PNG: &[u8] = &[
 /// Downloads `asset` into `dir` unless a copy with the right hash is
 /// already there. `curl` rather than an HTTP crate: it is on every target
 /// this builds on, and a build dependency would cost more compile time
-/// than the file is worth. A failed download warns and writes the blank
-/// PNG; a wrong hash is an error, since that is a changed upstream file.
+/// than the file is worth. Retried here, as in desktop/build.rs: old curls
+/// cannot retry a dropped connection. A failed download warns and writes the
+/// blank PNG, but fails this repository's own release builds; a wrong hash is
+/// always an error, since that is a changed upstream file.
 ///
 /// If the variable named by `asset.local_env` is set, that file is used
 /// instead and `curl` never runs; it must match the pinned hash. With
@@ -721,6 +725,7 @@ fn fetch_asset(asset: &FetchedAsset, dir: &Path) {
     let hash_ok = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == asset.sha256;
     println!("cargo:rerun-if-env-changed={}", asset.local_env);
     println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
+    println!("cargo:rerun-if-env-changed=GITHUB_REPOSITORY");
     if let Some(local) = env::var_os(asset.local_env).filter(|v| !v.is_empty()) {
         let local = PathBuf::from(local);
         println!("cargo:rerun-if-changed={}", local.display());
@@ -743,20 +748,26 @@ fn fetch_asset(asset: &FetchedAsset, dir: &Path) {
         env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
     let tmp = dst.with_extension("part");
     let fetched = !offline
-        && Command::new("curl")
-            .args(["-fsSL", "--retry", "3", "--max-time", "60", "-o"])
-            .arg(&tmp)
-            .arg(asset.url)
-            .status()
-            .is_ok_and(|s| s.success());
+        && [0, 1, 2, 4].into_iter().any(|delay| {
+            sleep(Duration::from_secs(delay));
+            Command::new("curl")
+                .args(["-fsSL", "--max-time", "60", "-o"])
+                .arg(&tmp)
+                .arg(asset.url)
+                .status()
+                .is_ok_and(|s| s.success())
+        });
     let bytes = fetched.then(|| fs::read(&tmp).ok()).flatten();
     let _ = fs::remove_file(&tmp);
+    let ci_release = env::var("GITHUB_REPOSITORY").is_ok_and(|r| r == "llmmanorg/llmman")
+        && env::var("PROFILE").is_ok_and(|p| p == "release");
     match bytes {
         Some(bytes) if hash_ok(&bytes) => fs::write(&dst, bytes).expect("write fetched asset"),
         Some(_) => panic!(
             "{} does not match the sha256 pinned in build.rs ({}); update the pin if it changed on purpose",
             asset.url, asset.sha256
         ),
+        None if ci_release => panic!("could not download {}", asset.url),
         None => {
             println!(
                 "cargo:warning=could not download {} (offline?); the web UI will show no mark (set {} to a local copy)",
