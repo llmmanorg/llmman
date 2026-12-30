@@ -10637,6 +10637,81 @@ async fn body_bytes(resp: Response) -> Bytes {
         .unwrap()
 }
 
+/// A local 501 is about the model, not the length of the input.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_local_embeddings_501_names_the_model_without_retrying() {
+    use axum::http::{Method, Uri};
+    use serde_json::json;
+
+    let model = "docker.io/ai/qwen3.5:2b";
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let backend = Router::new().fallback(move |method: Method, uri: Uri| {
+        recorded.lock().unwrap().push(format!("{method} {uri}"));
+        async { (StatusCode::NOT_IMPLEMENTED, "start with --embeddings") }
+    });
+    let (base, state) = serve_over_state(model, backend, false).await;
+    let client = stand_in_client();
+    let message = format!(
+        "{model} is not an embedding model; use one such as embeddinggemma or nomic-embed-text"
+    );
+    let embed = json!({"model": model, "input": "hello"});
+    for (route, body) in [
+        ("/v1/embeddings", embed.clone()),
+        ("/api/embed", embed.clone()),
+        (
+            "/api/embed",
+            json!({"model": model, "input": "hello", "truncate": false}),
+        ),
+        (
+            "/api/embeddings",
+            json!({"model": model, "prompt": "hello"}),
+        ),
+    ] {
+        let resp = client
+            .post(format!("{base}{route}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let asked = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(asked, ["POST /v1/embeddings"], "{route}");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+        let reply: serde_json::Value = resp.json().await.unwrap();
+        if route == "/v1/embeddings" {
+            assert_eq!(reply["error"]["code"], 400);
+            assert_eq!(reply["error"]["type"], "invalid_request_error");
+            assert_eq!(reply["error"]["message"], message);
+        } else {
+            assert_eq!(reply["error"], message, "{route}");
+        }
+    }
+
+    // A peer is not a provider, but its 501 must pass through too.
+    let port = state.0.manager.lock().await.running[&running_key(&state, model)].port;
+    let origin = format!("http://127.0.0.1:{port}");
+    let provider = remote_target(&format!("{origin}/v1"));
+    let peer = Target::Peer(Arc::new(PeerTarget {
+        origin,
+        api_key: None,
+    }));
+    for target in [peer, provider] {
+        let resp = forward_openai_request(
+            &state,
+            &HeaderMap::new(),
+            embed.clone(),
+            target,
+            ActivityGuard::new(&state, model),
+            None,
+            "/v1/embeddings",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body_bytes(resp).await, "start with --embeddings");
+    }
+}
+
 /// An embeddings input past the context is a 400 with the right `code` and
 /// `type`; anything else, a 200 included, goes back as it came.
 #[tokio::test]

@@ -18,7 +18,7 @@ use super::backend::{
     would_use_mlx, LLAMA_ARGS_VAR,
 };
 use super::hybrid::{request_pin, send_with_hybrid_fallback};
-use super::ollama::{is_embedding_overflow, listed_rows, truncate_embedding};
+use super::ollama::{is_embedding_overflow, listed_rows, not_embedding_model, truncate_embedding};
 use super::refusal::{explain_missing_route, unsupported_on_wire};
 use super::relay::{
     proxy, proxy_buffered, proxy_rewriting_model, relay, relay_chat_upstream,
@@ -759,6 +759,10 @@ pub(super) async fn forward_openai_request(
         }
     }?;
     let resp = if embeddings && !target.is_remote() {
+        if matches!(target, Target::Local(_)) && resp.status() == StatusCode::NOT_IMPLEMENTED {
+            let model = req["model"].as_str().unwrap_or_default();
+            return Ok(embedding_bad_request(not_embedding_model(model)));
+        }
         explain_embedding_overflow(resp).await?
     } else {
         resp
@@ -766,6 +770,13 @@ pub(super) async fn forward_openai_request(
     // `/v1/responses/input_tokens` comes through here, and a provider
     // without the Responses API 404s it just the same.
     Ok(explain_missing_route(&target, llama_path, resp))
+}
+
+fn embedding_bad_request(message: String) -> Response {
+    let error = serde_json::json!({
+        "error": { "code": 400, "message": message, "type": "invalid_request_error" }
+    });
+    (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
 
 /// llama-server's 500 for an embeddings input past its batch (sized to the
@@ -778,10 +789,7 @@ pub(super) async fn explain_embedding_overflow(resp: Response) -> Result<Respons
                 "the input is longer than {} this model reads at once; shorten it",
                 batch_size_limit(text)
             );
-            let error = serde_json::json!({
-                "error": { "code": 400, "message": message, "type": "invalid_request_error" }
-            });
-            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+            embedding_bad_request(message)
         })
     })
     .await
