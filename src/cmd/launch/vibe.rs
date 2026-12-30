@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use toml_edit::{value, Array, DocumentMut, Item, Table, Value};
 
-use super::common::{daemon_no_proxy_env, read_if_exists, write_atomic_in_dir};
+use super::common::{
+    daemon_no_proxy_env, find_on_path_or_local_bin, read_if_exists, write_atomic_in_dir,
+};
 use super::models::{self, ModelEntry, ModelList};
-use super::{env_dir_or_home, exec_with_owned_env, find_on_path, run_with_env, server};
+use super::{env_dir_or_home, exec_with_owned_env, run_with_env, server};
 
 const VIBE_API_KEY_ENV: &str = "LLMMAN_API_KEY";
 
@@ -31,7 +33,7 @@ pub(super) fn launch_vibe(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("vibe").ok_or_else(|| super::not_installed("vibe"))?;
+    let bin = find_on_path_or_local_bin("vibe").ok_or_else(|| super::not_installed("vibe"))?;
     let server = server();
     if !models.goes_in_a_file() {
         let mut env = vibe_single_env(model, api_key, &server, context_window);

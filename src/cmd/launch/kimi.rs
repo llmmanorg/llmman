@@ -39,6 +39,25 @@ static KIMI_CLI: OnceLock<KimiCli> = OnceLock::new();
 const KIMI_PROVIDER: &str = "llmman";
 const KIMI_KEY_ENV: &str = "LLMMAN_API_KEY";
 
+/// Finds kimi on `PATH`, then where Kimi Code's installer puts it:
+/// `$KIMI_INSTALL_DIR/bin` when set, else `~/.kimi-code/bin`.
+pub(super) fn find_kimi() -> Option<PathBuf> {
+    find_on_path("kimi").or_else(|| {
+        let install_dir = super::env_dir("KIMI_INSTALL_DIR");
+        let home = crate::config::home_dir();
+        kimi_fallback_in(install_dir.as_deref(), home.as_deref())
+    })
+}
+
+fn kimi_fallback_in(install_dir: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let dir = install_dir
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".kimi-code")))?;
+    let file = if cfg!(windows) { "kimi.exe" } else { "kimi" };
+    let candidate = dir.join("bin").join(file);
+    candidate.is_file().then_some(candidate)
+}
+
 /// kimi: with a model, hands the CLI the list where it reads several models from: the Python
 /// kimi-cli a `--config-file` of its own (removed when the launch ends), Kimi Code only
 /// `$KIMI_CODE_HOME/config.toml`, into which llmman's provider and models are merged. Neither file
@@ -52,7 +71,7 @@ pub(super) fn launch_kimi(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("kimi").ok_or_else(|| super::not_installed("kimi"))?;
+    let bin = find_kimi().ok_or_else(|| super::not_installed("kimi"))?;
     let server = server();
     let base_url = format!("{server}/v1");
     if model.is_empty() || models.is_empty() {
@@ -465,7 +484,7 @@ pub(super) fn check_kimi_args(model: Option<&str>, extra_args: &[String]) -> any
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let bin = find_on_path("kimi").ok_or_else(|| super::not_installed("kimi"))?;
+    let bin = find_kimi().ok_or_else(|| super::not_installed("kimi"))?;
     check_args(kimi_cli(&bin)?, model, extra_args)
 }
 
@@ -876,5 +895,36 @@ mod tests {
         for cli in [KimiCli::Legacy, KimiCli::Code] {
             assert!(check_args(cli, "m", &args(&["--", "--model", "x", "-mx"])).is_ok());
         }
+    }
+
+    #[test]
+    fn kimi_fallback_finds_install_dir_and_default_home_dir() {
+        let root = super::super::test_temp_dir("kimi-bin");
+        let file = if cfg!(windows) { "kimi.exe" } else { "kimi" };
+
+        let default_home = root.join("home");
+        let default_bin = default_home.join(".kimi-code").join("bin").join(file);
+        std::fs::create_dir_all(default_bin.parent().unwrap()).unwrap();
+        assert_eq!(kimi_fallback_in(None, Some(&default_home)), None);
+        std::fs::write(&default_bin, b"stub").unwrap();
+        assert_eq!(
+            kimi_fallback_in(None, Some(&default_home)),
+            Some(default_bin.clone())
+        );
+
+        let custom_dir = root.join("custom");
+        let custom_bin = custom_dir.join("bin").join(file);
+        std::fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+        assert_eq!(
+            kimi_fallback_in(Some(&custom_dir), Some(&default_home)),
+            None
+        );
+        std::fs::write(&custom_bin, b"stub").unwrap();
+        assert_eq!(
+            kimi_fallback_in(Some(&custom_dir), Some(&default_home)),
+            Some(custom_bin)
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

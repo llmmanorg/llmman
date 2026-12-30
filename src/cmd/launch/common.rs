@@ -388,7 +388,9 @@ mod tests {
     #[test]
     fn local_bin_finds_the_installers_target() {
         let home = super::super::test_temp_dir("local-bin");
-        for name in ["copilot", "droid", "muse"] {
+        for name in [
+            "copilot", "droid", "muse", "claude", "codex", "agy", "aider", "vibe", "hermes",
+        ] {
             let file = if cfg!(windows) {
                 format!("{name}.exe")
             } else {

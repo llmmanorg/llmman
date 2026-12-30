@@ -808,7 +808,10 @@ fn test_temp_dir(tag: &str) -> PathBuf {
 /// launcher knows.
 fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     match i.name {
-        "copilot" | "droid" | "muse" => common::find_on_path_or_local_bin(i.binary),
+        "copilot" | "droid" | "muse" | "claude" | "codex" | "agy" | "aider" | "vibe" | "hermes" => {
+            common::find_on_path_or_local_bin(i.binary)
+        }
+        "kimi" => kimi::find_kimi(),
         "pool" => pool::find_pool(),
         "opencode" => opencode::find_opencode(),
         "omp" => omp::find_omp(),
