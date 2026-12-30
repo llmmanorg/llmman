@@ -52,7 +52,7 @@ pub(super) fn launch_kimi(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("kimi").ok_or_else(|| anyhow::anyhow!("kimi is not installed"))?;
+    let bin = find_on_path("kimi").ok_or_else(|| super::not_installed("kimi"))?;
     let server = server();
     let base_url = format!("{server}/v1");
     if model.is_empty() || models.is_empty() {
@@ -465,7 +465,7 @@ pub(super) fn check_kimi_args(model: Option<&str>, extra_args: &[String]) -> any
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let bin = find_on_path("kimi").ok_or_else(|| anyhow::anyhow!("kimi is not installed"))?;
+    let bin = find_on_path("kimi").ok_or_else(|| super::not_installed("kimi"))?;
     check_args(kimi_cli(&bin)?, model, extra_args)
 }
 

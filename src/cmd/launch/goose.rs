@@ -30,7 +30,7 @@ pub(super) fn launch_goose(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_goose().ok_or_else(|| anyhow::anyhow!("goose is not installed"))?;
+    let bin = find_goose().ok_or_else(|| super::not_installed("goose"))?;
     let host = server();
     let limits = GooseLimits::new("goose", model, extra_args, context_window, max_output)
         .yielding_to(|name| std::env::var(name));

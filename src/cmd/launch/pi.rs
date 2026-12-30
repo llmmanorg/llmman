@@ -28,7 +28,7 @@ pub(super) fn launch_pi(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("pi").ok_or_else(|| anyhow::anyhow!("pi is not installed"))?;
+    let bin = find_on_path("pi").ok_or_else(|| super::not_installed("pi"))?;
     write_pi_config(model, models)?;
     exec_with_env(&bin, extra_args, &[])
 }
