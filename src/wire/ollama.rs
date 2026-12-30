@@ -30,7 +30,7 @@ pub struct OllamaLineDecoder {
     pub timings: std::cell::Cell<Option<LlamaTimings>>,
     pub done_sent: std::cell::Cell<bool>,
     /// The upstream reported an error: nothing after it is a completion.
-    pub errored: std::cell::Cell<bool>,
+    pub error: std::cell::RefCell<Option<String>>,
     /// For `total_duration` and `load_duration`.
     pub started: Instant,
     pub load_duration: Duration,
@@ -45,23 +45,28 @@ impl OllamaLineDecoder {
             usage: std::cell::Cell::new(None),
             timings: std::cell::Cell::new(None),
             done_sent: std::cell::Cell::new(false),
-            errored: std::cell::Cell::new(false),
+            error: std::cell::RefCell::new(None),
             started,
             load_duration,
         }
     }
 
+    /// Error message reported by the upstream, if any.
+    pub fn error(&self) -> Option<String> {
+        self.error.borrow().clone()
+    }
+
     /// `None` for a line that is no SSE payload or has nothing to relay yet.
     pub fn decode(&self, line: &str) -> Option<OllamaDelta> {
         let payload = data_payload(line)?;
-        if self.errored.get() {
+        if self.error.borrow().is_some() {
             return None;
         }
         accumulate_tool_call_deltas(payload, &self.tool_calls_acc);
         if let Ok(chunk) = serde_json::from_str::<OAIChunk>(payload) {
-            if chunk.error.as_ref().is_some_and(|error| !error.is_null()) {
+            if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
                 if !self.done_sent.get() {
-                    self.errored.set(true);
+                    *self.error.borrow_mut() = Some(super::error_detail(error));
                 }
                 return None;
             }
@@ -100,7 +105,7 @@ impl OllamaLineDecoder {
     /// The end of the stream without `[DONE]`: the done chunk if a finish
     /// reason was seen, else nothing, as for a stream that reported an error.
     pub fn finish(&self) -> Option<OllamaDelta> {
-        if self.errored.get() || self.finish_reason.borrow().is_none() {
+        if self.error.borrow().is_some() || self.finish_reason.borrow().is_none() {
             return None;
         }
         (!self.done_sent.get()).then(|| self.done_delta(String::new(), None))
@@ -243,6 +248,7 @@ pub struct StreamConverter {
     endpoint: Endpoint,
     model: String,
     failed: bool,
+    error_sent: bool,
 }
 
 impl StreamConverter {
@@ -253,6 +259,7 @@ impl StreamConverter {
             endpoint,
             model: model.to_string(),
             failed: false,
+            error_sent: false,
         }
     }
 
@@ -294,12 +301,23 @@ impl StreamConverter {
 
     /// Translates one upstream SSE line, line ending already stripped.
     pub fn line(&mut self, line: &str) -> String {
-        self.ndjson(self.decoder.decode(line))
+        if self.error_sent {
+            return String::new();
+        }
+        let delta = self.decoder.decode(line);
+        if let Some(err) = self.decoder.error() {
+            self.error_sent = true;
+            return serde_json::json!({ "error": err }).to_string() + "\n";
+        }
+        self.ndjson(delta)
     }
 
     /// End of the stream: the `done` chunk if it ended without `[DONE]` after
     /// a finish reason, else nothing.
     pub fn finish(&mut self) -> String {
+        if self.error_sent {
+            return String::new();
+        }
         self.ndjson(self.decoder.finish())
     }
 
@@ -324,9 +342,9 @@ impl StreamConverter {
         if let Some(delta) = self.decoder.finish() {
             fold.push(delta);
         }
-        if self.decoder.errored.get() {
+        if let Some(err) = self.decoder.error() {
             self.failed = true;
-            return serde_json::json!({ "error": "the upstream reported an error" });
+            return serde_json::json!({ "error": err });
         }
         if !fold.done {
             self.failed = true;
@@ -835,11 +853,24 @@ mod tests {
         }
         out.push_str(&streaming.finish());
         assert!(!out.contains("\"done\":true"), "{out}");
+        let chunks: Vec<serde_json::Value> = out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[1], serde_json::json!({ "error": "overloaded" }));
 
         let mut folded = StreamConverter::new(Endpoint::Chat, "m");
         let body = folded.fold(lines);
         assert!(folded.failed());
-        assert!(body.get("error").is_some(), "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "overloaded" }));
+
+        // Error without a `.message` string falls back to the whole error value.
+        let mut raw_error = StreamConverter::new(Endpoint::Chat, "m");
+        let body = raw_error.fold([r#"data: {"error":{"code":503}}"#, "data: [DONE]"]);
+        assert!(raw_error.failed());
+        assert_eq!(body, serde_json::json!({ "error": r#"{"code":503}"# }));
 
         // Without the error line, a finish chunk then EOF still completes.
         let mut eof = StreamConverter::new(Endpoint::Chat, "m");

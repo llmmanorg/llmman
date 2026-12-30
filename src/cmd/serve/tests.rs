@@ -6112,10 +6112,13 @@ const MOCK_SSE: &str = concat!(
 /// serving `MOCK_SSE`, returning its content type and body. The fold
 /// tests alone would still pass if the branch, its content type, or a
 /// handler's flag forwarding regressed.
-async fn run_stream_ollama(streaming: bool) -> (String, String) {
+async fn run_stream_ollama_sse(
+    streaming: bool,
+    sse: &'static str,
+) -> Result<(String, String), AppError> {
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|| async { ([("content-type", "text/event-stream")], MOCK_SSE) }),
+        post(move || async move { ([("content-type", "text/event-stream")], sse) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -6148,14 +6151,19 @@ async fn run_stream_ollama(streaming: bool) -> (String, String) {
             metrics: delta.metrics,
         },
     )
-    .await
-    .expect("mock backend answers");
+    .await?;
 
     let ct = resp.headers()["content-type"].to_str().unwrap().to_string();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    (ct, String::from_utf8(body.to_vec()).unwrap())
+    Ok((ct, String::from_utf8(body.to_vec()).unwrap()))
+}
+
+async fn run_stream_ollama(streaming: bool) -> (String, String) {
+    run_stream_ollama_sse(streaming, MOCK_SSE)
+        .await
+        .expect("mock backend answers")
 }
 
 #[tokio::test]
@@ -6196,6 +6204,94 @@ async fn stream_ollama_true_returns_ndjson_chunks() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["eval_count"], 3);
     assert!(chunks[0].get("eval_count").is_none());
+}
+
+const MOCK_SSE_MIDSTREAM_ERROR: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n",
+    "data: {\"error\":{\"message\":\"overloaded\"}}\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\" ignored\"},\"finish_reason\":\"stop\"}]}\n",
+    "data: [DONE]\n",
+);
+
+const MOCK_SSE_MIDSTREAM_RAW_ERROR: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n",
+    "data: {\"error\":{\"code\":503,\"type\":\"server_error\"}}\n",
+    "data: [DONE]\n",
+);
+
+const MOCK_SSE_TRUNCATED: &str =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n";
+
+#[tokio::test]
+async fn stream_ollama_forwards_midstream_engine_error() {
+    // Non-streaming: 502 with error.message.
+    let err = run_stream_ollama_sse(false, MOCK_SSE_MIDSTREAM_ERROR)
+        .await
+        .expect_err("mid-stream error fails non-streaming reply");
+    assert_eq!(err.1, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.0.to_string(), "overloaded");
+
+    // Non-streaming without error.message: 502 with the whole error value.
+    let err = run_stream_ollama_sse(false, MOCK_SSE_MIDSTREAM_RAW_ERROR)
+        .await
+        .expect_err("raw mid-stream error fails non-streaming reply");
+    assert_eq!(err.1, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.0.to_string(), r#"{"code":503,"type":"server_error"}"#);
+
+    // Streaming: text chunk followed by one final {"error": "..."} line and nothing after.
+    let (content_type, body) = run_stream_ollama_sse(true, MOCK_SSE_MIDSTREAM_ERROR)
+        .await
+        .expect("streaming response starts before mid-stream error");
+    assert_eq!(content_type, "application/x-ndjson");
+    let chunks: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each line is valid JSON"))
+        .collect();
+    assert_eq!(chunks.len(), 2, "got {chunks:?}");
+    assert_eq!(chunks[0]["message"]["content"], "Hello");
+    assert_eq!(chunks[0]["done"], false);
+    assert_eq!(chunks[1], serde_json::json!({ "error": "overloaded" }));
+
+    // Streaming without error.message: falls back to whole error value.
+    let (_, body) = run_stream_ollama_sse(true, MOCK_SSE_MIDSTREAM_RAW_ERROR)
+        .await
+        .expect("streaming response starts before raw error");
+    let chunks: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each line is valid JSON"))
+        .collect();
+    assert_eq!(chunks.len(), 2, "got {chunks:?}");
+    assert_eq!(
+        chunks[1],
+        serde_json::json!({ "error": r#"{"code":503,"type":"server_error"}"# })
+    );
+}
+
+#[tokio::test]
+async fn stream_ollama_truncated_without_error_keeps_existing_behavior() {
+    let err = run_stream_ollama_sse(false, MOCK_SSE_TRUNCATED)
+        .await
+        .expect_err("truncated non-streaming reply fails with 502");
+    assert_eq!(err.1, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        err.0.to_string(),
+        "inference backend closed the connection before finishing"
+    );
+
+    let (_, body) = run_stream_ollama_sse(true, MOCK_SSE_TRUNCATED)
+        .await
+        .expect("truncated streaming reply returns chunks sent so far");
+    let chunks: Vec<serde_json::Value> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each line is valid JSON"))
+        .collect();
+    assert_eq!(chunks.len(), 1, "got {chunks:?}");
+    assert_eq!(chunks[0]["message"]["content"], "Hello");
+    assert_eq!(chunks[0]["done"], false);
+    assert!(chunks[0].get("error").is_none());
 }
 
 /// One model's unload counter from the process-wide registry; `0`
