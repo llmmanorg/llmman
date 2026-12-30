@@ -42,6 +42,8 @@ Use `llmman <command> --help` for details on a specific command.
 | `2` | A usage error, such as an unknown option. |
 
 * `list` exits `0` even when the local store is empty or no model matches.
+* `show` with `--license`, `--template` or `--verbose` exits `1` and leaves stdout empty
+  if the requested information is missing.
 * `config get` exits `1` if the key is unset.
 * `rm` exits `1` if any removal fails, even if it removed other models.
 * `ps` and `stop` exit `1` if the server is not running.
