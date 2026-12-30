@@ -76,6 +76,11 @@ pub fn run(args: &PsArgs) -> anyhow::Result<()> {
         .collect();
     models.sort_by(|a, b| a.name.cmp(&b.name));
 
+    // On stderr, so stdout stays as scripts expect.
+    if crate::daemon::os_picks_port() {
+        eprintln!("[llmman] llmman serve is on {origin}, the port the OS picked");
+    }
+
     if args.json {
         return crate::pager::emit("ps", &ps_json(&models)?, false);
     }
@@ -171,10 +176,6 @@ pub fn run(args: &PsArgs) -> anyhow::Result<()> {
             started_w = started_w,
         )?;
     }
-    // On stderr, so the table stays as scripts expect.
-    if crate::daemon::os_picks_port() {
-        eprintln!("[llmman] llmman serve is on {origin}, the port the OS picked");
-    }
     crate::pager::emit("ps", &out, !args.no_pager)
 }
 
@@ -186,7 +187,7 @@ fn node_label(node: Option<&str>) -> &str {
     node.split_once("://").map_or(node, |(_, rest)| rest)
 }
 
-/// `--json`: the same fields as `/api/ps`, in camelCase as `usage --json`.
+/// `--json`: `PsModel`'s fields in camelCase, as `usage --json`.
 fn ps_json(models: &[PsModel]) -> anyhow::Result<String> {
     Ok(format!("{}\n", serde_json::to_string_pretty(models)?))
 }
