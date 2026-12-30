@@ -93,6 +93,9 @@ pub(super) async fn stream_ollama<T: Serialize + Send + 'static>(
         if let Some(delta) = decoder.finish() {
             fold.push(delta);
         }
+        if let Some(err) = decoder.error() {
+            return Err(AppError(anyhow!("{err}"), StatusCode::BAD_GATEWAY));
+        }
         // bytes_to_lines reports a mid-response read failure as a clean end
         // of stream, so a missing terminal chunk is the only evidence the
         // backend died. Without this the caller gets 200 and `done: true`
@@ -108,6 +111,7 @@ pub(super) async fn stream_ollama<T: Serialize + Send + 'static>(
     }
 
     let decoder = OllamaLineDecoder::new(started.into_std(), load_duration);
+    let mut error_sent = false;
     // A trailing `None` closes a stream the backend ended without `[DONE]`.
     let stream = bytes_to_lines(resp)
         .map(Some)
@@ -116,13 +120,23 @@ pub(super) async fn stream_ollama<T: Serialize + Send + 'static>(
             // Moved into this closure purely to keep it alive until the
             // stream is dropped (see ActivityGuard), not referenced.
             let _activity = &activity;
+            if error_sent {
+                return Ok::<_, std::convert::Infallible>(Bytes::new());
+            }
             let delta = match line {
                 Some(line) => decoder.decode(&line),
                 None => decoder.finish(),
             };
-            let out = delta
-                .map(|delta| serde_json::to_string(&build_chunk(delta)).unwrap_or_default() + "\n")
-                .unwrap_or_default();
+            let out = if let Some(err) = decoder.error() {
+                error_sent = true;
+                serde_json::json!({ "error": err }).to_string() + "\n"
+            } else {
+                delta
+                    .map(|delta| {
+                        serde_json::to_string(&build_chunk(delta)).unwrap_or_default() + "\n"
+                    })
+                    .unwrap_or_default()
+            };
             Ok::<_, std::convert::Infallible>(Bytes::from(out))
         });
 

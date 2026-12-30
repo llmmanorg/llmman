@@ -883,16 +883,22 @@ fn failed_reply(failure: Failure) -> TranslatedResponse {
     }
 }
 
+/// What an upstream's `error` value says: its `message`, or all of it when it
+/// has none.
+fn error_detail(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map_or_else(|| error.to_string(), str::to_string)
+}
+
 /// An upstream's whole reply to a chat client that is handed it unchanged:
 /// the completion, or why it is not one.
 fn whole_chat_completion(body: &[u8]) -> TranslatedResponse {
     match serde_json::from_slice::<Value>(body) {
         Ok(value) if value.get("error").is_some_and(|error| !error.is_null()) => {
             let error = &value["error"];
-            let detail = error
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| error.to_string(), str::to_string);
+            let detail = error_detail(error);
             TranslatedResponse {
                 ok: false,
                 body: value,
