@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use anyhow::{anyhow, Context};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use reqwest::Client;
@@ -1964,17 +1964,43 @@ fn embed_inputs(input: &serde_json::Value) -> Result<Vec<String>, AppError> {
     }
 }
 
-/// Shared by both routes: load the model, refuse an `Engine::Mlx`
-/// backend, embed each input. Returns vectors in input order, total
-/// prompt tokens, and the load time.
-async fn embed_via_backend(
+struct EmbeddingBackend {
+    model: String,
+    target: Target,
+    guard: ActivityGuard,
+    loaded: Duration,
+    forward_options: bool,
+}
+
+impl EmbeddingBackend {
+    async fn forward<T: Serialize>(
+        self,
+        state: &AppState,
+        route: &str,
+        headers: &HeaderMap,
+        req: &T,
+    ) -> Result<Response, AppError> {
+        forward_ollama(
+            state,
+            &self.target,
+            route,
+            headers,
+            req,
+            &self.model,
+            self.guard,
+        )
+        .await
+    }
+}
+
+/// Selects the embedding backend and refuses engines that cannot embed.
+async fn resolve_embedding_backend(
     state: &AppState,
     headers: &HeaderMap,
     model_ref: &str,
-    inputs: &[String],
-    truncate: bool,
-    keep_alive: &Option<serde_json::Value>,
-) -> Result<(Vec<Vec<f32>>, u64, Duration), AppError> {
+    options: &Option<serde_json::Value>,
+    load_only: bool,
+) -> Result<EmbeddingBackend, AppError> {
     let mlx_unsupported = |model: &str| {
         AppError::status(
             StatusCode::NOT_IMPLEMENTED,
@@ -1984,7 +2010,7 @@ async fn embed_via_backend(
             ),
         )
     };
-    let task = if inputs.is_empty() {
+    let task = if load_only {
         inference::note_no_inference();
         Task::Other
     } else {
@@ -1998,10 +2024,9 @@ async fn embed_via_backend(
         }
     }
     let started = Instant::now();
-    // Nothing else of `LoadOptions`: OllamaEmbedRequest has no `options` blob.
     let opts = LoadOptions {
         stays: true,
-        ..LoadOptions::default()
+        ..opt_load_options(options)
     };
     let (model, target, guard) =
         ensure_model_for(state, model_ref, Some(headers), opts, task).await?;
@@ -2012,10 +2037,38 @@ async fn embed_via_backend(
     if let Some(refusal) = wire_refusal(&target, "/v1/embeddings") {
         return Err(AppError::status(StatusCode::NOT_IMPLEMENTED, refusal));
     }
+    // The peer's OpenAI route has no per-request load options. Send
+    // requests with either option to the peer's native Ollama handler.
+    let forward_options =
+        matches!(target, Target::Peer(_)) && (opts.ctx.is_some() || opts.threads.is_some());
+    Ok(EmbeddingBackend {
+        model,
+        target,
+        guard,
+        loaded,
+        forward_options,
+    })
+}
+
+/// Returns vectors in input order, any reported prompt tokens, and the load time.
+async fn embed_via_backend(
+    state: &AppState,
+    backend: EmbeddingBackend,
+    inputs: &[String],
+    truncate: bool,
+    keep_alive: &Option<serde_json::Value>,
+) -> Result<(Vec<Vec<f32>>, Option<u64>, Duration), AppError> {
+    let EmbeddingBackend {
+        model,
+        target,
+        guard,
+        loaded,
+        ..
+    } = backend;
     let keep_alive = resolve_keep_alive(keep_alive);
     if inputs.is_empty() {
         refresh_activity(guard, keep_alive).await;
-        return Ok((Vec::new(), 0, loaded));
+        return Ok((Vec::new(), None, loaded));
     }
     let _activity = begin_activity(guard, Some(keep_alive)).await;
     let wire_model = backend_wire_model(state, &target, &model).await;
@@ -2027,11 +2080,11 @@ async fn embed_via_backend(
         .iter()
         .map(|text| embed_one(state, &target, &model, &wire_model, text, truncate))
         .collect();
-    let results: Vec<(Vec<f32>, u64)> = futures::stream::iter(calls)
+    let results: Vec<_> = futures::stream::iter(calls)
         .buffered(EMBED_CONCURRENCY)
         .try_collect()
         .await?;
-    let total_tokens = results.iter().map(|(_, n)| n).sum();
+    let total_tokens = results.iter().filter_map(|(_, n)| *n).reduce(|a, b| a + b);
     let embeddings = results
         .into_iter()
         .map(|(mut v, _)| {
@@ -2067,7 +2120,7 @@ async fn embed_one(
     wire_model: &str,
     text: &str,
     truncate: bool,
-) -> Result<(Vec<f32>, u64), AppError> {
+) -> Result<(Vec<f32>, Option<u64>), AppError> {
     let result = post_embeddings(&state.0.client, target, wire_model, text).await;
     // A 501 means the model cannot embed even a shorter input.
     let result = match (target, result) {
@@ -2124,7 +2177,7 @@ async fn post_embeddings(
     target: &Target,
     wire_model: &str,
     text: &str,
-) -> Result<(Vec<f32>, u64), (StatusCode, String)> {
+) -> Result<(Vec<f32>, Option<u64>), (StatusCode, String)> {
     let resp = target
         .send(
             target.authorize(
@@ -2171,7 +2224,7 @@ async fn post_embeddings(
     if tokens.is_none() {
         inference::note_uncounted();
     }
-    Ok((vector, tokens.unwrap_or(0)))
+    Ok((vector, tokens))
 }
 
 /// Bounds the two token-conversion calls in `truncate_to_tokens`: both
@@ -2272,10 +2325,20 @@ pub(super) async fn handle_embed(
         req.model,
         inputs.len()
     );
-    let (mut embeddings, tokens, loaded) = embed_via_backend(
+    let backend = resolve_embedding_backend(
         &state,
         &headers,
         &req.model,
+        &req.options,
+        inputs.is_empty(),
+    )
+    .await?;
+    if backend.forward_options {
+        return backend.forward(&state, "/api/embed", &headers, &req).await;
+    }
+    let (mut embeddings, tokens, loaded) = embed_via_backend(
+        &state,
+        backend,
         &inputs,
         req.truncate != Some(false),
         &req.keep_alive,
@@ -2291,10 +2354,13 @@ pub(super) async fn handle_embed(
         embeddings,
         total_duration: started.elapsed().as_nanos() as u64,
         load_duration: loaded.as_nanos() as u64,
-        prompt_eval_count: tokens,
+        prompt_eval_count: tokens.unwrap_or_default(),
     })
     .into_response())
 }
+
+/// Carries prompt usage between peers alongside the legacy JSON reply.
+const PEER_PROMPT_TOKENS: &str = "x-llmman-prompt-tokens";
 
 /// Mirrors `ollama.EmbeddingsHandler`: one prompt, one `float64` vector.
 pub(super) async fn handle_embeddings(
@@ -2307,14 +2373,35 @@ pub(super) async fn handle_embeddings(
         req.model,
         req.prompt.len()
     );
+    let backend = resolve_embedding_backend(
+        &state,
+        &headers,
+        &req.model,
+        &req.options,
+        req.prompt.is_empty(),
+    )
+    .await?;
+    if backend.forward_options {
+        let mut response = backend
+            .forward(&state, "/api/embeddings", &headers, &req)
+            .await?;
+        let tokens = response.headers_mut().remove(PEER_PROMPT_TOKENS);
+        if let Some(tokens) = tokens
+            .filter(|_| response.status().is_success())
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+        {
+            inference::note_prompt(tokens);
+        }
+        return Ok(response);
+    }
     let inputs = if req.prompt.is_empty() {
-        Vec::new()
+        &[]
     } else {
-        vec![req.prompt.clone()]
+        std::slice::from_ref(&req.prompt)
     };
     let (embeddings, tokens, _loaded) =
-        embed_via_backend(&state, &headers, &req.model, &inputs, true, &req.keep_alive).await?;
-    inference::note_prompt(tokens);
+        embed_via_backend(&state, backend, inputs, true, &req.keep_alive).await?;
+    inference::note_prompt(tokens.unwrap_or_default());
     let embedding = embeddings
         .into_iter()
         .next()
@@ -2322,7 +2409,13 @@ pub(super) async fn handle_embeddings(
         .into_iter()
         .map(f64::from)
         .collect();
-    Ok(Json(OllamaEmbeddingsResponse { embedding }).into_response())
+    let mut response = Json(OllamaEmbeddingsResponse { embedding }).into_response();
+    if let Some(tokens) = tokens.filter(|_| headers.contains_key(aggregation::HOP)) {
+        response
+            .headers_mut()
+            .insert(PEER_PROMPT_TOKENS, HeaderValue::from(tokens));
+    }
+    Ok(response)
 }
 
 // -- Ollama options blob -----------------------------------------------------

@@ -216,6 +216,9 @@ When asked to compute embeddings for a GGUF with a known architecture but
 no pooling type, all three routes return `400` before loading it or evicting
 another model. They also return `400` and suggest an embedding model if a
 local engine returns `501`.
+Both Ollama embedding routes accept `options.num_ctx` and
+`options.num_thread` with the same load rules as `/api/chat` and
+`/api/generate`.
 `/api/embed` and `/v1/embeddings` honour `dimensions`: each vector
 is cut to that many values and re-normalised. An input longer than the
 model's context is cut to it by `/api/embed` (unless `truncate` is `false`)

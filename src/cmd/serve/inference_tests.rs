@@ -43,7 +43,8 @@ async fn engine(uri: axum::http::Uri, Json(request): Json<Value>) -> Response {
         let mut reply =
             json!({ "object": "list", "data": [{ "index": 0, "embedding": [1.0, 0.0] }] });
         if !told("UNCOUNTED") {
-            reply["usage"] = json!({ "prompt_tokens": 10, "total_tokens": 10 });
+            let tokens = if told("ZERO") { 0 } else { 10 };
+            reply["usage"] = json!({ "prompt_tokens": tokens, "total_tokens": tokens });
         }
         return Json(reply).into_response();
     }
@@ -271,6 +272,52 @@ async fn embeddings_count_their_prompt_and_time_no_token() {
         assert_eq!(of("generated_tokens_total"), 0.0, "{model}");
         assert_eq!(of("time_to_first_token_seconds_count"), 0.0, "{model}");
         assert_eq!(of("time_per_output_token_seconds_count"), 0.0, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_legacy_embedding_preserves_prompt_usage() {
+    let model = "docker.io/ai/legacy-peer-embedding:latest";
+    let peer = Daemon::new().await;
+    peer.load(model).await;
+    let store = tempfile::tempdir().unwrap();
+    let mut inner = test_inner(store.path().to_path_buf());
+    inner.peers = vec![peer.base.clone()];
+    let origin = serve_router_with(AppState(Arc::new(inner)), true).await;
+    let client = Client::new();
+
+    for (prompt, requests, tokens, without_usage) in [
+        ("hi", 1.0, 10.0, 0.0),
+        ("ZERO", 2.0, 10.0, 0.0),
+        ("UNCOUNTED", 3.0, 10.0, 1.0),
+        ("", 3.0, 10.0, 1.0),
+    ] {
+        let reply = client
+            .post(format!("{origin}/api/embeddings"))
+            .json(&json!({ "model": model, "prompt": prompt, "options": { "num_thread": 2 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key("x-llmman-prompt-tokens"));
+        let vector = if prompt.is_empty() {
+            &[][..]
+        } else {
+            &[1.0, 0.0]
+        };
+        assert_eq!(
+            reply.json::<Value>().await.unwrap(),
+            json!({ "embedding": vector })
+        );
+
+        for target in ["peer", "local"] {
+            finished(model, target, "ok", requests).await;
+            assert_eq!(value(model, target, "prompt_tokens_total", ""), tokens);
+            assert_eq!(
+                value(model, target, "inference_requests_without_usage_total", ""),
+                without_usage
+            );
+        }
     }
 }
 
