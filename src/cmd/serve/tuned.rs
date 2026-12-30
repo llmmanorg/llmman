@@ -617,7 +617,9 @@ fn flag_name(arg: &str) -> String {
     arg.split('=').next().unwrap_or(arg).replace('_', "-")
 }
 
-fn sets_any(args: &[String], flags: &[&str]) -> bool {
+/// Whether `args` holds one of `flags`, as `--flag`, `--flag=value` or, as
+/// the engines allow, `--flag_name`.
+pub(super) fn sets_any(args: &[String], flags: &[&str]) -> bool {
     args.iter()
         .any(|arg| flags.contains(&flag_name(arg).as_str()))
 }
