@@ -706,7 +706,20 @@ pub(crate) fn canonical_integration(name: &str) -> Option<&'static str> {
 }
 
 /// Other names a launch accepts, with the integration each one means.
-const INTEGRATION_ALIASES: &[(&str, &str)] = &[("copilot-cli", "copilot"), ("muse-code", "muse")];
+const INTEGRATION_ALIASES: &[(&str, &str)] = &[
+    ("copilot-cli", "copilot"),
+    ("muse-code", "muse"),
+    ("claude-code", "claude"),
+    ("gemini-cli", "gemini"),
+    ("antigravity", "agy"),
+    ("qwen-code", "qwen"),
+    ("kimi-code", "kimi"),
+    ("kimi-cli", "kimi"),
+    ("mistral-vibe", "vibe"),
+    ("grok-build", "grok"),
+    ("hermes-agent", "hermes"),
+    ("deepseek-harness", "dsh"),
+];
 
 /// The registry entry for a launch name, after resolving supported aliases.
 fn integration(name: &str) -> Option<&'static Integration> {
@@ -2807,12 +2820,15 @@ mod tests {
     fn an_alias_is_launched_as_the_integration_it_names() {
         for (alias, id) in INTEGRATION_ALIASES {
             for rest in [
+                &[],
                 &["--variant", "none"][..],
                 &["--variant", "high", "--", "--model", "x"],
-                &["--sandbox", "nvx", "--optimizer", "tk"],
             ] {
                 let refusal = |name: &str| {
-                    let argv = [&[name, "--model", "m"], rest].concat();
+                    // Some integrations accept these variants. Always pair the optimizer
+                    // with a sandbox so run stops before starting a daemon in that case.
+                    let guard = ["--sandbox", "nvx", "--optimizer", "tk"];
+                    let argv = [&[name, "--model", "m"], &guard[..], rest].concat();
                     run(&launch_args(&argv)).unwrap_err().to_string()
                 };
                 let expected = refusal(id);
@@ -2825,11 +2841,40 @@ mod tests {
     #[test]
     fn canonical_integration_resolves_case_and_aliases() {
         assert_eq!(canonical_integration("OpenCode"), Some("opencode"));
-        assert_eq!(canonical_integration("copilot-cli"), Some("copilot"));
-        assert_eq!(canonical_integration("Muse-Code"), Some("muse"));
+        for (alias, name) in [
+            ("copilot-cli", "copilot"),
+            ("Muse-Code", "muse"),
+            ("claude-code", "claude"),
+            ("gemini-cli", "gemini"),
+            ("antigravity", "agy"),
+            ("qwen-code", "qwen"),
+            ("kimi-code", "kimi"),
+            ("kimi-cli", "kimi"),
+            ("mistral-vibe", "vibe"),
+            ("grok-build", "grok"),
+            ("hermes-agent", "hermes"),
+            ("deepseek-harness", "dsh"),
+        ] {
+            assert_eq!(canonical_integration(alias), Some(name), "{alias}");
+        }
         assert_eq!(canonical_integration("nonesuch"), None);
         for i in INTEGRATIONS {
             assert_eq!(canonical_integration(i.name), Some(i.name));
+        }
+    }
+
+    #[test]
+    fn integration_aliases_do_not_shadow_other_names() {
+        let mut names: std::collections::HashSet<_> = INTEGRATIONS
+            .iter()
+            .map(|i| i.name.to_ascii_lowercase())
+            .collect();
+        for &(alias, target) in INTEGRATION_ALIASES {
+            assert!(
+                names.insert(alias.to_ascii_lowercase()),
+                "duplicate name: {alias}"
+            );
+            assert_eq!(canonical_integration(alias), Some(target), "{alias}");
         }
     }
 
