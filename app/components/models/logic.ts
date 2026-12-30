@@ -77,14 +77,18 @@ export function isPulled(name: string, local: readonly LocalModel[]): boolean {
   });
 }
 
+/** The local model holding variant `v`: exact match, or the `:latest` a tagless pull is stored under. */
+export function heldModel<M extends LocalModel>(v: Variant, local: readonly M[]): M | undefined {
+  const want = v.name.toLowerCase();
+  const exact = local.find((m) => m.id.toLowerCase() === want);
+  if (exact || !v.default) return exact;
+  const latest = `${repoOf(want)}:latest`;
+  return local.find((m) => m.id.toLowerCase() === latest);
+}
+
 /** Whether the store holds variant `v`: exactly, or as the `:latest` a tagless pull is stored under. */
 export function holds(v: Variant, local: readonly LocalModel[]): boolean {
-  const want = v.name.toLowerCase();
-  const latest = `${repoOf(want)}:latest`;
-  return local.some((m) => {
-    const id = m.id.toLowerCase();
-    return id === want || (v.default && id === latest);
-  });
+  return !!heldModel(v, local);
 }
 
 /** Local models, one row per repo, with the tags this computer holds. */
