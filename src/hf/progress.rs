@@ -20,6 +20,9 @@ struct Entry {
     /// For the client; drained by [`take_notices`].
     notices: Vec<String>,
     last_notice: Option<Instant>,
+    /// Whether the last notice was of an interruption, which holds back only
+    /// other interruptions.
+    last_was_interruption: bool,
     /// Pull over; kept only until its notices are taken.
     finished: bool,
 }
@@ -107,19 +110,26 @@ pub async fn scoped<F: std::future::Future>(key: &str, authenticated: bool, fut:
 }
 
 /// Queues `notice` for `key`, unless one was queued within [`NOTICE_INTERVAL`]
-/// or `key` is untracked.
+/// or `key` is untracked. A notice of an interruption does not count.
 pub fn notify(key: &str, notice: String) {
+    queue(key, notice, false);
+}
+
+fn queue(key: &str, notice: String, interruption: bool) {
     let mut state = STATE.lock().unwrap();
     let Some(entry) = state.get_mut(key) else {
         return;
     };
-    if entry
-        .last_notice
-        .is_some_and(|at| at.elapsed() < NOTICE_INTERVAL)
+    let holds_back = interruption || !entry.last_was_interruption;
+    if holds_back
+        && entry
+            .last_notice
+            .is_some_and(|at| at.elapsed() < NOTICE_INTERVAL)
     {
         return;
     }
     entry.last_notice = Some(Instant::now());
+    entry.last_was_interruption = interruption;
     entry.notices.push(notice);
 }
 
@@ -146,20 +156,22 @@ pub fn rate_limited(delay: Duration) {
 
 /// Notices the pull of this task that the download `label` names broke off,
 /// and that `attempt` starts after `delay`. A rate limit has just had its own
-/// notice, which holds this one back (see [`notify`]).
+/// notice, which holds this one back, and not the other way round.
 pub fn interrupted(label: &str, attempt: u32, delay: Duration) {
     let _ = CURRENT.try_with(|(key, _)| {
-        notify(key, interrupted_notice(label, attempt, delay));
+        queue(key, interrupted_notice(label, attempt, delay), true);
     });
 }
 
 fn interrupted_notice(label: &str, attempt: u32, delay: Duration) -> String {
     let file = label.strip_prefix("Pulling ").unwrap_or(label);
     let secs = delay.as_secs_f64().ceil() as u64;
+    let when = match secs {
+        0 => "now".to_string(),
+        _ => format!("in {secs}s"),
+    };
     let of = super::client::MAX_ATTEMPTS;
-    format!(
-        "download of {file} was interrupted, trying again in {secs}s (attempt {attempt} of {of})"
-    )
+    format!("download of {file} was interrupted, trying again {when} (attempt {attempt} of {of})")
 }
 
 /// The wait and, for an anonymous client, how to authenticate.
@@ -320,6 +332,24 @@ mod tests {
         let heard = take_notices(key);
         assert_eq!(heard.len(), 1, "{heard:?}");
         assert!(heard[0].contains("rate limited"), "{heard:?}");
+        done(key);
+    }
+
+    #[tokio::test]
+    async fn an_interruption_does_not_hide_the_rate_limit_after_it() {
+        let key = "test::interrupted_then_rate_limited";
+        reset(key, "pulling");
+        scoped(key, false, async {
+            interrupted("Pulling model.gguf", 2, Duration::from_secs(1));
+            rate_limited(Duration::from_secs(5));
+            rate_limited(Duration::from_secs(5)); // another part
+            interrupted("Pulling model.gguf", 3, Duration::from_secs(5));
+        })
+        .await;
+        let heard = take_notices(key);
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(heard[0].contains("interrupted"), "{heard:?}");
+        assert!(heard[1].contains("llmman login hf.co"), "{heard:?}");
         done(key);
     }
 
