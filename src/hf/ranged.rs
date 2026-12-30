@@ -249,6 +249,7 @@ async fn segment(
                 if attempt >= client::MAX_ATTEMPTS {
                     anyhow::bail!("{label}: range {from}-{end} ended short");
                 }
+                super::progress::interrupted(label, attempt + 1, Duration::ZERO);
             }
             Err(e) => {
                 let delay = match super::download::should_retry(&e, attempt) {
@@ -260,6 +261,7 @@ async fn segment(
                     attempt + 1,
                     client::MAX_ATTEMPTS
                 );
+                super::progress::interrupted(label, attempt + 1, delay);
                 tokio::time::sleep(delay).await;
             }
         }
@@ -555,7 +557,9 @@ mod tests {
     async fn a_range_that_ends_short_is_asked_for_again_from_where_it_stopped() {
         let body = sample(2 * 1024 * 1024 + 5);
         let s = serve(body.clone(), true, true, 1).await;
-        let (out, got, _) = run(&s, body.len(), 2).await;
+        let key = "hf-ranged-short";
+        crate::hf::progress::reset(key, "pulling");
+        let (out, got, _) = crate::hf::progress::scoped(key, true, run(&s, body.len(), 2)).await;
         let Outcome::Done(hex) = out else {
             panic!("ranges were served")
         };
@@ -563,5 +567,12 @@ mod tests {
         assert_eq!(got, body);
         let seen = s.requests.lock().unwrap();
         assert!(seen.len() > 2, "no range was asked for again: {seen:?}");
+        let heard = crate::hf::progress::take_notices(key);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(
+            heard[0].ends_with("was interrupted, trying again now (attempt 2 of 8)"),
+            "{heard:?}"
+        );
+        crate::hf::progress::done(key);
     }
 }
