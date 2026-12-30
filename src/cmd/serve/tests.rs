@@ -1024,6 +1024,34 @@ async fn a_remote_request_reaches_the_provider_as_plain_openai() {
     assert!(body.get("reasoning_effort").is_none(), "{body}");
 }
 
+/// A provider is asked for JSON in the prompt too; a local engine and a peer
+/// get the messages as written.
+#[tokio::test]
+async fn post_chat_asks_only_a_provider_for_json() {
+    let (origin, seen) = mock_peer(node(0, &[], &[])).await;
+    let port = origin.rsplit(':').next().unwrap().parse().unwrap();
+    for (target, messages) in [
+        (remote_target(&format!("{origin}/v1")), 2),
+        (Target::Local(port), 1),
+        (aggregation::target(&test_state(), origin.clone()), 1),
+    ] {
+        let mut req = OAIChatRequest {
+            messages: vec![OAIMessage::text("user", "List three colors")],
+            response_format: Some(serde_json::json!({ "type": "json_object" })),
+            ..Default::default()
+        };
+        let _body = post_chat(&Client::new(), &target, &mut req).await.unwrap();
+        let (_, _, body) = seen.lock().await.pop().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["messages"].as_array().unwrap().len(),
+            messages,
+            "{body}"
+        );
+        assert_eq!(body["response_format"]["type"], "json_object");
+    }
+}
+
 /// A mock Messages API: records requests, answers `/v1/messages` with
 /// `reply`, 404s everything else.
 async fn mock_anthropic(

@@ -4051,6 +4051,9 @@ async fn post_chat(
     } else {
         oai_req.repeat_penalty = None;
     }
+    if target.is_remote() {
+        crate::wire::openai::ask_for_json(oai_req);
+    }
     // Typed callers build their own chunks and never read the model.
     let upstream = send_chat_completion(client, target, &*oai_req, &oai_req.model).await?;
     chat_body(target, upstream).await
