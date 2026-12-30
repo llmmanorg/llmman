@@ -188,6 +188,21 @@ fn token_logprobs(choice: OAIChunkChoice) -> Option<Vec<TokenLogprob>> {
     (!logprobs.content.is_empty()).then_some(logprobs.content)
 }
 
+/// A reply's `logprobs` for a request's `top_logprobs`: without one, or with
+/// `0`, each token comes alone, as in Ollama. The engine is asked for one
+/// all the same, which is dropped here.
+pub fn reply_logprobs(
+    mut logprobs: Option<Vec<TokenLogprob>>,
+    top_logprobs: Option<i64>,
+) -> Option<Vec<TokenLogprob>> {
+    if top_logprobs.unwrap_or(0) == 0 {
+        for token in logprobs.iter_mut().flatten() {
+            token.top_logprobs.clear();
+        }
+    }
+    logprobs
+}
+
 /// Ollama's `done_reason`: `length` or `stop`, a tool-calling turn included.
 pub fn ollama_done_reason(finish_reason: &str) -> String {
     match finish_reason {
@@ -271,6 +286,7 @@ pub struct StreamConverter {
     decoder: OllamaLineDecoder,
     endpoint: Endpoint,
     model: String,
+    top_logprobs: Option<i64>,
     failed: bool,
     error_sent: bool,
 }
@@ -282,13 +298,21 @@ impl StreamConverter {
             decoder: OllamaLineDecoder::new(Instant::now(), Duration::ZERO),
             endpoint,
             model: model.to_string(),
+            top_logprobs: None,
             failed: false,
             error_sent: false,
         }
     }
 
+    /// The request's `top_logprobs`, for [`reply_logprobs`].
+    pub fn top_logprobs(mut self, top_logprobs: Option<i64>) -> Self {
+        self.top_logprobs = top_logprobs;
+        self
+    }
+
     fn chunk(&self, delta: OllamaDelta) -> serde_json::Value {
         let created_at = super::ids::now_rfc3339();
+        let logprobs = reply_logprobs(delta.logprobs, self.top_logprobs);
         let chunk = match self.endpoint {
             Endpoint::Chat => serde_json::to_value(OllamaChatChunk {
                 model: self.model.clone(),
@@ -302,7 +326,7 @@ impl StreamConverter {
                 },
                 done: delta.done,
                 done_reason: delta.done_reason,
-                logprobs: delta.logprobs,
+                logprobs,
                 metrics: delta.metrics,
             }),
             Endpoint::Generate => serde_json::to_value(OllamaGenerateChunk {
@@ -312,7 +336,7 @@ impl StreamConverter {
                 thinking: delta.thinking,
                 done: delta.done,
                 done_reason: delta.done_reason,
-                logprobs: delta.logprobs,
+                logprobs,
                 metrics: delta.metrics,
             }),
         };
@@ -444,6 +468,21 @@ pub fn check_format(format: &Option<serde_json::Value>) -> anyhow::Result<()> {
     }
 }
 
+/// Ollama's 400 for a `top_logprobs` out of range, with `logprobs` or not.
+pub fn check_top_logprobs(top_logprobs: Option<i64>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (0..=20).contains(&top_logprobs.unwrap_or(0)),
+        "top_logprobs must be between 0 and 20"
+    );
+    Ok(())
+}
+
+/// The `top_logprobs` to ask the engine for. At least one: llama-server lists
+/// 20 when it is left out, and sends no `logprobs` at all for `0`.
+fn engine_top_logprobs(logprobs: bool, top_logprobs: Option<i64>) -> Option<i64> {
+    logprobs.then(|| top_logprobs.unwrap_or(0).max(1))
+}
+
 /// The chat completion for an `/api/chat` request. `think` is the request's
 /// after the model's own levels are applied ([`crate::reasoning::resolve_think`]).
 pub fn chat_request(
@@ -461,7 +500,7 @@ pub fn chat_request(
         tools: req.tools.clone(),
         response_format: format_to_response_format(&req.format),
         logprobs: req.logprobs.then_some(true),
-        top_logprobs: req.top_logprobs.filter(|_| req.logprobs),
+        top_logprobs: engine_top_logprobs(req.logprobs, req.top_logprobs),
         ..options_to_oai(&req.options)
     }
 }
@@ -542,7 +581,7 @@ pub fn generate_request(
         tools: None,
         response_format: format_to_response_format(&req.format),
         logprobs: req.logprobs.then_some(true),
-        top_logprobs: req.top_logprobs.filter(|_| req.logprobs),
+        top_logprobs: engine_top_logprobs(req.logprobs, req.top_logprobs),
         ..options_to_oai(&req.options)
     }
 }
@@ -967,7 +1006,7 @@ mod tests {
         let finish = r#"data: {"choices":[{"delta":{},"finish_reason":"stop","logprobs":null}]}"#;
         let end = [finish.to_string(), "data: [DONE]".to_string()];
         let stream = |lines: &[String]| -> Vec<serde_json::Value> {
-            let mut converter = StreamConverter::new(Endpoint::Chat, "m");
+            let mut converter = StreamConverter::new(Endpoint::Chat, "m").top_logprobs(Some(2));
             let mut out: String = lines.iter().map(|line| converter.line(line)).collect();
             out.push_str(&converter.finish());
             out.lines()
@@ -995,12 +1034,28 @@ mod tests {
         assert_eq!(chunks[3]["done"], true);
         assert!(chunks[3].get("logprobs").is_none(), "{}", chunks[3]);
 
-        let body = StreamConverter::new(Endpoint::Generate, "m").fold(&lines);
+        let body = StreamConverter::new(Endpoint::Generate, "m")
+            .top_logprobs(Some(2))
+            .fold(&lines);
         assert_eq!(body["response"], "Hi!");
         assert_eq!(
             body["logprobs"],
             serde_json::json!([ollama("Hi", -0.25), ollama("!", -1.5)])
         );
+
+        // No `top_logprobs`, or `0`: the tokens alone.
+        for top_logprobs in [None, Some(0)] {
+            let body = StreamConverter::new(Endpoint::Chat, "m")
+                .top_logprobs(top_logprobs)
+                .fold(&lines);
+            assert_eq!(
+                body["logprobs"],
+                serde_json::json!([
+                    { "token": "Hi", "logprob": -0.25, "bytes": [72, 105] },
+                    { "token": "!", "logprob": -1.5, "bytes": [33] }
+                ])
+            );
+        }
 
         // A request that did not ask: `null`, as OpenAI sends it, or no key.
         let mut plain = vec![
@@ -1022,7 +1077,8 @@ mod tests {
     }
 
     /// The engine is asked for `logprobs` only by a request that sets it:
-    /// llama-server refuses a `top_logprobs` that comes alone.
+    /// llama-server refuses a `top_logprobs` that comes alone. It is always
+    /// asked for at least one of the likeliest tokens.
     #[test]
     fn logprobs_reach_the_engine_only_when_asked_for() {
         let chat = |extra: serde_json::Value| {
@@ -1036,9 +1092,14 @@ mod tests {
         let asked = chat(serde_json::json!({ "logprobs": true, "top_logprobs": 3 }));
         assert_eq!(asked["logprobs"], true);
         assert_eq!(asked["top_logprobs"], 3);
-        let bare = chat(serde_json::json!({ "logprobs": true }));
-        assert_eq!(bare["logprobs"], true);
-        assert!(bare.get("top_logprobs").is_none());
+        for tokens_alone in [
+            serde_json::json!({ "logprobs": true }),
+            serde_json::json!({ "logprobs": true, "top_logprobs": 0 }),
+        ] {
+            let oai = chat(tokens_alone);
+            assert_eq!(oai["logprobs"], true);
+            assert_eq!(oai["top_logprobs"], 1);
+        }
         for not_asked in [
             serde_json::json!({}),
             serde_json::json!({ "logprobs": false, "top_logprobs": 3 }),

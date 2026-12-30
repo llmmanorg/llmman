@@ -2603,6 +2603,33 @@ async fn generate_refuses_what_it_cannot_render() {
     assert!(!req.raw);
 }
 
+/// Ollama's own range and message, on both routes, before a model is loaded.
+#[tokio::test]
+async fn ollama_routes_refuse_a_top_logprobs_out_of_range() {
+    for top_logprobs in [-1, 21] {
+        let body = serde_json::json!({
+            "model": "docker.io/ai/m", "prompt": "x", "logprobs": true, "top_logprobs": top_logprobs,
+            "messages": [{ "role": "user", "content": "x" }],
+        });
+        let req: OllamaGenerateRequest = serde_json::from_value(body.clone()).unwrap();
+        let generate =
+            handle_ollama_generate(State(test_state()), HeaderMap::new(), Json(req)).await;
+        let chat = handle_ollama_chat(
+            State(test_state()),
+            HeaderMap::new(),
+            Json(chat_request(body)),
+        )
+        .await;
+        for reply in [generate, chat] {
+            let Err(err) = reply else {
+                panic!("{top_logprobs} accepted");
+            };
+            assert_eq!(err.1, StatusCode::BAD_REQUEST);
+            assert_eq!(err.0.to_string(), "top_logprobs must be between 0 and 20");
+        }
+    }
+}
+
 #[test]
 fn ollama_message_to_oai_sends_wav_as_input_audio() {
     use base64::Engine as _;

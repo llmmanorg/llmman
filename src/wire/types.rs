@@ -68,9 +68,10 @@ pub struct OllamaChatRequest {
     /// Asks for each token's log probability, as `logprobs` on the reply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub logprobs: bool,
-    /// How many of the likeliest tokens to list beside each one.
+    /// How many of the likeliest tokens to list beside each one, 0 to 20;
+    /// signed so that a negative one gets that message too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u32>,
+    pub top_logprobs: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,7 +108,7 @@ pub struct OllamaGenerateRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub logprobs: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u32>,
+    pub top_logprobs: Option<i64>,
 }
 
 /// Ollama's `format` as an OpenAI `response_format`: `"json"` is JSON-object
@@ -354,7 +355,7 @@ pub struct OAIChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u32>,
+    pub top_logprobs: Option<i64>,
     /// `{"include_usage": true}` for a typed request, which buys the counts
     /// of Ollama's `done` chunk.
     #[serde(skip_serializing_if = "Option::is_none")]

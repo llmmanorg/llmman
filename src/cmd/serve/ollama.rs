@@ -1665,6 +1665,12 @@ fn check_format(format: &Option<serde_json::Value>) -> Result<(), AppError> {
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
 }
 
+/// Ollama's 400 for a `top_logprobs` outside 0 to 20.
+fn check_top_logprobs(top_logprobs: Option<i64>) -> Result<(), AppError> {
+    wire_ollama::check_top_logprobs(top_logprobs)
+        .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
+}
+
 pub(super) async fn handle_ollama_chat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1677,6 +1683,7 @@ pub(super) async fn handle_ollama_chat(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_top_logprobs(req.top_logprobs)?;
     if req.messages.is_empty() {
         inference::note_no_inference();
     }
@@ -1758,6 +1765,7 @@ async fn ollama_chat_to(
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
     let mut oai = wire_ollama::chat_request(req, wire_model, &think);
     apply_think_budget(state, &target, &think, &mut oai).await;
+    let top_logprobs = req.top_logprobs;
     stream_ollama(
         req.stream,
         state.0.client.clone(),
@@ -1778,7 +1786,7 @@ async fn ollama_chat_to(
             },
             done: delta.done,
             done_reason: delta.done_reason,
-            logprobs: delta.logprobs,
+            logprobs: wire_ollama::reply_logprobs(delta.logprobs, top_logprobs),
             metrics: delta.metrics,
         },
     )
@@ -1825,6 +1833,7 @@ pub(super) async fn handle_ollama_generate(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_top_logprobs(req.top_logprobs)?;
     if req.prompt.is_empty() {
         inference::note_no_inference();
     }
@@ -1925,6 +1934,7 @@ async fn ollama_generate_to(
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
     let mut oai = wire_ollama::generate_request(req, wire_model, &think);
     apply_think_budget(state, &target, &think, &mut oai).await;
+    let top_logprobs = req.top_logprobs;
     stream_ollama(
         req.stream,
         state.0.client.clone(),
@@ -1940,7 +1950,7 @@ async fn ollama_generate_to(
             thinking: delta.thinking,
             done: delta.done,
             done_reason: delta.done_reason,
-            logprobs: delta.logprobs,
+            logprobs: wire_ollama::reply_logprobs(delta.logprobs, top_logprobs),
             metrics: delta.metrics,
         },
     )

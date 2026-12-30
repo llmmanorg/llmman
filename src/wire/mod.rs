@@ -382,6 +382,9 @@ pub struct ReplyContext {
     pub json_tool: Option<String>,
     /// Which Ollama endpoint the request was.
     pub ollama: Option<ollama::Endpoint>,
+    /// An Ollama request's `top_logprobs`: how many of the likeliest tokens
+    /// the reply lists beside each one.
+    pub top_logprobs: Option<i64>,
     /// Bounds on the reply: the longest line of the upstream's stream for
     /// every dialect, and for a Responses client also the most tool calls and
     /// the most bytes the reply may hold. Unbounded when `None`.
@@ -532,6 +535,8 @@ fn ollama_to_chat(
         let req: OllamaChatRequest = serde_json::from_value(body.clone())?;
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
+        ollama::check_top_logprobs(req.top_logprobs)?;
+        reply.top_logprobs = req.top_logprobs;
         let chat = ollama::chat_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Chat, req.stream)
     } else {
@@ -541,6 +546,8 @@ fn ollama_to_chat(
         }
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
+        ollama::check_top_logprobs(req.top_logprobs)?;
+        reply.top_logprobs = req.top_logprobs;
         let chat = ollama::generate_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Generate, req.stream)
     };
@@ -617,10 +624,13 @@ impl Transcoder {
                 reply.tool_names.clone(),
             ))),
             Dialect::Gemini => Mode::Convert(Box::new(gemini::StreamConverter::new())),
-            Dialect::Ollama => Mode::Convert(Box::new(ollama::StreamConverter::new(
-                reply.ollama.unwrap_or(ollama::Endpoint::Chat),
-                &reply.model,
-            ))),
+            Dialect::Ollama => Mode::Convert(Box::new(
+                ollama::StreamConverter::new(
+                    reply.ollama.unwrap_or(ollama::Endpoint::Chat),
+                    &reply.model,
+                )
+                .top_logprobs(reply.top_logprobs),
+            )),
         };
         Self {
             dialect: dialect_out,
@@ -1474,6 +1484,41 @@ mod tests {
         }
         let ok = json!({ "model": "m", "prompt": "prefix", "raw": false, "suffix": "" });
         assert!(translate_request(Dialect::Ollama, Wire::OpenAi, &ok, &target).is_ok());
+    }
+
+    /// An Ollama request's `top_logprobs` reaches the reply, and one out of
+    /// range is refused, `logprobs` or not.
+    #[test]
+    fn an_ollama_top_logprobs_is_checked_and_shapes_the_reply() {
+        let target = Target::new("up");
+        for route in [json!({ "messages": [] }), json!({ "prompt": "hi" })] {
+            let translate = |top_logprobs: i64, logprobs: bool| {
+                let mut body = route.clone();
+                body["model"] = json!("m");
+                body["logprobs"] = json!(logprobs);
+                body["top_logprobs"] = json!(top_logprobs);
+                translate_request(Dialect::Ollama, Wire::OpenAi, &body, &target)
+            };
+            for bad in [-1, 21] {
+                for logprobs in [true, false] {
+                    let err = translate(bad, logprobs).unwrap_err();
+                    assert_eq!(err.to_string(), "top_logprobs must be between 0 and 20");
+                }
+            }
+            for (top_logprobs, listed) in [(0, false), (1, true), (20, true)] {
+                let reply = translate(top_logprobs, true).unwrap().reply;
+                let mut transcoder = Transcoder::new(Dialect::Ollama, Wire::OpenAi, &reply, true);
+                let piece = json!({ "choices": [{ "delta": { "content": "Hi" }, "logprobs": { "content": [{
+                    "token": "Hi", "logprob": -0.5,
+                    "top_logprobs": [{ "token": "Hi", "logprob": -0.5 }]
+                }] } }] });
+                let line = transcoder.feed(format!("data: {piece}\n\n").as_bytes());
+                let line: Value = serde_json::from_slice(&line).unwrap();
+                let token = &line["logprobs"][0];
+                assert_eq!(token["logprob"], -0.5, "{line}");
+                assert_eq!(token.get("top_logprobs").is_some(), listed, "{line}");
+            }
+        }
     }
 
     /// A chat request that is not an object is an error to answer, not a
