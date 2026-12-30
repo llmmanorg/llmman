@@ -7,7 +7,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -162,6 +164,10 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
 /// a crash mid-write gets its newline first, so it costs only itself.
 /// One append at a time: another's half-written line looks like such a tail.
 pub fn append_line<T: Serialize>(path: &Path, entry: &T) -> std::io::Result<()> {
+    append_json(path, &serde_json::to_vec(entry)?)
+}
+
+fn append_json(path: &Path, json: &[u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _appending = APPENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,7 +179,7 @@ pub fn append_line<T: Serialize>(path: &Path, entry: &T) -> std::io::Result<()> 
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path)?;
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(json.len() + 2);
     if file.seek(SeekFrom::End(-1)).is_ok() {
         let mut last = [0u8];
         file.read_exact(&mut last)?;
@@ -181,14 +187,101 @@ pub fn append_line<T: Serialize>(path: &Path, entry: &T) -> std::io::Result<()> 
             line.push(b'\n');
         }
     }
-    serde_json::to_writer(&mut line, entry)?;
+    line.extend_from_slice(json);
     line.push(b'\n');
     file.write_all(&line)
 }
 
+/// What the writer thread is sent.
+enum Job {
+    Append {
+        name: &'static str,
+        path: PathBuf,
+        json: Vec<u8>,
+    },
+    /// Answered once everything queued before it is written.
+    Flush(SyncSender<()>),
+}
+
+/// Lines, and bytes of them, that may wait for the disk before a request
+/// waits for them.
+const MAX_QUEUED: usize = 1024;
+const MAX_QUEUED_BYTES: usize = 16 << 20;
+
+static QUEUED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static WRITER: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+
+/// [`append_line`] on a thread of its own, in order: a busy disk can hold up
+/// even one line for over a second, and with it every request on the
+/// caller's worker. A failure is a warning about `name`.
+pub fn append_later<T: Serialize>(name: &'static str, path: &Path, entry: &T) {
+    let json = match serde_json::to_vec(entry) {
+        Ok(json) => json,
+        Err(e) => return warn(name, path, &e.into()),
+    };
+    let writer = WRITER.get_or_init(|| {
+        let (jobs, queue) = std::sync::mpsc::sync_channel(MAX_QUEUED);
+        std::thread::Builder::new()
+            .name("log-writer".to_string())
+            .spawn(move || queue.into_iter().for_each(run))
+            .ok()
+            .map(|_| jobs)
+    });
+    let size = json.len();
+    if QUEUED_BYTES.fetch_add(size, Ordering::Relaxed) + size > MAX_QUEUED_BYTES {
+        flush();
+    }
+    let path = path.to_path_buf();
+    let job = Job::Append { name, path, json };
+    // Without its thread, written here.
+    let unsent = match writer {
+        Some(jobs) => jobs.send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = unsent {
+        run(job);
+    }
+}
+
+fn run(job: Job) {
+    match job {
+        Job::Append { name, path, json } => {
+            if let Err(e) = append_json(&path, &json) {
+                warn(name, &path, &e);
+            }
+            QUEUED_BYTES.fetch_sub(json.len(), Ordering::Relaxed);
+        }
+        Job::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
+fn warn(name: &str, path: &Path, e: &std::io::Error) {
+    // Not `eprintln!`: its panic on a closed stderr would end the writer.
+    let _ = writeln!(
+        std::io::stderr(),
+        "[llmman] warning: {name} {}: {e}",
+        path.display()
+    );
+}
+
+/// Waits until every line given to [`append_later`] so far is written.
+pub fn flush() {
+    let Some(Some(jobs)) = WRITER.get() else {
+        return;
+    };
+    let (done, written) = std::sync::mpsc::sync_channel(1);
+    if jobs.send(Job::Flush(done)).is_ok() {
+        let _ = written.recv();
+    }
+}
+
 /// Every line, oldest first. A missing file is an empty log; a line
-/// that doesn't parse (a torn write, a hand edit) is skipped.
+/// that doesn't parse (a torn write, a hand edit) is skipped. Includes
+/// what this process still had queued.
 pub fn read_lines<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
+    flush();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -223,6 +316,33 @@ mod tests {
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log.lines().count(), 400);
         assert_eq!(read_lines::<String>(&path).unwrap(), vec![text; 400]);
+    }
+
+    /// A full pipe nobody reads holds up its writer, as a busy disk does.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_up_append_does_not_hold_up_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipe, log) = (dir.path().join("pipe"), dir.path().join("log.jsonl"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (queued, returned) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn({
+            let (pipe, log) = (pipe.clone(), log.clone());
+            move || {
+                append_later("test log", &pipe, &"x".repeat(1 << 20));
+                append_later("test log", &log, &1);
+                append_later("test log", &log, &2);
+                queued.send(()).unwrap();
+            }
+        });
+        let waited = returned.recv_timeout(std::time::Duration::from_secs(10));
+        let written_early = log.exists();
+        assert_eq!(std::fs::read(&pipe).unwrap().len(), (1 << 20) + 3);
+        caller.join().unwrap();
+        assert!(waited.is_ok(), "the caller waited for the disk");
+        assert!(!written_early, "the pipe did not hold up the writer");
+        assert_eq!(read_lines::<u32>(&log).unwrap(), [1, 2]);
     }
 
     fn prompt(body: &str) -> String {

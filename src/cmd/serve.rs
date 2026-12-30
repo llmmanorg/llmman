@@ -5108,14 +5108,10 @@ async fn record_prompt(State(state): State<AppState>, req: Request, next: Next) 
         if let Some(model) = selected_model {
             entry.model = model;
         }
-        match crate::promptlog::append(log, &entry) {
-            Ok(()) => {
-                parts
-                    .extensions
-                    .insert(crate::promptlog::PromptId(entry.id));
-            }
-            Err(e) => eprintln!("[llmman] warning: prompt log {}: {e}", log.display()),
-        }
+        crate::promptlog::append_later("prompt log", log, &entry);
+        parts
+            .extensions
+            .insert(crate::promptlog::PromptId(entry.id));
     }
     next.run(Request::from_parts(parts, Body::from(body))).await
 }
@@ -5338,6 +5334,8 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     // among it. Container stops run on threads of their own: wait for them
     // here, so none is cut off by the process exiting.
     drop(runtime);
+    // After the tasks: a reply cut off by the stop still logs its usage.
+    crate::promptlog::flush();
     crate::container::wait_for_stops(CONTAINER_STOP_WAIT);
     served
 }
