@@ -3130,6 +3130,14 @@ async fn resolve_target(
     let user_llama_args = backend::llama_extra_args_from_env();
     let mut llama_extra_args;
     let tunable = !(ds4 || speech || decision || embedding_ctx.is_some());
+    let mut full_window = match &gguf_info {
+        Some(info) if tunable => {
+            // A container does not get llmman's environment.
+            let inherits_env = state.0.runtime.ociman().await?.is_none();
+            backend::llama_wants_full_window(info, num_parallel, &user_llama_args, inherits_env)
+        }
+        _ => false,
+    };
     let mut attempt = tuned::Attempt {
         profile: true,
         bundled_draft: true,
@@ -3142,6 +3150,9 @@ async fn resolve_target(
         // Before the user's own, which therefore win.
         let tuned_args = tuned.as_ref().map_or(&[][..], |t| &t.args);
         llama_extra_args = [tuned_args, &user_llama_args].concat();
+        if full_window {
+            llama_extra_args.insert(0, "--swa-full".into());
+        }
         eprintln!("[llmman] loading {model_ref} on port {port}");
         // See backend_ctx_size's doc comment — the value actually
         // forwarded as --ctx-size, scaled up for num_parallel.
@@ -3154,7 +3165,8 @@ async fn resolve_target(
             ctx_size: scaled_ctx_size,
             flash_attention: state.0.flash_attention.as_deref(),
             kv_cache_type: state.0.kv_cache_type.as_deref(),
-            context_shift,
+            // Slots that share a prompt cannot shift it.
+            context_shift: context_shift && !full_window,
             split_mode,
             num_parallel,
             embeddings: embedding_ctx.is_some(),
@@ -3417,14 +3429,22 @@ async fn resolve_target(
         let default_draft = tuned.as_ref().is_some_and(|t| t.is_draft_by_default());
         let ready = tokio::select! {
             biased;
-            // The model would be slower or have less context than without it.
-            () = async { tail.unwrap().short_of_memory().await }, if default_draft && tail.is_some() => {
-                Err(anyhow!("not enough free memory for both"))
+            // The model would be slower or have less context than without them.
+            () = async { tail.unwrap().short_of_memory().await }, if (full_window || default_draft) && tail.is_some() => {
+                // In words looks_like_oom knows.
+                Err(anyhow!("not enough memory for all of it"))
             }
             ready = wait_for_ready(&state.0.client, port, &mut process, tail) => ready,
         };
         match ready {
             Ok(()) => break,
+            // Only prompts that arrive together need it: the first to go.
+            Err(e) if full_window && looks_like_oom(&e.to_string()) => {
+                let _ = process.stop_and_wait().await;
+                eprintln!("[llmman] {model_ref}: loading it without --swa-full: {e:#}");
+                full_window = false;
+                port = find_free_port()?;
+            }
             // The engine may be too old for this kind of draft model. An error
             // on the model itself would only come again, unless it is memory.
             Err(e)

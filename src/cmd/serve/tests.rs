@@ -9609,6 +9609,61 @@ async fn a_load_that_fails_with_the_bundled_draft_is_tried_once_without_it() {
     }
 }
 
+/// A model with a sliding window is loaded with all of it in memory. What does
+/// not fit goes one by one: that first, then the bundled draft.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_short_of_memory_drops_the_full_window_before_the_draft() {
+    if !tuned::uses_bundled_draft(crate::tune::Engine::LlamaServer) {
+        return;
+    }
+    let no_room = "echo '0.01.000.000 I common_params_fit_impl: cannot meet free memory \
+                   target of 1024 MiB, need to reduce device memory by 500 MiB' >&2";
+    let window_too_big = format!("case \"$*\" in *--swa-full*) {no_room};; esac");
+    // For each start, whether it had the full window and the draft.
+    let all = [(true, true), (false, true), (false, false)];
+    for (name, with_draft, starts) in [
+        ("window-fits", ":", &all[..1]),
+        ("window-no-room", &window_too_big, &all[..2]),
+        ("window-draft-no-room", no_room, &all[..]),
+    ] {
+        let fake = FakeLlamaServer::with_spec_type(name, with_draft);
+        let state = fake.state();
+        let context = fake.dir.join("context");
+        std::fs::create_dir(&context).unwrap();
+        for (file, arch) in [("m.gguf", "llama"), ("dflash-m.gguf", "dflash")] {
+            let arch = [("general.architecture", arch)];
+            let keys = [
+                ("llama.context_length", 4096),
+                ("llama.attention.sliding_window", 512),
+            ];
+            let gguf = crate::gguf::test_gguf_bytes_raw(&keys, &arch, &[], &["blk.0.weight"]);
+            std::fs::write(context.join(file), gguf).unwrap();
+        }
+        let model = "example.invalid/with-window:v1";
+        OciStore::open(&state.0.store_path)
+            .unwrap()
+            .build(&context, model, &Default::default(), true)
+            .unwrap();
+
+        let opts = LoadOptions::default();
+        let loaded = ensure_model_for(&state, model, None, opts, Task::Other).await;
+        let log = std::fs::read_to_string(&fake.log).unwrap();
+        let had = |line: &str, flag: &str| line.split(' ').any(|arg| arg == flag);
+        let seen: Vec<_> = log
+            .lines()
+            .map(|l| (had(l, "--swa-full"), had(l, "--spec-type")))
+            .collect();
+        assert_eq!(seen, starts, "{name}: {log}");
+        for line in log.lines() {
+            // The slots share no prompt with both.
+            let shifts = had(line, "--context-shift");
+            assert_eq!(shifts, !had(line, "--swa-full"), "{name}: {line}");
+        }
+        assert!(loaded.is_ok(), "{name}");
+    }
+}
+
 /// `num_ctx` is the window a model is loaded with (cut to the trained
 /// context); a different one reloads it, while none uses what is loaded.
 #[cfg(unix)]

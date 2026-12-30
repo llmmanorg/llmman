@@ -820,6 +820,33 @@ pub(super) fn llama_sets_slot_context(extra: &[String], inherits_env: bool) -> b
         .any(|(flag, env)| llama_sets(extra, flag, inherits_env.then_some(*env)))
 }
 
+/// Whether llama-server gets `--swa-full`, which keeps the whole context in
+/// memory for layers with a sliding attention window.
+///
+/// Without it the slots of such a model cannot share the start of a prompt.
+/// They also need one KV cache, which the engine's own slot count brings, and
+/// neither context shifting nor `--cache-reuse`.
+pub(super) fn llama_wants_full_window(
+    info: &crate::gguf::Info,
+    num_parallel: Option<u32>,
+    extra: &[String],
+    inherits_env: bool,
+) -> bool {
+    let window = info
+        .architecture()
+        .and_then(|arch| info.u64(&format!("{arch}.attention.sliding_window")));
+    window.is_some_and(|tokens| tokens > 0)
+        && num_parallel.is_none()
+        && !llama_sets_slot_context(extra, inherits_env)
+        && ![
+            ("--swa-full", "LLAMA_ARG_SWA_FULL"),
+            ("--context-shift", "LLAMA_ARG_CONTEXT_SHIFT"),
+            ("--cache-reuse", "LLAMA_ARG_CACHE_REUSE"),
+        ]
+        .iter()
+        .any(|(flag, env)| llama_sets(extra, flag, inherits_env.then_some(*env)))
+}
+
 /// Fails on the first `LLMMAN_*_ARGS` that [`split_quoted_args`] rejects,
 /// naming the variable and the quote's position but not the value, or on
 /// `--port`/`--host` in `LLMMAN_LLAMA_ARGS`.
@@ -2661,6 +2688,36 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
             &["--ctx-size-draft", "8192"],
         ] {
             assert!(!sets(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_model_with_a_window_and_shared_slots_gets_the_whole_window_cache() {
+        let info = |keys: &[(&str, u32)]| {
+            crate::gguf::read_info_bytes(&crate::gguf::test_gguf_bytes_with(keys)).unwrap()
+        };
+        let window = info(&[("llama.attention.sliding_window", 2048)]);
+        let wants = |info: &crate::gguf::Info, parallel, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            llama_wants_full_window(info, parallel, &args, false)
+        };
+        assert!(wants(&window, None, &[]));
+        assert!(wants(&window, None, &["--jinja"]));
+        assert!(!wants(&info(&[]), None, &[]));
+        let zero = info(&[("llama.attention.sliding_window", 0)]);
+        assert!(!wants(&zero, None, &[]));
+        assert!(!wants(&Default::default(), None, &[]), "unreadable");
+        // Slots with a cache each cannot share, and the user's word stands.
+        assert!(!wants(&window, Some(8), &[]));
+        for args in [
+            &["-np", "1"][..],
+            &["--no-kv-unified"],
+            &["--ctx-size", "8192"],
+            &["--swa-full"],
+            &["--context-shift"],
+            &["--cache-reuse=256"],
+        ] {
+            assert!(!wants(&window, None, args), "{args:?}");
         }
     }
 
