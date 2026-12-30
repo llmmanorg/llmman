@@ -95,7 +95,7 @@ enum Commands {
     /// Remove a local image, freeing its blobs and extracted cache no
     /// longer referenced by any other model (set LLMMAN_NOPRUNE to skip)
     Rm(cmd::rm::RmArgs),
-    /// Stop (unload) a running model
+    /// Stop (unload) one or more running models
     Stop(cmd::stop::StopArgs),
     /// Pair a phone with `llmman serve`: a QR code with a one-time code
     Pair(cmd::pair::PairArgs),

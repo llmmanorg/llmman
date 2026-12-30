@@ -15,7 +15,7 @@ Use `llmman <command> --help` for details on a specific command.
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
 | `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
-| `stop`    | Stop (unload) a running model |
+| `stop`    | Stop (unload) one or more running models |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
 | `push`    | Push a local image to a registry, or to another machine that runs llmman over ssh (`llmman push user@host:gemma4`; `--as NAME`, `--force`, `--dry-run`, `--quiet`, `--ssh-command`, `--remote-llmman`, see [ssh.md](ssh.md)) |
@@ -45,6 +45,7 @@ Use `llmman <command> --help` for details on a specific command.
 * `config get` exits `1` if the key is unset.
 * `rm` exits `1` if any removal fails, even if it removed other models.
 * `ps` and `stop` exit `1` if the server is not running.
+* `stop` exits `1` if any model could not be stopped, even if it stopped others.
 * `launch` exits `1` if setup fails, for example during OpenClaw onboarding. Once the main
   agent starts, `launch` passes through its exit code and stderr. The agent can exit `1`
   without printing `Error:` or use `2` for its own errors.
