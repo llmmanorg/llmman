@@ -5,11 +5,20 @@ use llmman::{cmd, daemon, ffi, hostgpu};
 // CLI definition
 // ---------------------------------------------------------------------------
 
+const AFTER_HELP: &str = "Examples:
+  llmman run qwen3.8                      Chat with a model (downloads it first)
+  llmman launch opencode --model qwen3.8  Start OpenCode with a local model
+  llmman search qwen                      Find models, and see what fits this machine
+  llmman list                             Show local models
+
+Documentation: https://github.com/llmmanorg/llmman#readme";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "llmman",
     about = "Run any agent on any model, models stored as OCI images",
     version = env!("LLMMAN_VERSION"),
+    after_help = AFTER_HELP,
     propagate_version = true
 )]
 struct Cli {
@@ -270,6 +279,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_help_shows_parseable_examples() {
+        let mut cli = Cli::command();
+        for help in [cli.render_help(), cli.render_long_help()] {
+            let text = help.to_string();
+            assert!(text.contains("llmman run qwen3.8"));
+            let examples: Vec<_> = text
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| line.starts_with("llmman "))
+                .collect();
+            assert_eq!(examples.len(), 4);
+            for line in examples {
+                let (command, _) = line.split_once("  ").expect("example description");
+                Cli::try_parse_from(command.split_whitespace()).unwrap();
+            }
+        }
+        for sub in cli.get_subcommands_mut() {
+            assert!(!sub.render_long_help().to_string().contains(AFTER_HELP));
+        }
+    }
 
     #[test]
     fn only_ssh_transfers_report_a_reset_as_a_lost_connection() {
