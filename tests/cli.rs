@@ -769,7 +769,10 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                         .to_string(),
                     ),
                     ("POST", "/api/show") => ("200 OK", "{\"capabilities\":[\"completion\"]}\n".to_string()),
-                    ("POST", "/api/push" | "/api/pull" | "/api/generate")
+                    (
+                        "POST",
+                        "/api/push" | "/api/pull" | "/api/generate" | "/v1/chat/completions",
+                    )
                         if body.contains("refused-model") =>
                     {
                         (
@@ -890,6 +893,52 @@ fn bench_agent_workload_asks_a_raw_server_for_chat_completions_only() {
     let (through_llmman, other) = chats(&seen);
     assert_eq!(through_llmman, raw);
     assert!(other.iter().any(|r| r.starts_with("POST /api/generate ")));
+}
+
+/// A model that fails ends the run, but not without the results of the models
+/// before it. With none, an `--output` file stays as it was.
+#[test]
+fn bench_keeps_finished_results_when_a_later_model_fails() {
+    let (addr, _) = fake_ollama();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out.json");
+    let bench = |models: &str, extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_llmman-bench"))
+            .args(["-m", models, "--url", &format!("http://{addr}")])
+            .args(["--epochs", "1", "--max-tokens", "2", "--format", "json"])
+            .args(["--concurrency", "1", "--turns", "1"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let error = stderr.lines().find(|l| l.starts_with("Error: "));
+        assert!(error.unwrap().contains("refused-model"), "{stderr}");
+        assert!(!stderr.contains("never-reached"), "{stderr}");
+        out.stdout
+    };
+    let models = |json: &[u8]| {
+        let report: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let results = report["results"].as_array().unwrap().clone();
+        results
+            .into_iter()
+            .map(|r| r["model"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    for workload in ["prompt", "agent"] {
+        let stdout = bench("a,b,refused-model,never-reached", &["--workload", workload]);
+        assert_eq!(models(&stdout), ["a", "b"], "{workload}");
+    }
+
+    let output = ["--output", file.to_str().unwrap()];
+    assert!(bench("refused-model,never-reached", &output).is_empty());
+    assert!(!file.exists());
+    assert!(bench("a,refused-model", &output).is_empty());
+    let written = std::fs::read(&file).unwrap();
+    assert_eq!(models(&written), ["a"]);
+    bench("refused-model", &output);
+    assert_eq!(std::fs::read(&file).unwrap(), written);
 }
 
 /// `llmman` against the server at `addr`, keeping everything it would write
