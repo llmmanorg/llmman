@@ -912,6 +912,27 @@ fn pull_reuses_an_ollama_at_llmman_host() {
     assert_pull_reuses(&addr, &seen, "an Ollama");
 }
 
+/// `HTTP_PROXY` is often set alone on a network with a proxy, which cannot
+/// reach this machine's loopback.
+#[test]
+fn http_proxy_is_not_used_for_a_loopback_server() {
+    let home = tempfile::tempdir().unwrap();
+    let (addr, seen) = fake_ollama();
+    let (proxy, proxied) = fake_ollama();
+    let mut cmd = llmman_at(&addr, home.path());
+    for name in ["NO_PROXY", "no_proxy", "http_proxy"] {
+        cmd.env_remove(name);
+    }
+    let out = cmd
+        .env("HTTP_PROXY", format!("http://{proxy}"))
+        .args(["pull", "all-minilm:22m"])
+        .output()
+        .expect("spawn llmman");
+    assert_eq!(*proxied.lock().unwrap(), [""; 0], "{out:?}");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "{seen:?}");
+}
+
 const TORRENT_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// `llmman pull reference` against a fake daemon: the output, stdout and

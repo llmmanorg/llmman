@@ -197,6 +197,8 @@ struct AgentArgs {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // Before any thread or HTTP client: it changes the environment.
+    daemon::bypass_proxy_for_loopback();
     let args = Args::parse();
     if let Err(e) = run(&args) {
         eprintln!("Error: {:#}", e);
