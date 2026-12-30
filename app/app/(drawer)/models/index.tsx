@@ -303,7 +303,7 @@ export default function Models() {
 }
 
 /** What the list shows for the current filter, query and answers. */
-function listSections({
+export function listSections({
   filter,
   local,
   localError,
@@ -395,12 +395,13 @@ function listSections({
   if (text.length === 1) out.push(message("too-short", "Search", "Type at least 2 characters to search."));
 
   if (popular === "loading" || popular === null) {
-    return [message("popular-loading", "Popular", "Loading popular models…")];
+    return [...out, message("popular-loading", "Popular", "Loading popular models…")];
   }
-  if (popular instanceof Error) return [failure("popular-error", "Popular", popular)];
+  if (popular instanceof Error) return [...out, failure("popular-error", "Popular", popular)];
   const rows = shown(popular);
   if (!rows.length) {
     return [
+      ...out,
       message("popular-none", "Popular", "No popular models from this registry right now. Search above."),
     ];
   }
