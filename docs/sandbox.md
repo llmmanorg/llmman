@@ -154,7 +154,7 @@ Mac restarts. Run the command again after a restart.
   <agent>` with the same flags and arguments, in the current directory.
   sbx serves the model with its own llmman, so this machine's daemon is
   not started. Supported integrations: claude, codex, copilot,
-  docker-agent, gemini, opencode.
+  docker-agent, opencode.
 - **docker** on Linux runs the container as your user (`--user`). Rootless
   Docker's host network doesn't include your machine's loopback, so it is
   refused unless `LLMMAN_HOST` points elsewhere. In that case the container
