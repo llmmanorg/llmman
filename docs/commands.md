@@ -1,7 +1,7 @@
 # Commands
 
-`llmman --help` and `llmman <command> --help` are the authoritative
-reference; this is the one-line summary of each subcommand.
+Run `llmman` or `llmman --help` for the command list and examples to get started.
+Use `llmman <command> --help` for details on a specific command.
 
 | Command | Description |
 |---------|-------------|
