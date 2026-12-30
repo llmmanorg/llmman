@@ -1852,6 +1852,52 @@ async fn listings_cover_the_aggregation_except_for_a_peer_asking() {
     assert_eq!(own["data"].as_array().unwrap().len(), 0);
 }
 
+/// A peer that never answers is left out of the next listing without being
+/// asked; one that answers with an error is asked every time.
+#[tokio::test]
+async fn a_listing_does_not_wait_again_for_a_peer_that_gave_no_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asleep = format!("http://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = silent.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(conn);
+        }
+    });
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hit = hits.clone();
+    let app = Router::new().fallback(move || async move {
+        hit.fetch_add(1, Ordering::SeqCst);
+        StatusCode::NOT_FOUND
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let missing = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = state_with_peers(vec![asleep, missing], 0);
+
+    let list = || async {
+        let started = std::time::Instant::now();
+        let resp = handle_ps(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.into_response().status(), StatusCode::OK);
+        started.elapsed()
+    };
+    list().await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let again = list().await;
+    assert!(again < Duration::from_secs(1), "{again:?}");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the silent peer is left alone"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a 404 is an answer");
+}
+
 /// An Ollama request bound for a peer goes there as-is.
 #[tokio::test]
 async fn an_ollama_request_reaches_a_peer_natively() {

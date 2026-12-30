@@ -174,6 +174,12 @@ pub(super) fn aggregates(state: &AppState, headers: &HeaderMap) -> bool {
     !state.0.peers.is_empty() && !headers.contains_key(HOP)
 }
 
+/// Whether `e` means the peer gave no answer at all: refused, unreachable, cut
+/// off or timed out, rather than an error status or not the body asked for.
+fn no_answer(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+}
+
 /// `GET path` from the peer at `origin`; an error if it is down, slow or
 /// unparseable.
 async fn ask<T: DeserializeOwned>(
@@ -198,11 +204,20 @@ async fn ask<T: DeserializeOwned>(
 }
 
 /// [`ask`] of every peer at once, as `(origin, body)`, skipping any that
-/// gave no answer.
+/// gave no answer. One that gave none is left alone for [`DOWN_TTL`].
 pub(super) async fn poll<T: DeserializeOwned>(state: &AppState, path: &str) -> Vec<(String, T)> {
-    join_all(state.0.peers.iter().map(|peer| async move {
-        let body = ask(state, peer, path, PEER_TIMEOUT).await.ok()?;
-        Some((peer.clone(), body))
+    let pool = &state.0.pool;
+    let up = state
+        .0
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !pool.down(i));
+    join_all(up.map(|(i, peer)| async move {
+        let asked = Instant::now();
+        let body = ask(state, peer, path, PEER_TIMEOUT).await;
+        pool.seen(i, asked, body.as_ref().is_err_and(no_answer));
+        Some((peer.clone(), body.ok()?))
     }))
     .await
     .into_iter()
@@ -224,6 +239,9 @@ pub(super) struct Pool {
     sent: Arc<Mutex<Sent>>,
     sessions: Mutex<HashMap<u64, (At, Instant)>>,
     starts: Mutex<HashMap<String, Start>>,
+    /// What [`poll`] and routing last found of each peer, by index. Not
+    /// `peers`, so a listing never waits for a routing decision.
+    health: Mutex<HashMap<usize, Health>>,
     /// Keys the conversation hashes, so they say nothing about a prompt.
     seed: RandomState,
 }
@@ -302,6 +320,13 @@ impl Peer {
         };
         self.asked.is_none_or(|at| at.elapsed() >= ttl)
     }
+}
+
+/// When a peer last gave no answer, and last answered.
+#[derive(Clone, Copy, Default)]
+struct Health {
+    down: Option<Instant>,
+    up: Option<Instant>,
 }
 
 /// The copies of one model being started, or lately refused.
@@ -393,6 +418,27 @@ impl Pool {
         peers.iter().enumerate().filter_map(copy).collect()
     }
 
+    /// Whether peer `i` was found down within [`DOWN_TTL`].
+    fn down(&self, i: usize) -> bool {
+        let down = lock(&self.health).get(&i).and_then(|h| h.down);
+        down.is_some_and(|at| at.elapsed() < DOWN_TTL)
+    }
+
+    /// Records whether peer `i`, asked at `asked`, was `down`. A request sent
+    /// before the peer last answered says nothing new, so it cannot mark it.
+    fn seen(&self, i: usize, asked: Instant, down: bool) {
+        let mut map = lock(&self.health);
+        let health = map.entry(i).or_default();
+        if !down {
+            *health = Health {
+                down: None,
+                up: Some(Instant::now()),
+            };
+        } else if health.up.is_none_or(|up| up < asked) {
+            health.down = Some(Instant::now());
+        }
+    }
+
     /// The key of `session` with `model`: each model has its own prompt cache.
     fn session_key(&self, model: &str, session: Option<u64>) -> Option<u64> {
         session.map(|s| self.seed.hash_one((model, s)))
@@ -438,7 +484,13 @@ async fn refresh(
     let picked = (0..peers.len()).filter(|&i| pick(i, &peers[i]));
     let answers = join_all(picked.map(|i| async move {
         let sent = state.0.pool.sent_to(i);
+        let started = Instant::now();
         let answer = ask(state, &state.0.peers[i], "/llmman/node", timeout).await;
+        let down = answer.as_ref().is_err_and(no_answer);
+        // A peer too slow for a short timeout may still be up.
+        if !down || timeout >= PEER_TIMEOUT {
+            state.0.pool.seen(i, started, down);
+        }
         let asked = Some(Instant::now());
         let (node, failure) = match answer {
             Ok(node) => (Some(node), None),
@@ -1055,6 +1107,36 @@ mod tests {
             ..LoadOptions::default()
         };
         spill(state, M, Some(&HeaderMap::new()), opts).await
+    }
+
+    #[test]
+    fn a_peer_found_down_is_asked_again_after_a_while() {
+        let pool = Pool::default();
+        assert!(!pool.down(0));
+        pool.seen(0, Instant::now(), true);
+        assert!(pool.down(0));
+        assert!(!pool.down(1));
+        if let Some(at) = lock(&pool.health).get_mut(&0).unwrap().down.as_mut() {
+            *at -= DOWN_TTL;
+        }
+        assert!(!pool.down(0));
+        pool.seen(0, Instant::now(), true);
+        pool.seen(0, Instant::now(), false);
+        assert!(!pool.down(0));
+    }
+
+    /// A request that timed out after a later one was answered leaves the
+    /// peer up.
+    #[test]
+    fn an_older_timeout_does_not_hide_a_peer_that_answered_since() {
+        let pool = Pool::default();
+        let older = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        pool.seen(0, Instant::now(), false);
+        pool.seen(0, older, true);
+        assert!(!pool.down(0));
+        pool.seen(0, Instant::now(), true);
+        assert!(pool.down(0));
     }
 
     /// The fields an older version lacks and does not know.
