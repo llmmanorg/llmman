@@ -13,6 +13,8 @@ pub struct OllamaDelta {
     pub content: String,
     pub thinking: Option<String>,
     pub tool_calls: Option<Vec<OllamaToolCall>>,
+    /// The tokens this line's piece of the reply carried, if it carried any.
+    pub logprobs: Option<Vec<TokenLogprob>>,
     pub done: bool,
     pub done_reason: Option<String>,
     pub metrics: OllamaMetrics,
@@ -63,6 +65,7 @@ impl OllamaLineDecoder {
             return None;
         }
         accumulate_tool_call_deltas(payload, &self.tool_calls_acc);
+        let mut logprobs = None;
         if let Ok(chunk) = serde_json::from_str::<OAIChunk>(payload) {
             if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
                 if !self.done_sent.get() {
@@ -76,6 +79,7 @@ impl OllamaLineDecoder {
             if let Some(timings) = chunk.timings {
                 self.timings.set(Some(timings));
             }
+            logprobs = chunk.choices.into_iter().next().and_then(token_logprobs);
         }
         let (content, thinking, finish) = oai_chunk_to_content(payload)?;
         let (content, thinking) = self
@@ -91,7 +95,7 @@ impl OllamaLineDecoder {
             }
             None => false,
         };
-        Some(if done {
+        let mut delta = if done {
             self.done_delta(content, thinking)
         } else {
             OllamaDelta {
@@ -99,7 +103,9 @@ impl OllamaLineDecoder {
                 thinking,
                 ..Default::default()
             }
-        })
+        };
+        delta.logprobs = logprobs;
+        Some(delta)
     }
 
     /// The end of the stream without `[DONE]`: the done chunk if a finish
@@ -126,6 +132,7 @@ impl OllamaLineDecoder {
             content,
             thinking,
             tool_calls: finalize_tool_calls(&drained),
+            logprobs: None,
             done: true,
             done_reason: Some(ollama_done_reason(&reason)),
             metrics: self.metrics(),
@@ -170,6 +177,17 @@ impl OllamaLineDecoder {
     }
 }
 
+/// The tokens of a streamed choice's `logprobs.content`, in Ollama's shape:
+/// `None` for a piece without any, or with a list that does not read as one.
+fn token_logprobs(choice: OAIChunkChoice) -> Option<Vec<TokenLogprob>> {
+    #[derive(serde::Deserialize)]
+    struct Logprobs {
+        content: Vec<TokenLogprob>,
+    }
+    let logprobs: Logprobs = serde_json::from_str(choice.logprobs?.get()).ok()?;
+    (!logprobs.content.is_empty()).then_some(logprobs.content)
+}
+
 /// Ollama's `done_reason`: `length` or `stop`, a tool-calling turn included.
 pub fn ollama_done_reason(finish_reason: &str) -> String {
     match finish_reason {
@@ -185,6 +203,8 @@ pub struct OllamaFold {
     pub content: String,
     pub thinking: Option<String>,
     pub tool_calls: Option<Vec<OllamaToolCall>>,
+    /// Every line's tokens, in order.
+    pub logprobs: Option<Vec<TokenLogprob>>,
     pub done: bool,
     pub done_reason: Option<String>,
     pub metrics: OllamaMetrics,
@@ -195,6 +215,9 @@ impl OllamaFold {
         self.content.push_str(&delta.content);
         if let Some(t) = delta.thinking {
             self.thinking.get_or_insert_with(String::new).push_str(&t);
+        }
+        if let Some(tokens) = delta.logprobs {
+            self.logprobs.get_or_insert_with(Vec::new).extend(tokens);
         }
         if delta.done {
             self.tool_calls = delta.tool_calls;
@@ -210,6 +233,7 @@ impl OllamaFold {
             content: self.content,
             thinking: self.thinking,
             tool_calls: self.tool_calls,
+            logprobs: self.logprobs,
             done: true,
             done_reason: self.done_reason,
             metrics: self.metrics,
@@ -278,6 +302,7 @@ impl StreamConverter {
                 },
                 done: delta.done,
                 done_reason: delta.done_reason,
+                logprobs: delta.logprobs,
                 metrics: delta.metrics,
             }),
             Endpoint::Generate => serde_json::to_value(OllamaGenerateChunk {
@@ -287,6 +312,7 @@ impl StreamConverter {
                 thinking: delta.thinking,
                 done: delta.done,
                 done_reason: delta.done_reason,
+                logprobs: delta.logprobs,
                 metrics: delta.metrics,
             }),
         };
@@ -434,6 +460,8 @@ pub fn chat_request(
         chat_template_kwargs: crate::reasoning::think_to_chat_template_kwargs(think),
         tools: req.tools.clone(),
         response_format: format_to_response_format(&req.format),
+        logprobs: req.logprobs.then_some(true),
+        top_logprobs: req.top_logprobs.filter(|_| req.logprobs),
         ..options_to_oai(&req.options)
     }
 }
@@ -513,6 +541,8 @@ pub fn generate_request(
         chat_template_kwargs: crate::reasoning::think_to_chat_template_kwargs(think),
         tools: None,
         response_format: format_to_response_format(&req.format),
+        logprobs: req.logprobs.then_some(true),
+        top_logprobs: req.top_logprobs.filter(|_| req.logprobs),
         ..options_to_oai(&req.options)
     }
 }
@@ -903,6 +933,129 @@ mod tests {
         assert_eq!(metadata["promptTokenCount"], 3);
     }
 
+    /// Two pieces with `logprobs` as llama-server sends them (it adds each
+    /// token's `id`): every streamed line lists its own token, `"stream":
+    /// false` lists them all, and a reply without any has no `logprobs`.
+    #[test]
+    fn logprobs_are_listed_on_each_line_and_joined_when_folded() {
+        let piece = |text: &str, logprobs: serde_json::Value| {
+            let choice = serde_json::json!({
+                "delta": { "content": text }, "finish_reason": null, "logprobs": logprobs
+            });
+            format!("data: {}", serde_json::json!({ "choices": [choice] }))
+        };
+        let engine = |text: &str, logprob: f64| {
+            let entry = serde_json::json!({
+                "id": 7, "token": text, "bytes": text.as_bytes(), "logprob": logprob
+            });
+            let mut token = entry.clone();
+            token["top_logprobs"] = serde_json::json!([
+                entry, { "id": 9, "token": "?", "bytes": [63], "logprob": -4.5 }
+            ]);
+            serde_json::json!({ "content": [token] })
+        };
+        let ollama = |text: &str, logprob: f64| {
+            let entry = serde_json::json!({
+                "token": text, "logprob": logprob, "bytes": text.as_bytes()
+            });
+            let mut token = entry.clone();
+            token["top_logprobs"] = serde_json::json!([
+                entry, { "token": "?", "logprob": -4.5, "bytes": [63] }
+            ]);
+            token
+        };
+        let finish = r#"data: {"choices":[{"delta":{},"finish_reason":"stop","logprobs":null}]}"#;
+        let end = [finish.to_string(), "data: [DONE]".to_string()];
+        let stream = |lines: &[String]| -> Vec<serde_json::Value> {
+            let mut converter = StreamConverter::new(Endpoint::Chat, "m");
+            let mut out: String = lines.iter().map(|line| converter.line(line)).collect();
+            out.push_str(&converter.finish());
+            out.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+
+        let mut lines = vec![
+            piece("Hi", engine("Hi", -0.25)),
+            piece("!", engine("!", -1.5)),
+        ];
+        lines.extend(end.clone());
+        let chunks = stream(&lines);
+        assert_eq!(chunks.len(), 4, "{chunks:?}");
+        assert_eq!(chunks[0]["message"]["content"], "Hi");
+        assert_eq!(
+            chunks[0]["logprobs"],
+            serde_json::json!([ollama("Hi", -0.25)])
+        );
+        assert_eq!(
+            chunks[1]["logprobs"],
+            serde_json::json!([ollama("!", -1.5)])
+        );
+        assert!(chunks[2].get("logprobs").is_none(), "{}", chunks[2]);
+        assert_eq!(chunks[3]["done"], true);
+        assert!(chunks[3].get("logprobs").is_none(), "{}", chunks[3]);
+
+        let body = StreamConverter::new(Endpoint::Generate, "m").fold(&lines);
+        assert_eq!(body["response"], "Hi!");
+        assert_eq!(
+            body["logprobs"],
+            serde_json::json!([ollama("Hi", -0.25), ollama("!", -1.5)])
+        );
+
+        // A request that did not ask: `null`, as OpenAI sends it, or no key.
+        let mut plain = vec![
+            piece("Hi", serde_json::Value::Null),
+            r#"data: {"choices":[{"delta":{"content":"!"},"finish_reason":null}]}"#.to_string(),
+        ];
+        plain.extend(end);
+        let chunks = stream(&plain);
+        assert_eq!(
+            chunks[0]["message"],
+            serde_json::json!({ "role": "assistant", "content": "Hi" })
+        );
+        for chunk in &chunks {
+            assert!(chunk.get("logprobs").is_none(), "{chunk}");
+        }
+        let body = StreamConverter::new(Endpoint::Chat, "m").fold(&plain);
+        assert_eq!(body["message"]["content"], "Hi!");
+        assert!(body.get("logprobs").is_none(), "{body}");
+    }
+
+    /// The engine is asked for `logprobs` only by a request that sets it:
+    /// llama-server refuses a `top_logprobs` that comes alone.
+    #[test]
+    fn logprobs_reach_the_engine_only_when_asked_for() {
+        let chat = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({ "model": "m", "messages": [] });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let req: OllamaChatRequest = serde_json::from_value(body).unwrap();
+            serde_json::to_value(chat_request(&req, "up".into(), &None)).unwrap()
+        };
+        let asked = chat(serde_json::json!({ "logprobs": true, "top_logprobs": 3 }));
+        assert_eq!(asked["logprobs"], true);
+        assert_eq!(asked["top_logprobs"], 3);
+        let bare = chat(serde_json::json!({ "logprobs": true }));
+        assert_eq!(bare["logprobs"], true);
+        assert!(bare.get("top_logprobs").is_none());
+        for not_asked in [
+            serde_json::json!({}),
+            serde_json::json!({ "logprobs": false, "top_logprobs": 3 }),
+        ] {
+            let oai = chat(not_asked);
+            assert!(oai.get("logprobs").is_none() && oai.get("top_logprobs").is_none());
+        }
+
+        let req: OllamaGenerateRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "hi", "logprobs": true, "top_logprobs": 2
+        }))
+        .unwrap();
+        let oai = serde_json::to_value(generate_request(&req, "up".into(), &None)).unwrap();
+        assert_eq!(oai["logprobs"], true);
+        assert_eq!(oai["top_logprobs"], 2);
+    }
+
     fn call(id: Option<&str>, name: &str) -> OllamaToolCall {
         OllamaToolCall {
             id: id.map(str::to_string),
@@ -924,6 +1077,8 @@ mod tests {
             tools: None,
             format: None,
             keep_alive: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         chat_request(&req, "up".into(), &None).messages
     }

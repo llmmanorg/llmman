@@ -207,6 +207,15 @@ chunk carries Ollama's counts and durations (`prompt_eval_count`,
 `prompt_eval_count` is the whole prompt, as in Ollama, and
 `prompt_eval_cached_count` how much of it came from the cache.
 
+`/api/chat` and `/api/generate` take `logprobs` (`true`) and `top_logprobs`
+(a number). Each streamed line then has a top-level `logprobs` list with the
+`token`, `logprob`, `bytes` and `top_logprobs` of each of its tokens, and a
+`"stream": false` reply has one list for the whole reply. `top_logprobs`
+without `logprobs` is ignored. With no `top_logprobs`, llama-server lists the
+20 likeliest tokens for each one, and with `0` it sends no `logprobs` at all.
+It refuses `logprobs` together with `tools`, since llmman always streams from
+it: that request is a `400`.
+
 `/api/embed` and `/api/embeddings` work with any GGUF embedding model
 (one with a pooling type, e.g. `embeddinggemma`, `nomic-embed-text`):
 `llama-server` is started with `--embeddings` for it, so `/v1/embeddings`

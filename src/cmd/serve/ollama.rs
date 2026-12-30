@@ -1648,6 +1648,7 @@ fn empty_chat_chunk(model: String, done_reason: &str) -> OllamaChatChunk {
         },
         done: true,
         done_reason: Some(done_reason.into()),
+        logprobs: None,
         metrics: OllamaMetrics::default(),
     }
 }
@@ -1777,6 +1778,7 @@ async fn ollama_chat_to(
             },
             done: delta.done,
             done_reason: delta.done_reason,
+            logprobs: delta.logprobs,
             metrics: delta.metrics,
         },
     )
@@ -1842,6 +1844,7 @@ pub(super) async fn handle_ollama_generate(
             thinking: None,
             done: true,
             done_reason: Some("unload".into()),
+            logprobs: None,
             metrics: OllamaMetrics::default(),
         })
         .into_response());
@@ -1909,6 +1912,7 @@ async fn ollama_generate_to(
             thinking: None,
             done: true,
             done_reason: Some("load".into()),
+            logprobs: None,
             metrics: OllamaMetrics::default(),
         })
         .into_response());
@@ -1936,6 +1940,7 @@ async fn ollama_generate_to(
             thinking: delta.thinking,
             done: delta.done,
             done_reason: delta.done_reason,
+            logprobs: delta.logprobs,
             metrics: delta.metrics,
         },
     )

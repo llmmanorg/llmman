@@ -6315,6 +6315,7 @@ async fn run_stream_ollama_sse(
             },
             done: delta.done,
             done_reason: delta.done_reason,
+            logprobs: delta.logprobs,
             metrics: delta.metrics,
         },
     )
