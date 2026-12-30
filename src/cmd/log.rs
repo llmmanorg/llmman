@@ -3,7 +3,7 @@
 //! server), newest first, through a pager on a terminal.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +13,10 @@ use clap::Args;
 
 use crate::promptlog::Entry;
 
+const AFTER_HELP: &str = "Colors show only on a terminal, and not with NO_COLOR set.";
+
 #[derive(Args, Debug)]
+#[command(after_help = AFTER_HELP)]
 pub struct LogArgs {
     /// Print the selected history, then stream new prompts without a pager.
     /// --max-count, --skip and --reverse apply only to the initial history
@@ -100,7 +103,7 @@ pub fn run(args: &LogArgs) -> anyhow::Result<()> {
         }
     }
 
-    let color = io::stdout().is_terminal();
+    let color = crate::fmt::stdout_color();
     let out = render(
         &select(&entries, args.skip, args.max_count, args.reverse),
         args,
@@ -131,7 +134,7 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
         let mut tail = Tail::default();
         let mut entries = tail.read(path)?;
         entries.retain(&matches);
-        let color = io::stdout().is_terminal();
+        let color = crate::fmt::stdout_color();
         let mut has_output = false;
         let out = render(
             &select(&entries, args.skip, args.max_count, args.reverse),
