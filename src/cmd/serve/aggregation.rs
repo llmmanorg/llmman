@@ -177,7 +177,17 @@ pub(super) fn aggregates(state: &AppState, headers: &HeaderMap) -> bool {
 /// Whether `e` means the peer gave no answer at all: refused, unreachable, cut
 /// off or timed out, rather than an error status or not the body asked for.
 fn no_answer(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+    e.is_timeout()
+        || e.is_connect()
+        || e.is_request()
+        || e.is_body()
+        || e.is_decode() && !unparsed(e)
+}
+
+/// Whether `e` is a body that came whole but is not the JSON asked for.
+/// reqwest reports a body cut off on the way as a decode error too.
+fn unparsed(e: &reqwest::Error) -> bool {
+    e.is_decode() && std::error::Error::source(e).is_some_and(|s| s.is::<serde_json::Error>())
 }
 
 /// `GET path` from the peer at `origin`; an error if it is down, slow or
@@ -280,7 +290,7 @@ impl From<reqwest::Error> for Failure {
         if let Some(status) = e.status() {
             return Self::Other(format!("HTTP status {status}"));
         }
-        if e.is_decode() {
+        if unparsed(&e) {
             return Self::Other("its answer is not one of llmman's".into());
         }
         // The first cause, without the layers that only say a request failed.
@@ -488,7 +498,8 @@ async fn refresh(
         let answer = ask(state, &state.0.peers[i], "/llmman/node", timeout).await;
         let down = answer.as_ref().is_err_and(no_answer);
         // A peer too slow for a short timeout may still be up.
-        if !down || timeout >= PEER_TIMEOUT {
+        let slow = answer.as_ref().is_err_and(reqwest::Error::is_timeout);
+        if !down || !slow || timeout >= PEER_TIMEOUT {
             state.0.pool.seen(i, started, down);
         }
         let asked = Some(Instant::now());
@@ -1614,6 +1625,17 @@ mod tests {
                 axum::routing::get(|| async { Json(Node::default()) }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await });
+        // Says more body than it sends, then hangs up.
+        let cut = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cut_at = cut.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut conn, _)) = cut.accept().await {
+                let _ = conn.read(&mut [0; 4096]).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"loaded\"";
+                let _ = conn.write_all(head.as_bytes()).await;
+            }
+        });
 
         let mut inner = test_inner(std::env::temp_dir());
         inner.peer_key = Some("sk-secret".into());
@@ -1624,6 +1646,7 @@ mod tests {
             format!("http://{replies}/old"),
             format!("http://{replies}/other"),
             format!("http://{replies}/up"),
+            format!("http://{cut_at}"),
         ];
         let state = AppState(Arc::new(inner));
         let mut peers = state.0.pool.peers(&state).await;
@@ -1643,8 +1666,13 @@ mod tests {
                 other("HTTP status 404 Not Found"),
                 other("its answer is not one of llmman's"),
                 None,
+                failures[6].clone(),
             ]
         );
         assert!(peers[5].node.is_some());
+        assert!(failures[6].is_some());
+        assert_ne!(failures[6], other("its answer is not one of llmman's"));
+        let down: Vec<_> = (0..peers.len()).map(|i| state.0.pool.down(i)).collect();
+        assert_eq!(down, [true, false, false, false, false, false, true]);
     }
 }
