@@ -26,6 +26,103 @@ OLLAMA_HOST=127.0.0.1:17434 ollama run unsloth/Qwen3.5-0.8B-GGUF
 Or with any Ollama, OpenAI or Anthropic client. `http://127.0.0.1:17434/`
 in a browser is llmman's own web UI ([webui.md](webui.md)).
 
+## Use it from Python or JavaScript
+
+The official OpenAI and Anthropic clients work with `llmman serve`
+unchanged. Only the base URL and the API key differ from talking to
+the hosted services.
+
+- The OpenAI base URL ends in `/v1`:
+  `http://127.0.0.1:17434/v1`. The Anthropic base URL does not,
+  `http://127.0.0.1:17434`, because that client adds `/v1/messages`
+  itself. Swapping the two gives a `404`.
+- Both clients require an API key, but any text works unless the
+  daemon has keys set; see [Authentication](#authentication). With
+  keys set, pass one of them instead.
+
+The examples use `unsloth/Qwen3.5-0.8B-GGUF`, which thinks before it
+answers by default. They turn thinking off and cap the reply at 256
+tokens, so a short prompt gets a short answer. On the Anthropic API a
+thinking reply starts with a `thinking` block, which has no `text`, so
+`message.content[0].text` would otherwise fail in Python and be
+`undefined` in JavaScript.
+
+### OpenAI Python
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:17434/v1", api_key="llmman")
+
+response = client.chat.completions.create(
+    model="unsloth/Qwen3.5-0.8B-GGUF",
+    messages=[{"role": "user", "content": "Say hello in one short sentence."}],
+    max_tokens=256,
+    reasoning_effort="none",
+)
+print(response.choices[0].message.content)
+```
+
+### OpenAI JavaScript
+
+This one streams the reply as it arrives:
+
+```js
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "http://127.0.0.1:17434/v1",
+  apiKey: "llmman",
+});
+
+const stream = await client.chat.completions.create({
+  model: "unsloth/Qwen3.5-0.8B-GGUF",
+  messages: [{ role: "user", content: "Say hello in one short sentence." }],
+  max_tokens: 256,
+  reasoning_effort: "none",
+  stream: true,
+});
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}
+process.stdout.write("\n");
+```
+
+### Anthropic Python
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://127.0.0.1:17434", api_key="llmman")
+
+message = client.messages.create(
+    model="unsloth/Qwen3.5-0.8B-GGUF",
+    max_tokens=256,
+    thinking={"type": "disabled"},
+    messages=[{"role": "user", "content": "Say hello in one short sentence."}],
+)
+print(message.content[0].text)
+```
+
+### Anthropic JavaScript
+
+```js
+import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic({
+  baseURL: "http://127.0.0.1:17434",
+  apiKey: "llmman",
+});
+
+const message = await client.messages.create({
+  model: "unsloth/Qwen3.5-0.8B-GGUF",
+  max_tokens: 256,
+  thinking: { type: "disabled" },
+  messages: [{ role: "user", content: "Say hello in one short sentence." }],
+});
+console.log(message.content[0].text);
+```
+
 ## Model lifecycle
 
 Models load on demand, each in its own backend subprocess
