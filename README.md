@@ -4,6 +4,8 @@
 
 <h1 align="center">llmman</h1>
 
+<p align="center"><a href="README.tr.md">Türkçe</a></p>
+
 <p align="center"><b>Run any agent on any model.</b></p>
 
 <p align="center">
