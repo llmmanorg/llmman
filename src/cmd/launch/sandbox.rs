@@ -156,7 +156,6 @@ const SBX_AGENTS: &[(&str, &str)] = &[
     ("codex", "codex"),
     ("copilot", "copilot"),
     ("docker-agent", "docker-agent"),
-    ("gemini", "gemini"),
     ("opencode", "opencode"),
 ];
 
@@ -403,10 +402,16 @@ fn sbx_agent(integration: &str) -> anyhow::Result<&'static str> {
         .map(|(_, agent)| *agent)
         .ok_or_else(|| {
             let supported: Vec<&str> = SBX_AGENTS.iter().map(|(id, _)| *id).collect();
-            anyhow::anyhow!(
+            let mut message = format!(
                 "sbx has no {name} agent; --sandbox sbx runs {}",
                 supported.join(", ")
-            )
+            );
+            if !cfg!(target_os = "windows") && DEFAULT_IMAGES.iter().any(|(id, _)| *id == name) {
+                message.push_str(&format!(
+                    "\nTry --sandbox docker, which has an image for {name}."
+                ));
+            }
+            anyhow::anyhow!(message)
         })
 }
 
@@ -2135,6 +2140,21 @@ mod tests {
         assert_eq!(sbx_agent("copilot").unwrap(), "copilot");
         let err = sbx_agent("aider").unwrap_err().to_string();
         assert!(err.contains("sbx has no aider agent"), "{err}");
+        let err = sbx_agent("gemini").unwrap_err().to_string();
+        assert!(err.contains("sbx has no gemini agent"), "{err}");
+        let (_, supported) = err.split_once("--sandbox sbx runs ").unwrap();
+        assert!(
+            !supported.lines().next().unwrap().contains("gemini"),
+            "{err}"
+        );
+        assert_eq!(
+            err.contains("Try --sandbox docker, which has an image for gemini."),
+            !cfg!(target_os = "windows"),
+            "{err}"
+        );
+        let err = sbx_agent("hermes").unwrap_err().to_string();
+        assert!(err.contains("sbx has no hermes agent"), "{err}");
+        assert!(!err.contains("--sandbox docker"), "{err}");
     }
 
     #[test]
