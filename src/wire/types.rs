@@ -328,6 +328,10 @@ pub struct OAIChatRequest {
     // The daemon fills in `DEFAULT_REPEAT_PENALTY` where this is `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_last_n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typical_p: Option<f32>,
     // Left out, not `null`, unless the client asked for a thinking override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<serde_json::Value>,
