@@ -64,19 +64,24 @@ model. For a safetensors model, whose draft has a repository of its own, name it
 llmman transfer --draft hf.co/owner/model-draft hf.co/owner/model registry.example.com/owner/model:v1
 ```
 
-`serve` uses a stored draft model with llama.cpp, at the engine's own draft
-length, and with vLLM only if you set `LLMMAN_BUNDLED_DRAFT=on`, because it is not
-measured there. `off` turns it off for both. If the engine does not start with
-it, or llama.cpp finds that the model, its context and the draft do not all fit
-in free memory, the model is loaded without it and the log says so. Older
-versions of llmman ignore it.
+`serve` uses a stored draft model with llama.cpp, and with vLLM only if you set
+`LLMMAN_BUNDLED_DRAFT=on`, because it is not measured there. `off` turns it off
+for both. If the engine does not start with it, or llama.cpp finds that the
+model, its context and the draft do not all fit in free memory, the model is
+loaded without it and the log says so. Older versions of llmman ignore it.
+
+With llama.cpp, a stored draft model that predicts a block of tokens at once, such
+as DFlash, is asked for 4 tokens. That is a compromise: the fastest length depends
+on the machine and the text, and `tune` measures it. Blocks of 4 tokens or fewer,
+and every other kind of draft model, are left at the engine's own length.
 
 A tuning profile wins over the stored draft model, and so does your own choice of
 a draft model or kind of speculation, such as `--model-draft`, `--spec-type` or
 `--speculative-config`: the stored one is left out, and the log names the flag.
 With llama.cpp, a flag that only says how a draft is used, such as
 `--spec-draft-n-max 6` in `LLMMAN_LLAMA_ARGS`, keeps the stored one and sets that
-for it.
+for it. A length set there, in `LLAMA_ARG_SPEC_DRAFT_N_MAX` or by a profile wins
+over the default of 4.
 
 `tune` measures the stored draft model at several lengths, and the model without
 it. To try another one, name it:

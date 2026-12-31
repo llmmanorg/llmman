@@ -292,16 +292,20 @@ impl Load {
         let mut note = String::new();
         let args = match engine {
             Engine::LlamaServer => {
+                let mut length = None;
                 let kind = draft.as_deref().and_then(|path| {
                     let info = crate::gguf::read_info(path).unwrap_or_default();
                     let kind = llama_draft_type(&info);
-                    if kind.is_none() {
+                    if kind.is_some() {
+                        length = tune::plan::default_draft_tokens(&info)
+                            .filter(|_| !user_sets_draft_length());
+                    } else {
                         let arch = info.architecture().unwrap_or_default();
                         note = format!("; draft model of unknown kind {arch:?}, left to {engine}");
                     }
                     kind
                 });
-                llama_args(&settings, kind)
+                llama_args(&settings, kind, length)
             }
             Engine::Vllm => {
                 let draft_dir = draft.as_ref();
@@ -610,6 +614,17 @@ fn user_flags(engine: Engine) -> (Vec<String>, fn(&str) -> bool) {
     (backend::extra_args_from_env(args_var(engine)), env)
 }
 
+/// Whether the user sets llama-server's draft length, by any name a build of it
+/// has had.
+fn user_sets_draft_length() -> bool {
+    let (args, env) = user_flags(Engine::LlamaServer);
+    env("LLAMA_ARG_SPEC_DRAFT_N_MAX")
+        || sets_any(
+            &args,
+            &["--spec-draft-n-max", "--draft", "--draft-n", "--draft-max"],
+        )
+}
+
 const TENSOR_PARALLEL_FLAGS: &[&str] = &["--tensor-parallel-size", "-tp", "--tp-size", "--tp"];
 
 /// The flag in `--flag`, `--flag=value` or, as the engines allow, `--flag_name`.
@@ -712,7 +727,9 @@ fn without_user_flags(settings: &Settings, args: &[String], env: fn(&str) -> boo
     kept
 }
 
-fn llama_args(settings: &Settings, draft_type: Option<&str>) -> Vec<String> {
+/// `length` is for a draft model that is there but not in `settings`; without
+/// one the engine's own applies.
+fn llama_args(settings: &Settings, draft_type: Option<&str>, length: Option<u32>) -> Vec<String> {
     let mut args = Vec::new();
     let mut set = |flag: &str, value: String| args.extend([flag.to_string(), value]);
     if let Some(n) = settings.batch {
@@ -727,10 +744,10 @@ fn llama_args(settings: &Settings, draft_type: Option<&str>) -> Vec<String> {
     }
     let (kind, tokens) = match &settings.speculative {
         Some(Speculative::Off) => (None, None),
-        Some(Speculative::Mtp { tokens }) => (Some("draft-mtp"), Some(tokens)),
-        Some(Speculative::Draft { tokens, .. }) => (draft_type, Some(tokens)),
-        // The bundled draft model, as long as the engine likes.
-        None => (draft_type, None),
+        Some(Speculative::Mtp { tokens }) => (Some("draft-mtp"), Some(*tokens)),
+        Some(Speculative::Draft { tokens, .. }) => (draft_type, Some(*tokens)),
+        // The bundled draft model.
+        None => (draft_type, length),
     };
     if let Some(kind) = kind {
         set("--spec-type", kind.into());
@@ -834,12 +851,12 @@ mod tests {
     #[test]
     fn settings_become_the_engines_own_flags() {
         assert_eq!(
-            llama_args(&all(), None).join(" "),
+            llama_args(&all(), None, Some(5)).join(" "),
             "--batch-size 4096 --ubatch-size 4096 --cache-type-k q8_0 --cache-type-v q8_0 \
              --spec-type draft-mtp --spec-draft-n-max 2 --parallel 8 --kv-unified"
         );
         assert_eq!(
-            llama_args(&draft(), Some("draft-dflash2")).join(" "),
+            llama_args(&draft(), Some("draft-dflash2"), Some(5)).join(" "),
             "--spec-type draft-dflash2 --spec-draft-n-max 6"
         );
         assert_eq!(
@@ -848,11 +865,11 @@ mod tests {
              --speculative-config {\"num_speculative_tokens\":2,\"method\":\"mtp\"}"
         );
         assert_eq!(
-            llama_args(&draft(), None).join(" "),
+            llama_args(&draft(), None, None).join(" "),
             "--spec-draft-n-max 6",
             "the engine chooses the kind"
         );
-        assert!(llama_args(&Settings::default(), None).is_empty());
+        assert!(llama_args(&Settings::default(), None, None).is_empty());
         assert!(vllm_args(&Settings::default(), None, None).is_empty());
     }
 
@@ -899,11 +916,15 @@ mod tests {
     }
 
     #[test]
-    fn a_bundled_draft_is_left_as_long_as_the_engine_likes() {
+    fn a_bundled_draft_gets_a_length_only_where_its_file_gives_one() {
         let default = Settings::default();
         assert_eq!(
-            llama_args(&default, Some("draft-dflash")).join(" "),
-            "--spec-type draft-dflash"
+            llama_args(&default, Some("draft-dflash"), Some(4)).join(" "),
+            "--spec-type draft-dflash --spec-draft-n-max 4"
+        );
+        assert_eq!(
+            llama_args(&default, Some("draft-eagle3"), None).join(" "),
+            "--spec-type draft-eagle3"
         );
         let vllm = |block| {
             let args = vllm_args(&default, Some(("/draft", Some("dflash"))), block);
@@ -924,7 +945,7 @@ mod tests {
         };
         off.validate(Engine::LlamaServer).unwrap();
         off.validate(Engine::Vllm).unwrap();
-        assert!(llama_args(&off, None).is_empty());
+        assert!(llama_args(&off, None, None).is_empty());
         assert!(vllm_args(&off, None, None).is_empty());
     }
 
@@ -946,9 +967,11 @@ mod tests {
     /// Passes with `LLMMAN_BUNDLED_DRAFT` set, too.
     #[test]
     fn a_load_uses_the_bundled_draft_unless_it_failed_or_a_setting_says_no() {
-        for (arch, flag) in [
-            ("dflash", &["--spec-type", "draft-dflash"][..]),
-            ("new", &[]),
+        let length = |n| strings(&["--spec-draft-n-max", n]);
+        for (arch, block, flag) in [
+            ("dflash", Some(16), &["--spec-type", "draft-dflash"][..]),
+            ("dflash", None, &["--spec-type", "draft-dflash"]),
+            ("new", Some(16), &[]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::OciStore::open(dir.path().join("store")).unwrap();
@@ -957,7 +980,10 @@ mod tests {
             let gguf = crate::gguf::test_gguf_bytes_with(&[]);
             std::fs::write(context.join("m.gguf"), gguf).unwrap();
             let strings_of = [("general.architecture", arch)];
-            let draft = crate::gguf::test_gguf_bytes_raw(&[], &strings_of, &[], &["blk.0.weight"]);
+            let key = format!("{arch}.block_size");
+            let keys: Vec<_> = block.iter().map(|n| (key.as_str(), *n)).collect();
+            let draft =
+                crate::gguf::test_gguf_bytes_raw(&keys, &strings_of, &[], &["blk.0.weight"]);
             std::fs::write(context.join("dflash-m.gguf"), draft).unwrap();
             let name = "example.invalid/m:v1";
             store
@@ -996,7 +1022,12 @@ mod tests {
             assert_eq!(default.is_some(), uses_bundled_draft(Engine::LlamaServer));
             if let Some(default) = default {
                 assert!(default.is_draft_by_default() && default.draft().is_some());
-                assert_eq!(default.args, strings(flag), "{arch}");
+                let mut expected = strings(flag);
+                // The engine decides on a kind that is not known here.
+                if arch == "dflash" && block.is_some() {
+                    expected.extend(length("4"));
+                }
+                assert_eq!(default.args, expected, "{arch} {block:?}");
             }
             assert_eq!(load.settings(attempt(false)).unwrap(), None);
             let off = tuned(Speculative::Off, true);
@@ -1009,8 +1040,7 @@ mod tests {
             };
             let named = tuned(named, false);
             assert!(named.bundled_draft && !named.is_draft_by_default());
-            let length = strings(&["--spec-draft-n-max", "6"]);
-            assert_eq!(named.args, [strings(flag), length].concat());
+            assert_eq!(named.args, [strings(flag), length("6")].concat());
         }
     }
 

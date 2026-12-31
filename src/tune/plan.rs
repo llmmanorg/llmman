@@ -10,6 +10,11 @@ use crate::modelpack::ModelPath;
 /// llama-server's own slot count.
 const DEFAULT_SLOTS: usize = 4;
 const LARGEST_DRAFT: u32 = 12;
+/// llama-server's own draft length.
+const ENGINE_DRAFT: u32 = 3;
+/// How many tokens a block draft model is asked for by default: a measured
+/// compromise. `tune` finds the best number for a machine.
+const BLOCK_DRAFT: u32 = 4;
 
 /// A draft model to try, by reference and manifest digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,16 +122,14 @@ impl Facts {
                     tokens,
                 })
             };
-            // Shorter drafts are worth a try whether or not longer ones win.
-            for steps in [&[6, LARGEST_DRAFT][..], &[3]] {
-                ladders.push(
-                    steps
-                        .iter()
-                        .filter(|n| **n <= max)
-                        .map(|n| change(*n))
-                        .collect(),
-                );
-            }
+            // Each on its own, as one that does not help ends its ladder.
+            let lengths = [6, LARGEST_DRAFT, BLOCK_DRAFT, ENGINE_DRAFT];
+            ladders.extend(
+                lengths
+                    .into_iter()
+                    .filter(|n| *n <= max)
+                    .map(|n| vec![change(n)]),
+            );
         }
         if self.mtp {
             ladders.push(
@@ -180,8 +183,7 @@ fn config_has_mtp(config: &serde_json::Value) -> bool {
 pub fn draft_max_tokens(draft: &ModelPath) -> Option<u32> {
     let block = match draft {
         ModelPath::Gguf(path, _) => {
-            let info = crate::gguf::read_info(path).ok()?;
-            info.u64(&format!("{}.block_size", info.architecture()?))
+            return gguf_draft_max_tokens(&crate::gguf::read_info(path).ok()?)
         }
         ModelPath::SafeTensors(dir) => {
             let config = model_config(dir);
@@ -191,7 +193,23 @@ pub fn draft_max_tokens(draft: &ModelPath) -> Option<u32> {
         }
         _ => None,
     }?;
+    block_draft_tokens(block)
+}
+
+fn gguf_draft_max_tokens(info: &crate::gguf::Info) -> Option<u32> {
+    block_draft_tokens(info.u64(&format!("{}.block_size", info.architecture()?))?)
+}
+
+fn block_draft_tokens(block: u64) -> Option<u32> {
     u32::try_from(block).ok()?.checked_sub(1).filter(|n| *n > 0)
+}
+
+/// The draft length to give llama-server for a draft model no setting speaks
+/// of; `None` leaves it to the engine. A block model drafts all of its tokens in
+/// one step; other kinds take a step per token, and are left as they are.
+pub fn default_draft_tokens(draft: &crate::gguf::Info) -> Option<u32> {
+    let tokens = gguf_draft_max_tokens(draft)?.min(BLOCK_DRAFT);
+    (tokens > ENGINE_DRAFT).then_some(tokens)
 }
 
 #[cfg(test)]
@@ -270,14 +288,32 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(lengths(None), [vec![6, 12], vec![3]]);
-        assert_eq!(lengths(Some(7)), [vec![6], vec![3]]);
-        assert_eq!(lengths(Some(3)), [vec![], vec![3]]);
+        assert_eq!(lengths(None), [[6], [12], [4], [3]]);
+        assert_eq!(lengths(Some(7)), [[6], [4], [3]]);
+        assert_eq!(lengths(Some(4)), [[4], [3]]);
+        assert_eq!(lengths(Some(3)), [[3]]);
         let f = Facts {
             draft: draft(Some(3)),
             ..facts(Engine::LlamaServer)
         };
         assert!(f.ladders().iter().all(|l| !l.is_empty()));
+    }
+
+    #[test]
+    fn only_a_block_draft_is_longer_than_the_engines_own_by_default() {
+        let tokens = |arch: &str, keys: &[(&str, u32)]| {
+            let strings = [("general.architecture", arch)];
+            let bytes = crate::gguf::test_gguf_bytes_raw(keys, &strings, &[], &[]);
+            default_draft_tokens(&crate::gguf::read_info_bytes(&bytes).unwrap())
+        };
+        let block = |size| tokens("dflash", &[("dflash.block_size", size)]);
+        assert_eq!([block(16), block(6), block(5)], [Some(4); 3]);
+        // The engine's own length is no shorter.
+        assert_eq!([block(4), block(2), block(1), block(0)], [None; 4]);
+        assert_eq!(tokens("new-kind", &[("new-kind.block_size", 8)]), Some(4));
+        assert_eq!(tokens("dflash", &[]), None);
+        assert_eq!(tokens("eagle3", &[]), None);
+        assert_eq!(default_draft_tokens(&Default::default()), None);
     }
 
     #[test]

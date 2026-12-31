@@ -9504,6 +9504,7 @@ fn a_users_draft_length_keeps_the_bundled_draft_and_a_kind_does_not() {
     );
     for (var, value, lengths, left_out_by) in [
         (ARGS, "--spec-draft-n-max 6", 1, None),
+        (ARGS, "--draft-max 6", 0, None),
         // llama-server reads it itself; a flag would override it.
         (length, "6", 0, None),
         (ARGS, "--spec-type none", 0, Some("--spec-type")),
