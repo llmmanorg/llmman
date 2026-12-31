@@ -1069,6 +1069,11 @@ impl Decoder {
     fn line(&mut self, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let payload = sse_data(line).unwrap_or(line);
+        let payload = match (self.dialect, payload) {
+            // An array cut short, which held an event a line.
+            (Dialect::Gemini, [b'[' | b',', event @ ..]) => event,
+            _ => payload,
+        };
         self.watch(line, payload);
         // Quoted text cannot match: its own quotes are escaped.
         if !self.marked(payload) && !contains(payload, b"\"error\"") {
