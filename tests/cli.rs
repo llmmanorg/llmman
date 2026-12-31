@@ -780,6 +780,13 @@ fn fake_server_with(ip: &str, version: String, missing_until_pulled: bool) -> (S
                             "{\"error\":\"model not found: docker.io/ai/refused-model\"}\n".to_string(),
                         )
                     }
+                    ("POST", "/api/generate") if body.contains("\"missing-model\"") => (
+                        "404 Not Found",
+                        "{\"error\":\"model 'missing-model' not found\"}\n".to_string(),
+                    ),
+                    ("POST", "/api/generate") if body.contains("\"keep_alive\":0") => {
+                        ("200 OK", "{\"done\":true}\n".to_string())
+                    }
                     ("POST", "/api/push") if body.contains("behind-a-proxy") => {
                         ("502 Bad Gateway", "<h1>Bad Gateway</h1>\n".to_string())
                     }
@@ -1058,6 +1065,59 @@ fn a_refused_pull_push_or_stop_prints_the_servers_message() {
     assert!(
         proxied.contains("server returned 502 Bad Gateway: <h1>Bad Gateway</h1>"),
         "{proxied}"
+    );
+}
+
+/// Each model is confirmed by the name typed, and one that is not known does
+/// not keep the others loaded.
+#[test]
+fn stop_takes_several_models_and_goes_on_past_an_unknown_one() {
+    let home = tempfile::tempdir().unwrap();
+    let stop = |models: &[&str]| {
+        let (addr, seen) = fake_ollama();
+        let out = llmman_at(&addr, home.path())
+            .arg("stop")
+            .args(models)
+            .output()
+            .unwrap();
+        let unloaded: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/generate "))
+            .map(|body| {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["keep_alive"], 0);
+                body["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            unloaded,
+        )
+    };
+
+    let (code, stdout, stderr, unloaded) = stop(&["qwen3", "gemma4"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "Stopped qwen3\nStopped gemma4\n");
+    assert_eq!(unloaded, ["qwen3", "gemma4"]);
+
+    let (code, stdout, stderr, unloaded) = stop(&["missing-model", "gemma4"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "Stopped gemma4\n");
+    assert!(
+        stderr.contains("couldn't find model \"missing-model\" to stop"),
+        "{stderr}"
+    );
+    assert_eq!(unloaded, ["missing-model", "gemma4"]);
+
+    let (code, stdout, stderr, _) = stop(&["missing-model"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(
+        stderr.trim_end(),
+        "Error: couldn't find model \"missing-model\" to stop"
     );
 }
 
