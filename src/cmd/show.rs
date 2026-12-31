@@ -90,15 +90,15 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
     if args.license {
         match find_license(&store, &manifest, gguf_info.as_ref()) {
             Some(text) => println!("{}", text.trim_end()),
-            None => println!("(no license found)"),
+            None => anyhow::bail!("{reference} has no license text"),
         }
         return Ok(());
     }
     let template = || crate::modelpack::chat_template(&store, &store_path, &cache_path, &manifest);
     if args.template {
         match template() {
-            Some(text) => println!("{}", text.trim_end()),
-            None => println!("(no chat template found)"),
+            Some(text) if !text.trim().is_empty() => println!("{}", text.trim_end()),
+            _ => anyhow::bail!("{reference} has no chat template"),
         }
         return Ok(());
     }
@@ -111,16 +111,19 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.verbose {
-        if let Some(info) = &gguf_info {
+        if let Some(info) = gguf_info.as_ref().filter(|info| !info.metadata.is_empty()) {
             let mut keys: Vec<_> = info.metadata.keys().collect();
             keys.sort();
             for key in keys {
                 println!("{key} = {}", format_value(&info.metadata[key]));
             }
-        } else if let Some(cfg) = &safetensors_config {
+        } else if let Some(cfg) = safetensors_config
+            .as_ref()
+            .filter(|cfg| cfg.json().as_object().is_some_and(|obj| !obj.is_empty()))
+        {
             println!("{}", serde_json::to_string_pretty(cfg.json())?);
         } else {
-            println!("(no metadata found)");
+            anyhow::bail!("{reference} has no metadata");
         }
         return Ok(());
     }
@@ -333,7 +336,8 @@ fn format_value(v: &crate::gguf::Value) -> String {
 
 /// Finds and reads a manifest layer that looks like a license file
 /// (`LICENSE` or `LICENCE`, any extension, case-insensitive) — or, for a
-/// GGUF file, falls back to any `general.license*` metadata string.
+/// GGUF file, falls back to any `general.license*` metadata string. Blank
+/// text is no license.
 fn find_license(
     store: &OciStore,
     manifest: &crate::storage::oci::Manifest,
@@ -353,7 +357,9 @@ fn find_license(
             .to_lowercase();
         if matches!(base.split('.').next(), Some("license" | "licence")) {
             if let Ok(text) = crate::modelpack::read_layer_text(store, layer) {
-                return Some(text);
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
             }
         }
     }
@@ -361,8 +367,10 @@ fn find_license(
     // `general.license*` metadata key (if any) the GGUF file itself
     // carries, matching this function's own doc comment.
     let info = gguf_info?;
-    info.str("general.license")
-        .or_else(|| info.str("general.license.name"))
+    ["general.license", "general.license.name"]
+        .into_iter()
+        .filter_map(|key| info.str(key))
+        .find(|text| !text.trim().is_empty())
         .map(str::to_string)
 }
 

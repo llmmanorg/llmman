@@ -2104,24 +2104,79 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
 }
 
+fn store_with_tiny_gguf(
+    model: &str,
+    fields: &[(&str, &str)],
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(fields)).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(src.path(), model, &Default::default(), true)
+        .unwrap();
+    (home, store_path)
+}
+
+#[test]
+fn show_missing_fields_leave_stdout_empty() {
+    let model = "docker.io/test/missing:latest";
+    let blank = [
+        ("general.license", "   "),
+        ("tokenizer.chat_template", "\n"),
+    ];
+    for fields in [&[][..], &blank[..]] {
+        let (home, store_path) = store_with_tiny_gguf(model, fields);
+        for (flag, field) in [
+            ("--license", "license text"),
+            ("--template", "chat template"),
+        ] {
+            let out = llmman_with_store(home.path(), &store_path)
+                .args(["show", flag, model])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(&format!("{model} has no {field}")), "{err}");
+        }
+    }
+}
+
+/// A blank LICENSE file and a blank `general.license` leave the license to the
+/// next place that names one.
+#[test]
+fn show_license_skips_blank_text() {
+    use llmman::storage::OciStore;
+    let model = "docker.io/test/blank-license:latest";
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let fields = [
+        ("general.license", " "),
+        ("general.license.name", "Apache 2.0"),
+    ];
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&fields)).unwrap();
+    std::fs::write(src.path().join("LICENSE"), "\n").unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(src.path(), model, &Default::default(), true)
+        .unwrap();
+    let out = llmman_with_store(home.path(), &store_path)
+        .args(["show", "--license", model])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Apache 2.0\n");
+}
+
 /// The ID `ls` shows names a stored model; a stored name wins over it, and
 /// an ID held by several tags is refused.
 #[test]
 fn stored_models_are_named_by_the_id_ls_shows() {
-    use llmman::storage::OciStore;
-    let home = tempfile::tempdir().unwrap();
-    let src = tempfile::tempdir().unwrap();
-    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
-    let store_path = home.path().join("store");
-    OciStore::open(&store_path)
-        .unwrap()
-        .build(
-            src.path(),
-            "docker.io/test/by-id:latest",
-            &Default::default(),
-            true,
-        )
-        .unwrap();
+    let (home, store_path) = store_with_tiny_gguf("docker.io/test/by-id:latest", &[]);
     let run = |args: &[&str]| {
         let out = llmman_with_store(home.path(), &store_path)
             .args(args)

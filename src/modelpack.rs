@@ -2008,7 +2008,7 @@ pub fn read_layer_text(
         if let Ok(entries) = archive.entries() {
             for mut entry in entries.flatten() {
                 let mut s = String::new();
-                if entry.read_to_string(&mut s).is_ok() && !s.is_empty() {
+                if entry.header().entry_type().is_file() && entry.read_to_string(&mut s).is_ok() {
                     return Ok(s);
                 }
             }
@@ -5568,6 +5568,9 @@ mod tests {
                 "{suffix}"
             );
         }
+        // An empty file is empty text, not the archive around it.
+        let empty = tar_layer(&store, "weight.config", "tar", &[("a.json", b"")]);
+        assert_eq!(read_layer_text(&store, &empty).unwrap(), "");
         let raw = raw_layer(
             &store,
             "application/vnd.cncf.model.weight.config.v1.raw",
