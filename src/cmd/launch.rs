@@ -65,6 +65,7 @@ pub use sandbox::Sandbox;
 // ---------------------------------------------------------------------------
 
 #[derive(Args, Debug, Clone)]
+#[command(after_long_help = integration_alias_help())]
 pub struct LaunchArgs {
     /// Integration to launch (claude, opencode, codex, cline, aider, …)
     /// Omit to list available integrations.
@@ -720,6 +721,16 @@ const INTEGRATION_ALIASES: &[(&str, &str)] = &[
     ("hermes-agent", "hermes"),
     ("deepseek-harness", "dsh"),
 ];
+
+fn integration_alias_help() -> String {
+    use std::fmt::Write as _;
+
+    let mut help = String::from("Integration aliases:");
+    for (alias, name) in INTEGRATION_ALIASES {
+        write!(help, "\n  {alias} -> {name}").unwrap();
+    }
+    help
+}
 
 /// The registry entry for a launch name, after resolving supported aliases.
 fn integration(name: &str) -> Option<&'static Integration> {
@@ -2838,6 +2849,18 @@ mod tests {
                 assert_eq!(refusal(alias), expected, "{rest:?}");
                 assert_eq!(refusal(&alias.to_uppercase()), expected, "{rest:?}");
             }
+        }
+    }
+
+    #[test]
+    fn long_help_lists_each_alias_with_its_integration() {
+        let mut cmd = LaunchArgs::augment_args(clap::Command::new("launch"));
+        let long = cmd.render_long_help().to_string();
+        let short = cmd.render_help().to_string();
+        for (alias, name) in INTEGRATION_ALIASES {
+            let mapping = format!("{alias} -> {name}");
+            assert!(long.lines().any(|line| line.trim() == mapping), "{mapping}");
+            assert!(!short.contains(&mapping), "{mapping}");
         }
     }
 
