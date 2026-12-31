@@ -13,7 +13,7 @@ own.
 | Gemini | `/v1beta/models/{model}:generateContent`, `/v1beta/models/{model}:streamGenerateContent`, `/v1beta/models/{model}:countTokens` |
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
-| llama.cpp | `/props` |
+| llama.cpp | `/props`, `/infill` (code completion for editors) |
 | Health check | `/health`, `/v1/health`: `{"status":"ok"}` while the server runs, without an API key |
 | Prometheus | `/metrics` (on a loopback address or with API keys; `LLMMAN_METRICS` forces it on or off) |
 
@@ -314,7 +314,7 @@ An error the daemon makes itself has the shape its route's clients read:
 
 | Route | Body |
 | --- | --- |
-| `/api/*`, `/llmman/*`, `/tts`, `/props` | `{"error": "text"}` |
+| `/api/*`, `/llmman/*`, `/tts`, `/props`, `/infill` | `{"error": "text"}` |
 | `/v1/*`, `/audio/*` | `{"error": {"message", "type", "param", "code"}}` |
 | `/v1/messages` | `{"type": "error", "error": {"type", "message"}}` |
 | `/v1beta/*`, `/gemini/*` | `{"error": {"code", "message", "status"}}` |
@@ -539,6 +539,27 @@ ZONOS3 (llama.cpp `b12425` or later), Drama 3 and the rest of
 clip to clone a voice from, as `speaker_ref_b64` in JSON or a `speaker_ref`
 upload in a `multipart/form-data` request (routed by its `model` field, up to
 200 MiB). Neither goes to a provider.
+
+`/infill` is llama-server's fill-in-the-middle route, which editor plugins
+send the text before and after the cursor to. The body goes to llama-server as
+it came, but for the model name, which comes from its `model` field, and the
+reply comes back as llama-server gave it, streamed or not. A model whose
+template has no fill-in-the-middle tokens gets llama-server's own error. A
+model another engine or a provider serves is a `501`: `/infill` needs a GGUF
+model served by llama-server.
+
+```
+curl http://127.0.0.1:17434/infill -H 'Content-Type: application/json' -d '{
+  "model": "ggml-org/Qwen2.5-Coder-1.5B-Q8_0-GGUF",
+  "input_prefix": "def add(a, b):\n    return ",
+  "input_suffix": "\n",
+  "n_predict": 32
+}'
+```
+
+For [llama.vim](https://github.com/ggml-org/llama.vim), set `endpoint_fim` to
+`http://127.0.0.1:17434/infill` and `model_fim` to the model. Without
+`model_fim` the plugin sends no model, and the request fails.
 
 `/v1/realtime?model=<model>` is llama-server's realtime WebSocket, relayed to
 the model's llama-server once loaded: live transcription (`&intent=transcription`)

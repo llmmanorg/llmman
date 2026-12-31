@@ -343,9 +343,11 @@ impl Dialect {
     pub fn of_route(route: &str) -> Option<Self> {
         match route {
             "/api/chat" | "/api/generate" | "/api/embed" => Some(Self::Ollama),
-            "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/rerank" => {
-                Some(Self::OpenAi)
-            }
+            "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/embeddings"
+            | "/v1/rerank"
+            | "/infill" => Some(Self::OpenAi),
             "/v1/messages" => Some(Self::Anthropic),
             "/v1/responses" => Some(Self::Responses),
             "/v1beta/models/*path" | "/gemini/:model/*gemini_path" => Some(Self::Gemini),
@@ -1152,7 +1154,8 @@ impl Decoder {
             Dialect::OpenAi => {
                 self.read_tier(v);
                 // A chunk with no choices closes the stream, unless some of
-                // several choices have yet to finish.
+                // several choices have yet to finish; so does llama-server's
+                // native `"stop": true` (`/infill`).
                 let terminal = v
                     .get("choices")
                     .and_then(Value::as_array)
@@ -1162,15 +1165,18 @@ impl Decoder {
                         } else {
                             self.finishes.observe(choices)
                         }
-                    });
+                    })
+                    || v["stop"] == true;
                 if let Some(counts) = v.get("usage").and_then(|u| self.openai(u)) {
                     self.counts = counts;
                     self.reported = true;
                     self.complete = terminal;
-                } else if let (Some(t), None, false) =
-                    (v.get("timings"), self.counts.input, self.reported)
+                } else if let (Some(t), false, false) =
+                    (v.get("timings"), self.complete, self.reported)
                 {
-                    // llama-server's, sent unasked; a later `usage` wins.
+                    // llama-server's, sent unasked; a later `usage` wins, and
+                    // so do later timings (`timings_per_token` sends them in
+                    // every chunk) until the closing one.
                     let cached = count(t, "/cache_n").unwrap_or(0);
                     if let (Some(prompt), Some(output)) =
                         (count(t, "/prompt_n"), count(t, "/predicted_n"))
@@ -1529,6 +1535,45 @@ mod tests {
             decode(Dialect::OpenAi, "text/event-stream", &both),
             Some(Tokens::new(9, 0, 0, 1))
         );
+    }
+
+    /// An `/infill` reply, llama-server's native shape, is counted by its
+    /// `timings`, whole or streamed.
+    #[test]
+    fn an_infill_reply_counts_by_its_timings() {
+        assert_eq!(Dialect::of_route("/infill"), Some(Dialect::OpenAi));
+        let last =
+            r#"{"content":"b","stop":true,"timings":{"prompt_n":5,"cache_n":2,"predicted_n":3}}"#;
+        assert_eq!(
+            decode(Dialect::OpenAi, "application/json", last),
+            Some(Tokens::new(7, 2, 0, 3))
+        );
+        let stream = format!("data: {{\"content\":\"a + \",\"stop\":false}}\n\ndata: {last}\n\n");
+        assert_eq!(
+            decode(Dialect::OpenAi, "text/event-stream", &stream),
+            Some(Tokens::new(7, 2, 0, 3))
+        );
+    }
+
+    /// With `timings_per_token`, every chunk carries timings: the closing
+    /// one's count, and it marks the reply complete.
+    #[test]
+    fn streamed_timings_per_token_count_the_closing_chunk() {
+        let chunk = |stop, predicted| {
+            format!(
+                "data: {{\"content\":\"x\",\"stop\":{stop},\
+                 \"timings\":{{\"prompt_n\":5,\"cache_n\":2,\"predicted_n\":{predicted}}}}}\n\n"
+            )
+        };
+        let stream = [chunk(false, 1), chunk(false, 2), chunk(true, 3)].concat();
+        assert_eq!(
+            decode(Dialect::OpenAi, "text/event-stream", &stream),
+            Some(Tokens::new(7, 2, 0, 3))
+        );
+        let mut decoder = Decoder::stream(Dialect::OpenAi);
+        decoder.observe(stream.as_bytes());
+        let evidence = decoder.evidence().unwrap();
+        assert_eq!((evidence.tokens.output, evidence.complete), (3, true));
     }
 
     #[test]

@@ -201,6 +201,7 @@ impl FirstToken {
             _ if route == "/v1/completions" => {
                 Self::Events(Box::new(Observer::completions(LINE_LIMIT)))
             }
+            _ if route == "/infill" => Self::Events(Box::new(Observer::infill(LINE_LIMIT))),
             _ => Observer::new(dialect, LINE_LIMIT)
                 .map_or(Self::Done, |events| Self::Events(Box::new(events))),
         }

@@ -103,11 +103,11 @@ use ollama::{
     handle_push, handle_show, handle_tags, handle_version,
 };
 use openai::{
-    handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
-    handle_openai_model, handle_openai_models, handle_openai_rerank, handle_openai_speech,
-    handle_openai_systemone, handle_openai_transcriptions, handle_openai_translations,
-    handle_openai_video_get, handle_openai_videos, handle_tts, local_engine,
-    TRANSCRIPTION_BODY_LIMIT_BYTES,
+    handle_infill, handle_openai_chat, handle_openai_completions, handle_openai_embeddings,
+    handle_openai_images, handle_openai_model, handle_openai_models, handle_openai_rerank,
+    handle_openai_speech, handle_openai_systemone, handle_openai_transcriptions,
+    handle_openai_translations, handle_openai_video_get, handle_openai_videos, handle_tts,
+    local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
 use relay::proxy;
 pub use runtime::Runtime;
@@ -2598,6 +2598,9 @@ struct LoadOptions {
 enum Task {
     /// Chat, completions, responses, messages: anything that generates text.
     Generate,
+    /// `/infill`, which only llama-server serves: any other engine is
+    /// turned away before a load ([`openai::infill_unsupported`]).
+    Infill,
     Embed,
     /// A route forwarded as it came, for the backend to judge:
     /// `/v1/systemone`, images, videos, speech synthesis, token counts.
@@ -2611,7 +2614,7 @@ impl Task {
     /// The 400 for sending this task to the decision model `model`.
     fn refuse_decision(self, model: &str) -> Option<AppError> {
         let message = match self {
-            Self::Generate => format!(
+            Self::Generate | Self::Infill => format!(
                 "{model} is a decision model: it answers questions through /v1/systemone \
                  (llmman run {model} --ask ...) and does not generate text"
             ),
@@ -2627,6 +2630,7 @@ impl Task {
     /// transcribes audio and nothing else ([`Engine::Speech`]).
     fn refuse_speech(self, model: &str) -> Option<AppError> {
         let what = match self {
+            Self::Infill => return Some(openai::infill_unsupported(model)),
             Self::Generate => "does not generate text",
             Self::Embed => "does not support embeddings",
             Self::Forward => "serves no other route",
@@ -2673,8 +2677,13 @@ async fn ensure_model_for(
     let mut loading = None;
     let resolved = resolve_target(state, model_ref, headers, opts, task, &mut loading).await;
     let (model, target, guard) = resolved.inspect_err(|e| {
-        // Not one refused, whether for the request's sake or for want of room.
-        let refused = !e.1.is_server_error() || e.1 == StatusCode::SERVICE_UNAVAILABLE;
+        // Not one refused, for the request's sake, for want of room, or
+        // because no engine here serves what the request asks of it.
+        let refused = !e.1.is_server_error()
+            || matches!(
+                e.1,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::NOT_IMPLEMENTED
+            );
         if let Some(model) = loading.filter(|_| !refused) {
             metrics::record_load_failure(&model);
         }
@@ -2964,7 +2973,7 @@ async fn resolve_target(
         .await
         .context("format probe task panicked")?;
         if matches!(stored_fmt, Ok(crate::modelpack::ModelFormat::OpenVino)) {
-            return Err(openvino_unsupported_error(model_ref).into());
+            return Err(openvino_refusal(task, model_ref));
         }
     }
     let model_path = match mounted {
@@ -2973,7 +2982,11 @@ async fn resolve_target(
             .with_context(|| format!("resolve model {model_ref}"))?,
     };
     if let ModelPath::OpenVino(_) = &model_path {
-        return Err(openvino_unsupported_error(model_ref).into());
+        return Err(openvino_refusal(task, model_ref));
+    }
+    // Only llama-server serves `/infill`, and only a GGUF goes to it.
+    if task == Task::Infill && !matches!(model_path, ModelPath::Gguf(..)) {
+        return Err(openai::infill_unsupported(model_ref));
     }
     // Before anything is evicted or spawned.
     backend::check_safetensors_layout(model_ref, &model_path, safetensors_engine_from_env())
@@ -3051,6 +3064,10 @@ async fn resolve_target(
             decision,
             backend::ds4_server_on_path,
         );
+    // Before anything is evicted or spawned; a speech model was refused above.
+    if task == Task::Infill && ds4 {
+        return Err(openai::infill_unsupported(model_ref));
+    }
     let load_ctx = ctx_for_load(opts.ctx, &model_path, ds4);
     // One image or video model at a time (see the `media` module): held
     // until this load's worker is running, so concurrent loads see it, and
@@ -5168,13 +5185,11 @@ async fn record_prompt(State(state): State<AppState>, req: Request, next: Next) 
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
         .filter(|r| crate::promptlog::is_generation_route(r));
-    // Not a prompt: another method (a 405 ahead), or on the Ollama routes
-    // the forged cross-site request that `accept_any_content_type`, which
-    // runs after this layer, refuses.
-    let Some(route) = route.filter(|r| {
-        req.method() == axum::http::Method::POST
-            && !(r.starts_with("/api/") && forged_cross_site(req.headers()))
-    }) else {
+    // Not a prompt: another method (a 405 ahead), or the forged cross-site
+    // request that `refuse_cross_site`, which runs after this layer, refuses.
+    let Some(route) = route
+        .filter(|_| req.method() == axum::http::Method::POST && !forged_cross_site(req.headers()))
+    else {
         return next.run(req).await;
     };
     let (mut parts, body) = req.into_parts();
@@ -5267,12 +5282,17 @@ where
 {
     post(handler)
         .layer(DefaultBodyLimit::max(TRANSCRIPTION_BODY_LIMIT_BYTES))
-        .layer(middleware::from_fn(|req: Request, next: Next| async move {
-            if forged_cross_site(req.headers()) {
-                return cross_site_refused().into_response();
-            }
-            next.run(req).await
-        }))
+        .layer(middleware::from_fn(refuse_cross_site))
+}
+
+/// Refuses a forged cross-site request (see [`forged_cross_site`]) before
+/// its handler runs: CORS keeps the page from reading the reply, not the
+/// handler from pulling or loading a model.
+async fn refuse_cross_site(req: Request, next: Next) -> Response {
+    if forged_cross_site(req.headers()) {
+        return cross_site_refused().into_response();
+    }
+    next.run(req).await
 }
 
 fn has_json_content_type(headers: &HeaderMap) -> bool {
@@ -5965,6 +5985,7 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
     let generation = Router::new()
         .route("/v1/chat/completions", post(handle_openai_chat))
         .route("/v1/completions", post(handle_openai_completions))
+        .route("/infill", post(handle_infill))
         .route("/v1/messages", post(anthropic::handle_anthropic_messages))
         .route("/v1/responses", post(responses::handle_openai_responses))
         .route(
@@ -5981,7 +6002,9 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
                 .route("/api/chat", post(handle_ollama_chat))
                 .route("/api/generate", post(handle_ollama_generate))
                 .layer(middleware::from_fn(accept_any_content_type)),
-        );
+        )
+        // Every one of these can pull and load a model.
+        .layer(middleware::from_fn(refuse_cross_site));
     // Before the layers, which then count and check it like any other reply.
     let app = app.method_not_allowed_fallback(method_not_allowed);
     let generation = generation.method_not_allowed_fallback(method_not_allowed);
@@ -6183,6 +6206,16 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
             return Err(openvino_unsupported_error(&model_ref))
         }
     })
+}
+
+/// The refusal for an OpenVINO IR model in [`resolve_target`]: `/infill`'s
+/// 501, or the 500 every other route gives.
+fn openvino_refusal(task: Task, model_ref: &str) -> AppError {
+    if task == Task::Infill {
+        openai::infill_unsupported(model_ref)
+    } else {
+        openvino_unsupported_error(model_ref).into()
+    }
 }
 
 fn openvino_unsupported_error(model_ref: &str) -> anyhow::Error {

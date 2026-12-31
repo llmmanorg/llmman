@@ -41,7 +41,7 @@ pub(super) const HOP: &str = "x-llmman-hop";
 
 /// On the load-only request that starts another copy of a busy model: the
 /// node must not pull or evict anything for it.
-const REPLICA: &str = "x-llmman-replica";
+pub(super) const REPLICA: &str = "x-llmman-replica";
 
 /// Short, so a peer that is down costs a cold request a moment.
 const PEER_TIMEOUT: Duration = Duration::from_secs(3);

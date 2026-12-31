@@ -7521,7 +7521,7 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
         .send()
         .await
         .expect("request reaches the test router");
-    // But the OpenAI routes serve that same request, so it is a prompt.
+    // Nor on the OpenAI routes, which `refuse_cross_site` turns away too.
     send(
         "/v1/chat/completions",
         chat,
@@ -7531,6 +7531,7 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
         ],
     )
     .await;
+    send("/v1/chat/completions", chat, &[]).await;
 
     let gemini = r#"{"model":"ignored-body-model","contents":[{"role":"user","parts":[{"text":"describe this"},{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]}]}"#;
     let encoded_model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(PAIR);
@@ -11988,6 +11989,246 @@ async fn a_translation_reaches_a_peer_and_a_local_text_model_gets_a_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "not_found_error", "{body}");
+}
+
+/// A stand-in llama-server's `/infill`; its port and the last body it got.
+/// It answers `reply`, or a streamed or whole completion as asked.
+async fn fake_infill_server(
+    reply: Option<(StatusCode, &'static str)>,
+) -> (u16, Arc<std::sync::Mutex<Option<serde_json::Value>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let seen_by_engine = seen.clone();
+    let app = Router::new().route(
+        "/infill",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let stream = body["stream"] == true;
+            *seen_by_engine.lock().unwrap() = Some(body);
+            async move {
+                match (reply, stream) {
+                    (Some((status, body)), _) => {
+                        (status, [("content-type", "application/json")], body).into_response()
+                    }
+                    (None, true) => {
+                        ([("content-type", "text/event-stream")], INFILL_STREAM).into_response()
+                    }
+                    (None, false) => {
+                        ([("content-type", "application/json")], INFILL_REPLY).into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, seen)
+}
+
+const INFILL_REPLY: &str = r#"{"content":"a + b","stop":true,"tokens_predicted":3}"#;
+const INFILL_STREAM: &str = "data: {\"content\":\"a + \",\"stop\":false}\n\n\
+                             data: {\"content\":\"b\",\"stop\":true}\n\n";
+
+/// What llama.vim sends: the text around the cursor, and its other files.
+fn infill_request(model: &str, stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "input_prefix": "def add(a, b):\n    return ",
+        "input_suffix": "\n\nprint(add(1, 2))\n",
+        "input_extra": [{"filename": "util.py", "text": "import os\n"}],
+        "prompt": "",
+        "n_predict": 16,
+        "t_max_predict_ms": 250,
+        "cache_prompt": true,
+        "stream": stream,
+    })
+}
+
+async fn post_infill(base: &str, body: &serde_json::Value) -> reqwest::Response {
+    stand_in_client()
+        .post(format!("{base}/infill"))
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// `/infill` reaches llama-server with the body as sent, but for the model
+/// name, and its reply comes back as it gave it, streamed or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_infill_request_reaches_llama_server_and_its_reply_comes_back() {
+    for (stream, content_type, expected) in [
+        (false, "application/json", INFILL_REPLY),
+        (true, "text/event-stream", INFILL_STREAM),
+    ] {
+        let (port, seen) = fake_infill_server(None).await;
+        let state = test_state();
+        mark_loaded(&state, "coder", Engine::LlamaServer, port).await;
+        let key = running_key(&state, "coder");
+        let base = serve_router(state).await;
+        let sent = infill_request("coder", stream);
+        let resp = post_infill(&base, &sent).await;
+        assert_eq!(resp.status(), StatusCode::OK, "stream: {stream}");
+        assert_eq!(resp.headers()["content-type"], content_type);
+        assert_eq!(resp.text().await.unwrap(), expected);
+
+        let mut expected_body = sent.clone();
+        expected_body["model"] = serde_json::Value::String(key);
+        let got = seen.lock().unwrap().clone().expect("the engine was asked");
+        assert_eq!(got, expected_body);
+    }
+}
+
+/// llama-server's refusal for a model without fill-in-the-middle tokens is
+/// passed on as it came.
+#[tokio::test(flavor = "multi_thread")]
+async fn llama_servers_infill_refusal_is_passed_on() {
+    const REFUSAL: &str = r#"{"error":{"code":501,"message":"Infill is not supported by this model: prefix token is missing.","type":"not_supported_error"}}"#;
+    let (port, _) = fake_infill_server(Some((StatusCode::NOT_IMPLEMENTED, REFUSAL))).await;
+    let state = test_state();
+    mark_loaded(&state, "chat", Engine::LlamaServer, port).await;
+    let base = serve_router(state).await;
+    let resp = post_infill(&base, &infill_request("chat", false)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.text().await.unwrap(), REFUSAL);
+}
+
+/// A provider's model, a hybrid pair pinned to it, or one another engine
+/// serves (loaded, a speech worker, or cold and never loaded) is a 501 that
+/// says what `/infill` needs, a replica header or not; the engine is never
+/// asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn infill_for_a_model_llama_server_does_not_serve_is_a_501() {
+    let (port, seen) = fake_infill_server(None).await;
+    let (state, _dir) = mounted_state("cold-coder");
+    mark_loaded(&state, "mlx-coder", Engine::Mlx, port).await;
+    mark_loaded(&state, "speech", Engine::Speech, port).await;
+    let store = state.0.store_path.clone();
+    let probe = state.clone();
+    let base = serve_router(state).await;
+    let cloud = [("x-llmman-route", "cloud")];
+    let replica = [("x-llmman-replica", "1")];
+    for (model, pin) in [
+        (HOSTED, &[][..]),
+        (PAIR, &cloud[..]),
+        ("mlx-coder", &[]),
+        ("speech", &[]),
+        ("cold-coder", &[]),
+        ("mlx-coder", &replica[..]),
+        ("speech", &replica[..]),
+        ("cold-coder", &replica[..]),
+    ] {
+        let mut request = stand_in_client()
+            .post(format!("{base}/infill"))
+            .json(&infill_request(model, false));
+        for (name, value) in pin {
+            request = request.header(*name, *value);
+        }
+        let resp = request.send().await.unwrap();
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{model}: {body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("/infill needs a GGUF model served by llama-server"),
+            "{body}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_none(), "the engine was asked");
+    let running = probe.0.manager.lock().await.running.len();
+    assert_eq!(running, 2, "the cold model was not loaded");
+    let _ = std::fs::remove_dir_all(store);
+}
+
+/// A stored OpenVINO model and a loaded image model's mediagen
+/// worker get `/infill`'s 501 too, not the 500 or the worker's 404, and the
+/// refusal is not a load failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn infill_for_an_openvino_or_media_model_is_a_501() {
+    let (port, seen) = fake_infill_server(None).await;
+    let ov = tempfile::tempdir().unwrap();
+    std::fs::write(ov.path().join("openvino_model.xml"), b"<net/>").unwrap();
+    std::fs::write(ov.path().join("openvino_model.bin"), b"ov-weights").unwrap();
+    let store = fresh_store_dir("infill-ov");
+    OciStore::open(&store)
+        .unwrap()
+        .build(ov.path(), "docker.io/test/ov:v1", &Default::default(), true)
+        .unwrap();
+    let state = AppState(Arc::new(test_inner(store.clone())));
+    mark_loaded(&state, "image", Engine::LlamaServer, port).await;
+    let image = running_key(&state, "image");
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .get_mut(&image)
+        .unwrap()
+        .media = true;
+    let probe = state.clone();
+    let base = serve_router(state).await;
+    for model in ["docker.io/test/ov:v1", "image"] {
+        let resp = post_infill(&base, &infill_request(model, false)).await;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{model}: {body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("/infill needs a GGUF model served by llama-server"),
+            "{body}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_none(), "the engine was asked");
+    let running = probe.0.manager.lock().await.running.len();
+    assert_eq!(running, 1, "no OpenVINO model was loaded");
+    // A refusal, not a load that failed.
+    let scraped = scrape(&probe).await;
+    assert!(
+        !scraped.contains("llmman_model_load_failures_total{model=\"docker.io/test/ov:v1\"} 1"),
+        "{scraped}"
+    );
+    let _ = std::fs::remove_dir_all(store);
+}
+
+/// A page `cors_layer` wouldn't allow cannot reach `/infill`, or any other
+/// route that loads a model to generate, by skipping preflight.
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_routes_refuse_a_forged_cross_site_request() {
+    let base = serve_router(test_state()).await;
+    for path in [
+        "/infill",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/api/chat",
+    ] {
+        let resp = stand_in_client()
+            .post(format!("{base}{path}"))
+            .header("origin", "https://evil.example")
+            .header("content-type", "text/plain")
+            .body(infill_request("coder", false).to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+}
+
+/// A peer that has the model is sent the request, to judge for itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_infill_request_reaches_a_peer() {
+    let (origin, seen) = mock_peer(node(8 << 30, &["docker.io/ai/m:latest"], &[])).await;
+    let base = serve_router(state_with_peers(vec![origin], 0)).await;
+    let resp = post_infill(&base, &infill_request("docker.io/ai/m", false)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = seen.lock().await;
+    assert_eq!(
+        seen.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>(),
+        ["/infill"]
+    );
 }
 
 /// A loaded Canary model's realtime target is its worker: the relay dials
