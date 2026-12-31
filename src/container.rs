@@ -84,10 +84,17 @@ impl ContainerManager {
         cmd.arg("info")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match run_with_timeout(cmd, PROBE_TIMEOUT).with_context(|| format!("run {cli} info"))? {
+            .stderr(std::process::Stdio::piped());
+        let context = || format!("run {cli} info");
+        let mut child = crate::childproc::spawn(&mut cmd).with_context(context)?;
+        match wait_with_timeout(&mut child, PROBE_TIMEOUT).with_context(context)? {
             Some(status) if status.success() => {}
-            Some(_) => anyhow::bail!("{cli} info failed (is its daemon running?)"),
+            Some(_) => {
+                // Read at the end: these few lines always fit in the pipe.
+                let out = child.wait_with_output().with_context(context)?;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!(info_failure(cli, &stderr));
+            }
             None => anyhow::bail!("{cli} info did not answer within {PROBE_TIMEOUT:?}"),
         }
         let wants_gpus = detect_backend().engine_args().iter().any(|a| a == "--gpus");
@@ -95,6 +102,28 @@ impl ContainerManager {
             nvidia_toolkit_present(self)
         })
     }
+}
+
+/// Why `<cli> info` failed, from its stderr. Not the last line: `docker
+/// info` can end with a general "errors pretty printing info".
+fn info_failure(cli: &str, stderr: &str) -> String {
+    let denied = |l: &str| l.to_ascii_lowercase().contains("permission denied");
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(line) = lines()
+        .find(|l| denied(l))
+        .or_else(|| lines().find(|l| l.to_ascii_lowercase().starts_with("error")))
+        .or_else(|| lines().next())
+    else {
+        return format!("{cli} info failed (is its daemon running?)");
+    };
+    // Podman has no such group.
+    let hint = if cli == "docker" && denied(line) {
+        " (your user may need to join the `docker` group: \
+         https://docs.docker.com/engine/install/linux-postinstall/)"
+    } else {
+        ""
+    };
+    format!("{cli} info failed: {line}{hint}")
 }
 
 /// The toolkit rule of [`ContainerManager::probe`]: when the detected
@@ -111,7 +140,8 @@ fn gpu_gate(
     if require_gpu_toolkit && wants_gpus && !toolkit_present() {
         anyhow::bail!(
             "an NVIDIA GPU was detected but no NVIDIA Container Toolkit for {cli} \
-             (`{cli} run --gpus all` would fail)"
+             (`{cli} run --gpus all` would fail); to install it, see \
+             https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
         );
     }
     Ok(())
@@ -2645,6 +2675,39 @@ mod tests {
         assert_eq!(GpuBackend::Vulkan.image_tag(), "server-vulkan");
     }
 
+    #[test]
+    fn info_failure_gives_the_reason_and_what_to_do() {
+        let denied = "WARNING: Error loading config file\n\
+                      ERROR: permission denied while trying to connect to the Docker daemon socket\n\
+                      errors pretty printing info\n";
+        assert_eq!(
+            info_failure("docker", denied),
+            "docker info failed: ERROR: permission denied while trying to connect to the Docker \
+             daemon socket (your user may need to join the `docker` group: \
+             https://docs.docker.com/engine/install/linux-postinstall/)"
+        );
+        assert_eq!(
+            info_failure("podman", "Error: open /run/x: permission denied\n"),
+            "podman info failed: Error: open /run/x: permission denied"
+        );
+        let stopped = "WARNING: old config\n\
+                       ERROR: Cannot connect to the Docker daemon. Is the docker daemon running?\n\
+                       errors pretty printing info\n";
+        assert_eq!(
+            info_failure("docker", stopped),
+            "docker info failed: ERROR: Cannot connect to the Docker daemon. \
+             Is the docker daemon running?"
+        );
+        assert_eq!(
+            info_failure("docker", "\n  no such context \nbye\n"),
+            "docker info failed: no such context"
+        );
+        assert_eq!(
+            info_failure("docker", " \n"),
+            "docker info failed (is its daemon running?)"
+        );
+    }
+
     /// A GPU host without the toolkit refuses the engine for llama-server
     /// and accepts it for the CPU-only worker; without a GPU, or with the
     /// toolkit, both pass and the toolkit is not even looked for.
@@ -2654,6 +2717,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("NVIDIA Container Toolkit"), "{err}");
+        assert!(err.contains("/install-guide.html"), "{err}");
         gpu_gate(false, true, "docker", || false).unwrap();
         gpu_gate(true, true, "docker", || true).unwrap();
         gpu_gate(true, false, "docker", || {
