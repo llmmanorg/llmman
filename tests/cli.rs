@@ -1561,6 +1561,29 @@ fn completion_prints_a_script_for_each_shell() {
     }
 }
 
+#[test]
+fn man_writes_a_page_for_each_visible_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = dir.path().join("man");
+    let out = llmman()
+        .args(["man", "--out-dir"])
+        .arg(&pages)
+        .output()
+        .expect("spawn llmman");
+    assert!(out.status.success(), "{}", text(&out));
+    for (page, exists) in [
+        ("llmman.1", true),
+        ("llmman-pull.1", true),
+        ("llmman-profile-list.1", true),
+        ("llmman-store-serve.1", false),
+        ("llmman-man.1", false),
+    ] {
+        assert_eq!(pages.join(page).exists(), exists, "{page}");
+    }
+    let launch = std::fs::read_to_string(pages.join("llmman-launch.1")).unwrap();
+    assert!(launch.contains("[\\-\\- <ARGS>...]"), "{launch}");
+}
+
 /// Repo and pin errors come before any network access.
 #[test]
 fn llama_cpp_assets_rejects_a_bad_repo_and_latest_from_a_mirror() {

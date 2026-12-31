@@ -94,6 +94,10 @@ enum Commands {
     ///
     /// Example: llmman completion bash > ~/.local/share/bash-completion/completions/llmman
     Completion(cmd::completion::CompletionArgs),
+    /// Write a man page for llmman and each of its commands (internal, used
+    /// by the packages)
+    #[command(hide = true)]
+    Man(cmd::man::ManArgs),
     /// Copy a local image to a new reference
     Cp(cmd::cp::CpArgs),
     /// Remove a local image, freeing its blobs and extracted cache no
@@ -265,6 +269,7 @@ fn main() {
         Commands::LlamaCppAssets(a) => cmd::llama_cpp_assets::run(a),
         Commands::Config(a) => cmd::config::run(a),
         Commands::Completion(a) => cmd::completion::run(a, &Cli::command()),
+        Commands::Man(a) => cmd::man::run(a, Cli::command()),
         Commands::Cp(a) => cmd::cp::run(a),
         Commands::Rm(a) => cmd::rm::run(a),
         Commands::Stop(a) => cmd::stop::run(a),

@@ -2,6 +2,7 @@
 
 Run `llmman` or `llmman --help` for the command list and examples to get started.
 Use `llmman <command> --help` for details on a specific command.
+The Homebrew and RPM packages install the same as man pages: `man llmman`, `man llmman-run`.
 
 | Command | Description |
 |---------|-------------|
