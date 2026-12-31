@@ -704,7 +704,14 @@ fn print_table(w: &mut dyn Write, results: &[(String, Sample)]) -> anyhow::Resul
 /// right-aligned. A `|` in a cell, as in a model name, is escaped so
 /// it does not split the cell; a line break becomes a space.
 fn print_markdown(w: &mut dyn Write, rows: &[Vec<String>]) -> anyhow::Result<()> {
-    let cell = |text: &str| text.replace('|', "\\|").replace(['\n', '\r'], " ");
+    // Backslashes first, so a name like `a\|b` does not end up with an
+    // even run of backslashes before the pipe, which Markdown would
+    // read as an escaped backslash and then a cell boundary.
+    let cell = |text: &str| {
+        text.replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace(['\n', '\r'], " ")
+    };
     for (i, row) in rows.iter().enumerate() {
         let cells: Vec<String> = row.iter().map(|text| cell(text)).collect();
         writeln!(w, "| {} |", cells.join(" | "))?;
@@ -712,7 +719,7 @@ fn print_markdown(w: &mut dyn Write, rows: &[Vec<String>]) -> anyhow::Result<()>
             let align: Vec<&str> = row
                 .iter()
                 .enumerate()
-                .map(|(column, _)| if column == 0 { "---" } else { "--:" })
+                .map(|(column, _)| if column == 0 { "---" } else { "---:" })
                 .collect();
             writeln!(w, "|{}|", align.join("|"))?;
         }
@@ -935,13 +942,13 @@ mod tests {
     fn markdown_tables_have_the_same_cells_and_escape_pipes() {
         let cells = |line: &str| line.matches('|').count() - line.matches("\\|").count();
         let mut out = Vec::new();
-        print_markdown(&mut out, &agent_rows(&[("a|b".to_string(), vec![level()])])).unwrap();
+        print_markdown(&mut out, &agent_rows(&[("a\\|b".to_string(), vec![level()])])).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("| MODEL | SESSIONS |"), "{}", lines[0]);
-        assert!(lines[1].starts_with("|---|--:|--:|"), "{}", lines[1]);
-        assert!(lines[2].contains("a\\|b"), "{}", lines[2]);
+        assert!(lines[1].starts_with("|---|---:|---:|"), "{}", lines[1]);
+        assert!(lines[2].contains("a\\\\\\|b"), "{}", lines[2]);
         assert!(lines.iter().all(|line| cells(line) == 14), "{text}");
 
         let sample = Sample {
@@ -967,6 +974,15 @@ mod tests {
         assert!(lines[0].starts_with("MODEL"), "{}", lines[0]);
         assert!(lines[1].starts_with("m"), "{}", lines[1]);
         assert!(lines[1].contains("400.0"), "{}", lines[1]);
+
+        // Same for the agent text table.
+        let mut out = Vec::new();
+        print_agent_table(&mut out, &[("m".to_string(), vec![level()])]).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("MODEL"), "{}", lines[0]);
+        assert!(lines[0].contains("CACHED tok"), "{}", lines[0]);
+        assert!(lines[1].starts_with("m"), "{}", lines[1]);
     }
 
     #[test]
