@@ -2287,7 +2287,8 @@ pub fn api_error(body: &str) -> Option<String> {
 /// Wire shape of one entry in `GET /llmman/providers` — see
 /// `ProviderSummary` in `cmd::serve` for the server side these field
 /// names must match.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct ProviderSummary {
     pub id: String,
     pub name: String,
@@ -2316,7 +2317,8 @@ pub struct ProviderSummary {
 
 /// Wire shape of `credential` in `GET /llmman/providers` — see
 /// `crate::credentials::Status`. Never a secret.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct CredentialStatus {
     /// `env`, `config`, `api_key`, `oauth`, `token`, `command`, `file` or
     /// `cli_login`.
