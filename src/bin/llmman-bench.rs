@@ -272,7 +272,11 @@ fn run(args: &Args) -> anyhow::Result<()> {
             warm_up(&endpoint, &model, args).await?;
             match &agent {
                 Some(agent) => {
-                    let levels = agent.run(&endpoint, &model, args).await;
+                    let slots = match args.url {
+                        Some(_) => None,
+                        None => loaded_slots(&model).await,
+                    };
+                    let levels = agent.run(&endpoint, (&model, raw_model), slots, args).await;
                     agent_results.push((raw_model.clone(), levels));
                 }
                 None => {
@@ -372,6 +376,37 @@ async fn warm_up(endpoint: &Endpoint, model: &str, args: &Args) -> anyhow::Resul
     Ok(())
 }
 
+/// The slots of `model`'s llama-server. `None` when the model is not loaded
+/// (`--warmup 0`), another engine runs it, or the server cannot be asked.
+async fn loaded_slots(model: &str) -> Option<usize> {
+    let url = reqwest::Url::parse_with_params("http://localhost/props", [("model", model)]).ok()?;
+    let path = format!("{}?{}", url.path(), url.query()?);
+    // `get_json` blocks.
+    let props = tokio::task::spawn_blocking(move || daemon::get_json::<Value>(&path).ok())
+        .await
+        .ok()??;
+    props["total_slots"].as_u64()?.try_into().ok()
+}
+
+/// What to say before the first of `levels` that has more sessions than
+/// `slots`, if one does.
+fn slots_warning(model: &str, slots: Option<usize>, levels: &[usize]) -> Option<String> {
+    let slots = slots?;
+    let most = *levels.iter().max()?;
+    (most > slots).then(|| {
+        let (s, sessions) = if slots == 1 {
+            ("", "session")
+        } else {
+            ("s", "sessions")
+        };
+        format!(
+            "{model} has {slots} slot{s}; levels above {slots} {sessions} will wait for a free \
+             slot. To measure {most} at once, start the server with LLMMAN_NUM_PARALLEL={most} \
+             (memory grows with it; LLMMAN_CONTEXT_LENGTH is per slot)."
+        )
+    })
+}
+
 /// `--workload agent`: what to replay, and how.
 struct Agent {
     source: Source,
@@ -407,9 +442,22 @@ impl Agent {
         })
     }
 
-    async fn run(&self, endpoint: &Endpoint, model: &str, args: &Args) -> Vec<Level> {
+    /// `model` is the resolved name and the one the user typed.
+    async fn run(
+        &self,
+        endpoint: &Endpoint,
+        (model, typed): (&str, &str),
+        slots: Option<usize>,
+        args: &Args,
+    ) -> Vec<Level> {
+        let mut warning = slots_warning(typed, slots, &self.concurrency);
         let mut levels = Vec::with_capacity(self.concurrency.len());
         for (i, &concurrency) in self.concurrency.iter().enumerate() {
+            if slots.is_some_and(|slots| concurrency > slots) {
+                if let Some(warning) = warning.take() {
+                    eprintln!("[llmman-bench] WARNING: {warning}");
+                }
+            }
             let sessions = self
                 .source
                 .sessions(concurrency, &format!("{}-{i}", args.seed));
@@ -1019,6 +1067,30 @@ mod tests {
         let row = &value["results"][0]["levels"][0];
         assert_eq!(row["ttft_p95_ms"], 1500.0);
         assert!(row["cached_prompt_tokens"].is_null());
+    }
+
+    #[test]
+    fn levels_above_the_slots_are_warned_about() {
+        assert_eq!(
+            slots_warning("qwen3.8", Some(4), &[1, 4, 8, 32]).as_deref(),
+            Some(
+                "qwen3.8 has 4 slots; levels above 4 sessions will wait for a free slot. To \
+                 measure 32 at once, start the server with LLMMAN_NUM_PARALLEL=32 (memory grows \
+                 with it; LLMMAN_CONTEXT_LENGTH is per slot)."
+            )
+        );
+        // The largest level counts, wherever it is in the list.
+        let unsorted = slots_warning("m", Some(1), &[8, 1]).unwrap();
+        assert!(unsorted.starts_with("m has 1 slot; levels above 1 session will wait"));
+        assert!(unsorted.contains("LLMMAN_NUM_PARALLEL=8 "));
+
+        for (slots, levels) in [(Some(4), &[1, 2][..]), (Some(4), &[4]), (None, &[1, 32])] {
+            assert_eq!(
+                slots_warning("m", slots, levels),
+                None,
+                "{slots:?} {levels:?}"
+            );
+        }
     }
 
     #[test]

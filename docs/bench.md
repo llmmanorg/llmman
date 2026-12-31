@@ -102,7 +102,8 @@ Keep these the same, or the numbers compare settings rather than engines:
   safetensors, the closest quantization there is; say which.
 - **Context** per session, at least `LONGEST` + `--max-tokens`.
 - **Parallel slots**, at least the highest `--concurrency`. With fewer,
-  requests queue and sessions evict each other's cache.
+  requests queue and sessions evict each other's cache. `llmman-bench` warns
+  about this when llmman runs the model on llama-server.
 - **Engine version**: `llmman serve` runs the llama-server it installed, not
   the one on your `PATH`.
 - **Speculative decoding** off everywhere, or on everywhere.
