@@ -50,7 +50,9 @@ async fn engine(uri: axum::http::Uri, Json(request): Json<Value>) -> Response {
     if uri.path() == "/v1/rerank" {
         let mut reply =
             json!({ "object": "list", "results": [{ "index": 0, "relevance_score": 0.9 }] });
-        if !told("UNCOUNTED") {
+        if told("TIMED") {
+            reply["timings"] = timings();
+        } else if !told("UNCOUNTED") {
             reply["usage"] = json!({ "prompt_tokens": 10, "total_tokens": 10 });
         }
         return Json(reply).into_response();
@@ -285,6 +287,28 @@ async fn embeddings_and_reranking_count_their_prompt_and_time_no_token() {
         assert_eq!(of("generated_tokens_total"), 0.0, "{model}");
         assert_eq!(of("time_to_first_token_seconds_count"), 0.0, "{model}");
         assert_eq!(of("time_per_output_token_seconds_count"), 0.0, "{model}");
+    }
+}
+
+/// A rerank times no token even when the engine sends timings; a chat reply
+/// with the same timings is timed.
+#[tokio::test]
+async fn a_rerank_the_engine_timed_times_no_token() {
+    let daemon = Daemon::new().await;
+    for (route, timed) in [("/v1/chat/completions", 1.0), ("/v1/rerank", 0.0)] {
+        let model = model_for("timed", route, false);
+        daemon.load(&model).await;
+        let reply = daemon
+            .ask(route, &model, "TIMED", false)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{model}");
+        reply.bytes().await.unwrap();
+        finished(&model, "local", "ok", 1.0).await;
+        let of = |family| value(&model, "local", family, "");
+        assert_eq!(of("generated_tokens_total"), 5.0, "{model}");
+        assert_eq!(of("time_per_output_token_seconds_count"), timed, "{model}");
     }
 }
 
