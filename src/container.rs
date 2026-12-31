@@ -84,10 +84,21 @@ impl ContainerManager {
         cmd.arg("info")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match run_with_timeout(cmd, PROBE_TIMEOUT).with_context(|| format!("run {cli} info"))? {
+            .stderr(std::process::Stdio::piped());
+        let mut child =
+            crate::childproc::spawn(&mut cmd).with_context(|| format!("run {cli} info"))?;
+        let status = wait_with_timeout(&mut child, PROBE_TIMEOUT)
+            .with_context(|| format!("run {cli} info"))?;
+        match status {
             Some(status) if status.success() => {}
-            Some(_) => anyhow::bail!("{cli} info failed (is its daemon running?)"),
+            Some(_) => {
+                use std::io::Read;
+                let mut stderr = Vec::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_end(&mut stderr);
+                }
+                anyhow::bail!("{}", info_failure(cli, &String::from_utf8_lossy(&stderr)));
+            }
             None => anyhow::bail!("{cli} info did not answer within {PROBE_TIMEOUT:?}"),
         }
         let wants_gpus = detect_backend().engine_args().iter().any(|a| a == "--gpus");
@@ -111,10 +122,46 @@ fn gpu_gate(
     if require_gpu_toolkit && wants_gpus && !toolkit_present() {
         anyhow::bail!(
             "an NVIDIA GPU was detected but no NVIDIA Container Toolkit for {cli} \
-             (`{cli} run --gpus all` would fail)"
+             (`{cli} run --gpus all` would fail); install it: \
+             https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
         );
     }
     Ok(())
+}
+
+/// The message for a failed `<cli> info` probe: include the useful stderr
+/// line and point Docker's permission error at the docker group setup.
+fn info_failure(cli: &str, stderr: &str) -> String {
+    let mut lines = stderr.lines().map(str::trim);
+    let denied = lines
+        .clone()
+        .find(|line| line.to_ascii_lowercase().contains("permission denied"));
+    let detail = denied
+        .or_else(|| lines.clone().find(|line| starts_with_error(line)))
+        .or_else(|| lines.find(|line| !line.is_empty()));
+    let mut message = match detail {
+        Some(line) => format!("{cli} info failed (is its daemon running?): {line}"),
+        None => format!("{cli} info failed (is its daemon running?)"),
+    };
+    if denied.is_some() && cli == "docker" {
+        message.push_str(
+            "; you may need to join the docker group (see \
+             https://docs.docker.com/engine/install/linux-postinstall/)",
+        );
+    }
+    message
+}
+
+/// Whether `line` starts with the word `error`, so Docker's trailing
+/// "errors pretty printing info" is not taken as the failure line.
+fn starts_with_error(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .strip_prefix("error")
+        .is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
 }
 
 /// How long [`ContainerManager::probe`] waits on `docker info`/`podman
@@ -2654,6 +2701,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("NVIDIA Container Toolkit"), "{err}");
+        assert!(
+            err.contains(
+                "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
+            ),
+            "{err}"
+        );
         gpu_gate(false, true, "docker", || false).unwrap();
         gpu_gate(true, true, "docker", || true).unwrap();
         gpu_gate(true, false, "docker", || {
@@ -2664,6 +2717,72 @@ mod tests {
             unreachable!("no GPU, no toolkit check")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn info_failure_explains_a_permission_error() {
+        let stderr = "some warning\n\
+            permission denied while trying to connect to the Docker daemon socket\n\
+            errors pretty printing info\n";
+        let message = info_failure("docker", stderr);
+        assert!(
+            message.contains(
+                "docker info failed (is its daemon running?): permission denied while trying to connect to the Docker daemon socket"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("docker group"), "{message}");
+        assert!(
+            message.contains("https://docs.docker.com/engine/install/linux-postinstall/"),
+            "{message}"
+        );
+        assert!(!message.contains("some warning"), "{message}");
+        // Podman has no such group.
+        assert!(!info_failure("podman", stderr).contains("docker group"));
+        assert!(
+            !message.contains("errors pretty printing info"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn info_failure_prefers_an_error_line_then_the_first_line() {
+        let message = info_failure(
+            "docker",
+            "warning\nError response from daemon: something failed\nanother line\n",
+        );
+        assert!(
+            message.contains("Error response from daemon: something failed"),
+            "{message}"
+        );
+        assert!(!message.contains("warning"), "{message}");
+
+        let message = info_failure(
+            "docker",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. \
+             Is the docker daemon running?\nerrors pretty printing info\n",
+        );
+        assert!(
+            message.contains("Cannot connect to the Docker daemon"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("errors pretty printing info"),
+            "{message}"
+        );
+        assert!(!message.contains("docker group"), "{message}");
+    }
+
+    #[test]
+    fn info_failure_without_stderr_keeps_the_daemon_hint() {
+        assert_eq!(
+            info_failure("docker", ""),
+            "docker info failed (is its daemon running?)"
+        );
+        assert_eq!(
+            info_failure("podman", " \n\n"),
+            "podman info failed (is its daemon running?)"
+        );
     }
 
     /// Whatever GPU this host has, the speech worker's image is the CPU
