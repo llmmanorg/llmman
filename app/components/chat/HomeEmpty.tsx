@@ -1,18 +1,22 @@
-// What a new chat shows: the title, and with no model a way to Set up.
+// What a new chat shows: the title, and with no model ways to set up or download one.
 
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { Icon } from "@/components/Icon";
-import { font, radius, spacing, useTheme } from "@/lib/theme";
+import { Button } from "@/components/ui";
+import { spacing, useTheme } from "@/lib/theme";
 
 export function HomeEmpty({
   title,
   onAddProvider,
+  onDownloadModel,
 }: {
   title: string;
   /** With no model to chat with: opens Set up. */
   onAddProvider?: () => void;
+  /** With no model to chat with: opens Models to download a small local model. */
+  onDownloadModel?: () => void;
 }) {
   const c = useTheme();
   // With the keyboard up or a short window only the greeting fits; the rest scrolls.
@@ -36,18 +40,20 @@ export function HomeEmpty({
         >
           {title}
         </Text>
-        {onAddProvider ? (
-          <Pressable
-            onPress={onAddProvider}
-            accessibilityRole="button"
-            accessibilityLabel="Add a provider"
-            style={({ pressed }) => [
-              styles.addProvider,
-              { backgroundColor: c.accent, opacity: pressed ? 0.75 : 1 },
-            ]}
-          >
-            <Text style={{ color: c.onAccent, fontSize: font.body, fontWeight: "600" }}>Add a provider</Text>
-          </Pressable>
+        {onAddProvider || onDownloadModel ? (
+          <View style={styles.actions}>
+            {onAddProvider ? (
+              <Button title="Add a provider" onPress={onAddProvider} style={styles.action} />
+            ) : null}
+            {onDownloadModel ? (
+              <Button
+                title="Download a model"
+                kind="secondary"
+                onPress={onDownloadModel}
+                style={styles.action}
+              />
+            ) : null}
+          </View>
         ) : null}
       </View>
     </ScrollView>
@@ -64,13 +70,14 @@ const styles = StyleSheet.create({
   head: { gap: spacing.xs, paddingHorizontal: spacing.lg },
   title: { fontSize: 34, lineHeight: 40, fontWeight: "500", letterSpacing: -0.5 },
   titleCompact: { fontSize: 26, lineHeight: 32 },
-  addProvider: {
-    alignSelf: "flex-start",
-    minHeight: 48,
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
     marginTop: spacing.md,
-    paddingHorizontal: spacing.xl,
-    borderRadius: radius.md,
-    alignItems: "center",
-    justifyContent: "center",
+  },
+  action: {
+    maxWidth: "100%",
+    paddingVertical: spacing.sm,
   },
 });

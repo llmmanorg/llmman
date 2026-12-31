@@ -46,6 +46,7 @@ import {
 import { attachToDraft, clearDraft, getDraft, setDraft, useDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/errorText";
 import { fitTextFiles, pickTextFiles, readTextFiles, type PickedFiles } from "@/lib/fileAttach";
+import { SMALL_MODEL } from "@/lib/firstRun";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
 import { CONTINUE_INSTRUCTION, type Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
@@ -398,6 +399,11 @@ export function ChatScreen({
                     : greeting(prefs.name, hour)
               }
               onAddProvider={!model ? () => router.push("/setup") : undefined}
+              onDownloadModel={
+                !model
+                  ? () => router.navigate({ pathname: "/models", params: { q: SMALL_MODEL } })
+                  : undefined
+              }
             />
           </View>
         ) : (
