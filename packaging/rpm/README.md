@@ -77,7 +77,7 @@ sha256 `vendor.sh` printed.
 On Fedora 45 (cargo-rpm-macros 28.5, Rust 1.100, Go 1.27.5): `rpmlint` on the
 spec is clean, and `rpmbuild -bs` and `-bb` pass with the network off
 (loopback up), including `%check` (3359 library tests and 35 in `tests/cli.rs`).
-`rpmlint` on the RPMs reports only `no-manual-page-for-binary`.
+`rpmlint` on the RPM is clean too.
 
 ## Not verified
 

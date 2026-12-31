@@ -13,6 +13,7 @@ pub mod llama_cpp_assets;
 pub mod log;
 pub mod login;
 pub mod logout;
+pub mod man;
 pub mod pair;
 pub mod profile;
 pub mod providers;

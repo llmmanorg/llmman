@@ -35,6 +35,10 @@ class Llmman < Formula
   def install
     # The staged file keeps its llmman-<triple> asset name.
     bin.install Dir["llmman-*"].first => "llmman"
+    # The download is not executable, and Homebrew only fixes that after this method.
+    chmod 0755, bin/"llmman"
+    system bin/"llmman", "man", "--out-dir", "man"
+    man1.install Dir["man/*.1"]
   end
 
   # `serve` runs in the foreground and logs to stderr, so launchd/systemd

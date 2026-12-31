@@ -92,6 +92,7 @@ packaging/version.sh --apply --set %{version}
 %build
 %{llmman_env}
 %cargo_build -- --bin llmman
+target/rpm/llmman man --out-dir man
 %{cargo_license_summary}
 %{cargo_license} > LICENSE.dependencies
 %{cargo_vendor_manifest}
@@ -113,6 +114,7 @@ collect_licenses go-shim/vendor > LICENSE.golang
 # Not %%cargo_install: it would build a second time, and llmman-bench and
 # llmman-hub-bench (benchmarking tools) are not part of the package.
 install -Dpm 0755 target/rpm/llmman %{buildroot}%{_bindir}/llmman
+install -Dpm 0644 -t %{buildroot}%{_mandir}/man1 man/*.1
 
 %check
 %{llmman_env}
@@ -132,6 +134,7 @@ install -Dpm 0755 target/rpm/llmman %{buildroot}%{_bindir}/llmman
 %license webui/THIRD-PARTY-NOTICES.txt
 %doc README.md
 %{_bindir}/llmman
+%{_mandir}/man1/llmman*.1*
 
 %changelog
 %autochangelog
