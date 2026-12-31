@@ -13,17 +13,29 @@ use base64::Engine as _;
 // Gemini API types (AGY integration)
 // ---------------------------------------------------------------------------
 
+/// Google's API takes every field in camelCase or snake_case, and its own
+/// REST examples mix the two; the fields are camelCase once parsed.
 #[derive(Debug, Deserialize)]
 pub struct GeminiRequest {
     #[serde(default)]
     pub contents: Vec<GeminiContent>,
-    #[serde(default, rename = "systemInstruction")]
+    #[serde(default, rename = "systemInstruction", alias = "system_instruction")]
     pub system_instruction: Option<GeminiContent>,
-    #[serde(default, rename = "generationConfig")]
+    #[serde(
+        default,
+        rename = "generationConfig",
+        alias = "generation_config",
+        deserialize_with = "generation_config"
+    )]
     pub generation_config: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tools")]
     pub tools: Option<serde_json::Value>,
-    #[serde(default, rename = "toolConfig")]
+    #[serde(
+        default,
+        rename = "toolConfig",
+        alias = "tool_config",
+        deserialize_with = "tool_config"
+    )]
     pub tool_config: Option<serde_json::Value>,
 }
 
@@ -31,8 +43,86 @@ pub struct GeminiRequest {
 pub struct GeminiContent {
     #[serde(default)]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "parts")]
     pub parts: Vec<serde_json::Value>,
+}
+
+/// Renames the snake_case keys of one object, leaving the values alone: they
+/// can hold the caller's own names, such as a function's arguments.
+fn camel_case_keys(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if !object.keys().any(|key| key.contains('_')) {
+        return;
+    }
+    for (key, value) in std::mem::take(object) {
+        let mut words = key.split('_');
+        let mut camel = words.next().unwrap_or_default().to_string();
+        for word in words {
+            let mut chars = word.chars();
+            camel.extend(chars.next().map(|first| first.to_ascii_uppercase()));
+            camel.push_str(chars.as_str());
+        }
+        object.insert(camel, value);
+    }
+}
+
+fn camel_case_member(value: &mut serde_json::Value, key: &str) {
+    if let Some(member) = value.get_mut(key) {
+        camel_case_keys(member);
+    }
+}
+
+fn parts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    let mut parts = Vec::<serde_json::Value>::deserialize(d)?;
+    for part in &mut parts {
+        camel_case_keys(part);
+        camel_case_member(part, "inlineData");
+    }
+    Ok(parts)
+}
+
+fn generation_config<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let mut config = Option::<serde_json::Value>::deserialize(d)?;
+    if let Some(config) = &mut config {
+        camel_case_keys(config);
+        camel_case_member(config, "thinkingConfig");
+    }
+    Ok(config)
+}
+
+fn tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    let mut tools = Option::<serde_json::Value>::deserialize(d)?;
+    for tool in tools
+        .iter_mut()
+        .filter_map(serde_json::Value::as_array_mut)
+        .flatten()
+    {
+        camel_case_keys(tool);
+        for declaration in tool
+            .get_mut("functionDeclarations")
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            camel_case_keys(declaration);
+        }
+    }
+    Ok(tools)
+}
+
+fn tool_config<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let mut config = Option::<serde_json::Value>::deserialize(d)?;
+    if let Some(config) = &mut config {
+        camel_case_keys(config);
+        camel_case_member(config, "functionCallingConfig");
+    }
+    Ok(config)
 }
 
 /// Converts Gemini content parts into the OpenAI-compatible content shape.
@@ -214,6 +304,7 @@ pub fn normalize_gemini_schema(schema: &mut serde_json::Value) {
 }
 
 fn normalize_node(schema: &mut serde_json::Value) {
+    camel_case_keys(schema);
     if let Some(serde_json::Value::String(kind)) = schema.get_mut("type") {
         match kind.as_str() {
             "STRING" | "NUMBER" | "INTEGER" | "BOOLEAN" | "ARRAY" | "OBJECT" | "NULL" => {
@@ -877,6 +968,87 @@ mod tests {
                 "type": "image_url",
                 "image_url": {"url": "data:image/png;base64,aGVsbG8="}
             }])
+        );
+    }
+
+    #[test]
+    fn gemini_fields_are_read_in_snake_case_too() {
+        let camel = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "Answer in French."}]},
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "What is this?"},
+                    {"inlineData": {"mimeType": "image/png", "data": "aGk="}}
+                ]},
+                {"role": "model", "parts": [{"functionCall": {
+                    "id": "c1", "name": "look_up", "args": {"max_items": 1}
+                }}]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "id": "c1", "name": "look_up", "response": {"first_hit": "a_b"}
+                }}]}
+            ],
+            "generationConfig": {
+                "maxOutputTokens": 5,
+                "stopSequences": ["END"],
+                "topP": 0.5,
+                "thinkingConfig": {"thinkingBudget": 0}
+            },
+            "tools": [{"functionDeclarations": [{
+                "name": "look_up",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"max_items": {"anyOf": [{"type": "INTEGER"}]}}
+                }
+            }]}],
+            "toolConfig": {"functionCallingConfig": {
+                "mode": "ANY", "allowedFunctionNames": ["look_up"]
+            }}
+        });
+        let mut snake = camel.to_string();
+        for (from, to) in [
+            ("systemInstruction", "system_instruction"),
+            ("inlineData", "inline_data"),
+            ("mimeType", "mime_type"),
+            ("functionCallingConfig", "function_calling_config"),
+            ("functionCall", "function_call"),
+            ("functionResponse", "function_response"),
+            ("generationConfig", "generation_config"),
+            ("maxOutputTokens", "max_output_tokens"),
+            ("stopSequences", "stop_sequences"),
+            ("topP", "top_p"),
+            ("thinkingConfig", "thinking_config"),
+            ("thinkingBudget", "thinking_budget"),
+            ("functionDeclarations", "function_declarations"),
+            ("anyOf", "any_of"),
+            ("toolConfig", "tool_config"),
+            ("allowedFunctionNames", "allowed_function_names"),
+        ] {
+            assert!(snake.contains(from), "{from}");
+            snake = snake.replace(from, to);
+        }
+        let chat = |body: &str| {
+            let request: GeminiRequest = serde_json::from_str(body).unwrap();
+            serde_json::to_value(gemini_oai_request("m".into(), &request).unwrap()).unwrap()
+        };
+
+        let chat_from_snake = chat(&snake);
+        assert_eq!(chat_from_snake, chat(&camel.to_string()));
+        assert_eq!(
+            chat_from_snake["messages"][0]["content"],
+            "Answer in French."
+        );
+        // The caller's own names are not fields, so they stay as they are.
+        assert_eq!(
+            chat_from_snake["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            r#"{"max_items":1}"#
+        );
+        assert_eq!(
+            chat_from_snake["messages"][3]["content"],
+            r#"{"first_hit":"a_b"}"#
+        );
+        assert!(
+            chat_from_snake["tools"][0]["function"]["parameters"]["properties"]["max_items"]
+                .is_object()
         );
     }
 
