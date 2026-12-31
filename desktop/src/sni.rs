@@ -57,6 +57,12 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
+                label: "Open llmman".into(),
+                activate: Box::new(|tray: &mut Tray| tray.daemon.start(true)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|tray: &mut Tray| {
                     let _ = tray.events.send(Event::Quit);
@@ -116,5 +122,22 @@ mod tests {
     #[test]
     fn argb_moves_alpha_first() {
         assert_eq!(argb(&[1, 2, 3, 4, 5, 6, 7, 8]), [4, 1, 2, 3, 8, 5, 6, 7]);
+    }
+
+    #[test]
+    fn menu_offers_open_above_quit() {
+        let tray = Tray {
+            daemon: Daemon::new(|_| {}),
+            events: channel().0,
+            tooltip: IDLE,
+        };
+        let labels: Vec<_> = ksni::Tray::menu(&tray)
+            .into_iter()
+            .map(|item| match item {
+                MenuItem::Standard(item) => item.label,
+                _ => panic!("not a standard item"),
+            })
+            .collect();
+        assert_eq!(labels, ["Open llmman", "Quit"]);
     }
 }
