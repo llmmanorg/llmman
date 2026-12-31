@@ -79,7 +79,7 @@ async fn via_temp_pull(
     // `ffi::push` resolves what to push by an *exact* ref lookup — so
     // the staged model has to also be findable under `destination`
     // before the push can find it at all.
-    let result = super::pull::pull(reference, &tmp, "", token)
+    let result = super::pull::pull(reference, &tmp, "", token, None)
         .await
         .and_then(|()| super::oci::alias_manifest_ref(&tmp, reference, destination))
         .and_then(|()| super::oci::add_license_files(&tmp, destination, licenses))

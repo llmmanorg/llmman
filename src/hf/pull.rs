@@ -23,12 +23,15 @@ use crate::xet_fetch::{XetFileRef, XetPull};
 /// original ref the daemon's `/api/pull` handler was given, for
 /// `progress::poll` — see that module's own doc comment.
 ///
-/// `token`, when given, is used instead of [`super::token`].
+/// `token`, when given, is used instead of [`super::token`]. With
+/// `replaces`, the digest `reference` is stored with, what the Hub has now is
+/// pulled and takes its place.
 pub async fn pull(
     reference: &str,
     layout_dir: &Path,
     progress_key: &str,
     token: Option<&str>,
+    replaces: Option<&str>,
 ) -> Result<()> {
     pull_with(
         reference,
@@ -37,8 +40,49 @@ pub async fn pull(
         super::hf_endpoint,
         super::pickle_policy,
         token,
+        replaces,
     )
     .await
+}
+
+/// Whether the Hub has another commit for `reference` than the one its stored
+/// manifest, `stored`, was pulled from. An error says why that cannot be told.
+pub async fn moved(
+    reference: &str,
+    layout_dir: &Path,
+    stored: &str,
+    token: Option<&str>,
+) -> Result<bool> {
+    moved_at(reference, layout_dir, stored, super::hf_endpoint, token).await
+}
+
+/// [`moved`] with the Hub resolved by `endpoint(host)`, as in [`pull_from`].
+async fn moved_at(
+    reference: &str,
+    layout_dir: &Path,
+    stored: &str,
+    endpoint: impl FnOnce(&str) -> String,
+    token: Option<&str>,
+) -> Result<bool> {
+    let hf = api::parse_hf_ref(reference)?;
+    let repo = format!("{}/{}", hf.owner, hf.repo);
+    let manifest: oci::Manifest = serde_json::from_slice(&oci::read_blob(layout_dir, stored)?)?;
+    let recorded = |key: &str| manifest.annotations.as_ref()?.get(key).cloned();
+    let commit = recorded(oci::ANNOTATION_REVISION)
+        .filter(|_| recorded(oci::ANNOTATION_REPO).is_some_and(|r| r.eq_ignore_ascii_case(&repo)))
+        .with_context(|| {
+            format!("it does not say which commit of {repo} it is, so it may have been made here")
+        })?;
+    let token = super::PullToken::resolve(token);
+    let info = hf
+        .model_info(&super::api_client()?, &endpoint(&hf.host), token.as_deref())
+        .await
+        .map_err(|e| token.explain(e))?;
+    anyhow::ensure!(
+        !info.sha().is_empty(),
+        "the Hub did not say which commit of {repo} it has"
+    );
+    Ok(!info.sha().eq_ignore_ascii_case(&commit))
 }
 
 /// [`pull`] with the Hub resolved by `endpoint(host)` instead of the
@@ -58,6 +102,7 @@ async fn pull_from(
         endpoint,
         super::pickle_policy,
         None,
+        None,
     )
     .await
 }
@@ -71,13 +116,22 @@ async fn pull_with(
     endpoint: impl FnOnce(&str) -> String,
     pickle: impl FnOnce() -> Result<PicklePolicy>,
     token: Option<&str>,
+    replaces: Option<&str>,
 ) -> Result<()> {
     let token = super::PullToken::resolve(token);
     let sent = token.as_deref();
     progress::scoped(
         progress_key,
         sent.is_some(),
-        pull_from_scoped(reference, layout_dir, progress_key, endpoint, pickle, sent),
+        pull_from_scoped(
+            reference,
+            layout_dir,
+            progress_key,
+            endpoint,
+            pickle,
+            sent,
+            replaces,
+        ),
     )
     .await
     .map_err(|e| token.explain(e))
@@ -91,6 +145,7 @@ async fn pull_from_scoped(
     endpoint: impl FnOnce(&str) -> String,
     pickle: impl FnOnce() -> Result<PicklePolicy>,
     token: Option<&str>,
+    replaces: Option<&str>,
 ) -> Result<()> {
     let _guard = progress::DoneGuard(progress_key);
     let hf = api::parse_hf_ref(reference)?;
@@ -103,7 +158,8 @@ async fn pull_from_scoped(
     } = hf.clone();
 
     oci::ensure_layout(layout_dir)?;
-    if !cached_primary_is_skipped(layout_dir, reference)
+    if replaces.is_none()
+        && !cached_primary_is_skipped(layout_dir, reference)
         && oci::check_cached(layout_dir, reference, None)?
     {
         return Ok(());
@@ -324,7 +380,14 @@ async fn pull_from_scoped(
         }
     };
 
-    oci::write_manifest_ref(layout_dir, reference, manifest_desc)
+    match replaces {
+        Some(replaces) => crate::storage::OciStore::open(layout_dir)?.tag_update(
+            manifest_desc.try_into()?,
+            reference,
+            replaces,
+        ),
+        None => oci::write_manifest_ref(layout_dir, reference, manifest_desc),
+    }
 }
 
 /// Whether the manifest's primary GGUF is one [`api::select_gguf`] now skips for `reference`
@@ -1072,6 +1135,7 @@ mod tests {
                     |_| endpoint,
                     super::super::pickle_policy,
                     token,
+                    None,
                 )
                 .await
             }
@@ -2241,6 +2305,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repository_with_a_newer_commit_has_moved_and_is_updated() {
+        let reference = "hf.co/o/r:latest";
+        let dir = tempfile::tempdir().unwrap();
+        let old_hub = mock_hub().await;
+        pull_from(reference, dir.path(), "hf-pull-moved", |_| old_hub.clone())
+            .await
+            .unwrap();
+        let store = crate::storage::OciStore::open(dir.path()).unwrap();
+        let moved = async |endpoint: &str| {
+            let stored = store.find(reference).unwrap().digest;
+            moved_at(
+                reference,
+                dir.path(),
+                &stored,
+                |_| endpoint.into(),
+                Some("t"),
+            )
+            .await
+        };
+        let update = async |endpoint: &str, replaces: &str| {
+            let endpoint = |_: &str| endpoint.to_owned();
+            let pickle = super::super::pickle_policy;
+            let (key, replaces) = ("hf-pull-moved", Some(replaces));
+            pull_with(reference, dir.path(), key, endpoint, pickle, None, replaces).await
+        };
+        let old = store.find(reference).unwrap().digest;
+        assert!(!moved(&old_hub).await.unwrap());
+
+        // One that has the commit but not its file leaves the stored model.
+        let half = mock_hub_at(format!("{{\"sha\":\"{NEW}\"}}"), OLD).await;
+        assert!(moved(&half).await.unwrap());
+        update(&half, &old).await.unwrap_err();
+        assert_eq!(stored_weights(dir.path(), reference).0, WEIGHTS);
+
+        let (new_hub, seen) = mock_two_commit_hub().await;
+        assert!(moved(&new_hub).await.unwrap());
+        assert_eq!(*seen.lock().unwrap(), ["/api/models/o/r"]);
+        // Nor is one that was changed here meanwhile replaced.
+        let err = update(&new_hub, "sha256:another").await.unwrap_err();
+        assert!(err.to_string().contains("changed or removed here"), "{err}");
+        assert_eq!(stored_weights(dir.path(), reference).0, WEIGHTS);
+        update(&new_hub, &old).await.unwrap();
+        let (weights, revision, _) = stored_weights(dir.path(), reference);
+        assert_eq!(weights, b"new weights");
+        assert_eq!(revision.as_deref(), Some(NEW));
+        assert!(!moved(&new_hub).await.unwrap());
+    }
+
+    /// Made here, or copied from another repository: no commit of `o/r`.
+    #[tokio::test]
+    async fn a_model_not_pulled_from_the_repository_cannot_have_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = mock_hub().await;
+        pull_from("hf.co/o/r:latest", dir.path(), "hf-pull-origin", |_| {
+            hub.clone()
+        })
+        .await
+        .unwrap();
+        let store = crate::storage::OciStore::open(dir.path()).unwrap();
+        let stored = store.find("hf.co/o/r:latest").unwrap().digest;
+        let unasked = |_: &str| "http://127.0.0.1:1/".to_owned();
+        let err = moved_at(
+            "hf.co/o/other:latest",
+            dir.path(),
+            &stored,
+            unasked,
+            Some("t"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("which commit of o/other"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn pins_and_the_unpinned_reference_are_stored_side_by_side() {
         let (endpoint, _) = mock_two_commit_hub().await;
         let dir = tempfile::tempdir().unwrap();
@@ -2317,6 +2458,7 @@ mod tests {
             |_| endpoint.clone(),
             || Ok(pickle),
             None,
+            None,
         )
         .await;
         let mut paths: Vec<String> = oci::read_manifest_ref(dir.path(), reference)
@@ -2366,6 +2508,7 @@ mod tests {
             "hf-pull-pickle-gguf",
             |_| endpoint.clone(),
             || anyhow::bail!("the pickle policy was read"),
+            None,
             None,
         )
         .await

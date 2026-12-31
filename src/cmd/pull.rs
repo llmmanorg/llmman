@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 
 use clap::Args;
 
-use crate::daemon::ShowResponse;
+use crate::daemon::{PullEnd, ShowResponse};
 use crate::modelpack::{CAPABILITY_COMPLETION, CAPABILITY_TOOLS};
 use crate::sources::torrent::reference::redact;
 
@@ -47,8 +47,14 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
         .refuse_for_registry(&args.xfer, args.as_name.as_ref(), false)?;
     crate::shortnames::validate_reference(&args.reference)?;
     crate::daemon::ensure_data_server()?;
-    args.hf_token.pull(&args.reference)?;
-    println!("Pulled {}", redact(&args.reference));
+    let end = args.hf_token.pull(&args.reference)?;
+    let shown = redact(&args.reference);
+    match end {
+        None | Some(PullEnd::Unknown) => println!("Pulled {shown}"),
+        Some(PullEnd::Updated) => println!("Updated {shown}"),
+        Some(PullEnd::UpToDate) => println!("{shown} is already up to date"),
+        Some(PullEnd::Kept) => println!("Kept the stored {shown}"),
+    }
     if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
         // The pull itself was fine, so a failed lookup only skips the hint.
         if let Ok(Some(details)) = crate::daemon::show(&args.reference) {

@@ -662,13 +662,21 @@ pub fn sweep(store: &OciStore, cache_path: &Path) -> anyhow::Result<(GcStats, Gc
 /// directories named by those digests. Every writer publishes the tag last,
 /// so a blob newer than the tag was reused by another writer and is kept; a
 /// manifest so touched or republished since `before` keeps all its blobs.
+/// `in_use` names manifests to keep, with all they hold, tagged or not.
 /// Deletes nothing if the surviving set can't be computed.
 pub fn reclaim_removed(
     store: &OciStore,
     cache_path: &Path,
     before: &HashMap<String, Held>,
+    in_use: &[String],
 ) -> anyhow::Result<(GcStats, GcStats)> {
-    let live = all_digests(&held_by_manifests(store)?);
+    let mut live = all_digests(&held_by_manifests(store)?);
+    for manifest in in_use {
+        if store.blob_path(manifest).is_ok_and(|p| p.is_file()) {
+            live.insert(manifest.clone());
+            live.extend(manifest_references(store, manifest)?);
+        }
+    }
     let mut candidates = HashSet::new();
     for (manifest, held) in before.iter().filter(|(m, _)| !live.contains(*m)) {
         let (Some(modified), Some(tagged_at)) = (held.modified, held.tagged_at) else {
@@ -1318,7 +1326,7 @@ mod tests {
     ) -> anyhow::Result<(GcStats, GcStats)> {
         let before = held_by_manifests(store)?;
         store.remove(reference)?;
-        reclaim_removed(store, cache, &before)
+        reclaim_removed(store, cache, &before, &[])
     }
 
     #[cfg(unix)]
@@ -1373,6 +1381,27 @@ mod tests {
         assert!(blob(&store, &shared).exists(), "the shared layer survives");
         assert!(shared_cache.exists(), "so does its cache directory");
         assert!(blob(&store, &kept.digest).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaiming_keeps_what_an_untagged_manifest_in_use_holds() {
+        let (root, cache, store) = rm_fixture("rm-in-use");
+        let reference = "docker.io/ai/m:latest";
+        let (desc, manifest) = tagged_model(&store, reference, b"config", b"weights");
+        let layer = manifest.layers[0].digest.clone();
+        let layer_cache = cache_dir(&cache, &layer);
+        let before = held_by_manifests(&store).unwrap();
+        store.remove(reference).unwrap();
+
+        let in_use = [desc.digest.clone()];
+        let (blobs, caches) = reclaim_removed(&store, &cache, &before, &in_use).unwrap();
+        assert_eq!((blobs.count, caches.count), (0, 0));
+        assert!(blob(&store, &layer).exists() && layer_cache.exists());
+
+        let (blobs, caches) = reclaim_removed(&store, &cache, &before, &[]).unwrap();
+        assert_eq!((blobs.count, caches.count), (3, 1));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1502,7 +1531,7 @@ mod tests {
         crate::fsutil::set_mtime(&blob(&store, &manifest.layers[0].digest), later).unwrap();
         crate::fsutil::set_mtime(&blob(&store, &desc.digest), later).unwrap();
 
-        let (blobs, caches) = reclaim_removed(&store, &cache, &before).unwrap();
+        let (blobs, caches) = reclaim_removed(&store, &cache, &before, &[]).unwrap();
 
         assert_eq!((blobs.count, caches.count), (0, 0));
         for kept in [
@@ -1531,7 +1560,7 @@ mod tests {
         // The surviving manifest becomes unreadable.
         std::fs::write(blob(&store, &other.digest), b"not json").unwrap();
 
-        assert!(reclaim_removed(&store, &cache, &before).is_err());
+        assert!(reclaim_removed(&store, &cache, &before, &[]).is_err());
 
         for kept in [
             &desc.digest,

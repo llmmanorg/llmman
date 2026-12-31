@@ -303,6 +303,12 @@ and a `500` for any other failure. Either way, what is refused before the
 transfer starts has its own status: a `400` for a missing or invalid name, a
 `404` for a push of a model that is not in the store.
 
+A pull of a stored model asks its registry or Hugging Face whether it moved on,
+and says which it was in `result`, on a line of its own before the last one or
+in the one object: `updated`, `up_to_date`, or `kept` when that could not be
+told, with the reason in a notice. An update that fails leaves the stored model
+as it was.
+
 ### Pulling a gated Hugging Face model
 
 `/api/pull` takes an optional `hf_token` beside `model`: a Hugging Face access

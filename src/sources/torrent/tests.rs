@@ -1113,7 +1113,7 @@ async fn a_pulled_torrent_lists_resolves_verifies_and_is_removed_like_any_model(
     assert!(oci::check_cached(layout.path(), &reference, None).unwrap());
     let before = gc::held_by_manifests(&store).unwrap();
     store.remove(&reference).unwrap();
-    gc::reclaim_removed(&store, cache.path(), &before).unwrap();
+    gc::reclaim_removed(&store, cache.path(), &before, &[]).unwrap();
     assert!(files_under(&layout.path().join("blobs").join("sha256")).is_empty());
 }
 

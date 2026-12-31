@@ -69,7 +69,8 @@ const DURATION_BUCKETS: &[f64] = &[
 pub(crate) enum UnloadReason {
     /// `reap_idle_models_once`: idle past its `keep_alive` deadline.
     Idle,
-    /// `unload_model`: an explicit API or `llmman stop` unload.
+    /// `unload_model`: an explicit API or `llmman stop` unload, or a pull
+    /// that replaced the model.
     Requested,
     /// `check_running`: the backend process had already exited.
     Crashed,

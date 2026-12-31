@@ -316,11 +316,11 @@ func llmman_pull(cRef, cLayoutDir *C.char) *C.char {
 	return okResp("")
 }
 
-// pullToLayout is llmman_pull's implementation, factored out so
-// llmman_transfer's staging-directory fallback can reuse it.
-func pullToLayout(ctx context.Context, ref, layoutDir string) error {
+// fetchToLayout stores the manifest of ref and every blob it names in layoutDir,
+// then hands the normalized ref and its descriptor to done. No ref is written.
+func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string, ocispec.Descriptor) error) error {
 	// progressKey is the exact ref llmman_pull was originally called with
-	// (see backend_docker.go's pullToLayout for why this must be
+	// (see backend_docker.go's fetchToLayout for why this must be
 	// captured before classifyPullRef normalizes ref itself).
 	progressKey := ref
 	ref, err := classifyPullRef(ref)
@@ -405,7 +405,7 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		Digest:    dgst,
 		Size:      int64(len(manifestData)),
 	}
-	return writeManifestRef(layoutDir, ref, manifestDesc)
+	return done(ref, manifestDesc)
 }
 
 // copyRetryPolicy is copyErrorIsPermanent plus a stop on the second

@@ -28,6 +28,7 @@ extern "C" {
     ) -> *mut c_char;
     fn llmman_referrers(reference: *const c_char, digest: *const c_char) -> *mut c_char;
     fn llmman_pull(reference: *const c_char, layout_dir: *const c_char) -> *mut c_char;
+    fn llmman_fetch(reference: *const c_char, layout_dir: *const c_char) -> *mut c_char;
     fn llmman_inspect(reference: *const c_char) -> *mut c_char;
     fn llmman_transfer(source: *const c_char, destination: *const c_char) -> *mut c_char;
     fn llmman_progress(key: *const c_char) -> *mut c_char;
@@ -161,7 +162,7 @@ struct GoResponse {
     data: String,
     #[serde(default)]
     error: String,
-    /// Set by `llmman_pull` alone: the registry said the image is not there.
+    /// The registry said the image is not there.
     #[serde(default)]
     not_found: bool,
 }
@@ -297,6 +298,15 @@ pub fn pull(reference: &str, layout_dir: &str) -> anyhow::Result<()> {
     let r = cstr(reference)?;
     let l = cstr(layout_dir)?;
     registry_call(|| unsafe { llmman_pull(r.as_ptr(), l.as_ptr()) }).map(|_| ())
+}
+
+/// [`pull`] without writing the reference: the manifest and its blobs are in
+/// `layout_dir`, and the caller tags the returned descriptor once it passed.
+pub fn fetch(reference: &str, layout_dir: &str) -> anyhow::Result<crate::storage::oci::Descriptor> {
+    let r = cstr(reference)?;
+    let l = cstr(layout_dir)?;
+    let data = registry_call(|| unsafe { llmman_fetch(r.as_ptr(), l.as_ptr()) })?;
+    serde_json::from_str(&data).context("decode the fetched descriptor")
 }
 
 /// Fetch and return the raw manifest JSON for a remote registry reference.
