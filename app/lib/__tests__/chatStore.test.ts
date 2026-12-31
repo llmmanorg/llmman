@@ -144,7 +144,7 @@ it("words a rejected key and a dead connection the way the Models tab does", asy
     server: { name: "studio", url: URL },
   });
   expect(state(id).conv!.messages[1]).toMatchObject({
-    error: "studio rejected this phone's API key. Check it against LLMMAN_API_KEYS on the computer.",
+    error: "studio rejected this device's API key. Check it against LLMMAN_API_KEYS on the computer.",
     errorDetail: expect.stringMatching(/requires an API key/),
     keyRejected: true,
   });
@@ -156,7 +156,7 @@ it("words a rejected key and a dead connection the way the Models tab does", asy
   await send(new ApiClient({ url: URL }, down), id2, "hi");
   const msg = state(id2).conv!.messages[1]!;
   expect(msg.error).toBe(
-    "10.0.0.5:17434 isn't answering. Is llmman serve running there, and is this phone on the same network?",
+    "10.0.0.5:17434 isn't answering. Is llmman serve running there, and is this device on the same network?",
   );
   expect(msg.errorDetail).toMatch(/Promise\.swift/);
   expect(msg).not.toHaveProperty("keyRejected");

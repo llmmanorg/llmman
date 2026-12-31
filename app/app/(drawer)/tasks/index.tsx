@@ -56,7 +56,7 @@ export default function Tasks() {
       if (outcome?.status === "unreachable")
         alert(
           "Server not reachable",
-          "The task was not run. Check that llmman serve is up and this phone can reach it.",
+          "The task was not run. Check that llmman serve is up and this device can reach it.",
         );
     } finally {
       setRunning((s) => {
