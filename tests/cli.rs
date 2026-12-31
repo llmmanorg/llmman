@@ -2273,6 +2273,56 @@ fn stored_models_are_named_by_the_id_ls_shows() {
     assert!(run(&["rm", &id[..6]]).starts_with("Removed docker.io/test/by-id:latest"));
 }
 
+/// `show --json` has exact numbers, `null` for what the model does not say,
+/// and does not mix with the flags that print one part as text.
+#[test]
+fn show_json_describes_a_stored_model() {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
+    let store_path = home.path().join("store");
+    let name = "docker.io/test/json:latest";
+    let store = OciStore::open(&store_path).unwrap();
+    store
+        .build(src.path(), name, &Default::default(), true)
+        .unwrap();
+    let desc = store.find(name).unwrap();
+    let show = |args: &[&str]| {
+        llmman_with_store(home.path(), &store_path)
+            .arg("show")
+            .args(args)
+            .arg(name)
+            .output()
+            .expect("spawn llmman")
+    };
+
+    let out = show(&["--json"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["name"], name);
+    assert_eq!(shown["digest"], desc.digest);
+    assert_eq!(shown["size"], store.total_size(&desc));
+    assert_eq!(shown["format"], "gguf");
+    assert!(shown["labels"].is_object());
+    for field in [
+        "architecture",
+        "parameters",
+        "contextLength",
+        "quantization",
+    ] {
+        assert!(
+            shown.get(field).is_some(),
+            "{field} is always there: {shown}"
+        );
+    }
+
+    for flag in ["--license", "--template", "--parameters", "--verbose"] {
+        assert_eq!(show(&["--json", flag]).status.code(), Some(2), "{flag}");
+    }
+}
+
 /// A mistyped name is answered with the stored one it is close to. Only
 /// `show` offers a download, as `rm` and `cp` act on what is stored.
 #[test]

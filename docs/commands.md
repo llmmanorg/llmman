@@ -23,7 +23,7 @@ The Homebrew and RPM packages install the same as man pages: `man llmman`, `man 
 | `transfer` | Transfer an image directly from one location to another (e.g. HuggingFace to an OCI registry); `--license-file` adds a licence the source lacks (see [Licence files](#licence-files)) |
 | `cp`      | Copy a local image to a new reference |
 | `rm`      | Remove a local image |
-| `show`    | Show a local model's architecture, parameters, license, and template |
+| `show`    | Show a local model's architecture, parameters, license, and template; `--json` prints the summary with exact numbers for scripts |
 | `verify`  | Check a registry model's signatures against trusted public keys |
 | `tune`    | Measure a few engine settings for a model on this machine and save the fastest as a profile (see [tuning.md](tuning.md)) |
 | `profile` | `list`, `show`, `rm`, `push` and `pull` the profiles `tune` saves ([tuning.md](tuning.md#profiles)) |
