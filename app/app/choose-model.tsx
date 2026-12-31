@@ -7,8 +7,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { remoteRef } from "@/api/client";
 import { Icon } from "@/components/Icon";
+import { ErrorBox } from "@/components/models/ErrorBox";
 import { answerModelChoice, currentRequest } from "@/lib/modelChoice";
-import { useModels } from "@/lib/ModelsContext";
+import { useModels, useProviderLists } from "@/lib/ModelsContext";
 import {
   looksLikeSpeechModel,
   looksLikeTranscriptionModel,
@@ -21,6 +22,7 @@ type Row =
   | { kind: "auto"; label: string }
   | { kind: "local"; id: string }
   | { kind: "provider"; id: string; name: string; open: boolean; loading: boolean }
+  | { kind: "error"; id: string; error: Error }
   | { kind: "hosted"; ref: string; model: string }
   | { kind: "typed"; ref: string };
 
@@ -31,8 +33,7 @@ export default function ChooseModel() {
   const m = useModels();
   const [request] = useState(currentRequest);
   const [query, setQuery] = useState("");
-  const [open, setOpen] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState<string | null>(null);
+  const { open, toggle, load } = useProviderLists();
   const q = query.trim().toLowerCase();
 
   // Closing without a pick still answers.
@@ -62,8 +63,9 @@ export default function ChooseModel() {
     for (const p of m.providers) {
       const models = (p.models ?? []).filter((x) => hostedOk(x.id) && matches(remoteRef(p.id, x.id), x.id));
       const isOpen = open.has(p.id) || (!!q && models.length > 0);
-      if (q && !models.length && !p.name.toLowerCase().includes(q)) continue;
-      hosted.push({ kind: "provider", id: p.id, name: p.name, open: isOpen, loading: loading === p.id });
+      if (q && !models.length && !p.error && !p.name.toLowerCase().includes(q)) continue;
+      hosted.push({ kind: "provider", id: p.id, name: p.name, open: isOpen, loading: !!p.loading });
+      if (isOpen && p.error && !p.loading) hosted.push({ kind: "error", id: p.id, error: p.error });
       if (isOpen)
         for (const x of models) hosted.push({ kind: "hosted", ref: remoteRef(p.id, x.id), model: x.id });
     }
@@ -73,25 +75,11 @@ export default function ChooseModel() {
     return out;
     // `matches` and `hostedOk` depend on the query and filter, already listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [m.local, m.providers, q, open, loading, filter, request, query]);
+  }, [m.local, m.providers, q, open, filter, request, query]);
 
   const pick = (ref: string) => {
     answerModelChoice(ref);
     router.back();
-  };
-
-  const toggle = async (id: string) => {
-    const next = new Set(open);
-    if (next.has(id)) next.delete(id);
-    else {
-      next.add(id);
-      if (m.providers.find((p) => p.id === id)?.models === null) {
-        setLoading(id);
-        await m.loadProvider(id);
-        setLoading(null);
-      }
-    }
-    setOpen(next);
   };
 
   const note =
@@ -131,10 +119,17 @@ export default function ChooseModel() {
           ) : null
         }
         renderItem={({ item }) => {
+          if (item.kind === "error") {
+            return (
+              <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.sm }}>
+                <ErrorBox error={item.error} onRetry={() => void load(item.id)} />
+              </View>
+            );
+          }
           if (item.kind === "provider") {
             return (
               <Pressable
-                onPress={() => void toggle(item.id)}
+                onPress={() => toggle(item.id)}
                 accessibilityRole="button"
                 accessibilityState={{ expanded: item.open }}
                 accessibilityLabel={item.name}

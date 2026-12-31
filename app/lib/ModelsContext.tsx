@@ -32,6 +32,9 @@ export interface HostedProvider {
   count: number;
   /** Null until fetched (on demand: there can be hundreds). */
   models: ProviderModel[] | null;
+  /** A failed fetch leaves [] so an open picker waits for a retry. */
+  error?: Error;
+  loading?: boolean;
 }
 
 export interface ModelsState {
@@ -91,7 +94,7 @@ export function displayNameOf(
 export async function fetchModels(
   client: ApiClient,
   cache: Map<string, string[] | null>,
-): Promise<{ local: LocalChatModel[]; providers: Omit<HostedProvider, "models">[] }> {
+): Promise<{ local: LocalChatModel[]; providers: Omit<HostedProvider, "models" | "error" | "loading">[] }> {
   const [local, providers, tags] = await Promise.all([
     client.listLocal(),
     client.listProviders().catch(() => []),
@@ -141,6 +144,9 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
   const [selected, setSelected] = useState<{ server: string; ref: string } | null>(null);
   const caps = useRef(new Map<string, Map<string, string[] | null>>());
 
+  // Pickers share a request, but a new server or a changed key has its own client.
+  const loads = useRef(new Map<string, { client: ApiClient; promise: Promise<void> }>());
+
   const server = active?.url ?? "";
   const current = data?.server === server ? data : null;
   const selectedRef = selected?.server === server ? selected.ref : "";
@@ -155,11 +161,11 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
       setData((prev) => ({
         server: url,
         local,
-        // Keep model lists already fetched for providers still present.
-        providers: providers.map((p) => ({
-          ...p,
-          models: (prev?.server === url && prev.providers.find((q) => q.id === p.id)?.models) || null,
-        })),
+        // Keep successful lists, including empty ones. A failed list can load again.
+        providers: providers.map((p) => {
+          const old = prev?.server === url ? prev.providers.find((q) => q.id === p.id) : undefined;
+          return { ...p, models: old?.error ? null : (old?.models ?? null), loading: old?.loading };
+        }),
         error: null,
         at: Date.now(),
       }));
@@ -218,18 +224,31 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
       refresh,
       loadProvider: async (id) => {
         if (!client) return;
-        const url = client.url;
-        let models: ProviderModel[];
-        try {
-          models = await client.providerModels(id);
-        } catch {
-          models = [];
-        }
-        setData((prev) =>
-          prev?.server === url
-            ? { ...prev, providers: prev.providers.map((p) => (p.id === id ? { ...p, models } : p)) }
-            : prev,
-        );
+        const pending = loads.current;
+        const shared = pending.get(id);
+        if (shared?.client === client) return shared.promise;
+        const update = (change: Partial<HostedProvider>) =>
+          setData((prev) =>
+            prev?.server === client.url
+              ? { ...prev, providers: prev.providers.map((p) => (p.id === id ? { ...p, ...change } : p)) }
+              : prev,
+          );
+
+        update({ loading: true });
+        const promise = client
+          .providerModels(id)
+          .then(
+            (models) => ({ models, error: undefined }),
+            // Keep ApiError so ErrorBox can offer to repair a rejected daemon key.
+            (e: unknown) => ({ models: [], error: e instanceof Error ? e : new Error(String(e)) }),
+          )
+          .then((result) => {
+            if (pending.get(id)?.client !== client) return;
+            pending.delete(id);
+            update({ ...result, loading: false });
+          });
+        pending.set(id, { client, promise });
+        return promise;
       },
       acceptsImages: (ref) => acceptsImages(ref, current?.local ?? []),
       mediaKinds: (ref) => current?.local.find((m) => m.id === ref)?.kinds ?? [],
@@ -259,4 +278,27 @@ export function useModels(): ModelsState {
   const ctx = useContext(ModelsContext);
   if (!ctx) throw new Error("useModels outside ModelsProvider");
   return ctx;
+}
+
+/** Both pickers load expanded providers on demand, including after a refresh.
+ * The chat picker also needs the selected model's thinking levels. */
+export function useProviderLists(selected?: string, expandSelected = false) {
+  const { providers, loadProvider: load } = useModels();
+  const [open, setOpen] = useState(() => new Set(expandSelected && selected ? [selected] : []));
+
+  useEffect(() => {
+    for (const p of providers)
+      if (p.models === null && (open.has(p.id) || p.id === selected)) void load(p.id);
+  }, [providers, open, selected, load]);
+
+  const toggle = (id: string) => {
+    const next = new Set(open);
+    if (next.has(id)) next.delete(id);
+    else {
+      next.add(id);
+      if (providers.find((p) => p.id === id)?.error) void load(id);
+    }
+    setOpen(next);
+  };
+  return { open, toggle, load };
 }
