@@ -692,6 +692,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 
 | | |
 |---|---|
+| [docs/troubleshooting.md](docs/troubleshooting.md) | When the first run goes wrong: symptoms, causes and fixes |
 | [docs/commands.md](docs/commands.md) | Every subcommand, one line each |
 | [docs/api.md](docs/api.md) | Every HTTP endpoint, and per-API notes |
 | [Python examples](examples/python/) | Chat, streaming, tool calls and embeddings with the OpenAI client |
