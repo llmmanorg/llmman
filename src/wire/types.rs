@@ -351,6 +351,11 @@ pub struct OAIChatRequest {
     pub top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
+    // How far back `repeat_penalty` looks; llama-server refuses a negative one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_last_n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typical_p: Option<f32>,
     /// `true` or left out: llama-server refuses `top_logprobs` without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,

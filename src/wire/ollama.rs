@@ -422,6 +422,9 @@ pub fn options_to_oai(options: &Option<serde_json::Value>) -> OAIChatRequest {
         frequency_penalty: opt_f64(options, "frequency_penalty"),
         top_k: opt_u32(options, "top_k"),
         min_p: opt_f64(options, "min_p"),
+        // A negative count is left out: llama-server refuses it.
+        repeat_last_n: opt_u32(options, "repeat_last_n"),
+        typical_p: opt_f64(options, "typical_p"),
         ..Default::default()
     }
 }
@@ -856,12 +859,15 @@ mod tests {
         let oai = options_to_oai(&Some(serde_json::json!({
             "temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.05,
             "seed": 42, "num_predict": -1, "repeat_penalty": 1.1,
+            "repeat_last_n": 64, "typical_p": 0.7,
             "presence_penalty": 0.1, "frequency_penalty": 0.2,
             "stop": ["a", "b"], "num_ctx": 8192
         })));
         assert_eq!(oai.temperature, Some(0.5));
         assert_eq!(oai.top_k, Some(40));
         assert_eq!(oai.min_p, Some(0.05));
+        assert_eq!(oai.repeat_last_n, Some(64));
+        assert_eq!(oai.typical_p, Some(0.7));
         assert_eq!(oai.seed, Some(42));
         assert_eq!(oai.max_tokens, None);
         assert_eq!(oai.presence_penalty, Some(0.1));
@@ -870,6 +876,13 @@ mod tests {
             oai.stop.as_deref(),
             Some(&["a".to_string(), "b".to_string()][..])
         );
+        // A negative `repeat_last_n` is left out: llama-server refuses it.
+        let negative = options_to_oai(&Some(serde_json::json!({ "repeat_last_n": -1 })));
+        assert_eq!(negative.repeat_last_n, None);
+        // Unset knobs stay out of the request rather than serialising as null.
+        let wire = serde_json::to_value(options_to_oai(&None)).unwrap();
+        assert!(wire.get("repeat_last_n").is_none());
+        assert!(wire.get("typical_p").is_none());
         let one = options_to_oai(&Some(
             serde_json::json!({ "stop": "END", "num_predict": 8 }),
         ));
