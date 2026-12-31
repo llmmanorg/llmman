@@ -14,7 +14,7 @@ Use `llmman <command> --help` for details on a specific command.
 | `ps`      | List models currently loaded; `--json` for scripts |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log`; `--json` for scripts |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
-| `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
+| `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services; `--json` for scripts |
 | `stop`    | Stop (unload) one or more running models |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
