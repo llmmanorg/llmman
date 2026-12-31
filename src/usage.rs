@@ -1096,7 +1096,12 @@ impl Decoder {
         match serde_json::from_slice::<Value>(body) {
             Ok(Value::Array(items)) => {
                 items.iter().for_each(|item| self.read(item));
-                self.complete = true;
+                // A Gemini array holds a stream's events, so it is whole
+                // only once one of them says so.
+                self.complete = self.dialect != Dialect::Gemini
+                    || items
+                        .iter()
+                        .any(|item| item.pointer("/candidates/0/finishReason").is_some());
             }
             Ok(value) => {
                 self.read(&value);
@@ -1651,6 +1656,14 @@ mod tests {
             decode(Dialect::Gemini, "application/json", array),
             Some(Tokens::new(2, 0, 0, 5))
         );
+        // It is whole once an event has a finish reason, as a stream is.
+        let finished = r#"[{"candidates":[{"finishReason":"STOP"}]},{"usageMetadata":{"promptTokenCount":2}}]"#;
+        for (body, ended) in [(array, false), (finished, true)] {
+            let mut decoder = Decoder::new(Dialect::Gemini, Some("application/json"), false);
+            decoder.feed(body.as_bytes().to_vec().into());
+            decoder.finish();
+            assert_eq!(decoder.ended(), ended, "{body}");
+        }
     }
 
     #[test]

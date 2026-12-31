@@ -151,6 +151,10 @@ response = client.models.generate_content(
 print(response.text)
 ```
 
+`streamGenerateContent` answers with server-sent events when the URL ends in
+`?alt=sse`, as `google-genai` asks, and otherwise with one JSON array whose
+elements arrive as they are generated.
+
 ## Model lifecycle
 
 Models load on demand, each in its own backend subprocess
@@ -907,12 +911,13 @@ code afterwards, which beats letting a code be guessed.
 
 With `LLMMAN_API_KEYS` (or `[auth] api_keys` in `llmman.conf`; see
 [configuration.md](configuration.md#authentication)) set, every request
-must present one of the keys, in either spelling the compatible surfaces
+must present one of the keys, in any spelling the compatible surfaces
 already use:
 
 ```http
 Authorization: Bearer <key>      # OpenAI clients
 x-api-key: <key>                 # Anthropic clients
+x-goog-api-key: <key>            # Gemini clients
 ```
 
 A paired device's token ([pairing devices](#pairing-devices)) is
