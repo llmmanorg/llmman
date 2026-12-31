@@ -215,8 +215,8 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
         overflow.is_none() || args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
         "--overflow-model needs --model naming the local model to pair it with"
     );
-    // Before the npm install offer, which an image-based sandbox makes
-    // moot (see `find_on_path`), and before the daemon starts.
+    // Before the install check, which an image-based sandbox makes moot
+    // (see `find_on_path`), and before the daemon starts.
     if let Some(kind) = args.sandbox {
         let id = name.to_lowercase();
         let carries_key =
@@ -237,13 +237,6 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
             "[llmman] warning: LLMMAN_HOST lets the OS pick llmman serve's port, so {name} \
              loses the daemon if it restarts on another"
         );
-    }
-    // Integrations installed via npm offer to install on demand when missing.
-    // Do this before starting the daemon or pulling a model.
-    if let Some(i) = integration(name) {
-        if let Some(package) = npm_install_package(i) {
-            ensure_npm_installed(i, package)?;
-        }
     }
     check_args(name, args, overflow.is_some())?;
     // Each launcher looks for its program only once it runs, which is
@@ -556,7 +549,6 @@ struct Integration {
     name: &'static str,
     description: &'static str,
     binary: &'static str,
-    install: &'static str,
 }
 
 const INTEGRATIONS: &[Integration] = &[
@@ -564,139 +556,116 @@ const INTEGRATIONS: &[Integration] = &[
         name: "claude",
         description: "Claude Code",
         binary: "claude",
-        install: "https://code.claude.com/docs/en/setup",
     },
     Integration {
         name: "opencode",
         description: "OpenCode",
         binary: "opencode",
-        install: "https://opencode.ai/docs/",
     },
     Integration {
         name: "codex",
         description: "OpenAI Codex CLI",
         binary: "codex",
-        install: "npm install -g @openai/codex",
     },
     Integration {
         name: "pi",
         description: "Pi coding agent",
         binary: "pi",
-        install: "npm install -g @earendil-works/pi-coding-agent",
     },
     Integration {
         name: "omp",
         description: "OMP coding agent",
         binary: "omp",
-        install: "https://github.com/can1357/oh-my-pi",
     },
     Integration {
         name: "cline",
         description: "Cline",
         binary: "cline",
-        install: "npm install -g cline@latest",
     },
     Integration {
         name: "aider",
         description: "Aider AI pair programmer",
         binary: "aider",
-        install: "https://aider.chat/docs/install.html",
     },
     Integration {
         name: "copilot",
         description: "GitHub Copilot CLI",
         binary: "copilot",
-        install: "npm install -g @github/copilot",
     },
     Integration {
         name: "droid",
         description: "Factory Droid CLI",
         binary: "droid",
-        install: "https://docs.factory.ai/cli/getting-started/quickstart",
     },
     Integration {
         name: "kimi",
         description: "Kimi Code CLI",
         binary: "kimi",
-        install: "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html",
     },
     Integration {
         name: "gemini",
         description: "Gemini CLI",
         binary: "gemini",
-        install: "npm install -g @google/gemini-cli",
     },
     Integration {
         name: "agy",
         description: "Google Antigravity CLI",
         binary: "agy",
-        install: "https://antigravity.google/docs/install/",
     },
     Integration {
         name: "hermes",
         description: "Hermes Agent",
         binary: "hermes",
-        install: "https://github.com/NousResearch/hermes-agent",
     },
     Integration {
         name: "openclaw",
         description: "OpenClaw",
         binary: "openclaw",
-        install: "https://docs.openclaw.ai/install",
     },
     Integration {
         name: "qwen",
         description: "Qwen Code",
         binary: "qwen",
-        install: "npm install -g @qwen-code/qwen-code",
     },
     Integration {
         name: "dsh",
         description: "DeepSeek Harness",
         binary: "dsh",
-        install: "npm install -g @deepseek-ai/dsh@latest",
     },
     Integration {
         name: "goose",
         description: "Block goose",
         binary: "goose",
-        install: "https://github.com/aaif-goose/goose",
     },
     Integration {
         name: "goose-desktop",
         description: "Block goose Desktop",
         binary: "goose-desktop",
-        install: "https://github.com/aaif-goose/goose",
     },
     Integration {
         name: "grok",
         description: "Grok Build",
         binary: "grok",
-        install: "https://github.com/xai-org/grok-build",
     },
     Integration {
         name: "docker-agent",
         description: "Docker Agent",
         binary: "docker-agent",
-        install: "https://github.com/docker/docker-agent/releases",
     },
     Integration {
         name: "vibe",
         description: "Mistral Vibe CLI",
         binary: "vibe",
-        install: "https://docs.mistral.ai/vibe/code/cli",
     },
     Integration {
         name: "muse",
         description: "Meta Muse Code",
         binary: "muse",
-        install: "https://dev.meta.ai/products/muse-code",
     },
     Integration {
         name: "pool",
         description: "Poolside Pool",
         binary: "pool",
-        install: "https://docs.poolside.ai/cli/install",
     },
 ];
 
@@ -849,168 +818,25 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     }
 }
 
-/// Error when an integration's binary is missing, with its install hint from
-/// [`INTEGRATIONS`].
+/// The whole message for a missing agent: how to install one is up to the
+/// user.
 pub(super) fn not_installed(name: &str) -> anyhow::Error {
-    anyhow::anyhow!("{}", not_installed_message(name))
-}
-
-fn not_installed_message(name: &str) -> String {
-    match integration(name) {
-        Some(i) if i.install.starts_with("https://") || i.install.starts_with("http://") => {
-            format!(
-                "{} is not installed. Install it from {}",
-                i.binary, i.install
-            )
-        }
-        Some(i) => format!(
-            "{} is not installed. Install it with: {}",
-            i.binary, i.install
-        ),
-        None => format!("{name} is not installed"),
-    }
-}
-
-/// npm package to offer to install globally when an integration is missing.
-/// Excludes `dsh`, which already runs via `npx` on demand when not installed.
-fn npm_install_package(i: &Integration) -> Option<&'static str> {
-    if i.name == "dsh" {
-        return None;
-    }
-    i.install.strip_prefix("npm install -g ")
-}
-
-fn npm_install_args(package: &str) -> [&str; 3] {
-    ["install", "-g", package]
-}
-
-fn npm_install_prompt(i: &Integration) -> String {
-    format!(
-        "{} is not installed. Install with npm? [y/N] ",
-        i.description
-    )
-}
-
-fn npm_install_cancelled(i: &Integration) -> String {
-    format!("{} installation cancelled", i.name)
-}
-
-struct NpmInstallHooks<F, N, R> {
-    find_bin: F,
-    find_npm: N,
-    run: R,
-}
-
-/// Offers the official `npm install -g` when an npm-distributed integration is
-/// missing. This runs before the daemon starts, so declining or lacking npm has
-/// no model-pull side effects. Re-resolving after npm exits also catches a
-/// global npm prefix that the current shell does not yet know about.
-fn ensure_npm_installed(i: &Integration, package: &str) -> anyhow::Result<()> {
-    use std::io::IsTerminal;
-
-    let stdin = std::io::stdin();
-    let mut stderr = std::io::stderr();
-    let interactive = stdin.is_terminal() && stderr.is_terminal();
-    let mut input = stdin.lock();
-    ensure_npm_installed_with(
-        i,
-        package,
-        interactive,
-        &mut input,
-        &mut stderr,
-        NpmInstallHooks {
-            find_bin: || find_integration_binary(i),
-            find_npm: || find_on_path("npm"),
-            run: |bin: &Path, args: &[&str]| {
-                let status = Command::new(bin).args(args).status().with_context(|| {
-                    if args == ["--version"] {
-                        format!("failed to run {} --version", bin.display())
-                    } else {
-                        format!("failed to run {}", bin.display())
-                    }
-                })?;
-                if status.success() {
-                    Ok(Ok(()))
-                } else {
-                    Ok(Err(status.to_string()))
-                }
-            },
-        },
-    )
-}
-
-fn ensure_npm_installed_with<R, W, F, N, C>(
-    i: &Integration,
-    package: &str,
-    interactive: bool,
-    input: &mut R,
-    output: &mut W,
-    mut hooks: NpmInstallHooks<F, N, C>,
-) -> anyhow::Result<()>
-where
-    R: std::io::BufRead,
-    W: std::io::Write,
-    F: FnMut() -> Option<PathBuf>,
-    N: FnOnce() -> Option<PathBuf>,
-    C: FnMut(&Path, &[&str]) -> anyhow::Result<Result<(), String>>,
-{
-    if (hooks.find_bin)().is_some() {
-        return Ok(());
-    }
-    let name = i.name;
-    let npm = (hooks.find_npm)().ok_or_else(|| {
-        anyhow::anyhow!(
-            "{name} is not installed and npm is not on PATH\n\n\
-             Install Node.js from https://nodejs.org/, then re-run:\n  \
-             llmman launch {name}"
-        )
-    })?;
-    anyhow::ensure!(
-        interactive,
-        "{name} is not installed\n\nInstall it with:\n  {install}\n\n\
-         Then re-run:\n  llmman launch {name}",
-        install = i.install,
-    );
-
-    write!(output, "{}", npm_install_prompt(i))?;
-    output.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    anyhow::ensure!(accepts_prompt(&answer), "{}", npm_install_cancelled(i));
-
-    writeln!(output, "\nInstalling {}...", i.description)?;
-    if let Err(status) = (hooks.run)(&npm, &npm_install_args(package))? {
-        anyhow::bail!("failed to install {name}: {status}");
-    }
-    let bin = (hooks.find_bin)().ok_or_else(|| {
-        anyhow::anyhow!(
-            "{name} was installed but the binary was not found on PATH\n\n\
-             You may need to restart your shell"
-        )
-    })?;
-    if let Err(version) = (hooks.run)(&bin, &["--version"])? {
-        anyhow::bail!("{name} was installed but failed to start ({version})");
-    }
-    writeln!(output, "{} installed successfully\n", i.description)?;
-    Ok(())
+    anyhow::anyhow!("{name} is not installed")
 }
 
 /// Fails, before anything is started or pulled, when `name` is no
 /// integration or its program is not there to run, looked up as its
 /// launcher will look for it (so an image-based `--sandbox`, prepared just
-/// before, counts as there). Integrations with an npm install offer are
-/// handled by [`ensure_npm_installed`] just before this check.
+/// before, counts as there).
 fn check_installed(name: &str) -> anyhow::Result<()> {
     let Some(i) = integration(name) else {
         return Err(unknown_integration(name));
     };
-    if npm_install_package(i).is_some() || find_integration_binary(i).is_some() {
+    if find_integration_binary(i).is_some() {
         return Ok(());
     }
     match i.name {
         "dsh" => anyhow::bail!("{}", dsh::DSH_MISSING),
-        "docker-agent" => Err(docker_agent::docker_agent_missing()),
-        "goose-desktop" => Err(goose_desktop::goose_desktop_missing()),
         _ => Err(not_installed(i.name)),
     }
 }
@@ -1030,8 +856,7 @@ fn check_args(name: &str, args: &LaunchArgs, paired: bool) -> anyhow::Result<()>
     }
 }
 
-/// A yes to an interactive `[y/N]`. Shared by the npm install offer
-/// and goose-desktop's offer to quit.
+/// A yes to goose-desktop's interactive `[y/N]` offer to quit.
 fn accepts_prompt(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
@@ -1726,23 +1551,6 @@ fn server() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Integrations with an npm install offer are handled by
-    /// `ensure_npm_installed`, so `check_installed` leaves them alone.
-    #[test]
-    fn check_installed_leaves_npm_installable_integrations_alone() {
-        for name in [
-            "cline",
-            "codex",
-            "pi",
-            "qwen",
-            "gemini",
-            "copilot",
-            "copilot-cli",
-        ] {
-            assert!(check_installed(name).is_ok(), "{name}");
-        }
-    }
 
     /// A mistyped name is refused here, before the daemon starts and a model
     /// is pulled, with the name it is closest to.
@@ -2905,290 +2713,12 @@ mod tests {
     }
 
     #[test]
-    fn every_integration_has_an_install_hint() {
-        for i in INTEGRATIONS {
-            assert!(
-                !i.install.trim().is_empty(),
-                "integration {} is missing an install hint",
-                i.name
-            );
-        }
-    }
-
-    #[test]
-    fn not_installed_message_includes_install_hint() {
-        assert_eq!(
-            not_installed_message("pi"),
-            "pi is not installed. Install it with: npm install -g @earendil-works/pi-coding-agent"
-        );
-        assert_eq!(
-            not_installed_message("claude"),
-            "claude is not installed. Install it from https://code.claude.com/docs/en/setup"
-        );
-        assert_eq!(
-            not_installed_message("opencode"),
-            "opencode is not installed. Install it from https://opencode.ai/docs/"
-        );
-    }
-
-    #[test]
-    fn npm_install_package_covers_expected_integrations() {
-        let mut offered: Vec<(&str, &str)> = INTEGRATIONS
-            .iter()
-            .filter_map(|i| npm_install_package(i).map(|pkg| (i.name, pkg)))
-            .collect();
-        offered.sort_by_key(|(name, _)| *name);
-        assert_eq!(
-            offered,
-            [
-                ("cline", "cline@latest"),
-                ("codex", "@openai/codex"),
-                ("copilot", "@github/copilot"),
-                ("gemini", "@google/gemini-cli"),
-                ("pi", "@earendil-works/pi-coding-agent"),
-                ("qwen", "@qwen-code/qwen-code"),
-            ]
-        );
-        assert_eq!(npm_install_package(integration("dsh").unwrap()), None);
-        assert_eq!(npm_install_package(integration("claude").unwrap()), None);
+    fn accepts_prompt_takes_only_a_yes() {
         for answer in ["y", "Y", "yes", "YES", " yes\n"] {
             assert!(accepts_prompt(answer));
         }
         for answer in ["", "\n", "n", "no", "yep"] {
             assert!(!accepts_prompt(answer));
         }
-    }
-
-    #[test]
-    fn ensure_npm_installed_skips_when_already_installed() {
-        let i = integration("codex").unwrap();
-        let pkg = npm_install_package(i).unwrap();
-        let mut input = std::io::Cursor::new(b"" as &[u8]);
-        let mut output = Vec::new();
-        ensure_npm_installed_with(
-            i,
-            pkg,
-            false,
-            &mut input,
-            &mut output,
-            NpmInstallHooks {
-                find_bin: || Some(PathBuf::from("/usr/local/bin/codex")),
-                find_npm: || panic!("npm should not be queried when binary is present"),
-                run: |_: &Path, _: &[&str]| {
-                    panic!("commands should not run when binary is present")
-                },
-            },
-        )
-        .unwrap();
-        assert!(output.is_empty());
-    }
-
-    #[test]
-    fn ensure_npm_installed_reports_missing_npm_and_non_interactive_fallback() {
-        for name in ["cline", "codex", "pi", "qwen", "gemini", "copilot"] {
-            let i = integration(name).unwrap();
-            let pkg = npm_install_package(i).unwrap();
-
-            let mut input = std::io::Cursor::new(b"" as &[u8]);
-            let mut output = Vec::new();
-            let err = ensure_npm_installed_with(
-                i,
-                pkg,
-                true,
-                &mut input,
-                &mut output,
-                NpmInstallHooks {
-                    find_bin: || None,
-                    find_npm: || None,
-                    run: |_: &Path, _: &[&str]| panic!("should not run"),
-                },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains(&format!("{name} is not installed and npm is not on PATH")));
-            assert!(err.contains("https://nodejs.org/"));
-            assert!(err.contains(&format!("llmman launch {name}")));
-
-            let mut input = std::io::Cursor::new(b"" as &[u8]);
-            let mut output = Vec::new();
-            let err = ensure_npm_installed_with(
-                i,
-                pkg,
-                false,
-                &mut input,
-                &mut output,
-                NpmInstallHooks {
-                    find_bin: || None,
-                    find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                    run: |_: &Path, _: &[&str]| panic!("should not run"),
-                },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains(&format!("{name} is not installed")));
-            assert!(err.contains(i.install));
-            assert!(err.contains(&format!("llmman launch {name}")));
-        }
-    }
-
-    #[test]
-    fn ensure_npm_installed_cancels_when_declined() {
-        let i = integration("pi").unwrap();
-        let pkg = npm_install_package(i).unwrap();
-        let mut input = std::io::Cursor::new(b"n\n" as &[u8]);
-        let mut output = Vec::new();
-        let err = ensure_npm_installed_with(
-            i,
-            pkg,
-            true,
-            &mut input,
-            &mut output,
-            NpmInstallHooks {
-                find_bin: || None,
-                find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                run: |_: &Path, _: &[&str]| panic!("npm should not run when declined"),
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "pi installation cancelled");
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "Pi coding agent is not installed. Install with npm? [y/N] "
-        );
-    }
-
-    #[test]
-    fn ensure_npm_installed_runs_npm_and_verifies_binary_when_accepted() {
-        for name in ["cline", "codex", "pi", "qwen", "gemini", "copilot"] {
-            let i = integration(name).unwrap();
-            let pkg = npm_install_package(i).unwrap();
-            let mut input = std::io::Cursor::new(b"y\n" as &[u8]);
-            let mut output = Vec::new();
-            let installed = std::cell::Cell::new(false);
-            let mut calls: Vec<(PathBuf, Vec<String>)> = Vec::new();
-            let bin_path = PathBuf::from(format!("/usr/local/bin/{}", i.binary));
-            let bin_for_find = bin_path.clone();
-
-            ensure_npm_installed_with(
-                i,
-                pkg,
-                true,
-                &mut input,
-                &mut output,
-                NpmInstallHooks {
-                    find_bin: || installed.get().then(|| bin_for_find.clone()),
-                    find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                    run: |bin: &Path, args: &[&str]| {
-                        calls.push((
-                            bin.to_path_buf(),
-                            args.iter().map(|s| (*s).to_string()).collect(),
-                        ));
-                        if args.first() == Some(&"install") {
-                            installed.set(true);
-                        }
-                        Ok(Ok(()))
-                    },
-                },
-            )
-            .unwrap();
-
-            assert_eq!(
-                calls,
-                vec![
-                    (
-                        PathBuf::from("/usr/bin/npm"),
-                        vec!["install".into(), "-g".into(), pkg.into()]
-                    ),
-                    (bin_path, vec!["--version".into()]),
-                ]
-            );
-            let printed = String::from_utf8(output).unwrap();
-            assert!(printed.contains(&format!(
-                "{} is not installed. Install with npm? [y/N] ",
-                i.description
-            )));
-            assert!(printed.contains(&format!("Installing {}...", i.description)));
-            assert!(printed.contains(&format!("{} installed successfully", i.description)));
-        }
-    }
-
-    #[test]
-    fn ensure_npm_installed_reports_install_and_verification_errors() {
-        let i = integration("gemini").unwrap();
-        let pkg = npm_install_package(i).unwrap();
-
-        // npm install fails
-        let mut input = std::io::Cursor::new(b"yes\n" as &[u8]);
-        let mut output = Vec::new();
-        let err = ensure_npm_installed_with(
-            i,
-            pkg,
-            true,
-            &mut input,
-            &mut output,
-            NpmInstallHooks {
-                find_bin: || None,
-                find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                run: |_: &Path, _: &[&str]| Ok(Err("exit status: 1".into())),
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "failed to install gemini: exit status: 1");
-
-        // npm install succeeds but binary is still missing from PATH
-        let mut input = std::io::Cursor::new(b"y\n" as &[u8]);
-        let mut output = Vec::new();
-        let err = ensure_npm_installed_with(
-            i,
-            pkg,
-            true,
-            &mut input,
-            &mut output,
-            NpmInstallHooks {
-                find_bin: || None,
-                find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                run: |_: &Path, _: &[&str]| Ok(Ok(())),
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("gemini was installed but the binary was not found on PATH"));
-        assert!(err.contains("restart your shell"));
-
-        // binary found after install but --version fails
-        let mut input = std::io::Cursor::new(b"y\n" as &[u8]);
-        let mut output = Vec::new();
-        let installed = std::cell::Cell::new(false);
-        let err = ensure_npm_installed_with(
-            i,
-            pkg,
-            true,
-            &mut input,
-            &mut output,
-            NpmInstallHooks {
-                find_bin: || {
-                    installed
-                        .get()
-                        .then(|| PathBuf::from("/usr/local/bin/gemini"))
-                },
-                find_npm: || Some(PathBuf::from("/usr/bin/npm")),
-                run: |_: &Path, args: &[&str]| {
-                    if args.first() == Some(&"install") {
-                        installed.set(true);
-                        Ok(Ok(()))
-                    } else {
-                        Ok(Err("exit status: 2".into()))
-                    }
-                },
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(
-            err,
-            "gemini was installed but failed to start (exit status: 2)"
-        );
     }
 }
