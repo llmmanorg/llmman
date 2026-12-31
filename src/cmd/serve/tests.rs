@@ -10615,10 +10615,22 @@ async fn ollama_option_with_the_wrong_type_is_a_400() {
         for ok in [
             serde_json::json!({"temperature": 0.2, "num_predict": -1, "seed": -1}),
             serde_json::json!({"temperature": null, "stop": ["a"]}),
+            serde_json::json!({"num_predict": -1.9, "seed": -1.9}),
         ] {
             let (code, text) = status(ok).await;
             assert_eq!(code, StatusCode::OK, "{route}: {text}");
         }
+
+        let (code, text) =
+            status(serde_json::json!({"num_predict": 10.5, "top_k": 2.9, "seed": 42.7})).await;
+        assert_eq!(code, StatusCode::OK, "{route}: {text}");
+        let sent = standin.seen.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            sent["max_tokens"] == 10 || sent["max_completion_tokens"] == 10,
+            "{route}: {sent}"
+        );
+        assert_eq!(sent["top_k"], 2, "{route}: {sent}");
+        assert_eq!(sent["seed"], 42, "{route}: {sent}");
     }
 }
 
