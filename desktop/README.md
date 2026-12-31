@@ -4,12 +4,13 @@ A tray icon (Windows notification area, macOS menu bar, Linux
 StatusNotifier tray) showing llmman's manatee. No window, no settings:
 
 - **Left click** opens the web UI, <http://127.0.0.1:17434/>, in your browser.
-- **Right click** shows **Open llmman**, the same as a left click, and **Quit**.
+- **Right click** shows **Open llmman**, the same as a left click, **Show log**
+  and **Quit**.
 - It keeps `llmman serve` running: it uses a daemon already answering on
   `127.0.0.1:17434`, else starts the `llmman` next to the app (or on `PATH`).
   **Quit** stops only a daemon it started. A click while the daemon starts
   (the first run fetches llama.cpp) opens the browser once it answers.
-- If the daemon cannot start, nothing pops up: see
+- If the daemon cannot start, the tooltip says so. **Show log** opens
   `llmman-desktop-<user>-serve.log` in the temp directory; the next click retries.
 - Only one instance runs.
 - `llmman-desktop --version` prints the version.

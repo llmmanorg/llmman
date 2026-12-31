@@ -7,7 +7,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use crate::daemon::{Daemon, IDLE};
+use crate::daemon::{Daemon, IDLE, show_log};
 use crate::icon;
 
 enum UserEvent {
@@ -43,8 +43,9 @@ pub fn run() -> ! {
     });
 
     let open = MenuItem::new("Open llmman", true, None);
+    let log = MenuItem::new("Show log", true, None);
     let quit = MenuItem::new("Quit", true, None);
-    let menu = Menu::with_items(&[&open, &quit]).expect("tray menu");
+    let menu = Menu::with_items(&[&open, &log, &quit]).expect("tray menu");
     let mut tray = None;
 
     event_loop.run(move |event, _, flow| {
@@ -73,6 +74,7 @@ pub fn run() -> ! {
             Event::UserEvent(UserEvent::Menu(event)) if event.id == *open.id() => {
                 daemon.start(true);
             }
+            Event::UserEvent(UserEvent::Menu(event)) if event.id == *log.id() => show_log(),
             Event::UserEvent(UserEvent::Menu(event)) if event.id == *quit.id() => {
                 daemon.stop();
                 // Without this the icon lingers in the tray until hovered.
