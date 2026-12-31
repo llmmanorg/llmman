@@ -62,7 +62,7 @@ pub(super) fn launch_goose_desktop(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_goose_desktop().ok_or_else(goose_desktop_missing)?;
+    let bin = find_goose_desktop().ok_or_else(|| super::not_installed("goose-desktop"))?;
     // Before the launch, because afterwards there is nothing to tell a
     // handover from an ordinary quick exit: both are an exit 0.
     //
@@ -513,9 +513,8 @@ fn quit_decision(probe: &GooseInstance, approved: u32) -> QuitDecision {
 /// Refuses a launch the running instance would take, or quits that
 /// instance when there is a terminal to answer for it.
 ///
-/// Follows [`super::ensure_npm_installed`]: a pipe or a CI job is told, never
-/// asked, so nothing here can hang waiting on a stdin that will not
-/// answer.
+/// A pipe or a CI job is told, never asked, so nothing here can hang
+/// waiting on a stdin that will not answer.
 fn offer_to_quit_goose_desktop(
     pid: u32,
     bin: &Path,
@@ -572,14 +571,6 @@ pub(super) fn find_goose_desktop() -> Option<PathBuf> {
         .or_else(|| find_on_path("goose-gui"))
         .or_else(goose_exe_on_path)
         .or_else(|| goose_desktop_fallback(&dirs::home_dir()?))
-}
-
-pub(super) fn goose_desktop_missing() -> anyhow::Error {
-    anyhow::anyhow!(
-        "goose-desktop is not installed\n\
-         Install Goose Desktop from https://github.com/aaif-goose/goose, \
-         or run 'llmman launch goose' for the CLI."
-    )
 }
 
 /// The Windows zip unpacks to `Goose.exe` and upstream ships no

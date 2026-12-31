@@ -308,6 +308,15 @@ fn log_follow_filters_new_prompts_and_does_not_limit_them_to_max_count() {
 /// error from the one under test. `tag` keeps parallel tests' homes apart.
 /// Returns whether it succeeded, and its stderr.
 fn launch_with_empty_path(tag: &str, args: &[&str]) -> (bool, String) {
+    let out = launch_with_empty_path_at(tag, "127.0.0.1:9", args);
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// [`launch_with_empty_path`], with `host` as LLMMAN_HOST.
+fn launch_with_empty_path_at(tag: &str, host: &str, args: &[&str]) -> std::process::Output {
     let home = std::env::temp_dir().join(format!("llmman-cli-{tag}-{}", std::process::id()));
     let empty_path = home.join("bin");
     std::fs::create_dir_all(&empty_path).unwrap();
@@ -316,15 +325,12 @@ fn launch_with_empty_path(tag: &str, args: &[&str]) -> (bool, String) {
         .args(args)
         .env("PATH", &empty_path)
         .env("HOME", &home)
-        .env("LLMMAN_HOST", "127.0.0.1:9")
+        .env("LLMMAN_HOST", host)
         .env_remove("LLMMAN_API_KEY")
         .output()
         .expect("spawn llmman");
     let _ = std::fs::remove_dir_all(&home);
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    out
 }
 
 #[cfg(unix)]
@@ -358,41 +364,48 @@ fn launch_finds_fresh_installs_outside_path() {
     }
 }
 
-/// A launch whose agent is not installed fails on that, before it starts
-/// a daemon or pulls the model.
+/// A missing agent is reported in one line: no command, link or question.
+/// Not dsh, which runs under npx.
 #[test]
-fn launch_reports_a_missing_agent_before_starting_or_pulling_anything() {
-    let (ok, stderr) = launch_with_empty_path("launch", &["claude", "--model", "ai/smollm2"]);
-    assert!(!ok, "stderr: {stderr}");
-    assert!(
-        stderr.contains("claude is not installed"),
-        "stderr: {stderr}"
-    );
-    assert!(!stderr.contains("pull"), "stderr: {stderr}");
+fn launch_reports_every_missing_agent_in_one_line() {
+    let listing = launch_with_empty_path_at("launch-list", "127.0.0.1:9", &[]);
+    let listing = String::from_utf8(listing.stdout).unwrap();
+    // The filter skips an app this machine has in a system directory.
+    let missing: Vec<_> = listing
+        .lines()
+        .filter(|line| line.ends_with(" (not installed)"))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| *name != "dsh")
+        .collect();
+    // Looked up on PATH alone, so missing everywhere.
+    assert!(missing.contains(&"cline"), "{listing}");
+    for name in missing {
+        let (ok, stderr) = launch_with_empty_path("launch-missing", &[name]);
+        assert!(!ok, "{name} stderr: {stderr}");
+        assert_eq!(stderr.trim_end(), format!("Error: {name} is not installed"));
+    }
 }
 
-/// npm-installed agents offer to install via npm before starting the daemon;
-/// when neither the agent nor npm is on PATH, they point to Node.js first.
+/// A launch whose agent is not installed, with npm or otherwise, fails on
+/// that before it asks a daemon for anything.
 #[test]
-fn launch_npm_agent_without_npm_reports_nodejs_guidance_before_pulling() {
-    for (agent, canonical) in [("codex", "codex"), ("copilot-cli", "copilot")] {
-        let (ok, stderr) = launch_with_empty_path(
-            &format!("launch-{agent}"),
-            &[agent, "--model", "ai/smollm2"],
-        );
-        assert!(!ok, "{agent} stderr: {stderr}");
-        assert!(
-            stderr.contains(&format!(
-                "{canonical} is not installed and npm is not on PATH"
-            )),
-            "{agent} stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains("https://nodejs.org/"),
-            "{agent} stderr: {stderr}"
-        );
-        assert!(!stderr.contains("pull"), "{agent} stderr: {stderr}");
+fn launch_reports_a_missing_agent_before_starting_or_pulling_anything() {
+    let (addr, seen) = fake_ollama();
+    for (agent, name) in [
+        ("claude", "claude"),
+        ("cline", "cline"),
+        ("codex", "codex"),
+        ("copilot-cli", "copilot"),
+        ("gemini", "gemini"),
+        ("pi", "pi"),
+        ("qwen", "qwen"),
+    ] {
+        let out = launch_with_empty_path_at("launch", &addr, &[agent, "--model", "ai/smollm2"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{agent} stderr: {stderr}");
+        assert_eq!(stderr.trim_end(), format!("Error: {name} is not installed"));
     }
+    assert!(seen.lock().unwrap().is_empty(), "{seen:?}");
 }
 
 /// claude yields to a `--model` after `--`, so a `--variant` checked
