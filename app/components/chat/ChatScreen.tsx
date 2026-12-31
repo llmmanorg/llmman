@@ -47,7 +47,7 @@ import { attachToDraft, clearDraft, getDraft, setDraft, useDraft } from "@/lib/d
 import { errorText } from "@/lib/errorText";
 import { fitTextFiles, pickTextFiles, readTextFiles, type PickedFiles } from "@/lib/fileAttach";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
-import type { Modification } from "@/lib/modify";
+import { CONTINUE_INSTRUCTION, type Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
 import { useModels } from "@/lib/ModelsContext";
 import { greeting, usePrefs } from "@/lib/prefs";
@@ -422,6 +422,11 @@ export function ChatScreen({
                 const isLast = k === lastIndex;
                 const key = `${id}:${k}`;
                 const reply = item.role === "assistant" && !!item.content;
+                const followUp =
+                  reply && isLast && !busy && client && !generating
+                    ? (instruction: string) =>
+                        void send(client, conv!.id, instruction, turn()).then(() => models.markLoaded(model))
+                    : undefined;
                 return (
                   <MessageView
                     message={item}
@@ -451,14 +456,8 @@ export function ChatScreen({
                             )
                         : undefined
                     }
-                    onModify={
-                      reply && isLast && !busy && client && !generating
-                        ? (m: Modification) =>
-                            void send(client, conv!.id, m.instruction, turn()).then(() =>
-                              models.markLoaded(model),
-                            )
-                        : undefined
-                    }
+                    onModify={followUp && ((m: Modification) => followUp(m.instruction))}
+                    onContinue={followUp && (() => followUp(CONTINUE_INSTRUCTION))}
                   />
                 );
               }}

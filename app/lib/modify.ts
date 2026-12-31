@@ -13,3 +13,6 @@ export const MODIFICATIONS: readonly Modification[] = [
   { label: "More professional", instruction: "Rewrite your previous response in a more professional tone." },
   { label: "More casual", instruction: "Rewrite your previous response in a more casual, friendly tone." },
 ];
+
+export const CONTINUE_INSTRUCTION =
+  "Continue exactly where your last response stopped. Do not repeat what you already wrote.";

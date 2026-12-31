@@ -45,6 +45,7 @@ export const MessageView = memo(function MessageView({
   onRead,
   onShare,
   onModify,
+  onContinue,
 }: {
   message: Message;
   /** This is the reply being written now. */
@@ -67,6 +68,8 @@ export const MessageView = memo(function MessageView({
   onShare?: () => void;
   /** Asks for this reply again in another shape (the newest reply only). */
   onModify?: (modification: Modification) => void;
+  /** Sends a follow-up asking the model to finish a cut-off reply. */
+  onContinue?: () => void;
 }) {
   const c = useTheme();
   const [copied, setCopied] = useState(false);
@@ -352,7 +355,10 @@ export const MessageView = memo(function MessageView({
             </Text>
           ) : null}
           {message.finishReason === "length" ? (
-            <Text style={[styles.note, { color: c.textMuted }]}>Cut off at the length limit</Text>
+            <>
+              <Text style={[styles.note, { color: c.textMuted }]}>Cut off at the length limit</Text>
+              {onContinue && !live ? <TextButton label="Continue" onPress={onContinue} /> : null}
+            </>
           ) : null}
           {message.content && shown ? (
             <Action
