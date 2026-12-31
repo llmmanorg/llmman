@@ -155,10 +155,12 @@ enum Commands {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// [`Cli::parse_from`], with [`LAUNCH_HINT`] on a stray `launch` argument.
+/// [`Cli::parse_from`], with [`LAUNCH_HINT`] on a stray `launch` argument and
+/// a model to try when `run` or `pull` got none.
 fn parse_cli(args: Vec<std::ffi::OsString>) -> Cli {
     Cli::try_parse_from(&args).unwrap_or_else(|mut err| {
         add_launch_hint(&mut err, &args);
+        add_model_hint(&mut err, &args);
         err.exit()
     })
 }
@@ -168,15 +170,38 @@ const LAUNCH_HINT: &str = "the model is given once, with --model; arguments for 
 
 /// Adds [`LAUNCH_HINT`] to clap's "unexpected argument" error for `launch`.
 fn add_launch_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() != ErrorKind::UnknownArgument || args.get(1).is_none_or(|a| a != "launch") {
-        return;
+    use clap::error::ErrorKind;
+    if err.kind() == ErrorKind::UnknownArgument && args.get(1).is_some_and(|a| a == "launch") {
+        add_tip(err, LAUNCH_HINT.into());
     }
+}
+
+/// Says which model to try, and how to find others, when `run` or `pull` got
+/// no model.
+fn add_model_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
+    use clap::error::ErrorKind;
+    let Some(command @ ("run" | "pull")) = args.get(1).and_then(|a| a.to_str()) else {
+        return;
+    };
+    if err.kind() == ErrorKind::MissingRequiredArgument {
+        add_tip(
+            err,
+            format!(
+                "try `llmman {command} qwen3.8`; `llmman list` shows the models you have, \
+                 `llmman search <words>` finds more"
+            ),
+        );
+    }
+}
+
+/// Adds `tip` to the ones clap already has for this error.
+fn add_tip(err: &mut clap::Error, tip: String) {
+    use clap::error::{ContextKind, ContextValue};
     let mut tips = match err.get(ContextKind::Suggested) {
         Some(ContextValue::StyledStrs(tips)) => tips.clone(),
         _ => Vec::new(),
     };
-    tips.push(LAUNCH_HINT.into());
+    tips.push(tip.into());
     err.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
 }
 
@@ -367,6 +392,36 @@ mod tests {
         let mut err = Cli::try_parse_from(&flag).unwrap_err();
         add_launch_hint(&mut err, &flag);
         assert!(err.to_string().contains("after `--`"));
+    }
+
+    #[test]
+    fn run_and_pull_without_a_model_say_what_to_type() {
+        let shown = |a: &[&str]| {
+            let args: Vec<std::ffi::OsString> = a.iter().map(Into::into).collect();
+            let mut err = Cli::try_parse_from(&args).unwrap_err();
+            add_model_hint(&mut err, &args);
+            assert_eq!(err.exit_code(), 2);
+            err.to_string()
+        };
+        for command in ["run", "pull"] {
+            let text = shown(&["llmman", command]);
+            assert!(text.contains("required arguments"), "{text}");
+            assert!(
+                text.contains(&format!("try `llmman {command} qwen3.8`"))
+                    && text.contains("llmman list")
+                    && text.contains("llmman search"),
+                "{text}"
+            );
+        }
+        // Another mistake, or another command, is left as clap says.
+        for args in [
+            &["llmman", "run", "--nope"][..],
+            &["llmman", "run", "qwen3.8", "--num-predict", "x"],
+            &["llmman", "rm"],
+        ] {
+            let text = shown(args);
+            assert!(!text.contains("llmman search"), "{text}");
+        }
     }
 
     #[test]
