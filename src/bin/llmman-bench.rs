@@ -126,8 +126,8 @@ struct Args {
     #[arg(long, default_value_t = 300, value_name = "SECONDS")]
     timeout: u64,
 
-    /// Output format: `text` (aligned table), `csv` or `json`.
-    #[arg(long, default_value = "text", value_name = "text|csv|json")]
+    /// Output format: `text` (aligned table), `markdown`, `csv` or `json`.
+    #[arg(long, default_value = "text", value_name = "text|markdown|csv|json")]
     format: String,
 
     /// Write results to this file instead of stdout.
@@ -208,9 +208,9 @@ fn main() {
 }
 
 fn run(args: &Args) -> anyhow::Result<()> {
-    if !matches!(args.format.as_str(), "text" | "csv" | "json") {
+    if !matches!(args.format.as_str(), "text" | "markdown" | "csv" | "json") {
         anyhow::bail!(
-            "--format must be \"text\", \"csv\" or \"json\" (got {:?})",
+            "--format must be \"text\", \"markdown\", \"csv\" or \"json\" (got {:?})",
             args.format
         );
     }
@@ -315,9 +315,11 @@ fn run(args: &Args) -> anyhow::Result<()> {
         None => Box::new(std::io::stdout()),
     };
     match (&agent, args.format.as_str()) {
+        (None, "markdown") => print_markdown(&mut out, &prompt_rows(&prompt_results)),
         (None, "csv") => print_csv(&mut out, &prompt_results),
         (None, "json") => print_json(&mut out, &prompt_json(&prompt_results)),
         (None, _) => print_table(&mut out, &prompt_results),
+        (Some(_), "markdown") => print_markdown(&mut out, &agent_rows(&agent_results)),
         (Some(_), "csv") => print_agent_csv(&mut out, &agent_results),
         (Some(agent), "json") => print_json(&mut out, &agent.json(&agent_results)),
         (Some(_), _) => print_agent_table(&mut out, &agent_results),
@@ -646,16 +648,10 @@ async fn one_request(
 // Output
 // ---------------------------------------------------------------------------
 
-fn print_table(w: &mut dyn Write, results: &[(String, Sample)]) -> anyhow::Result<()> {
-    let name_w = results
-        .iter()
-        .map(|(n, _)| n.len())
-        .max()
-        .unwrap_or(5)
-        .max(5);
-    writeln!(
-        w,
-        "{:<name_w$}  {:>14}  {:>14}  {:>10}  {:>10}  {:>12}  {:>14}",
+/// The prompt table's cells, header first. The text and Markdown
+/// formats print these same rows, so their columns and rounding agree.
+fn prompt_rows(results: &[(String, Sample)]) -> Vec<Vec<String>> {
+    let header = [
         "MODEL",
         "PREFILL tok/s",
         "DECODE tok/s",
@@ -663,21 +659,63 @@ fn print_table(w: &mut dyn Write, results: &[(String, Sample)]) -> anyhow::Resul
         "TOTAL",
         "PROMPT tok",
         "COMPLETION tok",
-        name_w = name_w,
-    )?;
-    for (name, s) in results {
-        writeln!(
-            w,
-            "{:<name_w$}  {:>14.1}  {:>14.1}  {:>10}  {:>10}  {:>12}  {:>14}",
-            name,
-            s.prefill_toks_per_sec(),
-            s.decode_toks_per_sec(),
+    ];
+    let mut rows = vec![header.map(String::from).to_vec()];
+    rows.extend(results.iter().map(|(name, s)| {
+        vec![
+            name.clone(),
+            format!("{:.1}", s.prefill_toks_per_sec()),
+            format!("{:.1}", s.decode_toks_per_sec()),
             format!("{:.2}s", s.ttft.as_secs_f64()),
             format!("{:.2}s", s.total.as_secs_f64()),
-            s.prompt_tokens,
-            s.completion_tokens,
+            s.prompt_tokens.to_string(),
+            s.completion_tokens.to_string(),
+        ]
+    }));
+    rows
+}
+
+fn print_table(w: &mut dyn Write, results: &[(String, Sample)]) -> anyhow::Result<()> {
+    let name_w = results
+        .iter()
+        .map(|(n, _)| n.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    for row in prompt_rows(results) {
+        writeln!(
+            w,
+            "{:<name_w$}  {:>14}  {:>14}  {:>10}  {:>10}  {:>12}  {:>14}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
             name_w = name_w,
         )?;
+    }
+    Ok(())
+}
+
+/// A Markdown table of `rows` (header first), for pasting into an issue
+/// or chat. The first column is left-aligned and the numbers are
+/// right-aligned. A `|` in a cell, as in a model name, is escaped so
+/// it does not split the cell; a line break becomes a space.
+fn print_markdown(w: &mut dyn Write, rows: &[Vec<String>]) -> anyhow::Result<()> {
+    let cell = |text: &str| text.replace('|', "\\|").replace(['\n', '\r'], " ");
+    for (i, row) in rows.iter().enumerate() {
+        let cells: Vec<String> = row.iter().map(|text| cell(text)).collect();
+        writeln!(w, "| {} |", cells.join(" | "))?;
+        if i == 0 {
+            let align: Vec<&str> = row
+                .iter()
+                .enumerate()
+                .map(|(column, _)| if column == 0 { "---" } else { "--:" })
+                .collect();
+            writeln!(w, "|{}|", align.join("|"))?;
+        }
     }
     Ok(())
 }
@@ -736,7 +774,9 @@ fn cached(level: &Level) -> String {
     }
 }
 
-fn print_agent_table(w: &mut dyn Write, results: &[(String, Vec<Level>)]) -> anyhow::Result<()> {
+/// The agent table's cells, header first, shared by the text and
+/// Markdown formats.
+fn agent_rows(results: &[(String, Vec<Level>)]) -> Vec<Vec<String>> {
     let header = [
         "MODEL",
         "SESSIONS",
@@ -774,7 +814,11 @@ fn print_agent_table(w: &mut dyn Write, results: &[(String, Vec<Level>)]) -> any
             ]
         }));
     }
-    write!(w, "{}", columns(&rows, 2))?;
+    rows
+}
+
+fn print_agent_table(w: &mut dyn Write, results: &[(String, Vec<Level>)]) -> anyhow::Result<()> {
+    write!(w, "{}", columns(&agent_rows(results), 2))?;
     Ok(())
 }
 
@@ -885,6 +929,44 @@ mod tests {
         let expected =
             "m 4 4 32 31 1 12345.68 250.00 1500.00 41.26 99.50 1228 200000 9000 150000 0 false";
         assert_eq!(csv[1].join(" "), expected);
+    }
+
+    #[test]
+    fn markdown_tables_have_the_same_cells_and_escape_pipes() {
+        let cells = |line: &str| line.matches('|').count() - line.matches("\\|").count();
+        let mut out = Vec::new();
+        print_markdown(&mut out, &agent_rows(&[("a|b".to_string(), vec![level()])])).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("| MODEL | SESSIONS |"), "{}", lines[0]);
+        assert!(lines[1].starts_with("|---|--:|--:|"), "{}", lines[1]);
+        assert!(lines[2].contains("a\\|b"), "{}", lines[2]);
+        assert!(lines.iter().all(|line| cells(line) == 14), "{text}");
+
+        let sample = Sample {
+            ttft: Duration::from_millis(250),
+            total: Duration::from_secs(2),
+            prompt_tokens: 100,
+            completion_tokens: 50,
+        };
+        let results = [("m".to_string(), sample)];
+        let mut out = Vec::new();
+        print_markdown(&mut out, &prompt_rows(&results)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| cells(line) == 8), "{text}");
+        assert!(lines[2].contains("400.0"), "{}", lines[2]);
+
+        // The text table keeps its old shape.
+        let mut out = Vec::new();
+        print_table(&mut out, &results).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("MODEL"), "{}", lines[0]);
+        assert!(lines[1].starts_with("m"), "{}", lines[1]);
+        assert!(lines[1].contains("400.0"), "{}", lines[1]);
     }
 
     #[test]
