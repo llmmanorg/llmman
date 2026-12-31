@@ -12,13 +12,30 @@ pub(super) fn find_on_path_or_local_bin(name: &str) -> Option<PathBuf> {
 }
 
 fn in_local_bin(home: &Path, name: &str) -> Option<PathBuf> {
-    let file = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    let candidate = home.join(".local").join("bin").join(file);
-    candidate.is_file().then_some(candidate)
+    in_local_bin_with_exts(
+        home,
+        name,
+        if cfg!(windows) {
+            super::WINDOWS_PATH_EXTS
+        } else {
+            &[]
+        },
+    )
+}
+
+fn in_local_bin_with_exts(home: &Path, name: &str, exts: &[&str]) -> Option<PathBuf> {
+    let dir = home.join(".local").join("bin");
+    if exts.is_empty() {
+        let candidate = dir.join(name);
+        return candidate.is_file().then_some(candidate);
+    }
+    for ext in exts {
+        let candidate = dir.join(format!("{name}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Launchers that hand the daemon's real client key to another process must
@@ -572,5 +589,28 @@ mod tests {
         assert_eq!(served, Some(default));
         let entry = pi_model_entry("big", false, false, served);
         assert_eq!(entry["contextWindow"], default);
+    }
+
+    #[test]
+    fn in_local_bin_with_exts_finds_windows_cmd_shim_and_prefers_exe() {
+        let home = super::super::test_temp_dir("local-bin-exts");
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cmd_shim = bin_dir.join("codex.cmd");
+        std::fs::write(&cmd_shim, "@echo off\r\n").unwrap();
+        assert_eq!(
+            in_local_bin_with_exts(&home, "codex", super::super::WINDOWS_PATH_EXTS),
+            Some(cmd_shim.clone())
+        );
+
+        let exe_bin = bin_dir.join("codex.exe");
+        std::fs::write(&exe_bin, b"").unwrap();
+        assert_eq!(
+            in_local_bin_with_exts(&home, "codex", super::super::WINDOWS_PATH_EXTS),
+            Some(exe_bin)
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
