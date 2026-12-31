@@ -172,7 +172,7 @@ flate2     = { version = "1", optional = true }
 # `+zstd` ModelPack layers (src/modelpack.rs). libzstd rather than a pure-Rust
 # decoder: it reads every frame of a stream, skippable frames included.
 zstd       = { version = "0.14", default-features = false, optional = true }
-zip        = { version = "9", default-features = false, features = ["deflate"], optional = true }
+zip        = { version = "9.0.5", default-features = false, features = ["deflate"], optional = true }
 libloading = { version = "0.9", optional = true }
 multer     = { version = "3", optional = true }
 # Cosmos3 prompts are tokenized from the pack's tokenizer.json (mediagen::cosmos3);
