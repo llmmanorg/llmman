@@ -61,11 +61,23 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
 }
 
 /// The commands that use the model `name` just pulled. `None` when there are
-/// none to show, or when [`redact`] changes the name: it may not work then.
+/// none to show, when [`redact`] changes the name, or when it is not safe to paste.
 fn next_steps(name: &str, details: &ShowResponse) -> Option<String> {
     if redact(name) != name {
         return None;
     }
+    // A path or an object key can hold characters that a shell acts on, and
+    // each shell quotes them in its own way. Double quotes around spaces work
+    // in all of them.
+    let plain = |c: char| c.is_alphanumeric() || "-_./:@+ ".contains(c);
+    if !name.chars().all(plain) {
+        return None;
+    }
+    let name = if name.contains(' ') {
+        format!("\"{name}\"")
+    } else {
+        name.to_owned()
+    };
     let can = |capability| details.capabilities.iter().any(|c| c == capability);
     if can(CAPABILITY_COMPLETION) {
         let mut hint = format!("Chat with it:        llmman run {name}");
@@ -105,6 +117,27 @@ mod tests {
         }
         assert_eq!(hint("m", &["embedding"]), None);
         assert_eq!(hint("m", &[]), None);
+    }
+
+    #[test]
+    fn next_steps_are_safe_to_paste() {
+        assert_eq!(
+            hint("/models/My Model/x.gguf", &["completion"]).unwrap(),
+            "Chat with it:        llmman run \"/models/My Model/x.gguf\""
+        );
+        assert_eq!(
+            hint("hf.co/org/model:Q4_K_M@main", &["image"]).unwrap(),
+            "Try it:  llmman run hf.co/org/model:Q4_K_M@main"
+        );
+        for name in [
+            "s3://b/a';x;'b",
+            "s3://b/a&x",
+            "/m/$(x)",
+            "/m/%x%",
+            "/m/a\"b",
+        ] {
+            assert_eq!(hint(name, &["completion"]), None, "{name}");
+        }
     }
 
     #[test]
