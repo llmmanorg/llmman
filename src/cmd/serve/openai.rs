@@ -1761,6 +1761,85 @@ pub(super) async fn handle_tts(
     .await
 }
 
+/// `POST /infill`: llama-server's fill-in-the-middle completion, which editor
+/// plugins such as llama.vim send the text around the cursor to. Relayed as it
+/// came but for the model name, streamed or not, and so is llama-server's
+/// answer, its error for a model without fill-in-the-middle tokens included.
+pub(super) async fn handle_infill(
+    State(state): State<AppState>,
+    mut headers: HeaderMap,
+    Checked(body): Checked<Bytes>,
+) -> Result<Response, AppError> {
+    const INFILL: LocalRoute = LocalRoute {
+        path: "/infill",
+        what: "infill",
+        hint: INFILL_NEEDS,
+        default_prompt: false,
+    };
+    // A replica load comes through `/api/generate`; on `/infill` the header
+    // would only skip the checks below.
+    headers.remove(aggregation::REPLICA);
+    let req = parse_openai_request(&body)?;
+    let model_ref = req["model"].as_str().unwrap_or("");
+    // Before any credential is looked up.
+    if crate::providers::is_remote_ref(model_ref) {
+        return Err(infill_unsupported(model_ref));
+    }
+    // A hybrid pair pinned to its cloud half.
+    if let Some(pair) = crate::hybrid::split_ref(model_ref) {
+        if matches!(
+            request_pin(Some(&headers))?,
+            Some(crate::hybrid::Side::Cloud)
+        ) {
+            return Err(infill_unsupported(&pair.remote_ref()));
+        }
+    }
+    let model = route_model(&headers, model_ref, &INFILL)?;
+    let opts = LoadOptions {
+        session: aggregation::body_session(&state, &headers, &req),
+        ..LoadOptions::default()
+    };
+    // A speech model, or a cold one another engine would serve, is refused
+    // there, before it is loaded.
+    let (model, target, guard) =
+        ensure_model_for(&state, &model, Some(&headers), opts, Task::Infill).await?;
+    // A peer judges for itself.
+    let peer = matches!(target, Target::Peer(_));
+    // A diffusion model's mediagen worker is also a llama-server process,
+    // but has no `/infill`.
+    let llama_server = local_model(&state, &target, |m| {
+        m.process.engine() == Engine::LlamaServer && !m.media
+    })
+    .await
+    .unwrap_or(false);
+    if !peer && !llama_server {
+        guard.release_idle();
+        return Err(infill_unsupported(&model));
+    }
+    let (req, target, activity, response_model_override) =
+        prepare_openai_request(&state, req, model, target, guard).await?;
+    forward_openai_request(
+        &state,
+        &headers,
+        req,
+        target,
+        activity,
+        response_model_override,
+        INFILL.path,
+    )
+    .await
+}
+
+const INFILL_NEEDS: &str = "/infill needs a GGUF model served by llama-server";
+
+/// The 501 for `/infill` to a model another engine or a provider serves.
+pub(super) fn infill_unsupported(model: &str) -> AppError {
+    AppError::status(
+        StatusCode::NOT_IMPLEMENTED,
+        format!("{model} is not served by llama-server: {INFILL_NEEDS}"),
+    )
+}
+
 /// The 400 for a request to `path` that names a provider's model.
 pub(super) fn provider_refusal(path: &str, hint: &str) -> AppError {
     AppError::status(

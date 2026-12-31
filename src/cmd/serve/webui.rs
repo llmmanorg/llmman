@@ -84,6 +84,7 @@ fn no_route_message(path: &str) -> Option<String> {
 /// rather than a page of HTML.
 const API_SEGMENTS: &[&str] = &[
     "api", "v1", "v1beta", "llmman", "ui", "gemini", "audio", "props", "metrics", "health",
+    "infill",
 ];
 
 /// Whether a request is a browser loading a page of the UI: a `GET` or

@@ -59,6 +59,7 @@ pub fn is_generation_route(route: &str) -> bool {
             | "/api/generate"
             | "/v1/chat/completions"
             | "/v1/completions"
+            | "/infill"
             | "/v1/responses"
             | "/v1/messages"
             | "/v1beta/models/*path"
@@ -105,8 +106,14 @@ pub fn new_id(time: &str, route: &str, body: &[u8]) -> String {
 /// The last user turn's text from `messages` (Ollama, OpenAI, Anthropic)
 /// or the Responses API's `input` list — never another role's, nor an
 /// older turn's when the last has no text; otherwise the bare
-/// `prompt`/`input`.
+/// `prompt`/`input`. For `/infill`, the code around the cursor as the
+/// editor has it: `input_prefix`, `prompt` and `input_suffix`.
 fn prompt_of(req: &serde_json::Value) -> String {
+    if req["input_prefix"].is_string() || req["input_suffix"].is_string() {
+        let part = |key: &str| req[key].as_str().unwrap_or_default();
+        let code = [part("input_prefix"), part("prompt"), part("input_suffix")].concat();
+        return code.trim().to_string();
+    }
     if let Some(messages) = req["messages"]
         .as_array()
         .or_else(|| req["input"].as_array())
@@ -348,6 +355,14 @@ mod tests {
 
     fn prompt(body: &str) -> String {
         prompt_of(&serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn an_infill_prompt_is_the_code_around_the_cursor() {
+        let body =
+            r#"{"input_prefix":"def add(a, b):\n    ","prompt":"return ","input_suffix":"\n"}"#;
+        assert_eq!(prompt(body), "def add(a, b):\n    return");
+        assert!(is_generation_route("/infill"));
     }
 
     #[test]

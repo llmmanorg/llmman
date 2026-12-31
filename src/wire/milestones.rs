@@ -85,11 +85,12 @@ pub enum ObservationEnd {
 }
 
 /// The shapes of event the observer classifies: a [`Dialect`]'s, and the
-/// legacy Completions stream, which has none.
+/// legacy Completions stream and llama-server's `/infill`, which have none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     Chat,
     Completions,
+    Infill,
     Responses,
     Messages,
 }
@@ -138,6 +139,13 @@ impl Observer {
     /// (`choices[].text`), under the same bound as [`Observer::new`].
     pub fn completions(max_line_bytes: usize) -> Self {
         Self::of(Shape::Completions, max_line_bytes)
+    }
+
+    /// An observer for llama-server's native `/infill` stream (a top-level
+    /// `content`, ended by `stop: true`), under the same bound as
+    /// [`Observer::new`].
+    pub fn infill(max_line_bytes: usize) -> Self {
+        Self::of(Shape::Infill, max_line_bytes)
     }
 
     fn of(shape: Shape, max_line_bytes: usize) -> Self {
@@ -312,6 +320,13 @@ impl Observer {
                     }
                 }
             }
+            Shape::Infill => {
+                if text(Some(value), "content").is_some() {
+                    marks.token = true;
+                    marks.answer = true;
+                }
+                payload.terminal = value.get("stop").and_then(Value::as_bool) == Some(true);
+            }
             Shape::Responses => {
                 payload.terminal = event_type(value).is_some_and(is_responses_end);
                 match event_type(value) {
@@ -472,6 +487,21 @@ mod tests {
 
     fn observer(shape: Shape) -> Observer {
         Observer::of(shape, LIMIT)
+    }
+
+    /// llama-server's `/infill` stream: its first nonempty top-level
+    /// `content` is the first token, and `stop: true` ends it.
+    #[test]
+    fn an_infill_stream_fires_on_its_first_content_and_ends_on_stop() {
+        let mut infill = Observer::infill(LIMIT);
+        let seen = infill.observe(b"data: {\"content\":\"\",\"stop\":false}\n\n");
+        assert_eq!(seen.milestones, Milestone::default());
+        let seen = infill.observe(b"data: {\"content\":\"a + \",\"stop\":false}\n\n");
+        assert_eq!(seen.milestones, BOTH);
+        let mut ended = Observer::infill(LIMIT);
+        let seen = ended.observe(b"data: {\"content\":\"\",\"stop\":true}\n\n");
+        assert_eq!(seen.milestones, Milestone::default());
+        assert!(ended.terminal);
     }
 
     /// Which payload carries which milestone, per dialect. A payload that

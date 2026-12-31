@@ -9,7 +9,7 @@ CLI or an Ollama/OpenAI client could ask for too.
 A browser asking for any other path outside the daemon's APIs gets the
 same page, so a UI route can be reloaded or linked to. The API prefixes
 (`/api`, `/v1`, `/llmman`, `/ui`, `/gemini`, `/audio`, `/props`,
-`/metrics`) never get it: an unknown path there is a `404`, as it is for
+`/metrics`, `/infill`) never get it: an unknown path there is a `404`, as it is for
 any client that does not ask for HTML.
 
 The sidebar lists past chats and opens the other pages. It has a search
