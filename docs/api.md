@@ -616,8 +616,11 @@ to 32 MiB are accepted.
 a local model or a provider on the `openai` wire the daemon translates
 it to a chat completion and the reply back: system-role turns fold into
 one leading system message, `tool_use`/`tool_result` become
-`tool_calls`/`role: "tool"`, tools and `tool_choice` become functions
-(names over 64 characters shortened and restored), `thinking` and
+`tool_calls`/`role: "tool"`, a `document` with a `text` source becomes
+text under its title and context (any other document, such as a PDF, is a 400, or a
+note to the model inside a `tool_result`), tools and `tool_choice`
+become functions (names over 64 characters shortened and restored),
+`thinking` and
 `output_config.effort` (Claude Code's `/effort`) become
 `reasoning_effort` and llama-server's `chat_template_kwargs`,
 `output_format` becomes `response_format`. Text,

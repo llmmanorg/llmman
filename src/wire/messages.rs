@@ -160,8 +160,8 @@ fn push_system_text(system: &mut Vec<String>, content: &Value) {
     }
 }
 
-/// Text blocks of string-or-blocks content, one per line; other blocks
-/// are not text.
+/// Text blocks and plain-text documents of string-or-blocks content, one per
+/// line; other blocks are not text.
 pub fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -173,8 +173,7 @@ pub fn content_text(content: &Value) -> String {
 fn text_lines(blocks: &[Value]) -> String {
     blocks
         .iter()
-        .filter(|b| b["type"] == "text")
-        .filter_map(|b| b["text"].as_str())
+        .filter_map(block_text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -205,6 +204,9 @@ fn convert_message(
                 }
             }
             "image" => parts.push(image_part(block)?),
+            "document" if is_text_document(block) => {
+                parts.push(json!({ "type": "text", "text": block_text(block) }));
+            }
             "tool_use" if role != "assistant" => {
                 return Err(anyhow!(
                     "parse Anthropic request: tool_use in a {role} turn"
@@ -253,6 +255,7 @@ fn convert_message(
                     let image = (kind == "image").then(|| image_part(block).ok());
                     match image.flatten() {
                         Some(image) => parts.push(image),
+                        None if is_text_document(block) => {}
                         None if kind == "image" || is_unseen_input(kind) => {
                             text.push_str(&format!(
                                 "\n[{kind} omitted: it cannot be shown to this model]"
@@ -309,7 +312,30 @@ fn convert_message(
     Ok(())
 }
 
-/// Whether a block carries input a chat completion has no form for. Left out
+/// Whether a block is a `document` whose source is plain text.
+fn is_text_document(block: &Value) -> bool {
+    block["type"] == "document"
+        && block["source"]["type"] == "text"
+        && block["source"]["data"].is_string()
+}
+
+/// What a `text` block or a plain-text `document` says, the document under
+/// its title and context when it has them.
+fn block_text(block: &Value) -> Option<String> {
+    if block["type"] == "text" {
+        return block["text"].as_str().map(str::to_string);
+    }
+    if !is_text_document(block) {
+        return None;
+    }
+    let above = [&block["title"], &block["context"]].map(|v| v.as_str().unwrap_or(""));
+    let mut lines: Vec<_> = above.into_iter().filter(|s| !s.is_empty()).collect();
+    lines.push(block["source"]["data"].as_str()?);
+    Some(lines.join("\n"))
+}
+
+/// Whether a block carries input a chat completion has no form for, a
+/// `document` only when [`is_text_document`] is false. Left out
 /// silently, the model would answer as if it had seen it: one the caller sends
 /// is refused, and one a tool returned is named to the model, as an error would
 /// come back on every later turn of the session.
@@ -1433,6 +1459,65 @@ mod tests {
         assert_eq!(
             chat["messages"][3],
             json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]})
+        );
+    }
+
+    #[test]
+    fn text_documents_become_text_including_those_inside_a_tool_result() {
+        let document = |title: Value, data: &str| {
+            json!({ "type": "document", "title": title,
+                "source": { "type": "text", "media_type": "text/plain", "data": data } })
+        };
+        let text = |text: &str| json!({ "type": "text", "text": text });
+        let image =
+            json!({ "type": "image", "source": { "type": "url", "url": "https://x/y.png" } });
+        let pdf = json!({ "type": "document",
+            "source": { "type": "base64", "media_type": "application/pdf", "data": "AAAA" } });
+        let messages = |content: Value| {
+            let chat = request(json!({
+                "model": "m", "messages": [{ "role": "user", "content": content }]
+            }));
+            chat["messages"].clone()
+        };
+        let result = |content: Value, is_error: bool| {
+            json!([{ "type": "tool_result", "tool_use_id": "a",
+                "is_error": is_error, "content": content }])
+        };
+
+        assert_eq!(
+            messages(json!([
+                text("Compare:"),
+                document(json!("notes.txt"), "one\ntwo"),
+                document(Value::Null, "three"),
+                document(json!(""), "four"),
+            ])),
+            json!([{ "role": "user", "content": "Compare:\nnotes.txt\none\ntwo\nthree\nfour" }])
+        );
+        let mut table = document(json!("sales.csv"), "7");
+        table["context"] = json!("In thousands.");
+        assert_eq!(
+            messages(json!([table])),
+            json!([{ "role": "user", "content": "sales.csv\nIn thousands.\n7" }])
+        );
+        assert_eq!(
+            messages(json!([document(json!("notes.txt"), "one"), image])),
+            json!([{ "role": "user", "content": [
+                text("notes.txt\none"),
+                { "type": "image_url", "image_url": { "url": "https://x/y.png" } }
+            ] }])
+        );
+        // In the order the tool gave them, with a note only for the PDF.
+        assert_eq!(
+            messages(result(
+                json!([document(json!("notes.txt"), "one"), pdf, text("done")]),
+                false
+            )),
+            json!([{ "role": "tool", "tool_call_id": "a", "content":
+                "notes.txt\none\ndone\n[document omitted: it cannot be shown to this model]" }])
+        );
+        assert_eq!(
+            messages(result(json!([document(Value::Null, "one")]), true)),
+            json!([{ "role": "tool", "tool_call_id": "a", "content": "Error: one" }])
         );
     }
 
