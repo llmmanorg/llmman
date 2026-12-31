@@ -31,7 +31,7 @@ func moveBlobWithRetry(
 	ctx context.Context, label, key string, size int64, newBar func() *mpb.Bar,
 	attempt func(newBar func() *mpb.Bar) (alreadyExists bool, err error),
 ) (alreadyExists bool, err error) {
-	err = retryStream(ctx, label, isPermanentRegistryErr(ctx), func() error {
+	err = retryStream(ctx, label, key, isPermanentRegistryErr(ctx), func() error {
 		var bar *mpb.Bar
 		exists, err := attempt(func() *mpb.Bar {
 			bar = newBar()

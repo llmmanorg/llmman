@@ -598,6 +598,9 @@ pub struct ProgressSnapshot {
     pub status: String,
     pub total: i64,
     pub completed: i64,
+    /// For the client, each handed out once.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// Polls the Go shim's pull/push progress snapshot for `key` (the same

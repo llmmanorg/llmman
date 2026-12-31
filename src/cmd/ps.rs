@@ -66,7 +66,7 @@ struct PsModel {
 /// isn't already running — matching `ollama ps`'s own `checkServerHeartbeat`
 /// precondition, since if there's no daemon there's nothing running to list.
 pub fn run(args: &PsArgs) -> anyhow::Result<()> {
-    if !crate::daemon::server_alive() {
+    if !crate::daemon::server_answers()? {
         crate::daemon::check_legacy_port_record()?;
         anyhow::bail!(
             "llmman serve is not running (nothing is loaded) — start it with `llmman serve`"

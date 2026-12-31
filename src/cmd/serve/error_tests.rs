@@ -394,6 +394,96 @@ async fn completions_refuse_a_suffix_only_for_a_local_llama_server() {
     }
 }
 
+/// mlx-lm fetches the images a chat links to, this machine's own services
+/// included, so a model it serves is only sent images in the request itself.
+#[tokio::test]
+async fn an_image_link_does_not_reach_mlx_lm() {
+    let seen = Arc::new(StdMutex::new(0));
+    let app = {
+        let seen = seen.clone();
+        let reply = json!({ "choices": [{ "message": { "role": "assistant", "content": "a" } }] });
+        Router::new().fallback(move || async move {
+            *seen.lock().unwrap() += 1;
+            axum::Json(reply)
+        })
+    };
+    let state = test_state();
+    for engine in [Engine::Mlx, Engine::Vllm] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut loaded = running_model_fixture_with_engine(engine, Some("/m"));
+        loaded.port = listener.local_addr().unwrap().port();
+        let app = app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = running_key(&state, &format!("docker.io/ai/{}:latest", engine.label()));
+        state.0.manager.lock().await.running.insert(key, loaded);
+    }
+
+    let link = "http://127.0.0.1:1/x.png";
+    let inline = "data:image/png;base64,AAAA";
+    let chat = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let claude = |source: Value| {
+        let mut body = chat(json!({ "type": "image", "source": source }));
+        body["max_tokens"] = json!(9);
+        body
+    };
+    let input = |url| {
+        let part = json!({ "type": "input_image", "image_url": url });
+        json!({ "input": [{ "role": "user", "content": [part] }] })
+    };
+    let openai = "/v1/chat/completions";
+    for (route, body, is_link) in [
+        (
+            openai,
+            chat(json!({ "type": "image_url", "image_url": { "url": link } })),
+            true,
+        ),
+        (
+            openai,
+            chat(json!({ "type": "input_image", "image_url": link })),
+            true,
+        ),
+        (
+            openai,
+            chat(json!({ "type": "image", "image": link })),
+            true,
+        ),
+        (
+            openai,
+            chat(json!({ "type": "image_url", "image_url": { "url": inline } })),
+            false,
+        ),
+        ("/v1/responses", input(link), true),
+        ("/v1/responses", input(inline), false),
+        (
+            "/v1/messages",
+            claude(json!({ "type": "url", "url": link })),
+            true,
+        ),
+        (
+            "/v1/messages",
+            claude(json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" })),
+            false,
+        ),
+    ] {
+        for engine in [Engine::Mlx, Engine::Vllm] {
+            let mut body = body.clone();
+            body["model"] = json!(format!("docker.io/ai/{}:latest", engine.label()));
+            let label = format!("{route} {body}");
+            let (status, _, reply) = call(&state, "POST", route, body.to_string()).await;
+            let reply = String::from_utf8_lossy(&reply);
+            let refused = is_link && engine == Engine::Mlx;
+            assert_eq!(status == 400, refused, "{label}: {reply}");
+            assert_eq!(
+                reply.contains("only as a data: URL"),
+                refused,
+                "{label}: {reply}"
+            );
+            let asked = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(asked, i32::from(!refused), "{label}");
+        }
+    }
+}
+
 /// A registry on loopback: it takes any push whose repository is `ai/kept`,
 /// refuses the others, and holds no model.
 async fn registry() -> String {

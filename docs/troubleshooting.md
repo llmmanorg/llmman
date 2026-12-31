@@ -60,7 +60,11 @@ See [llama.cpp](backends.md#llamacpp) for what llmman probes and which build eac
 
 ## Out of memory, or a smaller context than expected
 
-The default context is large. When `llama-server` runs out of memory, the log shows
+The default context is large. When it does not fit in the memory that is free, llmman leaves the size to
+`llama-server`, which picks the largest one that keeps the model on the GPU: the log shows
+`does not fit in memory, llama-server cut it to`. Except on a Mac, that is never below 16384 tokens. A size
+you set yourself is kept, and layers move to the CPU instead. When `llama-server` still runs out of memory,
+or is killed while it loads (`SIGKILL`, often the kernel's OOM killer), the log shows
 `which looks like an out-of-memory error — retrying with --ctx-size`, and `llmman ps` shows the smaller
 `CONTEXT`. It stops at 16384. If the load still fails, [restart the server](#restart-the-server-with-a-setting)
 with a size below the last one in the log:
@@ -75,8 +79,14 @@ See [Context length by backend](configuration.md#context-length-by-backend).
 
 The error and the log say how it exited. On Linux it is often one of these:
 
-- `error while loading shared libraries: libgomp.so.1` (or `libssl.so.3`, or another file): install the
-  package that has this library.
+- `llama.cpp needs libgomp.so.1, which this system lacks` (or `libssl.so.3`, or another file): install the
+  package that has this library, then run the command again.
+
+  | Library | Debian, Ubuntu | Fedora |
+  |---|---|---|
+  | `libgomp.so.1` | `sudo apt install libgomp1` | `sudo dnf install libgomp` |
+  | `libssl.so.3` | `sudo apt install libssl3` | `sudo dnf install openssl3-libs` |
+
 - `glibc or libstdc++ is too old for this build`, or no such package for your system:
   [stop the server](#restart-the-server-with-a-setting) and use a container.
 
@@ -86,6 +96,12 @@ llmman serve --runtime docker
 
 `getconf GNU_LIBC_VERSION` prints your glibc version. See [which glibc each build needs](backends.md#llamacpp) and
 [When llama-server does not start](backends.md#when-llama-server-does-not-start).
+
+## Another program uses the port
+
+`http://127.0.0.1:17434 is taken by another program, not llmman` means that something else listens there,
+or that a llmman server hangs. Stop it, or set `LLMMAN_HOST` to a free address, such as
+`127.0.0.1:17435`, for the server and for every command.
 
 ## Windows blocks `llama-server.exe`
 

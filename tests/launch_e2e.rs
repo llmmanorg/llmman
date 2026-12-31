@@ -2854,7 +2854,7 @@ fn assert_openclaw_declares_the_served_window(home: &Path) {
         &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
     )
     .expect("openclaw.json is JSON");
-    let entry = config["models"]["providers"]["ollama"]["models"]
+    let entry = config["models"]["providers"]["llmman"]["models"]
         .as_array()
         .and_then(|models| {
             models

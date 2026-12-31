@@ -1121,6 +1121,10 @@ fn llama_run_args(
         args.push("-e".into());
         args.push(format!("{var}={level}"));
     }
+    if let Some((var, floor)) = crate::cmd::serve::llama_fit_floor() {
+        args.push("-e".into());
+        args.push(format!("{var}={floor}"));
+    }
     args.push("-v".into());
     args.push(format!("{model_dir}:/models:ro"));
     if let Some((dir, _)) = mmproj {

@@ -329,6 +329,12 @@ impl Tail {
         self.short_of_memory.notified().await;
     }
 
+    /// Whether it has said so.
+    pub(super) fn was_short_of_memory(&self) -> bool {
+        use futures::FutureExt;
+        self.short_of_memory().now_or_never().is_some()
+    }
+
     /// Whether llama-server failed on the model itself, not its draft model.
     pub(super) fn model_failed(&self) -> bool {
         self.lock()
@@ -657,6 +663,7 @@ pub(super) async fn spawn_llama_server(
             cmd.env(var, val);
         }
     }
+    cmd.envs(llama_fit_floor());
     // llama.cpp's Android release is a 7 KiB `llama-server` launcher whose
     // real code is in sibling `libllama-server-impl.so`/`libggml*.so`, none
     // of which carry a RUNPATH (the Ubuntu, macOS and Windows builds embed
@@ -862,23 +869,34 @@ pub(super) fn llama_sets_slot_context(extra: &[String], inherits_env: bool) -> b
         .any(|(flag, env)| llama_sets(extra, flag, inherits_env.then_some(*env)))
 }
 
-/// Whether llama-server gets `--swa-full`, which keeps the whole context in
-/// memory for layers with a sliding attention window.
-///
-/// Without it the slots of such a model cannot share the start of a prompt.
-/// They also need one KV cache, which the engine's own slot count brings, and
-/// neither context shifting nor `--cache-reuse`.
-pub(super) fn llama_wants_full_window(
-    info: &crate::gguf::Info,
+/// Whether `extra` or, if `inherits_env`, the environment sets llama-server's
+/// context, which is then not the engine's to choose.
+pub(super) fn llama_sets_context(extra: &[String], inherits_env: bool) -> bool {
+    let env = inherits_env.then_some("LLAMA_ARG_CTX_SIZE");
+    ["-c", "--ctx-size"]
+        .iter()
+        .any(|flag| llama_sets(extra, flag, env))
+}
+
+/// Whether the model has layers with a sliding attention window. Its slots
+/// share the start of a prompt only with `--swa-full`, which keeps the whole
+/// context in memory for them.
+pub(super) fn has_sliding_window(info: &crate::gguf::Info) -> bool {
+    info.architecture()
+        .and_then(|arch| info.u64(&format!("{arch}.attention.sliding_window")))
+        .is_some_and(|tokens| tokens > 0)
+}
+
+/// Whether llama-server's slots are to share the start of a prompt that
+/// arrives in several requests at once. They need one KV cache, which the
+/// engine's own slot count brings, and neither context shifting nor
+/// `--cache-reuse`.
+pub(super) fn llama_shares_prompts(
     num_parallel: Option<u32>,
     extra: &[String],
     inherits_env: bool,
 ) -> bool {
-    let window = info
-        .architecture()
-        .and_then(|arch| info.u64(&format!("{arch}.attention.sliding_window")));
-    window.is_some_and(|tokens| tokens > 0)
-        && num_parallel.is_none()
+    num_parallel.is_none()
         && !llama_sets_slot_context(extra, inherits_env)
         && ![
             ("--swa-full", "LLAMA_ARG_SWA_FULL"),
@@ -1461,8 +1479,8 @@ fn console_script_interpreter(script: &Path) -> Option<PathBuf> {
 /// Apple Silicon's own Metal-accelerated alternative to `vllm` for a
 /// [`ModelPath::SafeTensors`] directory, picked instead of it by
 /// [`use_mlx_for_safetensors`]. The binary is chosen the way `--runtime`
-/// chooses `llama-server` (see [`mlx_source`]); normally installed at
-/// daemon startup, here only if that failed.
+/// chooses `llama-server` (see [`mlx_source`]) and installed here on the
+/// first use.
 ///
 /// Deliberately does *not* pass `mlx_lm.server`'s own `--model` flag,
 /// even though that's its documented way to preload one: confirmed
@@ -1558,8 +1576,14 @@ pub(super) fn parse_load_timeout(value: &str) -> Option<Option<Duration>> {
     })
 }
 
-/// Poll interval between readiness checks in [`wait_for_ready`].
+/// The longest interval between readiness checks in [`wait_for_ready`].
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The interval between readiness checks `waited` into a load: a 20th of it, so
+/// a small model that loads in a second does not wait half of one more.
+fn ready_poll_interval(waited: Duration) -> Duration {
+    (waited / 20).clamp(Duration::from_millis(10), POLL_INTERVAL)
+}
 
 /// How long one readiness request in [`wait_for_ready`] may take. Longer
 /// than [`POLL_INTERVAL`]: SGLang's `/health` runs a one-token generation,
@@ -1676,9 +1700,23 @@ impl LoadTimedOut {
     }
 }
 
+/// A load whose engine got a SIGKILL: most likely the kernel's OOM killer,
+/// after which the engine's output says nothing of memory.
+#[derive(Debug)]
+struct LoadKilled(String);
+
+impl std::fmt::Display for LoadKilled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadKilled {}
+
 /// Whether a load failed because memory ran out, going by its error.
 pub(super) fn failed_for_memory(e: &anyhow::Error) -> bool {
-    !e.is::<LoadTimedOut>() && super::config::looks_like_oom(&e.to_string())
+    e.is::<LoadKilled>()
+        || (!e.is::<LoadTimedOut>() && super::config::looks_like_oom(&e.to_string()))
 }
 
 /// The last `max` lines of `tail` on one line, `None` when there are none.
@@ -1720,7 +1758,8 @@ pub(super) async fn wait_for_ready(
     // — `checked_add`, not `+`, so a huge-but-validly-parsed timeout
     // can't panic the request task).
     let load_timeout = load_timeout_from_env();
-    let deadline = load_timeout.and_then(|d| Instant::now().checked_add(d));
+    let began = Instant::now();
+    let deadline = load_timeout.and_then(|d| began.checked_add(d));
     loop {
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|r| r.is_zero()) {
@@ -1738,9 +1777,10 @@ pub(super) async fn wait_for_ready(
                 tail.drained().await;
             }
             let detail = last_output(stderr_tail, TAIL_LINES);
-            let status = process
-                .exit_status()
-                .map(|s| crate::exit_status::describe(&s));
+            let exit = process.exit_status();
+            // Not llmman's own: it stops a loading engine only after this returns.
+            let killed = exit.as_ref().is_some_and(crate::exit_status::was_sigkilled);
+            let status = exit.map(|s| crate::exit_status::describe(&s));
             // Logged too: a client of the daemon only sees the error.
             if let Some(status) = &status {
                 eprintln!("[llmman] inference server on port {port} exited: {status}");
@@ -1756,13 +1796,14 @@ pub(super) async fn wait_for_ready(
                 ));
             }
             let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
-            return Err(match detail {
-                Some(detail) => anyhow!(
-                    "inference server on port {port} exited before becoming ready{status}: {detail}"
-                ),
-                None => {
-                    anyhow!("inference server on port {port} exited before becoming ready{status}")
-                }
+            let detail = detail.map(|d| format!(": {d}")).unwrap_or_default();
+            let message = format!(
+                "inference server on port {port} exited before becoming ready{status}{detail}"
+            );
+            return Err(if killed {
+                LoadKilled(message).into()
+            } else {
+                anyhow!(message)
             });
         }
         // Bound the request by HEALTH_TIMEOUT, not the full remaining
@@ -1781,15 +1822,26 @@ pub(super) async fn wait_for_ready(
                 return Ok(());
             }
         }
-        // Only the unused remainder of one POLL_INTERVAL — not another
+        // Only the unused remainder of one interval — not another
         // full one on top of whatever the attempt above already took —
         // so a consistently-stalling probe still gets rechecked every
-        // POLL_INTERVAL, not every 2x that. Still never past the
+        // interval, not every 2x that. Still never past the
         // overall deadline either.
-        let sleep_for = POLL_INTERVAL.saturating_sub(attempt_start.elapsed());
+        let interval = ready_poll_interval(attempt_start.duration_since(began));
+        let sleep_for = interval.saturating_sub(attempt_start.elapsed());
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         sleep(remaining.map_or(sleep_for, |r| sleep_for.min(r))).await;
     }
+}
+
+/// The smallest context a llama-server left to choose may cut the model's to;
+/// below it, layers move to the CPU. Its own 4096 is too few for an agent. In
+/// the environment, as one from before `--fit` exits on the flag. `None` on a
+/// Mac, where the CPU has no memory but the GPU's, and with the user's own.
+pub(crate) fn llama_fit_floor() -> Option<(&'static str, String)> {
+    const VAR: &str = "LLAMA_ARG_FIT_CTX";
+    let ours = !cfg!(target_os = "macos") && std::env::var_os(VAR).is_none();
+    ours.then(|| (VAR, super::config::MIN_CTX_SIZE_FOR_RETRY.to_string()))
 }
 
 /// GPU device-selection vars Ollama documents. A local `llama-server`
@@ -1811,6 +1863,7 @@ pub const GPU_VISIBLE_DEVICE_VARS: &[&str] = &[
 pub const LLAMA_CPP_ENV_PASSTHROUGH_VARS: &[&str] = &[
     "LLAMA_ARG_FIT",
     "LLAMA_ARG_FIT_TARGET",
+    "LLAMA_ARG_FIT_CTX",
     "LLAMA_ARG_THREADS",
     "LLAMA_ARG_N_GPU_LAYERS",
     "LLAMA_ARG_SPEC_DRAFT_N_MAX",
@@ -2135,6 +2188,30 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         assert!(!failed_for_memory(&slow.into()));
     }
 
+    /// Its output says nothing of memory, and the message no more than it did.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_killed_while_it_loads_counts_as_out_of_memory() {
+        for (script, for_memory) in [
+            ("kill -9 $$", true),
+            // As a container client passes it on.
+            ("exit 137", true),
+            ("kill -11 $$", false),
+            ("exit 1", false),
+        ] {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
+            child.wait().await.unwrap();
+            let mut process = ModelProcess::Local(Engine::LlamaServer, child, None);
+            let err = wait_for_ready(&Client::new(), 1, &mut process, None)
+                .await
+                .unwrap_err();
+            assert_eq!(failed_for_memory(&err), for_memory, "{script}: {err}");
+        }
+    }
+
     #[test]
     fn an_architecture_llama_cpp_does_not_know_is_named() {
         let log = "0.00.522.126 E llama_model_load: error loading model: unknown model \
@@ -2249,6 +2326,14 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         );
         // not mistaken for a memory failure, which is retried
         assert!(!super::super::config::looks_like_oom(&err));
+    }
+
+    #[test]
+    fn a_short_load_is_polled_more_often_than_a_long_one() {
+        let ms = Duration::from_millis;
+        assert_eq!(ready_poll_interval(ms(0)), ms(10));
+        assert_eq!(ready_poll_interval(ms(1_000)), ms(50));
+        assert_eq!(ready_poll_interval(ms(600_000)), POLL_INTERVAL);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2991,23 +3076,38 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
     }
 
     #[test]
-    fn only_a_model_with_a_window_and_shared_slots_gets_the_whole_window_cache() {
+    fn a_context_of_the_users_is_seen_in_either_spelling() {
+        let sets = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            llama_sets_context(&args, false)
+        };
+        assert!(sets(&["-c", "8192"]));
+        assert!(sets(&["--ctx-size=8192"]));
+        assert!(!sets(&["--fit-ctx", "8192", "-np", "2"]));
+    }
+
+    #[test]
+    fn slots_share_prompts_unless_the_user_decides_what_that_needs() {
         let info = |keys: &[(&str, u32)]| {
             crate::gguf::read_info_bytes(&crate::gguf::test_gguf_bytes_with(keys)).unwrap()
         };
-        let window = info(&[("llama.attention.sliding_window", 2048)]);
-        let wants = |info: &crate::gguf::Info, parallel, args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            llama_wants_full_window(info, parallel, &args, false)
-        };
-        assert!(wants(&window, None, &[]));
-        assert!(wants(&window, None, &["--jinja"]));
-        assert!(!wants(&info(&[]), None, &[]));
+        assert!(has_sliding_window(&info(&[(
+            "llama.attention.sliding_window",
+            2048
+        )])));
+        assert!(!has_sliding_window(&info(&[])));
         let zero = info(&[("llama.attention.sliding_window", 0)]);
-        assert!(!wants(&zero, None, &[]));
-        assert!(!wants(&Default::default(), None, &[]), "unreadable");
+        assert!(!has_sliding_window(&zero));
+        assert!(!has_sliding_window(&Default::default()), "unreadable");
+
+        let shares = |parallel, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            llama_shares_prompts(parallel, &args, false)
+        };
+        assert!(shares(None, &[]));
+        assert!(shares(None, &["--jinja"]));
         // Slots with a cache each cannot share, and the user's word stands.
-        assert!(!wants(&window, Some(8), &[]));
+        assert!(!shares(Some(8), &[]));
         for args in [
             &["-np", "1"][..],
             &["--no-kv-unified"],
@@ -3016,7 +3116,7 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
             &["--context-shift"],
             &["--cache-reuse=256"],
         ] {
-            assert!(!wants(&window, None, args), "{args:?}");
+            assert!(!shares(None, args), "{args:?}");
         }
     }
 

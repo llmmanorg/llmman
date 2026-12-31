@@ -178,7 +178,7 @@ pub(crate) fn render_table(images: &[ImageSummary]) -> anyhow::Result<String> {
 /// these are ids for `llmman run --provider`. Price replaces
 /// SIZE/MODIFIED, which mean nothing for someone else's weights.
 fn list_provider_models(provider: &str, pager: bool) -> anyhow::Result<()> {
-    crate::daemon::ensure_server("")?;
+    crate::daemon::ensure_data_server()?;
     let entry = crate::daemon::provider(provider, None)?;
     if entry.models.is_empty() {
         // As for an empty local store: nothing to tabulate. The provider

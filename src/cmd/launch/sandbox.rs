@@ -172,6 +172,8 @@ const PASSTHROUGH_ENV: &[&str] = &[
     "GH_CONFIG_DIR",
     "GROK_HOME",
     "HERMES_HOME",
+    "OPENCLAW_CONFIG_PATH",
+    "OPENCLAW_STATE_DIR",
     "PI_CODING_AGENT_DIR",
     "PI_CONFIG_DIR",
     "QWEN_HOME",

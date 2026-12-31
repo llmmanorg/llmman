@@ -18,7 +18,7 @@ use reqwest::Client;
 
 use super::apierror::Checked;
 use super::hybrid::send_with_hybrid_fallback;
-use super::openai::apply_default_repeat_penalty;
+use super::openai::{apply_default_repeat_penalty, refuse_image_links};
 use super::relay::{convert_upstream, relay_rewriting_model, relay_stream_rewriting_model};
 use super::sched::{begin_activity, ActivityGuard};
 use super::websearch::{self, Searching};
@@ -109,6 +109,7 @@ pub(super) async fn anthropic_messages_to(
     let request = searching.as_ref().map_or(raw, Searching::request);
     let (mut chat_req, tool_names) =
         messages::from_messages_request(request, &wire_model).map_err(bad_request)?;
+    refuse_image_links(state, &target, &chat_req).await?;
     if repeat_penalty_applies(&target) {
         apply_default_repeat_penalty(&mut chat_req);
     }

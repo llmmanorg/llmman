@@ -13,7 +13,7 @@ already exists for the model format it finds, and runs it unmodified.
 | safetensors in Mistral's native layout | `vllm` only | As above; see [below](#mistrals-native-layout) |
 | safetensors | `sglang` in a container | `--runtime docker` / `podman` (Linux only) with `LLMMAN_SAFETENSORS_ENGINE=sglang`: the `lmsysorg/sglang` image for your GPU |
 | safetensors | [`sglang`](https://github.com/sgl-project/sglang) | Your `PATH`, with `LLMMAN_SAFETENSORS_ENGINE=sglang` |
-| safetensors | [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | macOS: llmman's own `uv`-installed copy, installed when the daemon starts, or the one on your `PATH` — per `--runtime`, as for `llama-server`; preferred over `vllm` |
+| safetensors | [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | macOS: llmman's own `uv`-installed copy, installed at the first safetensors load, or the one on your `PATH` — per `--runtime`, as for `llama-server`; preferred over `vllm` |
 | GGUF diffusion (LTX-2) | llmman itself, on ggml | The `libggml`/`libllama` next to `llama-server`; see [the blog post](https://llmmanorg.github.io/blog/image-audio-and-video-generation/) |
 | GGUF diffusion (FLUX.2 [klein]) | llmman itself, on ggml | The same libraries; see [below](#flux2-klein) |
 | GGUF speech (Canary, multilingual Whisper) | llmman itself, on ggml (CPU) | The same libraries, see [transcriptions](api.md#openai-api-notes) |
@@ -41,10 +41,13 @@ daemon answers `docker info`/`podman info`, an NVIDIA host has the NVIDIA
 Container Toolkit, and the llama.cpp image pulls; `bin` works when the
 release downloads (or is already cached) and its `llama-server --version`
 runs. Each step skipped is logged with the reason. Whatever is chosen is fetched before the listener binds,
-so the first request is never stuck behind a silent download. On macOS
-`mlx_lm.server` follows the same rule at the same point: `bin` installs
-llmman's own `uv` and `mlx-lm`, `path` uses `PATH`'s, `auto` installs
-and falls back to `PATH` (see [MLX](#mlx-macos)).
+so the first request is never stuck behind a silent download. A daemon
+that `llmman run` or another client starts off Linux is the exception: it
+listens at once and fetches the engine while the model is pulled, and
+`run` shows what is left of it. On macOS `mlx_lm.server` follows the same
+rule at the first safetensors load: `bin` installs llmman's own `uv` and
+`mlx-lm`, `path` uses `PATH`'s, `auto` installs and falls back to `PATH`
+(see [MLX](#mlx-macos)).
 
 A Canary or Whisper speech model resolves `auto` on its own, on its first load. Its
 worker computes on the CPU and runs the CPU llama.cpp image, so a
@@ -76,9 +79,9 @@ If that fetch fails, the daemon still starts: the failure is a warning,
 and the first model load that needs llama.cpp retries it and, failing
 again, reports that to the request. Nothing remembers the failure. A
 safetensors model under `bin` or `path` needs no llama.cpp and loads
-regardless. `mlx-lm` is the same: a failed install is a warning, retried
-by the first safetensors load. Only `--pull-only` treats a failed fetch
-as an error.
+regardless. A failed `mlx-lm` install is reported to the request that
+needed it and retried by the next. Only `--pull-only` treats a failed
+fetch as an error.
 
 Stopping the daemon (SIGINT or SIGTERM) during this setup also ends the
 commands it started for it, such as an image pull.
@@ -307,11 +310,12 @@ for the host, suffixed with the pinned release.
 The container is a sibling of the daemon, not part of its cgroup, so a
 CPU limit on `llmman serve` is forwarded: when one binds (cgroup quota or
 affinity mask), the container gets `--cpus <n>`. `llama-server` always gets
-`--threads <n>`: half the CPUs the daemon can use above 8, else all of them
-(a quota alone would leave it autodetecting a thread per host core and
-throttling). No limit, no `--cpus`. An explicit `LLAMA_ARG_THREADS` still
-wins. A per-request Ollama `options.num_thread` is forwarded as `--threads`
-unchanged and logs a daemon warning when it exceeds the daemon's CPU limit.
+`--threads <n>`: the performance cores of an Apple silicon Mac, elsewhere half
+the CPUs the daemon can use above 8, else all of them (a quota alone would
+leave it autodetecting a thread per host core and throttling). No limit, no
+`--cpus`. An explicit `LLAMA_ARG_THREADS` still wins. A per-request Ollama
+`options.num_thread` is forwarded as `--threads` unchanged and logs a daemon
+warning when it exceeds the daemon's CPU limit.
 vLLM containers get the same `--cpus`.
 
 Every backend container (llama.cpp, vLLM, SGLang, the media and speech
@@ -805,11 +809,12 @@ On macOS, `mlx_lm.server` is preferred over `vllm` for safetensors when
 `LLMMAN_SAFETENSORS_ENGINE` is unset: Metal-accelerated (every Mac is
 assumed to have Metal), no vLLM dependency, more model families than
 vllm-metal. `LLMMAN_CONTEXT_LENGTH` is not forwarded and `/v1/embeddings`
-is unsupported.
+is unsupported. A chat takes an image only as a `data:` URL: llmman refuses a
+link, which mlx-lm would fetch from any host.
 
-Nothing needs installing first. `llmman serve` installs its own
-`mlx_lm.server` at startup, before it starts listening — the same way it
-fetches `llama-server` — with its own [`uv`](https://github.com/astral-sh/uv)
+Nothing needs installing first. The first safetensors load installs
+llmman's own `mlx_lm.server` (a Mac that only runs GGUF models never
+downloads it) with its own [`uv`](https://github.com/astral-sh/uv)
 (the repo-root `UV_RELEASE` pin, under `~/.local/share/llmman/uv/<version>/`).
 `uv` installs the `mlx-lm` in `MLX_LM_RELEASE` on a uv-managed CPython at
 the `PYTHON_RELEASE` pin — never your own Python; a version `mlx`, `vllm`
@@ -820,9 +825,7 @@ only this install, `path` only the `mlx_lm.server` on `PATH`, `auto`
 (the default) this install with `PATH` as the fallback if it fails.
 
 `llmman serve --pull-only` does the same install with its progress on
-your terminal, then exits. A `llmman run` or `launch` that starts the
-daemon shows what it is fetching while it waits. If the install fails,
-the daemon starts anyway and the first safetensors load retries it.
+your terminal, then exits.
 `LLMMAN_MLX_LM_VERSION=<version>` overrides the `mlx-lm` pin.
 `LLMMAN_SAFETENSORS_ENGINE=vllm` skips MLX (and the install).
 

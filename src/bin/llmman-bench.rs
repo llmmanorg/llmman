@@ -264,7 +264,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
             let model = shortnames::resolve(raw_model)?;
             // Fail fast on a bad/unresolvable reference rather than only
             // discovering it partway through warmup below.
-            daemon::ensure_model_pulled(&model, || Ok(None))?;
+            daemon::ensure_model_pulled(&model, true, || Ok(None))?;
             model
         };
 

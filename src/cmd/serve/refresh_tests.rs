@@ -195,6 +195,42 @@ async fn pull_lines(state: &AppState, model: &str) -> Vec<Value> {
     lines.filter(|l| !progress(l)).collect()
 }
 
+/// `llmman run`'s pull and a load refuse before the first blob what no engine
+/// here can start; `llmman pull` does not ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_no_engine_can_run_is_refused_before_its_download() {
+    let engines = ["llama-server", "ds4-server"];
+    if engines.iter().any(|e| crate::find_on_path(e).is_some()) {
+        return; // The test state's `--runtime path` would run it.
+    }
+    let registry = Registry::start().await;
+    let model = registry.model();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state_at(dir.path().to_path_buf());
+    registry.publish(&[b"GGUF weights"]);
+
+    // An HTTP error, not a line of the stream: the client shows it as it is.
+    let body = json!({ "model": model, "for_run": true }).to_string();
+    let (status, _, reply) = call(&state, "POST", "/api/pull", body).await;
+    assert_eq!(status, 500);
+    let pulled = String::from_utf8(reply.to_vec()).unwrap();
+    let loaded = super::ensure_model(&state, &model, None, None).await;
+    let loaded = format!("{:#}", loaded.err().unwrap().0);
+    for err in [pulled, loaded] {
+        assert!(err.contains("no llama-server on PATH"), "{err}");
+    }
+    let seen = registry.seen();
+    assert!(!seen.iter().any(|r| r.contains("/blobs/")), "{seen:?}");
+
+    let lines = pull_lines(&state, &model).await;
+    assert!(
+        !lines.iter().any(|l| l.to_string().contains("llama-server")),
+        "{lines:?}"
+    );
+    let seen = registry.seen();
+    assert!(seen.iter().any(|r| r.contains("/blobs/")), "{seen:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moved_tag_is_updated_with_only_the_missing_blobs() {
     let registry = Registry::start().await;

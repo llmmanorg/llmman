@@ -95,6 +95,31 @@ pub fn is_permanent(err: &anyhow::Error) -> bool {
         .is_some_and(|e| is_permanent_status(e.status))
 }
 
+/// `err`, led by the host if it means that no connection to it was made, as the
+/// Go shim's `describeUnreachable`. A refused certificate is another matter.
+pub(crate) fn name_unreachable(err: anyhow::Error) -> anyhow::Error {
+    // rustls's failures are InvalidData, which hyper-rustls wraps once more.
+    let refused_tls = err.chain().any(|e| {
+        let mut io = e.downcast_ref::<std::io::Error>();
+        while let Some(e) = io {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                return true;
+            }
+            io = e.get_ref().and_then(|e| e.downcast_ref());
+        }
+        false
+    });
+    let host = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<reqwest::Error>())
+        .filter(|e| (e.is_connect() && !refused_tls) || e.is_timeout())
+        .and_then(|e| e.url()?.host_str().map(str::to_owned));
+    match host {
+        Some(host) => err.context(format!("cannot reach {host}; check the network")),
+        None => err,
+    }
+}
+
 /// Whether `err` is an HTTP 429 or hf-xet's statusless "Rate limited".
 pub(super) fn is_rate_limited(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
@@ -320,6 +345,49 @@ mod tests {
     #[test]
     fn parse_retry_after_garbage_is_none() {
         assert_eq!(parse_retry_after(&headers_with_retry_after("soon")), None);
+    }
+
+    /// The error of a GET from a port nothing listens on.
+    async fn refused() -> (std::net::SocketAddr, anyhow::Error) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = client.get(format!("http://{addr}/x")).send().await;
+        (addr, anyhow::Error::new(err.unwrap_err()).context("GET x"))
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_is_named_before_the_error() {
+        let (_, err) = refused().await;
+        let before = format!("{err:#}");
+        assert_eq!(
+            format!("{:#}", name_unreachable(err)),
+            format!("cannot reach 127.0.0.1; check the network: {before}")
+        );
+        let status = anyhow::Error::new(HttpStatusError::new("GET x", 503, &HeaderMap::new()));
+        assert_eq!(name_unreachable(status).to_string(), "GET x: HTTP 503");
+    }
+
+    /// A server that answers the TLS handshake with something else is reached.
+    #[tokio::test]
+    async fn a_failed_tls_handshake_is_not_an_unreachable_host() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            conn.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy(&mut conn, &mut tokio::io::sink()).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = client.get(format!("https://{addr}/")).send().await;
+        let err = err.unwrap_err();
+        assert!(err.is_connect());
+        let err = name_unreachable(err.into());
+        assert!(!format!("{err:#}").contains("cannot reach"), "{err:#}");
     }
 
     #[test]

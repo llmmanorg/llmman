@@ -92,7 +92,7 @@ struct Device {
 /// own (see `cmd::serve::pair`), so the daemon's API key never leaves
 /// this computer.
 pub fn run(args: &PairArgs) -> anyhow::Result<()> {
-    crate::daemon::ensure_server("")?;
+    crate::daemon::ensure_data_server()?;
     if args.list {
         let devices = devices()?;
         if devices.is_empty() {

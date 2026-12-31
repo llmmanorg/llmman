@@ -113,6 +113,14 @@ impl HeaderDetails {
     }
 }
 
+/// Whether a model of `size` bytes and `window` tokens of `kv` bytes fit in the
+/// two thirds of a Mac's `memory` that Metal gives a process, less the 1 GiB
+/// llama-server leaves free. True if `memory` is unknown (0).
+fn surely_fits(size: u64, window: u32, kv: u64, memory: u64) -> bool {
+    let needed = size.saturating_add(kv.saturating_mul(window.into()));
+    memory == 0 || needed <= (memory / 3 * 2).saturating_sub(1 << 30)
+}
+
 /// What the model lists (`/api/tags`, `/v1/models`) report of a stored model
 /// besides its name and size. A function of the manifest digest, so it is kept
 /// per digest ([`listed_model_facts`]): a GGUF header is 30-50ms of reads and
@@ -123,6 +131,8 @@ pub(super) struct ModelFacts {
     header: HeaderDetails,
     /// `{architecture}.context_length`: what the model was trained for.
     context_length: Option<u64>,
+    /// See [`crate::gguf::Info::max_kv_bytes_per_token`].
+    max_kv_bytes_per_token: Option<u64>,
     /// As `/api/show` lists them, minus what only the chat template says
     /// (`tools`, `thinking`).
     capabilities: Vec<String>,
@@ -162,6 +172,7 @@ impl ModelFacts {
             format,
             header,
             context_length: gguf.and_then(crate::gguf::Info::context_length),
+            max_kv_bytes_per_token: gguf.and_then(crate::gguf::Info::max_kv_bytes_per_token),
             capabilities: crate::modelpack::model_capabilities(caps, gguf, None),
             architecture: gguf
                 .and_then(|info| info.architecture())
@@ -232,13 +243,17 @@ impl ModelFacts {
 
     /// The `meta.n_ctx` a llama-server load would report: `ensure_model`'s
     /// starting context and slots, capped at the trained context as
-    /// llama-server caps each slot. `None` without a trained context, or for
-    /// a model llama-server does not serve (media, or a GGUF `gguf_engine`
-    /// sends to ds4-server). Assumes [`llama_sets_slot_context`] is false.
+    /// llama-server caps each slot and at what its last load fitted to
+    /// memory. `None` without a trained context, for a default one that a first
+    /// load of this image of `size` bytes may cut on a Mac, or for a model
+    /// llama-server does not serve (media, or a GGUF `gguf_engine` sends to
+    /// ds4-server). Assumes [`llama_sets_slot_context`] is false.
     pub(super) fn starting_context_window(
         &self,
         state: &AppState,
         gguf_engine: GgufEngine,
+        digest: &str,
+        size: u64,
     ) -> Option<u32> {
         let trained = super::config::trained_ctx(self.context_length)?;
         let has = |c: &str| self.capabilities.iter().any(|have| have == c);
@@ -267,7 +282,17 @@ impl ModelFacts {
             num_parallel,
             explicit,
         )?;
-        Some(window.min(trained))
+        let window = window.min(trained);
+        if let Some(fitted) = state.0.fitted(digest) {
+            return Some(window.min(fitted));
+        }
+        // Elsewhere `memory` may be the host's, not the GPU's.
+        let may_be_cut = cfg!(target_os = "macos")
+            && !(explicit || embedding || decision)
+            && self
+                .max_kv_bytes_per_token
+                .is_some_and(|kv| !surely_fits(size, window, kv, state.0.memory));
+        (!may_be_cut).then_some(window)
     }
 
     /// `architecture.input_modalities` as llama-server reports it before a
@@ -444,16 +469,15 @@ pub(super) async fn handle_tags(
         Ok(listed_rows(&store_path, &cache_path, &mounted, None)?
             .into_iter()
             .map(|(img, facts)| OllamaModelInfo {
+                modified_at: img
+                    .modified_secs()
+                    .and_then(|secs| chrono::DateTime::from_timestamp(secs as i64, 0))
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(now_rfc3339),
                 name: img.reference.clone(),
                 model: img.reference,
                 size: img.size,
                 digest: img.digest,
-                modified_at: img
-                    .modified_at
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0))
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(now_rfc3339),
                 details: facts.details(),
             })
             .collect::<Vec<_>>())
@@ -523,10 +547,7 @@ pub(super) async fn local_models(state: &AppState) -> Result<Vec<LocalModelRespo
         .into_iter()
         .map(|(img, facts)| LocalModelResponse {
             loaded: loaded.contains(&img.digest),
-            pulled: img
-                .modified_at
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()),
+            pulled: img.modified_secs(),
             name: img.reference,
             chat: facts.chats(),
             vision: facts
@@ -537,7 +558,7 @@ pub(super) async fn local_models(state: &AppState) -> Result<Vec<LocalModelRespo
             context: (!user_sizes_slots)
                 .then(|| {
                     facts
-                        .starting_context_window(state, gguf_engine)
+                        .starting_context_window(state, gguf_engine, &img.digest, img.size)
                         .map(u64::from)
                 })
                 .flatten()
@@ -935,6 +956,10 @@ pub(super) struct OllamaPullRequest {
     /// A Hugging Face token for this pull only, used before the daemon's own.
     #[serde(default)]
     pub(super) hf_token: Option<crate::hf::RequestToken>,
+    /// Fail before the download when no engine here can run the model, as
+    /// `llmman run` and `launch` ask.
+    #[serde(default)]
+    pub(super) for_run: bool,
 }
 
 pub(super) async fn handle_pull(
@@ -957,10 +982,18 @@ pub(super) async fn handle_pull(
     let model_for_task = model.clone();
     let fetch = crate::sources::torrent::reference::Fetch::of(model_ref);
     let hf_token = req.hf_token;
+    // Before the stream, so that the client shows the reason alone. A peer may
+    // run what this node cannot.
+    if req.for_run && state.0.peers.is_empty() {
+        let token = hf_token.as_ref().map(|t| t.as_str());
+        super::preflight::check(&state, &model, token).await?;
+    }
     let pull_task = tokio::spawn(async move {
         let (mut outcome, model) = tokio::task::spawn_blocking(move || {
             let token = hf_token.as_ref().map(|t| t.as_str());
-            pull_explicit(&store_path, &model_for_task, token, fetch).map(|o| (o, model_for_task))
+            pull_explicit(&store_path, &model_for_task, token, fetch)
+                .map(|o| (o, model_for_task))
+                .map_err(crate::hf::client::name_unreachable)
         })
         .await??;
         if let Some(replaced) = outcome.replaced.take() {
@@ -1240,7 +1273,7 @@ fn stream_ffi_progress<T: StreamedOutcome + Send + 'static>(
                         // two will ever actually be tracking `model` for a
                         // given task.
                         let rust_snap = crate::hf::progress::poll(&model);
-                        let go_snap = (rust_snap.total == 0).then(|| crate::ffi::progress(&model).ok()).flatten();
+                        let mut go_snap = (rust_snap.total == 0).then(|| crate::ffi::progress(&model).ok()).flatten();
                         let (status, total, completed) = if rust_snap.total > 0 {
                             (rust_snap.status, rust_snap.total, rust_snap.completed)
                         } else if !rust_snap.status.is_empty() {
@@ -1251,7 +1284,9 @@ fn stream_ffi_progress<T: StreamedOutcome + Send + 'static>(
                             (String::new(), 0, 0)
                         };
                         let line = progress_line(verb, &model, (status, total, completed), &mut saw_bytes);
-                        let out = poll_output(crate::hf::progress::take_notices(&model), line);
+                        let mut notices = crate::hf::progress::take_notices(&model);
+                        notices.extend(go_snap.take().into_iter().flat_map(|p| p.notices));
+                        let out = poll_output(notices, line);
                         Some((Bytes::from(out), (Some(task), saw_bytes)))
                     }
                 }
@@ -2632,16 +2667,33 @@ mod tests {
             ..facts_with(&[capability])
         };
         let text = ds4(crate::modelpack::CAPABILITY_COMPLETION);
-        assert_eq!(text.starting_context_window(&state, GgufEngine::Ds4), None);
         assert_eq!(
-            text.starting_context_window(&state, GgufEngine::LlamaServer),
+            text.starting_context_window(&state, GgufEngine::Ds4, "", 0),
+            None
+        );
+        assert_eq!(
+            text.starting_context_window(&state, GgufEngine::LlamaServer, "", 0),
             Some(4096)
         );
         let embedding = ds4(crate::modelpack::CAPABILITY_EMBEDDING);
         assert_eq!(
-            embedding.starting_context_window(&state, GgufEngine::Ds4),
+            embedding.starting_context_window(&state, GgufEngine::Ds4, "", 0),
             Some(4096)
         );
+    }
+
+    /// 3.2B parameters in 2 GB, 131072 tokens of 112 KiB: 14 GiB of cache.
+    #[test]
+    fn a_context_surely_fits_only_with_its_whole_cache_in_gpu_memory() {
+        const GIB: u64 = 1 << 30;
+        let fits = |window, gib| surely_fits(2 * GIB, window, 112 << 10, gib * GIB);
+        assert!(!fits(131_072, 8));
+        assert!(!fits(131_072, 16));
+        assert!(fits(131_072, 32));
+        assert!(fits(16_384, 8));
+        assert!(!fits(32_768, 8));
+        assert!(surely_fits(2 * GIB, 131_072, 112 << 10, 0), "unknown");
+        assert!(!surely_fits(u64::MAX, u32::MAX, u64::MAX, GIB));
     }
 
     #[test]
@@ -2843,6 +2895,66 @@ mod tests {
             assert!(lines[2].get(terminal).is_some(), "{lines:?}");
             assert!(crate::hf::progress::take_notices(&key).is_empty());
         }
+    }
+
+    /// The Go shim's notices reach the client: a registry that breaks off a
+    /// layer is retried, and the pull says so.
+    #[cfg(feature = "docker")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_registry_pull_that_retries_tells_the_client() {
+        use sha2::{Digest as _, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let digest = |data: &[u8]| format!("sha256:{:x}", Sha256::digest(data));
+        let blob = |data: &[u8]| serde_json::json!({"mediaType": "application/octet-stream", "digest": digest(data), "size": data.len()});
+        let layer = b"the layer".as_slice();
+        let layer_path = format!("/v2/org/m/blobs/{}", digest(layer));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": blob(b"{}"),
+            "layers": [blob(layer)],
+        })
+        .to_string();
+        let gets = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let path = req.uri().path();
+            let (kind, body) = if path.contains("/manifests/") {
+                let kind = "application/vnd.oci.image.manifest.v1+json";
+                (kind, Body::from(manifest.clone()))
+            } else if path != layer_path {
+                ("application/octet-stream", Body::from("{}"))
+            // containerd itself asks again three times.
+            } else if gets.fetch_add(1, Ordering::SeqCst) < 4 {
+                let cut = futures::stream::iter([Ok("the "), Err(std::io::Error::other("cut"))])
+                    .then(|chunk| async {
+                        // So that the first bytes go out before the cut.
+                        sleep(Duration::from_millis(20)).await;
+                        chunk
+                    });
+                ("application/octet-stream", Body::from_stream(cut))
+            } else {
+                ("application/octet-stream", Body::from(layer))
+            };
+            async move { ([("content-type", kind)], body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = format!("{}/org/m:v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reference, layout) = (model.clone(), dir.path().to_str().unwrap().to_string());
+        let task = tokio::task::spawn_blocking(move || {
+            crate::ffi::pull(&reference, &layout).map(|()| pulled(Vec::new()))
+        });
+        let resp = stream_ffi_progress(model, "pull", "pulling manifest", task);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let out = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(out.matches("\"notice\"").count(), 1, "{out}");
+        assert!(out.contains("(attempt 2 of 8)"), "{out}");
+        assert!(out.ends_with("{\"status\":\"success\"}\n"), "{out}");
     }
 
     /// A push reports the digest it landed on, which is what

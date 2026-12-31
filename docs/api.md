@@ -93,6 +93,31 @@ for await (const chunk of stream) {
 process.stdout.write("\n");
 ```
 
+### OpenCode
+
+[`llmman launch opencode`](commands.md) sets OpenCode up by itself. To add
+llmman to an OpenCode you start yourself, put it in `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "llmman": {
+      "name": "llmman",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:17434/v1", "apiKey": "llmman" },
+      "discovery": { "format": "openrouter" }
+    }
+  }
+}
+```
+
+With `"format": "openrouter"` OpenCode also reads each model's context window
+and whether it takes images. `"openai"` reads only the names, so OpenCode
+assumes a window, and an attached image never reaches the model.
+`opencode run` may answer "Model unavailable" the first time, before OpenCode
+has the list: run it again.
+
 ### Anthropic Python
 
 ```python
@@ -318,6 +343,13 @@ for a model that is not on Hugging Face. A 401 or 403 from the Hub comes back
 in the `{"error"}`, saying whether a token was sent. Send it only over https or
 loopback.
 
+### Pulling a model to run it
+
+With `"for_run": true`, `/api/pull` fails before the download when no engine on
+this daemon can run the model: llama.cpp does not start, say, or the repository
+has only safetensors and there is no vLLM. `llmman run` and `llmman launch` send
+it. A daemon with [peers](aggregation.md) ignores it.
+
 ## Errors
 
 An error the daemon makes itself has the shape its route's clients read:
@@ -365,7 +397,8 @@ llama-server's own are passed through, `meta.n_ctx` included. Before a model
 is loaded, `meta.n_ctx_train` comes from the GGUF header, `meta.n_ctx` is the
 per-slot context the llama-server a load starts would report (from
 `LLMMAN_CONTEXT_LENGTH` (`LLMMAN_EMBEDDING_CONTEXT_LENGTH` for an embedding model) and `LLMMAN_NUM_PARALLEL`, never past `n_ctx_train`; a
-request's `num_ctx` or an out-of-memory retry can still change it), and
+request's `num_ctx` or too little memory can still change it; the context a
+load was cut to is kept for as long as the daemon runs), and
 `architecture.input_modalities` and `output_modalities` come from what the
 model can do, as llama-server reports it before a load: `text`, plus `image`
 or `audio` when the projector (`--mmproj`) has a vision or audio encoder; out,
@@ -373,14 +406,16 @@ or `audio` when the projector (`--mmproj`) has a vision or audio encoder; out,
 speech without a chat template (Soprano, Qwen3-TTS). A loaded model's own list
 is passed through. A model that does not generate text has no `architecture`.
 `meta.n_ctx` is left out for a model llama-server does not
-serve (media, or a GGUF that goes to ds4-server), and when `LLMMAN_LLAMA_ARGS`
+serve (media, or a GGUF that goes to ds4-server), on a Mac until the first load
+if the default context may not fit in memory, and when `LLMMAN_LLAMA_ARGS`
 or a `LLAMA_ARG_*` variable sets llama-server's context size, slots or KV
 unification itself.
 
 Each row also carries `context_length`, the window one request may fill, for
 clients such as Pool that read no `meta`: `meta.n_ctx`, or for a loaded vLLM,
 SGLang or ds4-server the window it reports itself (`max_model_len`, or ds4's
-`context_length`). A row with neither has no `context_length`.
+`context_length`). A row with neither has no `context_length`. `created` is when
+the model was stored, `modified_at` of `/api/tags`, or `0` for a mounted one.
 
 The daemon reads these fields once when a local backend is ready. Listing
 models reuses that snapshot. If the backend does not answer, the model still

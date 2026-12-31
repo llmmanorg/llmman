@@ -59,6 +59,21 @@ pub(crate) fn describe(status: &ExitStatus) -> String {
     }
 }
 
+/// Whether a SIGKILL ended the child, or what it ran: a shell and a container
+/// client pass that on as exit code 137.
+pub(crate) fn was_sigkilled(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 pub(crate) fn describe_code(code: i32) -> String {
     // Windows reports an NTSTATUS as a negative `i32`.
     if code < 0 {
@@ -127,5 +142,17 @@ mod tests {
         let kill = describe(&ExitStatus::from_raw(libc::SIGKILL));
         assert!(kill.contains("SIGKILL") && kill.contains("OOM"), "{kill}");
         assert_eq!(describe(&ExitStatus::from_raw(3 << 8)), "exit code 3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sigkill_is_told_from_other_exits() {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = |raw| was_sigkilled(&ExitStatus::from_raw(raw));
+        assert!(killed(libc::SIGKILL));
+        assert!(killed(137 << 8));
+        for other in [0, 1 << 8, libc::SIGSEGV, libc::SIGTERM, 139 << 8] {
+            assert!(!killed(other), "{other:#x}");
+        }
     }
 }

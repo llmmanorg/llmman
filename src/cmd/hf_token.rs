@@ -96,13 +96,20 @@ impl HfTokenArgs {
     /// `llmman pull`: always pulls, with this command's token.
     pub fn pull(&self, reference: &str) -> anyhow::Result<Option<crate::daemon::PullEnd>> {
         let token = self.for_daemon()?;
-        crate::daemon::stream_progress("/api/pull", reference, token.as_ref()).map(|end| end.pull)
+        crate::daemon::stream_progress("/api/pull", reference, token.as_ref(), false)
+            .map(|end| end.pull)
     }
 
-    /// `run` and `launch`: pulls `reference` only when it is not stored.
-    pub fn ensure_pulled(&self, reference: &str) -> anyhow::Result<crate::daemon::ShowResponse> {
+    /// `run` and `launch`: pulls `reference` only when it is not stored,
+    /// and only if it can run there unless `hosted_half`: a hybrid pair still
+    /// has the hosted model.
+    pub fn ensure_pulled(
+        &self,
+        reference: &str,
+        hosted_half: bool,
+    ) -> anyhow::Result<crate::daemon::ShowResponse> {
         self.consume_piped_stdin(std::io::stdin(), std::io::stdin().is_terminal())?;
-        crate::daemon::ensure_model_pulled(reference, || self.for_daemon())
+        crate::daemon::ensure_model_pulled(reference, !hosted_half, || self.for_daemon())
     }
 }
 

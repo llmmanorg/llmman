@@ -224,13 +224,11 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
         // A --variant goes into opencode's state (`write_opencode_variant`).
         let configured_by_file =
             CONFIGURED_BY_FILE.contains(&id.as_str()) || (id == "opencode" && variant.is_some());
-        sandbox::prepare(
-            kind,
-            &id,
-            sandbox_state(&id)?,
-            configured_by_file,
-            carries_key,
-        )?;
+        let state = sandbox_state(&id)?;
+        sandbox::prepare(kind, &id, state.clone(), configured_by_file, carries_key)?;
+        if id == "openclaw" {
+            openclaw::check_sandbox(&state)?;
+        }
     }
     if crate::daemon::os_picks_port() {
         eprintln!(
@@ -1204,11 +1202,7 @@ fn sandbox_state(name: &str) -> anyhow::Result<Vec<sandbox::State>> {
         "gemini" => vec![Dir(home.join(".gemini"))],
         "agy" => vec![Dir(agy::agy_settings_dir()?)],
         "hermes" => vec![Dir(hermes::hermes_home()?)],
-        // `openclaw::launch_openclaw` takes the legacy config as onboarded too.
-        "openclaw" => std::iter::once(home.join(".openclaw"))
-            .chain(Some(home.join(".clawdbot")).filter(|d| d.is_dir()))
-            .map(Dir)
-            .collect(),
+        "openclaw" => openclaw::state(|key| std::env::var(key).ok(), &home),
         "qwen" => vec![Dir(qwen::qwen_home()?)],
         "dsh" => vec![Dir(dsh::dsh_config_dir()?)],
         // The desktop app drives the same goose, so it reads the same

@@ -257,13 +257,17 @@ impl Lazy {
         let requested = self.requested;
         let pin = self.llama_cpp_version.clone();
         let hardened = self.hardened;
-        let resolved =
-            tokio::task::spawn_blocking(move || resolve_for(workload, requested, &pin, hardened))
-                .await
-                .context("resolve runtime task panicked")?
-                .context(
-                    "the llama.cpp runtime could not be set up (this daemon started without it)",
-                )?;
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_for(workload, requested, &pin, hardened)
+        })
+        .await
+        .context("resolve runtime task panicked")?
+        .map_err(|e| {
+            if e.is::<MissingLibrary>() {
+                return e;
+            }
+            e.context("the llama.cpp runtime could not be set up (this daemon started without it)")
+        })?;
         slot.set(resolved.clone());
         Ok(resolved)
     }
@@ -288,6 +292,16 @@ impl Lazy {
             return Ok(None);
         }
         Ok(self.resolve_for(workload).await?.ociman())
+    }
+
+    /// Whether only the missing GPU toolkit rules out a container, so that a
+    /// [`Workload::CpuOnly`] worker may still run in one. Blocking.
+    pub fn cpu_container_may_run(&self) -> bool {
+        self.requested == Runtime::Auto
+            && candidates(self.requested, false)
+                .into_iter()
+                .filter_map(Runtime::ociman)
+                .any(|m| m.probe().is_err() && m.probe_cpu_only().is_ok())
     }
 
     /// The local `llama-server` to spawn. Re-resolved (under the same
@@ -367,6 +381,40 @@ fn resolve_with(
         workload,
         |candidate| try_one(workload, candidate, llama_cpp_version, hardened, explicit),
     )
+    .map_err(name_missing_library)
+}
+
+/// The start of an error about a system library llama-server lacks: the
+/// cause and the remedy, ahead of what was tried.
+#[derive(Debug)]
+struct MissingLibrary(String);
+
+impl std::fmt::Display for MissingLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let library = &self.0;
+        write!(f, "llama.cpp needs {library}, which this system lacks. ")?;
+        match library.as_str() {
+            // Newer Debian and Ubuntu install libssl3t64 for libssl3.
+            "libgomp.so.1" => f.write_str("Install libgomp1 (Debian, Ubuntu) or libgomp (Fedora)"),
+            "libssl.so.3" => {
+                f.write_str("Install libssl3 (Debian, Ubuntu) or openssl3-libs (Fedora)")
+            }
+            _ => f.write_str("Install the package that has it"),
+        }
+    }
+}
+
+/// Puts [`MissingLibrary`] in front of `e` if the loader reported one.
+fn name_missing_library(e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}");
+    let library = text
+        .split_once("error while loading shared libraries: ")
+        .and_then(|(_, rest)| rest.split_once(": cannot open shared object file"))
+        .map(|(library, _)| library.to_string());
+    match library {
+        Some(library) => e.context(MissingLibrary(library)),
+        None => e,
+    }
 }
 
 /// [`resolve`] for callers that need a local binary (the mediagen backend
@@ -515,6 +563,7 @@ fn try_one(
                 .context("download of llama.cpp's prebuilt llama-server failed")?
                 .bin;
             verify_local_llama_server_runs(&bin)?;
+            compile_shaders(&bin);
             Ok(Resolved::Local {
                 source: Runtime::Bin,
                 bin,
@@ -522,6 +571,7 @@ fn try_one(
         }
         Runtime::Path => {
             let bin = crate::find_on_path("llama-server").context("no llama-server on PATH")?;
+            compile_shaders(&bin);
             Ok(Resolved::Local {
                 source: Runtime::Path,
                 bin,
@@ -538,6 +588,27 @@ fn old_libc_hint(stderr: &str) -> &'static str {
         ". glibc or libstdc++ is too old for this build; use `--runtime docker` or `path`"
     } else {
         ""
+    }
+}
+
+/// On macOS, has Metal compile and cache llama.cpp's shaders in the background:
+/// several seconds that the first load would otherwise wait for.
+fn compile_shaders(bin: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let child = crate::childproc::spawn(
+        std::process::Command::new(bin)
+            .arg("--list-devices")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    // Best effort: a load compiles them itself.
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = crate::container::wait_with_timeout(&mut child, VERIFY_TIMEOUT);
+        });
     }
 }
 
@@ -1006,6 +1077,53 @@ mod tests {
         let hint = old_libc_hint("version `GLIBCXX_3.4.30' not found");
         assert!(hint.contains("--runtime docker"));
         assert_eq!(old_libc_hint("loader says no"), "");
+    }
+
+    /// The user reads what to install first, whatever else was tried.
+    #[test]
+    fn a_missing_library_and_its_package_come_first() {
+        for (library, package) in [
+            (
+                "libgomp.so.1",
+                "libgomp1 (Debian, Ubuntu) or libgomp (Fedora)",
+            ),
+            (
+                "libssl.so.3",
+                "libssl3 (Debian, Ubuntu) or openssl3-libs (Fedora)",
+            ),
+            ("libfoo.so.2", "the package that has it"),
+        ] {
+            let bin = fake_llama_server(
+                library,
+                127,
+                &format!(
+                    "llama-server: error while loading shared libraries: {library}: cannot open \
+                     shared object file: No such file or directory"
+                ),
+            );
+            let err = resolve_from(
+                &[Runtime::Docker, Runtime::Bin],
+                Runtime::Auto,
+                Workload::General,
+                |candidate| match candidate {
+                    Runtime::Bin => Err(verify_local_llama_server_runs(&bin).unwrap_err()),
+                    _ => anyhow::bail!("docker is not on PATH"),
+                },
+            )
+            .map_err(name_missing_library)
+            .unwrap_err();
+            assert!(err.is::<MissingLibrary>());
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with(&format!(
+                    "llama.cpp needs {library}, which this system lacks. Install {package}: "
+                )),
+                "{err}"
+            );
+            assert!(err.contains("docker is not on PATH"), "{err}");
+        }
+        let other = name_missing_library(anyhow::anyhow!("no llama-server on PATH"));
+        assert_eq!(format!("{other:#}"), "no llama-server on PATH");
     }
 
     #[test]

@@ -13,6 +13,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"unsafe"
@@ -112,10 +115,28 @@ func errResp(err error) *C.char {
 	return C.CString(string(b))
 }
 
+// describeUnreachable is err's message, led by the host if err means that no
+// connection to it was made or that it did not answer.
+func describeUnreachable(err error) string {
+	var req *url.Error
+	if !errors.As(err, &req) {
+		return err.Error()
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	dial := errors.As(err, &op) && (op.Op == "dial" || op.Op == "proxyconnect")
+	if dial || errors.As(err, &dns) || req.Timeout() {
+		if u, parseErr := url.Parse(req.URL); parseErr == nil && u.Host != "" {
+			return fmt.Sprintf("cannot reach %s; check the network: %v", u.Host, err)
+		}
+	}
+	return err.Error()
+}
+
 // failure is the response for err, which reports not_found if it is marked.
 func failure(err error) response {
 	var notFound imageNotFoundError
-	return response{Error: err.Error(), NotFound: errors.As(err, &notFound)}
+	return response{Error: describeUnreachable(err), NotFound: errors.As(err, &notFound)}
 }
 
 func errMsg(msg string) *C.char {
