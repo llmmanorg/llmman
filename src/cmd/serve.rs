@@ -76,8 +76,8 @@ use crate::wire::gemini::gemini_method;
 use apierror::{Checked, Json};
 pub(crate) use backend::find_free_port;
 use backend::{
-    backend_json, ds4_context_length, gguf_arm, gguf_engine_from_env, gguf_goes_to_ds4,
-    llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
+    backend_json, ds4_context_length, failed_for_memory, gguf_arm, gguf_engine_from_env,
+    gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
     tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args,
@@ -88,12 +88,11 @@ pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
     backend_ctx_size, container_cpu_limit, effective_num_parallel,
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
-    gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, looks_like_oom,
-    max_loaded_models_from_env, max_queue_from_env, metrics_access_from_env,
-    metrics_forced_from_env, next_ctx_size_after_oom, num_parallel_from_env,
-    num_thread_oversubscription_warning, sched_spread_from_env, supports_context_shift,
-    threads_from_env_or_host, tls_from_env, whole_prompt_batch, MetricsAccess,
-    MAX_CTX_SHRINK_ATTEMPTS,
+    gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, max_loaded_models_from_env,
+    max_queue_from_env, metrics_access_from_env, metrics_forced_from_env, next_ctx_size_after_oom,
+    num_parallel_from_env, num_thread_oversubscription_warning, sched_spread_from_env,
+    supports_context_shift, threads_from_env_or_host, tls_from_env, whole_prompt_batch,
+    MetricsAccess, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -3442,7 +3441,7 @@ async fn resolve_target(
         match ready {
             Ok(()) => break,
             // Only prompts that arrive together need it: the first to go.
-            Err(e) if full_window && looks_like_oom(&e.to_string()) => {
+            Err(e) if full_window && failed_for_memory(&e) => {
                 let _ = process.stop_and_wait().await;
                 eprintln!("[llmman] {model_ref}: loading it without --swa-full: {e:#}");
                 full_window = false;
@@ -3452,8 +3451,7 @@ async fn resolve_target(
             // on the model itself would only come again, unless it is memory.
             Err(e)
                 if default_draft
-                    && (looks_like_oom(&e.to_string())
-                        || !tail.is_some_and(|t| t.model_failed())) =>
+                    && (failed_for_memory(&e) || !tail.is_some_and(|t| t.model_failed())) =>
             {
                 let _ = process.stop_and_wait().await;
                 eprintln!(
@@ -3478,7 +3476,7 @@ async fn resolve_target(
                 return Err(e.into());
             }
             Err(e) => {
-                let looks_oom = oom_retryable && looks_like_oom(&e.to_string());
+                let looks_oom = oom_retryable && failed_for_memory(&e);
                 if !looks_oom {
                     // A container that only fails hardened (a store
                     // written with umask 077 behind `--cap-drop all`)
