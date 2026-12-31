@@ -942,7 +942,11 @@ mod tests {
     fn markdown_tables_have_the_same_cells_and_escape_pipes() {
         let cells = |line: &str| line.matches('|').count() - line.matches("\\|").count();
         let mut out = Vec::new();
-        print_markdown(&mut out, &agent_rows(&[("a\\|b".to_string(), vec![level()])])).unwrap();
+        print_markdown(
+            &mut out,
+            &agent_rows(&[("a\\|b".to_string(), vec![level()])]),
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
