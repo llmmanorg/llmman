@@ -45,6 +45,12 @@ struct PsModel {
     /// The peer this model is loaded on; absent for the daemon's own.
     #[serde(default)]
     node: Option<String>,
+    /// Requests currently being served or waiting; absent from an older server.
+    #[serde(default)]
+    in_flight: Option<u32>,
+    /// The engine's parallel slot count when known; absent otherwise.
+    #[serde(default)]
+    slots: Option<u32>,
 }
 
 /// `llmman ps` — list models currently loaded by a running `llmman serve`,
@@ -118,6 +124,12 @@ pub fn run(args: &PsArgs) -> anyhow::Result<()> {
         .max()
         .unwrap_or(9)
         .max(9);
+    let requests: Vec<String> = models
+        .iter()
+        .map(|m| requests_cell(m.in_flight, m.slots))
+        .collect();
+    // "REQUESTS" itself is 8 chars; widen if a queued count is wider.
+    let req_w = requests.iter().map(String::len).max().unwrap_or(8).max(8);
     // "STARTED" itself is 7 chars, but header/row widths must agree, or
     // header labels drift out of alignment with values wider than the
     // label (e.g. "5 minutes ago").
@@ -146,33 +158,42 @@ pub fn run(args: &PsArgs) -> anyhow::Result<()> {
     let mut out = String::new();
     writeln!(
         &mut out,
-        "{:<name_w$}    {:<12}    {:<10}    {:<proc_w$}    {:<9}    {:<started_w$}    {}UNTIL",
+        "{:<name_w$}    {:<12}    {:<10}    {:<proc_w$}    {:<9}    {:<req_w$}    {:<started_w$}    {}UNTIL",
         "NAME",
         "ID",
         "SIZE",
         "PROCESSOR",
         "CONTEXT",
+        "REQUESTS",
         "STARTED",
         node_col("NODE"),
         name_w = name_w,
         proc_w = proc_w,
+        req_w = req_w,
         started_w = started_w,
     )?;
 
-    for ((m, (started, until)), node) in models.iter().zip(rendered.iter()).zip(nodes) {
+    for (((m, (started, until)), req), node) in models
+        .iter()
+        .zip(rendered.iter())
+        .zip(requests.iter())
+        .zip(nodes)
+    {
         writeln!(
             &mut out,
-            "{:<name_w$}    {:<12}    {:<10}    {:<proc_w$}    {:<9}    {:<started_w$}    {}{}",
+            "{:<name_w$}    {:<12}    {:<10}    {:<proc_w$}    {:<9}    {:<req_w$}    {:<started_w$}    {}{}",
             m.name,
             short_id(&m.digest),
             human_size(m.size),
             m.processor,
             m.context_length.map(|c| c.to_string()).unwrap_or_default(),
+            req,
             started,
             node_col(node),
             until,
             name_w = name_w,
             proc_w = proc_w,
+            req_w = req_w,
             started_w = started_w,
         )?;
     }
@@ -185,6 +206,22 @@ fn node_label(node: Option<&str>) -> &str {
         return "local";
     };
     node.split_once("://").map_or(node, |(_, rest)| rest)
+}
+
+/// Renders the REQUESTS cell: `in_flight/slots`, `+N` for requests queued
+/// beyond `slots`, `in_flight` alone when slots are unknown, or empty when
+/// the server did not send `in_flight`.
+fn requests_cell(in_flight: Option<u32>, slots: Option<u32>) -> String {
+    let Some(in_flight) = in_flight else {
+        return String::new();
+    };
+    match slots.filter(|&s| s > 0) {
+        Some(slots) if in_flight > slots => {
+            format!("{slots}/{slots} +{}", in_flight - slots)
+        }
+        Some(slots) => format!("{in_flight}/{slots}"),
+        None => in_flight.to_string(),
+    }
 }
 
 /// `--json`: `PsModel`'s fields in camelCase, as `usage --json`.
@@ -210,11 +247,24 @@ mod tests {
     }
 
     #[test]
+    fn requests_cell_formats_slots_queue_unknown_and_missing() {
+        assert_eq!(requests_cell(Some(0), Some(4)), "0/4");
+        assert_eq!(requests_cell(Some(2), Some(4)), "2/4");
+        assert_eq!(requests_cell(Some(4), Some(4)), "4/4");
+        assert_eq!(requests_cell(Some(7), Some(4)), "4/4 +3");
+        assert_eq!(requests_cell(Some(2), None), "2");
+        assert_eq!(requests_cell(Some(2), Some(0)), "2");
+        assert_eq!(requests_cell(None, None), "");
+        assert_eq!(requests_cell(None, Some(4)), "");
+    }
+
+    #[test]
     fn ps_json_renames_the_fields_on_output_only() {
         let out = round_trip(
             r#"{"models":[{"name":"m","digest":"sha256:1","size":10,"processor":"CPU",
                 "context_length":4096,"started_at":"2026-09-06T11:34:56Z",
-                "expires_at":"2026-09-06T11:39:56Z","node":"http://spark:17434"}]}"#,
+                "expires_at":"2026-09-06T11:39:56Z","node":"http://spark:17434",
+                "in_flight":2,"slots":4}]}"#,
         );
         assert_eq!(
             out,
@@ -227,6 +277,8 @@ mod tests {
                 "startedAt": "2026-09-06T11:34:56Z",
                 "expiresAt": "2026-09-06T11:39:56Z",
                 "node": "http://spark:17434",
+                "inFlight": 2,
+                "slots": 4,
             }])
         );
     }
@@ -237,7 +289,7 @@ mod tests {
             r#"{"models":[{"name":"m","digest":"sha256:1","size":10,"processor":"CPU",
                 "started_at":"2026-09-06T11:34:56Z"}]}"#,
         );
-        for key in ["contextLength", "expiresAt", "node"] {
+        for key in ["contextLength", "expiresAt", "node", "inFlight", "slots"] {
             assert_eq!(out[0].get(key), Some(&serde_json::Value::Null), "{key}");
         }
     }

@@ -173,9 +173,9 @@ is loaded elsewhere:
 
 ```console
 $ llmman ps
-NAME                        ID              SIZE        PROCESSOR               CONTEXT      STARTED          NODE           UNTIL
-docker.io/ai/gemma4:latest  sha256:3f2a…    8.1 GB      llama-server (local)    65536        2 minutes ago    spark:17434    4 minutes from now
-docker.io/ai/qwen3.5:0.8b   sha256:9c01…    0.7 GB      llama-server (local)    65536        1 minute ago     local          4 minutes from now
+NAME                        ID              SIZE        PROCESSOR               CONTEXT      REQUESTS    STARTED          NODE           UNTIL
+docker.io/ai/gemma4:latest  sha256:3f2a…    8.1 GB      llama-server (local)    65536        4/4 +1      2 minutes ago    spark:17434    4 minutes from now
+docker.io/ai/qwen3.5:0.8b   sha256:9c01…    0.7 GB      llama-server (local)    65536        0/4         1 minute ago     local          4 minutes from now
 ```
 
 `llmman stop <model>` unloads it wherever the aggregation put it.

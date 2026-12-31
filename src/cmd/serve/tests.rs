@@ -12513,6 +12513,46 @@ load_tensors:   CPU_Mapped model buffer size =   100.00 MiB";
     assert_eq!(row("gone").get("details"), None);
 }
 
+/// `/api/ps` reports each loaded model's `in_flight` count, and `slots` only
+/// when the engine reports them.
+#[tokio::test]
+async fn ps_reports_in_flight_and_optional_slots() {
+    let (state, base, dir) = serve_store("psrequests", &[]).await;
+    {
+        let mut manager = state.0.manager.lock().await;
+        let mut idle = running_model_fixture(None, Duration::ZERO, 0);
+        idle.parallel_slots = Some(4);
+        manager.running.insert("idle".into(), idle);
+        let mut busy = running_model_fixture(None, Duration::ZERO, 7);
+        busy.parallel_slots = Some(4);
+        manager.running.insert("busy".into(), busy);
+        let unknown_slots = running_model_fixture(None, Duration::ZERO, 2);
+        manager
+            .running
+            .insert("unknown-slots".into(), unknown_slots);
+    }
+    let (status, ps) = get_json(&base, "/api/ps").await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status, StatusCode::OK);
+    let row = |name: &str| {
+        ps["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()
+    };
+    let idle = row("idle");
+    assert_eq!(idle["in_flight"], 0);
+    assert_eq!(idle["slots"], 4);
+    let busy = row("busy");
+    assert_eq!(busy["in_flight"], 7);
+    assert_eq!(busy["slots"], 4);
+    let unknown_slots = row("unknown-slots");
+    assert_eq!(unknown_slots["in_flight"], 2);
+    assert_eq!(unknown_slots.get("slots"), None);
+}
+
 /// Before anything is loaded, which is when a client discovers models, the
 /// trained context comes from the GGUF header and a text model says what it
 /// reads. No header means no context; a model that does not generate text

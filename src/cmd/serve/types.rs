@@ -81,6 +81,14 @@ pub(super) struct OllamaRunningModelInfo {
     /// The peer this model is loaded on; absent for this node's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) node: Option<String>,
+    /// Requests currently being served or waiting for a slot; absent from
+    /// an older peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) in_flight: Option<u32>,
+    /// llama-server's parallel slot count when known; absent otherwise and
+    /// from an older peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) slots: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
