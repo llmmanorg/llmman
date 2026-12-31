@@ -65,6 +65,13 @@ pub struct OllamaChatRequest {
     pub format: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<serde_json::Value>,
+    /// Asks for each token's log probability, as `logprobs` on the reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logprobs: bool,
+    /// How many of the likeliest tokens to list beside each one, 0 to 20;
+    /// signed so that a negative one gets that message too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,6 +104,11 @@ pub struct OllamaGenerateRequest {
     pub raw: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<serde_json::Value>,
+    /// See [`OllamaChatRequest::logprobs`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logprobs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<i64>,
 }
 
 /// Ollama's `format` as an OpenAI `response_format`: `"json"` is JSON-object
@@ -122,6 +134,9 @@ pub struct OllamaChatChunk {
     pub done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub done_reason: Option<String>,
+    /// The tokens of this chunk, for a request that set `logprobs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Vec<TokenLogprob>>,
     #[serde(flatten)]
     pub metrics: OllamaMetrics,
 }
@@ -136,8 +151,24 @@ pub struct OllamaGenerateChunk {
     pub done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub done_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Vec<TokenLogprob>>,
     #[serde(flatten)]
     pub metrics: OllamaMetrics,
+}
+
+/// One token and its log probability: an entry of Ollama's `logprobs`, read
+/// from an entry of a chat completion's `logprobs.content`. `top_logprobs`
+/// holds the likeliest tokens at that position, each without a list of its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: f64,
+    /// The token's UTF-8 bytes: a character can span tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_logprobs: Vec<TokenLogprob>,
 }
 
 /// Ollama's metrics, on the `done` chunk only: durations in nanoseconds,
@@ -320,6 +351,11 @@ pub struct OAIChatRequest {
     pub top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
+    /// `true` or left out: llama-server refuses `top_logprobs` without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<i64>,
     /// `{"include_usage": true}` for a typed request, which buys the counts
     /// of Ollama's `done` chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,6 +456,11 @@ pub struct LlamaTimings {
 pub struct OAIChunkChoice {
     pub delta: OAIChunkDelta,
     pub finish_reason: Option<String>,
+    /// `{"content": [...]}` for a request that set `logprobs`, else absent
+    /// or `null`. Kept as text: only the Ollama dialect reads it, and a
+    /// shape of the provider's own must not cost the chunk its text.
+    #[serde(default)]
+    pub logprobs: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
