@@ -221,13 +221,14 @@ request otherwise. `/api/generate` takes `system` and
 `images` too; `raw`, `suffix` and `template` are refused with a 400,
 since llmman leaves templating to the backend.
 
-Of `options`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`,
-`num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
-`num_thread` and `num_ctx` apply. `num_ctx` is the window a llama-server
-model is loaded with, over `LLMMAN_CONTEXT_LENGTH` (`LLMMAN_EMBEDDING_CONTEXT_LENGTH` for an embedding model) and cut to its trained
+Of `options`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `seed`,
+`stop`, `num_predict`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`,
+`frequency_penalty`, `num_thread` and `num_ctx` apply. `num_ctx` is the
+window a llama-server model is loaded with, over `LLMMAN_CONTEXT_LENGTH` (`LLMMAN_EMBEDDING_CONTEXT_LENGTH` for an embedding model) and cut to its trained
 context. As in Ollama, a model loaded with another window is reloaded once
 its requests finish, and requests that arrive meanwhile wait. A request with
-no `num_ctx` uses whichever window is loaded. The `done`
+no `num_ctx` uses whichever window is loaded. A `repeat_last_n` of `-1` is
+that whole window, and a larger value is cut to it. The `done`
 chunk carries Ollama's counts and durations (`prompt_eval_count`,
 `eval_count`, `total_duration`, ...) and `done_reason` is `stop` or
 `length` as in Ollama, which reports a tool-calling turn as `stop`.

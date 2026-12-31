@@ -337,8 +337,9 @@ pub struct OAIChatRequest {
     pub tool_choice: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
-    /// The rest of Ollama's `options`. `top_k` and `min_p` are llama.cpp
-    /// extensions, dropped for a provider like `repeat_penalty`.
+    /// The rest of Ollama's `options`. `top_k`, `min_p`, `typical_p` and
+    /// `repeat_last_n` are llama.cpp extensions, dropped for a provider like
+    /// `repeat_penalty`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +352,10 @@ pub struct OAIChatRequest {
     pub top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typical_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_last_n: Option<u32>,
     /// `true` or left out: llama-server refuses `top_logprobs` without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,

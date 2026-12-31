@@ -1771,6 +1771,8 @@ async fn ollama_chat_to(
     let wire_model = backend_wire_model(state, &target, &model).await;
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
     let mut oai = wire_ollama::chat_request(req, wire_model, &think);
+    oai.repeat_last_n =
+        wire_ollama::repeat_last_n(&req.options, loaded_window(state, &target, &model).await);
     apply_think_budget(state, &target, &think, &mut oai).await;
     let top_logprobs = req.top_logprobs;
     stream_ollama(
@@ -1824,6 +1826,22 @@ async fn apply_think_budget(
     let params = upstream_params(&Request::from_think(think), &target, &facts);
     oai.reasoning_budget_tokens = params.budget_tokens;
     oai.reasoning_budget_message = params.budget_message;
+}
+
+/// The per-request window `model` is loaded with here
+/// ([`RunningModel::context_window`]); `None` off a local engine.
+async fn loaded_window(state: &AppState, target: &Target, model: &str) -> Option<u32> {
+    if !matches!(target, Target::Local(_)) {
+        return None;
+    }
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .get(model)
+        .and_then(|m| m.context_window)
 }
 
 // -- Ollama /api/generate -----------------------------------------------------
@@ -1941,6 +1959,8 @@ async fn ollama_generate_to(
     let wire_model = backend_wire_model(state, &target, &model).await;
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
     let mut oai = wire_ollama::generate_request(req, wire_model, &think);
+    oai.repeat_last_n =
+        wire_ollama::repeat_last_n(&req.options, loaded_window(state, &target, &model).await);
     apply_think_budget(state, &target, &think, &mut oai).await;
     let top_logprobs = req.top_logprobs;
     stream_ollama(
@@ -2519,7 +2539,7 @@ fn opt_positive_u32(opts: &Option<serde_json::Value>, key: &str) -> Option<u32> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{running_model_fixture, test_state};
+    use super::super::test_support::{remote_target, running_model_fixture, test_state};
     use super::*;
 
     fn facts_with(capabilities: &[&str]) -> ModelFacts {
@@ -3020,6 +3040,27 @@ mod tests {
             .unwrap();
         let ps: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ps["models"][0]["context_length"], 32_768);
+    }
+
+    /// The window `repeat_last_n` is fitted to: a local runner's own, and
+    /// none for a model that is not loaded or for a provider.
+    #[tokio::test]
+    async fn loaded_window_is_the_local_runners_window() {
+        let state = test_state();
+        let mut loaded = running_model_fixture(None, Duration::ZERO, 0);
+        loaded.context_window = Some(8192);
+        state
+            .0
+            .manager
+            .lock()
+            .await
+            .running
+            .insert("m:latest".into(), loaded);
+        let local = Target::Local(0);
+        assert_eq!(loaded_window(&state, &local, "m:latest").await, Some(8192));
+        assert_eq!(loaded_window(&state, &local, "other:latest").await, None);
+        let remote = remote_target("http://127.0.0.1:9/v1");
+        assert_eq!(loaded_window(&state, &remote, "m:latest").await, None);
     }
 
     /// A loaded model whose tag now points at other content is dropped,
