@@ -1,0 +1,8 @@
+# Overlay for an AMD or Intel GPU with Vulkan: the Vulkan image and the
+# device llmman itself passes with `--device /dev/dri` (docs/backends.md,
+# "In a container"). On NVIDIA use compose.cuda.yaml.
+services:
+  llmman:
+    image: docker.io/ai/llmman:${LLMMAN_TAG:-server-vulkan}
+    devices:
+      - /dev/dri
