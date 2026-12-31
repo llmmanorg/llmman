@@ -2646,6 +2646,54 @@ fn the_prompt_edits_a_line_takes_commands_and_keeps_a_history() {
 }
 
 #[test]
+fn log_filters_by_client_and_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let path = dir.path().join("prompts.jsonl");
+    let entry = |id: &str, route: &str, client: Option<&str>| llmman::promptlog::Entry {
+        id: id.into(),
+        model: "m".into(),
+        prompt: format!("prompt {id}"),
+        time: "2026-10-06T12:00:00Z".into(),
+        route: route.into(),
+        client: client.map(str::to_string),
+    };
+    for value in [
+        entry("claude", "/v1/messages", Some("claude-cli/1.2.3")),
+        entry("web", "/api/chat", Some("Mozilla/5.0")),
+        entry("anonymous", "/api/generate", None),
+    ] {
+        llmman::promptlog::append(&path, &value).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = llmman_with_store(dir.path(), &store)
+            .args(["log", "--no-pager", "--oneline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(&["--client", "claude-cli"]), "claude prompt claude\n");
+    assert_eq!(run(&["--client", "mozilla", "-i"]), "web prompt web\n");
+    assert_eq!(
+        run(&["--client", "claude", "--client", "Mozilla"]),
+        "web prompt web\nclaude prompt claude\n"
+    );
+    assert_eq!(
+        run(&["--client", "."]),
+        "web prompt web\nclaude prompt claude\n"
+    );
+    assert_eq!(run(&["--client", "nobody"]), "");
+    assert_eq!(run(&["--route", "messages"]), "claude prompt claude\n");
+    assert_eq!(
+        run(&["--route", "^/api/"]),
+        "anonymous prompt anonymous\nweb prompt web\n"
+    );
+    assert_eq!(run(&["--route", "messages", "--client", "web"]), "");
+}
+
+#[test]
 fn log_explains_when_empty_or_no_match() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");

@@ -39,6 +39,12 @@ pub struct LogArgs {
     /// expression). Repeat to match any of several
     #[arg(long, value_name = "PATTERN")]
     pub model: Vec<String>,
+    /// Limit to clients (User-Agent) matching the pattern. Repeatable
+    #[arg(long, value_name = "PATTERN")]
+    pub client: Vec<String>,
+    /// Limit to routes matching the pattern. Repeatable
+    #[arg(long, value_name = "PATTERN")]
+    pub route: Vec<String>,
     /// Limit to prompts whose text matches the pattern (regular
     /// expression). Repeat to match any of several
     #[arg(long, value_name = "PATTERN")]
@@ -82,10 +88,16 @@ pub fn run(args: &LogArgs) -> anyhow::Result<()> {
     let path = crate::promptlog::path()?;
     let in_window = window(args.since.as_deref(), args.until.as_deref(), Utc::now())?;
     let model = patterns(&args.model, args.ignore_case)?;
+    let client = patterns(&args.client, args.ignore_case)?;
+    let route = patterns(&args.route, args.ignore_case)?;
     let grep = patterns(&args.grep, args.ignore_case)?;
     let matches = |e: &Entry| {
         in_window(&e.time)
             && model.as_ref().is_none_or(|m| m.is_match(&e.model))
+            && route.as_ref().is_none_or(|r| r.is_match(&e.route))
+            && client
+                .as_ref()
+                .is_none_or(|c| e.client.as_deref().is_some_and(|ua| c.is_match(ua)))
             && grep.as_ref().is_none_or(|g| g.is_match(&e.prompt))
     };
     if args.follow {
@@ -715,6 +727,8 @@ mod tests {
             since: None,
             until: None,
             model: Vec::new(),
+            client: Vec::new(),
+            route: Vec::new(),
             grep: Vec::new(),
             ignore_case: false,
             oneline: false,
