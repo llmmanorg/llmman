@@ -1343,8 +1343,9 @@ pub const CAPABILITY_AUDIO: &str = "audio";
 
 /// The part of ollama's `Model.Capabilities()` (server/images.go) a
 /// manifest alone can answer, without extracting or opening a GGUF:
-/// `"completion"` always, plus `"vision"` when a companion mmproj layer
-/// is present (`projectorCapabilities`) or the CNCF config's
+/// `"completion"`, or `"decision"` for a safetensors decision model, plus
+/// `"vision"` when a companion mmproj layer is present
+/// (`projectorCapabilities`) or the CNCF config's
 /// `config.capabilities.inputTypes` lists `"image"` (`configCapabilities`).
 pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> Vec<String> {
     // Shape written by crate::hf::oci::build_cncf_manifest.
@@ -1391,7 +1392,13 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
         return vec![CAPABILITY_AUDIO.to_string()];
     }
 
-    let mut caps = vec![CAPABILITY_COMPLETION.to_string()];
+    let decides = manifest_format(manifest) == Some(ModelFormat::SafeTensors)
+        && served_config(store, manifest).is_some_and(|text| is_decision_config(&text));
+    let kind = match decides {
+        true => CAPABILITY_DECISION,
+        false => CAPABILITY_COMPLETION,
+    };
+    let mut caps = vec![kind.to_string()];
 
     let config_says_image = config_types("inputTypes").iter().any(|t| t == "image");
 
@@ -1415,6 +1422,36 @@ fn native_layout_has_vision(store: &OciStore, manifest: &crate::storage::oci::Ma
             .and_then(|l| read_layer_text(store, l).ok())
             .and_then(|text| mistral::parse_params(text.as_bytes()))
             .is_some_and(|params| mistral::has_vision(&params))
+}
+
+/// The `config.json` a safetensors model is served with: the shallowest
+/// one, as in [`safetensors_model_dir`].
+fn served_config(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> Option<String> {
+    let layer = manifest
+        .layers
+        .iter()
+        .filter(|l| layers::parse_media_type(&l.media_type).is_some_and(|(servable, _)| servable))
+        .filter_map(|l| Some((l, layer_filepath(l)?)))
+        .filter(|(_, path)| path.rsplit('/').next() == Some("config.json"))
+        .min_by_key(|(_, path)| path.matches('/').count())?
+        .0;
+    read_layer_text(store, layer).ok()
+}
+
+/// Whether a `config.json` is a decision model's: its architecture is
+/// `<name>ForDecision`, as a chat model's is `<name>ForCausalLM`. The
+/// safetensors counterpart of [`crate::gguf::Info::is_decision`].
+fn is_decision_config(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
+        config["architectures"][0]
+            .as_str()
+            .is_some_and(|arch| arch.ends_with("ForDecision"))
+    })
+}
+
+/// [`is_decision_config`] for the safetensors directory `dir`.
+pub fn dir_is_decision(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json")).is_ok_and(|text| is_decision_config(&text))
 }
 
 /// `caps` (from [`capabilities`]) plus what only the GGUF header and chat
@@ -3175,6 +3212,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(capabilities(&store, &m), vec!["completion", "vision"]);
+    }
+
+    #[test]
+    fn a_checkpoint_whose_architecture_is_for_decision_is_a_decision_model() {
+        let dir = tempfile::tempdir().unwrap();
+        for (architecture, decides) in [
+            ("NemotronForDecision", true),
+            ("NemotronForCausalLM", false),
+        ] {
+            let config = format!(r#"{{"architectures": ["{architecture}"]}}"#);
+            let (store, mut m) = manifest_with(vec![]);
+            let raw = |kind: &str, path: &str, body: &[u8]| {
+                let media = format!("application/vnd.cncf.model.{kind}.v1.raw");
+                raw_layer(&store, &media, path, body)
+            };
+            let kind = if decides { "decision" } else { "completion" };
+            // The checkpoint can be in a subdirectory; the shallowest config counts.
+            for (at, weights, expected) in [
+                ("", "model.safetensors", kind),
+                ("runtime/", "runtime/model.safetensors", kind),
+                // The GGUF is what is served, whatever the config beside it says.
+                ("", "model.gguf", "completion"),
+            ] {
+                m.layers = vec![
+                    raw("doc", "config.json", b"{}"),
+                    raw("unknown", "config.json", b"{}"),
+                    raw("weight.config", &format!("{at}part/config.json"), b"{}"),
+                    raw(
+                        "weight.config",
+                        &format!("{at}config.json"),
+                        config.as_bytes(),
+                    ),
+                    raw("weight", weights, b"weights"),
+                ];
+                let caps = capabilities(&store, &m);
+                let caps = model_capabilities(caps, None, Some(TOOLS_AND_THINKING));
+                assert_eq!(caps[0], expected, "{architecture} {weights}");
+            }
+            std::fs::write(dir.path().join("config.json"), config).unwrap();
+            assert_eq!(dir_is_decision(dir.path()), decides);
+        }
+        assert!(!is_decision_config("{}"));
+        assert!(!is_decision_config("not json"));
     }
 
     #[test]

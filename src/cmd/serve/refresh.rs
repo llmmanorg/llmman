@@ -141,10 +141,9 @@ async fn moved(
         ClassifiedRef::Hf(reference) => {
             crate::hf::pull::moved(reference, store_path, stored, hf_token).await
         }
-        ClassifiedRef::Source(_) => bail!(
-            "llmman cannot tell whether a model from this source changed; \
-             to fetch it again, remove it with `llmman rm` first"
-        ),
+        ClassifiedRef::Source(reference) => {
+            crate::sources::moved(reference, store_path, stored).await
+        }
     }
 }
 

@@ -11,8 +11,7 @@ use crate::shortnames;
 
 const LLMMAN_IMAGE: &str = "docker.io/ai/llmman:server";
 const LLAMA_IMAGE: &str = "docker.io/ai/llmman:server-cuda";
-/// The engine images llm-d v1.1.0 pins.
-const VLLM_IMAGE: &str = "docker.io/vllm/vllm-openai:v0.34.0";
+/// The engine image llm-d v1.1.0 pins.
 const SGLANG_IMAGE: &str = "docker.io/lmsysorg/sglang:v0.5.23";
 const EPP_IMAGE: &str = "ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0";
 /// The Gateway llm-d's guides create.
@@ -22,6 +21,14 @@ const NAME_LABEL: &str = "app.kubernetes.io/name";
 const PORT: u16 = 17434;
 /// Leaves room for `-epp` in a 63-character Service name.
 const MAX_NAME: usize = 50;
+
+/// Multi-arch, for a CUDA 13 node.
+fn vllm_image() -> String {
+    format!(
+        "docker.io/vllm/vllm-openai:{}",
+        crate::container::default_vllm_release()
+    )
+}
 
 /// The llm-d router chart's default plugins: scores each pod by the queue and
 /// KV-cache use its engine reports, and by the prompts it has seen.
@@ -636,9 +643,10 @@ impl Manifest<'_> {
     /// llmman's; into any other an init container copies the `llmman` binary,
     /// which starts the image's own engine (`LLMMAN_RUNTIME=path`).
     fn model_server(&self, access: Value, pod_labels: Value) -> Value {
+        let vllm_image = vllm_image();
         let (default_image, engine_env, tensor_parallel) = match self.args.engine {
             Engine::Vllm => (
-                VLLM_IMAGE,
+                vllm_image.as_str(),
                 Some(("LLMMAN_SAFETENSORS_ENGINE", "vllm")),
                 Some(("LLMMAN_VLLM_ARGS", "--tensor-parallel-size")),
             ),
@@ -804,6 +812,16 @@ mod tests {
                 .replace("\r\n", "\n");
             assert_eq!(example, printed, "{file} is out of date");
         }
+    }
+
+    #[test]
+    fn the_vllm_pod_example_runs_the_pinned_release() {
+        // Not include_str!: the published crate has no deploy/.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/examples/vllm-pod.yaml");
+        // A Windows checkout can have CRLF line endings.
+        let example = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert!(example.contains(&format!("image: {}\n", vllm_image()).replace("docker.io/", "")));
     }
 
     #[test]
@@ -1012,7 +1030,7 @@ mod tests {
     #[test]
     fn the_engine_picks_the_image_and_its_gpu_flag() {
         for (engine, image, var) in [
-            ("vllm", VLLM_IMAGE, Some("LLMMAN_VLLM_ARGS")),
+            ("vllm", &*vllm_image(), Some("LLMMAN_VLLM_ARGS")),
             ("sglang", SGLANG_IMAGE, Some("LLMMAN_SGLANG_ARGS")),
             ("llama-server", LLAMA_IMAGE, None),
         ] {

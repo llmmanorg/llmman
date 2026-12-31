@@ -36,21 +36,21 @@ env:
   # their digests into the release binaries); packaging/llama-build.sh
   # gives the b<N> release with the binaries.
   #
-  # vLLM version the e2e job's "Install vLLM (e2e)" step installs, for
-  # vllm-plugin/tests/test_e2e.py's real `vllm serve` test. Moves with
+  # vLLM version the e2e job's "Install vLLM (e2e)" step installs on
+  # macOS, for vllm-plugin/tests/test_e2e.py's real `vllm serve` test;
+  # Linux installs the repo-root VLLM_RELEASE. Moves with
   # VLLM_METAL_VERSION below: a vllm-metal release names the vLLM
   # release it was built against in its `.github/vllm-release-tag.commit`.
-  VLLM_VERSION: "0.30.0"
+  MACOS_VLLM_VERSION: "0.30.0"
   # torchcodec CPU build ("+cpu", from PyTorch's CPU index) the Linux
   # "Install vLLM (e2e)" step pins. vLLM's wheel only asks for
-  # torchcodec>=0.14, and pip takes the highest version across PyPI and
+  # torchcodec>=0.16, and pip takes the highest version across PyPI and
   # that index. PyPI's is a CUDA build: its libtorchcodec_image.so needs
   # libnvrtc.so.13, so `import vllm` dies on a CPU runner. Whenever the
   # index's listing trails PyPI, pip picks PyPI's: it did for 0.17.0
   # (PyPI 2026-09-30 12:52Z; the listing still lacked 0.17.0+cpu at
   # 13:08Z), failing serve_vllm_safetensors_model on the Linux e2e jobs.
-  # 0.16.0 is what the last green run used with VLLM_VERSION above. Bump
-  # deliberately, with VLLM_VERSION.
+  # Bump it when a new VLLM_RELEASE asks for more.
   TORCHCODEC_CPU_VERSION: "0.16.0"
   # vllm-metal (github.com/vllm-project/vllm-metal), macOS's Metal-GPU
   # vLLM platform below. A stable release, cut from its `releases/vX.Y.Z`
@@ -1299,6 +1299,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Every image src/container.rs and `llmman k8s` pick for the pin. Renovate
+      # follows the AMD one; the others can come later. On PRs too, so that its
+      # PR waits for them.
+      - name: vLLM images of VLLM_RELEASE exist
+        run: |
+          set -euo pipefail
+          release="$(tr -d '[:space:]' < VLLM_RELEASE)"
+          for image in \
+            "vllm-openai:$release" "vllm-openai:$release-x86_64" "vllm-openai:$release-aarch64" \
+            "vllm-openai-rocm:$release" \
+            "vllm-openai-cpu:$release-x86_64" "vllm-openai-cpu:$release-arm64"; do
+            packaging/retry.sh -- docker buildx imagetools inspect "docker.io/vllm/$image" >/dev/null ||
+              { echo "::error::docker.io/vllm/$image does not exist"; exit 1; }
+          done
 
       # ── Packaging ────────────────────────────────────────────────────────
       - name: shellcheck
@@ -2842,7 +2857,7 @@ jobs:
 
           if [ "${{ runner.os }}" = "macOS" ]; then
             "$venv/bin/pip" install \
-              "https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}%2Bcpu-cp312-cp312-macosx_11_0_arm64.whl" \
+              "https://github.com/vllm-project/vllm/releases/download/v${MACOS_VLLM_VERSION}/vllm-${MACOS_VLLM_VERSION}%2Bcpu-cp312-cp312-macosx_11_0_arm64.whl" \
               "transformers==${METAL_TRANSFORMERS_VERSION}"
             "$venv/bin/pip" install \
               "https://github.com/vllm-project/vllm-metal/releases/download/v${VLLM_METAL_VERSION}/vllm_metal-${VLLM_METAL_VERSION}-cp312-cp312-macosx_15_0_arm64.whl"
@@ -2867,10 +2882,13 @@ jobs:
               aarch64-*) arch=aarch64 ;;
               *) echo "unhandled target for vLLM CPU wheel: ${{ matrix.target }}" >&2; exit 1 ;;
             esac
-            wheel="vllm-${VLLM_VERSION}+cpu-cp38-abi3-manylinux_2_39_${arch}.whl"
+            # vLLM's own index, as the wheel's file name changes with its ABI tag.
+            version="$(tr -d '[:space:]' < VLLM_RELEASE)"
+            version="${version#v}"
             "$venv/bin/pip" install \
-              "https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/$wheel" \
+              "vllm==${version}+cpu" \
               "torchcodec==${TORCHCODEC_CPU_VERSION}+cpu" \
+              --extra-index-url "https://wheels.vllm.ai/${version}/cpu" \
               --extra-index-url https://download.pytorch.org/whl/cpu
 
             if [ "$arch" = "x86_64" ]; then

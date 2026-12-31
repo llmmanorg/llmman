@@ -29,6 +29,8 @@ pub struct HttpStatusError {
     prefix: String,
     pub status: u16,
     pub retry_after: Option<Duration>,
+    /// The origin that answered, after redirects, where it was recorded.
+    pub origin: Option<String>,
 }
 
 impl std::fmt::Display for HttpStatusError {
@@ -45,6 +47,15 @@ impl HttpStatusError {
             prefix: prefix.into(),
             status,
             retry_after: parse_retry_after(headers),
+            origin: None,
+        }
+    }
+
+    /// [`Self::new`] for `answer`, with its origin.
+    pub fn answered(prefix: impl Into<String>, answer: &reqwest::Response) -> Self {
+        Self {
+            origin: Some(answer.url().origin().ascii_serialization()),
+            ..Self::new(prefix, answer.status().as_u16(), answer.headers())
         }
     }
 }
@@ -72,7 +83,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 fn is_permanent_status(status: u16) -> bool {
     matches!(
         status,
-        400 | 401 | 403 | 404 | 405 | 406 | 410 | 411 | 413 | 414 | 415 | 422
+        400 | 401 | 402 | 403 | 404 | 405 | 406 | 410 | 411 | 413 | 414 | 415 | 422
     )
 }
 

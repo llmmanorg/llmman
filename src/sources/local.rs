@@ -148,6 +148,7 @@ mod tests {
                 layout_dir: &layout,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap();
@@ -185,6 +186,7 @@ mod tests {
                 layout_dir: &layout,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap_err();
@@ -204,6 +206,7 @@ mod tests {
                 layout_dir: &dir,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap_err();
@@ -229,6 +232,7 @@ mod tests {
                 layout_dir: &layout,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap_err();
@@ -260,6 +264,7 @@ mod tests {
                 layout_dir: &layout,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap_err();
@@ -313,6 +318,7 @@ mod tests {
             layout_dir: &layout,
             progress_key: "",
             store_as: None,
+            replaces: None,
         };
         pull(link_src.to_str().unwrap(), &target).unwrap();
 
@@ -358,6 +364,7 @@ mod tests {
                 layout_dir: &layout,
                 progress_key: "",
                 store_as: None,
+                replaces: None,
             },
         )
         .unwrap_err();

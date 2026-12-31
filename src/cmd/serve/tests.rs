@@ -13640,6 +13640,17 @@ async fn show_mounted(state: &AppState, name: &str) -> (StatusCode, serde_json::
 }
 
 #[tokio::test]
+async fn a_mounted_decision_model_is_shown_as_one() {
+    let (state, dir) = mounted_state("decider");
+    let config = br#"{"architectures": ["NemotronForDecision"]}"#;
+    std::fs::write(dir.path().join("config.json"), config).unwrap();
+    let (status, shown) = show_mounted(&state, "decider").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["capabilities"], serde_json::json!(["decision"]));
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
+#[tokio::test]
 async fn a_mounted_model_is_listed_beside_the_stored_ones_on_both_lists() {
     let (state, _dir) = mounted_state("qwen3.8:27b-nvfp4");
     store_safetensors(&state, "stored");

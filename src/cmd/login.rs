@@ -2,27 +2,29 @@ use std::io::IsTerminal;
 
 use clap::Args;
 
+use crate::sources::ngc;
 use crate::{ffi, hf, logins, oauth};
 
 #[derive(Args, Debug)]
 pub struct LoginArgs {
     /// Server to log in to: an OCI registry host (e.g.
-    /// registry.example.com) for username/password credentials, or a
+    /// registry.example.com) for username/password credentials, a
     /// HuggingFace host (hf.co, huggingface.co) for a HuggingFace access
-    /// token. Defaults to docker.io when omitted.
+    /// token, or ngc.nvidia.com for an NVIDIA NGC API key. Defaults to
+    /// docker.io when omitted.
     #[arg(value_name = "SERVER")]
     pub server: Option<String>,
 
-    /// Registry username (ignored for HuggingFace logins, which are token-only)
+    /// Registry username (ignored for HuggingFace and NGC logins, which are token-only)
     #[arg(short, long)]
     pub username: Option<String>,
 
-    /// Registry password, read from stdin if omitted (ignored for HuggingFace logins)
+    /// Registry password, read from stdin if omitted (ignored for HuggingFace and NGC logins)
     #[arg(short, long)]
     pub password: Option<String>,
 
-    /// HuggingFace access token, prompted for if omitted (ignored for registry
-    /// logins). With --provider, the API key or token to store; prompted for
+    /// HuggingFace access token or NGC API key, prompted for if omitted (ignored
+    /// for registry logins). With --provider, the API key or token to store; prompted for
     /// (not echoed) if omitted, which keeps it out of the process list.
     #[arg(short, long)]
     pub token: Option<String>,
@@ -101,6 +103,16 @@ pub fn run(args: &LoginArgs) -> anyhow::Result<()> {
         };
         let username = hf::login(token.trim())?;
         println!("Login succeeded for {server} (user: {username})");
+        return Ok(());
+    }
+
+    if ngc::is_login_host(&server) {
+        let key = match &args.token {
+            Some(t) => t.clone(),
+            None => logins::prompt(&format!("API key (from {}): ", ngc::KEYS_PAGE), true)?,
+        };
+        ngc::login(&key)?;
+        println!("Login succeeded for {server}");
         return Ok(());
     }
 

@@ -2,7 +2,8 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "Renovate only opens PRs that fix security vulnerabilities, driven by GitHub Dependabot alerts.",
-    "The one exception is ggml-org/llama.cpp, whose releases are always proposed.",
+    "The exceptions are the inference engines pinned in LLAMA_CPP_RELEASE and VLLM_RELEASE, whose releases are always proposed.",
+    "ignorePaths is config:recommended's without examples/, whose images follow VLLM_RELEASE.",
     "To restrict these to critical CVEs, set a Dependabot auto-triage rule that dismisses low, moderate and high severity alerts."
   ],
   "extends": [
@@ -10,6 +11,13 @@
     "security:only-security-updates"
   ],
   "osvVulnerabilityAlerts": false,
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/vendor/**",
+    "**/__tests__/**",
+    "**/test/**",
+    "**/tests/**"
+  ],
   "ignoreDeps": [
     "go.podman.io/common",
     "go.podman.io/image/v5"
@@ -27,15 +35,35 @@
       "datasourceTemplate": "docker",
       "extractVersionTemplate": "^server-(?<version>v\\d+\\.\\d+\\.\\d+(?:-b\\d+-[0-9a-f]+)?)$",
       "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)(?:-b\\d+-[0-9a-f]+)?$"
+    },
+    {
+      "customType": "regex",
+      "description": "VLLM_RELEASE and the examples that name the same image: the newest stable vLLM release with an AMD image. The other images can follow a day later: CI fails until they all exist",
+      "managerFilePatterns": ["/^VLLM_RELEASE$/", "/^deploy/examples/.+\\.yaml$/"],
+      "matchStrings": [
+        "^(?<currentValue>v\\d+\\.\\d+\\.\\d+)\\s*$",
+        "vllm/vllm-openai:(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "vllm-project/vllm",
+      "packageNameTemplate": "vllm/vllm-openai-rocm",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$"
     }
   ],
   "packageRules": [
     {
-      "description": "Security fixes plus llama.cpp releases are the only updates Renovate opens: enabled overrides security:only-security-updates, which disables every other dependency. Own PR; group:all's inherited groupSlug would merge it into the rest",
+      "description": "Security fixes plus llama.cpp and vLLM releases are the only updates Renovate opens: enabled overrides security:only-security-updates, which disables every other dependency. Own PR; group:all's inherited groupSlug would merge it into the rest",
       "matchDepNames": ["ggml-org/llama.cpp"],
       "enabled": true,
       "groupName": "llama.cpp",
       "groupSlug": "llama-cpp"
+    },
+    {
+      "description": "vLLM releases: enabled, and a PR of their own, as for llama.cpp above",
+      "matchDepNames": ["vllm-project/vllm"],
+      "enabled": true,
+      "groupName": "vLLM",
+      "groupSlug": "vllm"
     },
     {
       "description": "reqwest 0.13 switches to platform TLS verifier; not validated on Android",

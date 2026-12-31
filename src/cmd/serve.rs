@@ -238,17 +238,15 @@ pub struct ServeArgs {
     #[arg(long, value_name = "TAG|latest")]
     pub llama_cpp_version: Option<String>,
 
-    /// With a container runtime, pin the vLLM image tag for safetensors
-    /// models (e.g. `v0.28.0`) instead of the floating `latest`. The
-    /// architecture suffix (`-x86_64`/`-aarch64`, `-arm64` for the CPU
-    /// image) is added automatically for the vllm/ images — pick a
-    /// release that image actually publishes; for rocm/vllm the value is
-    /// the whole tag.
+    /// With a container runtime, run this vLLM release for safetensors
+    /// models (e.g. `v0.35.0`, or `latest`) instead of the one llmman's
+    /// CI tests against. The architecture suffix is added automatically;
+    /// pick a release that has an image for this host's GPU.
     #[arg(long, value_name = "TAG")]
     pub vllm_version: Option<String>,
 
     /// With a container runtime, run this image for safetensors models
-    /// instead of the host's vllm/vllm-openai, rocm/vllm or
+    /// instead of the host's vllm/vllm-openai, vllm/vllm-openai-rocm or
     /// vllm/vllm-openai-cpu one (e.g. `dhi.io/vllm-openai:0.32`). Used as
     /// given, so it must suit the host's CUDA version and architecture.
     /// Not used for Diffusers models (vllm-omni).
@@ -1117,7 +1115,11 @@ async fn fetch_model(
             .await
         }
         crate::hf::ClassifiedRef::Source(reference) => {
-            checked_source_pull(model, crate::sources::pull(reference, store_path, model)).await
+            checked_source_pull(
+                model,
+                crate::sources::pull(reference, store_path, model, replaces),
+            )
+            .await
         }
         crate::hf::ClassifiedRef::Other(normalized) => {
             pull_registry(store_path, model, normalized, replaces)
@@ -3058,7 +3060,10 @@ async fn resolve_target(
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
     let reranker = gguf_info.as_ref().is_some_and(|info| info.is_reranker());
     // Both refused before anything is evicted or spawned.
-    let decision = gguf_info.as_ref().is_some_and(|info| info.is_decision());
+    let decision = match &model_path {
+        ModelPath::SafeTensors(dir) => crate::modelpack::dir_is_decision(dir),
+        _ => gguf_info.as_ref().is_some_and(|info| info.is_decision()),
+    };
     // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
     let speech_lm = match (&model_path, mounted) {
         (ModelPath::Gguf(..), None) => crate::modelpack::resolve_audio_encoder(
@@ -3553,9 +3558,10 @@ async fn resolve_target(
                     // written with umask 077 behind `--cap-drop all`)
                     // must name the flags and `--no-hardened`, or the
                     // crash reads as the engine's own.
-                    if let (true, ModelProcess::Container(ociman, engine, _)) =
-                        (state.0.hardened, &process)
-                    {
+                    if let (true, ModelProcess::Container(ociman, engine, _)) = (
+                        state.0.hardened && !e.is::<backend::UnknownArchitecture>(),
+                        &process,
+                    ) {
                         use crate::container::HardenedSpawn;
                         let spawn = match engine {
                             Engine::Vllm | Engine::VllmOmni => HardenedSpawn::Vllm,

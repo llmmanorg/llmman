@@ -214,9 +214,12 @@ pub(super) fn use_mlx_for_safetensors() -> bool {
 }
 
 /// [`use_mlx_for_safetensors`] for `dir`: a Mistral native layout, which
-/// `mlx_lm.server` cannot load, goes to vllm instead.
+/// `mlx_lm.server` cannot load, and a decision model, for which it has no
+/// `/v1/systemone`, go to vllm instead.
 pub(super) fn use_mlx_for_safetensors_dir(dir: &Path) -> bool {
-    use_mlx_for_safetensors() && !crate::modelpack::mistral::dir_is_native_layout(dir)
+    use_mlx_for_safetensors()
+        && !crate::modelpack::mistral::dir_is_native_layout(dir)
+        && !crate::modelpack::dir_is_decision(dir)
 }
 
 /// A free port, never one of the last [`RECENT_PORTS`] handed out: the
@@ -258,6 +261,8 @@ pub(super) struct Tail {
     /// progress bar only when it is full.
     unfinished: StdMutex<[String; 2]>,
     memory: StdMutex<MemoryReport>,
+    /// The version in vLLM's startup banner.
+    vllm_version: std::sync::OnceLock<String>,
     relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Told when llama-server says that not everything fits in memory.
     short_of_memory: tokio::sync::Notify,
@@ -271,6 +276,13 @@ const LLAMA_DOES_NOT_FIT: &str = "cannot meet free memory target";
 /// and has its own.
 const LLAMA_MODEL_FAILED: &str = "failed to load model, '";
 
+/// `0.33.0` of the banner vLLM starts with, in colour: ` █▄█▀ █  version 0.33.0`.
+fn banner_version(line: &str) -> Option<String> {
+    let line = crate::tk::text::strip_ansi(line);
+    let (_, version) = line.split_once("█  version ")?;
+    version.split_whitespace().next().map(str::to_string)
+}
+
 impl Tail {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, VecDeque<String>>> {
         self.lines.lock()
@@ -279,6 +291,9 @@ impl Tail {
     /// Takes in one line of the engine's output.
     pub(super) fn push(&self, line: String) {
         self.read_memory(&line);
+        if let Some(version) = banner_version(&line) {
+            let _ = self.vllm_version.set(version);
+        }
         if let Ok(mut buf) = self.lock() {
             if buf.len() >= TAIL_LINES {
                 buf.pop_front();
@@ -957,9 +972,10 @@ pub(super) fn vllm_serve_args(
 
 /// The arguments vllm needs for the model directory `model_dir` (a host
 /// path): the parsers for its `config.json` `model_type` (agents send
-/// `tool_choice: "auto"`, which vllm rejects with a 400 without them), or,
-/// in Mistral's native layout, [`mistral_native_args`]. They come before
-/// `LLMMAN_VLLM_ARGS`, so a flag set there wins.
+/// `tool_choice: "auto"`, which vllm rejects with a 400 without them), whole
+/// prompts per step for a model that is not causal, or, in Mistral's native
+/// layout, [`mistral_native_args`]. They come before `LLMMAN_VLLM_ARGS`, so a
+/// flag set there wins.
 pub(super) fn vllm_family_args(model_dir: &Path) -> Vec<String> {
     if crate::modelpack::mistral::dir_is_native_layout(model_dir) {
         return mistral_native_args(model_dir);
@@ -968,6 +984,11 @@ pub(super) fn vllm_family_args(model_dir: &Path) -> Vec<String> {
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .unwrap_or_default();
+    if config["is_causal"] == false {
+        // vLLM turns chunked prefill off for such a model itself, but only
+        // after sizing a step for it, and then refuses the longer context.
+        return vec!["--no-enable-chunked-prefill".into()];
+    }
     let (tool_calls, reasoning) = match config["model_type"].as_str() {
         Some("qwen3_5" | "qwen3_5_moe") => ("qwen3_coder", "qwen3"),
         // Only 1.5 has this key, and only 1.0 uses the `muse_glimmer` parsers.
@@ -1550,12 +1571,65 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// holds the pipe open would keep the relay waiting.
 const TAIL_DRAIN: Duration = Duration::from_secs(1);
 
-/// The architecture named by llama.cpp's `unknown model architecture: 'asr'`
-/// in a failed load's output.
-fn unknown_architecture(detail: &str) -> Option<&str> {
-    let (_, rest) = detail.split_once("unknown model architecture: '")?;
-    let (arch, _) = rest.split_once('\'')?;
-    Some(arch)
+/// The architecture a failed load's output says the engine does not know.
+fn unknown_architecture(detail: &str) -> Option<String> {
+    // llama.cpp; vLLM and SGLang, whose name is one of a Python list; and
+    // Transformers, which both ask for the config.
+    [
+        ("unknown model architecture: '", "'"),
+        ("Model architectures [", "] are not supported for now"),
+        (
+            "has model type `",
+            "` but Transformers does not recognize this architecture",
+        ),
+    ]
+    .iter()
+    .find_map(|(before, after)| {
+        let (_, rest) = detail.split_once(before)?;
+        let (arch, _) = rest.split_once(after)?;
+        Some(arch.replace('\'', ""))
+    })
+}
+
+/// A load the engine refused because it does not know the architecture.
+#[derive(Debug)]
+pub(super) struct UnknownArchitecture(String);
+
+impl std::fmt::Display for UnknownArchitecture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownArchitecture {}
+
+impl UnknownArchitecture {
+    fn new(arch: &str, process: &ModelProcess, tail: Option<&OutputTail>) -> Self {
+        let engine = process.engine();
+        let (name, option) = match engine {
+            Engine::Vllm | Engine::VllmOmni => ("vLLM", "--vllm-version"),
+            Engine::Sglang => ("SGLang", "--sglang-version"),
+            _ => {
+                return Self(format!(
+                    "the inference server did not recognise the model architecture '{arch}' \
+                     and exited while loading"
+                ));
+            }
+        };
+        let version = tail.and_then(|t| t.vllm_version.get());
+        let release = version.map_or(name.to_string(), |v| format!("{name} {v}"));
+        Self(match process {
+            ModelProcess::Container(_, _, container) => format!(
+                "{release} (image {}) does not support the model's architecture '{arch}'; \
+                 `llmman serve {option}` chooses a release that does",
+                container.image().unwrap_or("unknown"),
+            ),
+            ModelProcess::Local(..) => format!(
+                "the installed {release} does not support the model's architecture '{arch}'; \
+                 install a release that does"
+            ),
+        })
+    }
 }
 
 /// The projector named by llama.cpp's `unknown projector type: resampler` in
@@ -1672,10 +1746,7 @@ pub(super) async fn wait_for_ready(
                 eprintln!("[llmman] inference server on port {port} exited: {status}");
             }
             if let Some(arch) = detail.as_deref().and_then(unknown_architecture) {
-                return Err(anyhow!(
-                    "the inference server did not recognise the model architecture '{arch}' \
-                     and exited while loading"
-                ));
+                return Err(UnknownArchitecture::new(&arch, process, stderr_tail).into());
             }
             if let Some(projector) = detail.as_deref().and_then(unknown_projector) {
                 return Err(anyhow!(
@@ -2068,7 +2139,7 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
     fn an_architecture_llama_cpp_does_not_know_is_named() {
         let log = "0.00.522.126 E llama_model_load: error loading model: unknown model \
                    architecture: 'asr' | 0.00.522.140 E llama_model_load_from_file_impl: failed";
-        assert_eq!(unknown_architecture(log), Some("asr"));
+        assert_eq!(unknown_architecture(log).as_deref(), Some("asr"));
         assert_eq!(
             unknown_architecture("error loading model: missing tensor"),
             None
@@ -2077,6 +2148,47 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
             unknown_architecture("unknown model architecture: 'unterminated"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn an_architecture_vllm_does_not_know_is_named_with_the_version_and_the_next_step() {
+        for (line, arch) in [
+            (
+                "  Value error, Model architectures ['NemotronForDecision'] are not supported for \
+                 now. Supported architectures: dict_keys(['AfmoeForCausalLM'])",
+                "NemotronForDecision",
+            ),
+            (
+                "  Value error, The checkpoint you are trying to load has model type `mystery` \
+                 but Transformers does not recognize this architecture. This could be",
+                "mystery",
+            ),
+        ] {
+            let tail = OutputTail::default();
+            tail.push(
+                "(APIServer pid=1) INFO [startup.py:38]  ▄▄ ▄█ █  \x1b[1m█ ▀▄▀ █\x1b[0m  version \x1b[1m0.33.0\x1b[0m"
+                    .into(),
+            );
+            for _ in 0..TAIL_LINES {
+                tail.push("  File \"entry.py\", line 82".into());
+            }
+            tail.push(line.into());
+            let mut process = exited_process().await;
+            if let ModelProcess::Local(engine, ..) = &mut process {
+                *engine = Engine::Vllm;
+            }
+            let err = wait_for_ready(&Client::new(), 1, &mut process, Some(&tail))
+                .await
+                .unwrap_err();
+            assert!(err.is::<UnknownArchitecture>());
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "the installed vLLM 0.33.0 does not support the model's architecture \
+                     '{arch}'; install a release that does"
+                )
+            );
+        }
     }
 
     #[tokio::test]
@@ -2356,7 +2468,12 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
                 ]
             );
         }
+        assert_eq!(
+            family_of(r#"{"model_type": "ministral3", "is_causal": false}"#),
+            ["--no-enable-chunked-prefill"]
+        );
         // Other families, and a model with no readable config, are left alone.
+        assert!(family_of(r#"{"model_type": "llama", "is_causal": true}"#).is_empty());
         assert!(family_of(r#"{"model_type": "llama"}"#).is_empty());
         assert!(family_of("not json").is_empty());
         std::fs::remove_file(dir.path().join("config.json")).unwrap();
@@ -2573,6 +2690,20 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
             use_mlx_for_safetensors_dir(Path::new("/m/ordinary")),
             use_mlx_for_safetensors()
         );
+    }
+
+    /// `mlx_lm.server` has no `/v1/systemone`.
+    #[test]
+    fn mlx_is_not_picked_for_a_decision_model() {
+        let dir = tempfile::tempdir().unwrap();
+        for (architecture, mlx) in [
+            ("NemotronForDecision", false),
+            ("NemotronForCausalLM", use_mlx_for_safetensors()),
+        ] {
+            let config = format!(r#"{{"architectures": ["{architecture}"]}}"#);
+            std::fs::write(dir.path().join("config.json"), config).unwrap();
+            assert_eq!(use_mlx_for_safetensors_dir(dir.path()), mlx);
+        }
     }
 
     /// Whatever `LLMMAN_*_ARGS` holds, every builder ends with llmman's

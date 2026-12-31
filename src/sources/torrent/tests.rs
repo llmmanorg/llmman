@@ -175,6 +175,7 @@ fn target<'a>(layout: &'a Path, key: &'a str) -> Target<'a> {
         layout_dir: layout,
         progress_key: key,
         store_as: None,
+        replaces: None,
     }
 }
 
@@ -402,7 +403,7 @@ async fn a_second_pull_is_a_cache_hit_with_no_peer_and_no_staging() {
     assert!(!staging_of(layout.path(), &hash).exists());
 
     let bare = format!("torrent://{}", hash.hex());
-    crate::sources::pull(&bare, layout.path(), "torrent-bare")
+    crate::sources::pull(&bare, layout.path(), "torrent-bare", None)
         .await
         .unwrap();
     assert_eq!(

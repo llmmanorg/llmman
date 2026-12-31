@@ -7,9 +7,9 @@
 //! <https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md> for
 //! the full image list and their `docker run` flags, which
 //! [`GpuBackend::engine_args`] mirrors for the subset detected here. The
-//! same host probe picks the vLLM image (`vllm/vllm-openai`, `rocm/vllm`
-//! or `vllm/vllm-openai-cpu`, per architecture) — see [`VllmBackend`] —
-//! and SGLang's `lmsysorg/sglang` ([`VllmBackend::sglang_image_ref`]).
+//! same host probe picks the vLLM image (`vllm/vllm-openai`,
+//! `vllm/vllm-openai-rocm` or `vllm/vllm-openai-cpu`, per architecture) —
+//! see [`VllmBackend`] — and SGLang's `lmsysorg/sglang` ([`VllmBackend::sglang_image_ref`]).
 //!
 //! This is the same problem ggml's own dynamic backend loading
 //! (`GGML_BACKEND_DL=ON`, `ggml_backend_load_all` in
@@ -355,6 +355,12 @@ impl HostArch {
     }
 }
 
+/// The vLLM release whose images run by default: the repo-root `VLLM_RELEASE`
+/// pin, which CI checks has every image picked here.
+pub(crate) fn default_vllm_release() -> &'static str {
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/VLLM_RELEASE")).trim()
+}
+
 /// The vLLM image family for a host — derived from [`GpuBackend`] so both
 /// engines share the one [`crate::hostgpu::detect`] probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,7 +369,7 @@ enum VllmBackend {
     Cuda12,
     /// `vllm/vllm-openai`'s default (CUDA 13) tags.
     Cuda13,
-    /// `rocm/vllm`: amd64 only upstream.
+    /// `vllm/vllm-openai-rocm`: amd64 only upstream.
     Rocm,
     /// `vllm/vllm-openai-cpu`: also what a Vulkan-only host gets, since
     /// vLLM has no Vulkan backend.
@@ -409,17 +415,21 @@ impl VllmBackend {
     }
 
     /// The `docker.io/`-qualified image (so podman doesn't prompt for a
-    /// registry). `version` replaces the floating `latest`: `<version>-<arch>`
-    /// (`-cu129` for CUDA 12) for the `vllm/` images, the whole tag for
-    /// `rocm/vllm` (whose `rocmX.Y_..._vllm_Z` tags carry no arch suffix).
-    /// Arch spellings are Docker Hub's: the GPU image says `aarch64`, the
-    /// CPU image `arm64`.
+    /// registry): `<version>-<arch>`, the ROCm one without the architecture.
+    /// `version` replaces [`default_vllm_release`]. Arch spellings are Docker
+    /// Hub's: the GPU image says `aarch64`, the CPU image `arm64`.
     fn image_ref(self, arch: HostArch, version: Option<&str>) -> Result<String> {
-        let v = version.unwrap_or("latest");
+        let v = version.unwrap_or(match self {
+            // Upstream has published no `-cu129` image since v0.32.0.
+            VllmBackend::Cuda12 => "latest",
+            _ => default_vllm_release(),
+        });
         let (repo, suffix) = match (self, arch) {
-            (VllmBackend::Rocm, HostArch::X86_64) => return Ok(format!("docker.io/rocm/vllm:{v}")),
+            (VllmBackend::Rocm, HostArch::X86_64) => {
+                return Ok(format!("docker.io/vllm/vllm-openai-rocm:{v}"))
+            }
             (VllmBackend::Rocm, HostArch::Aarch64) => anyhow::bail!(
-                "an AMD GPU was detected, but rocm/vllm publishes no aarch64 image \
+                "an AMD GPU was detected, but vllm/vllm-openai-rocm has no aarch64 image \
                  (set LLMMAN_LLM_LIBRARY=cpu to run vllm/vllm-openai-cpu instead)"
             ),
             (VllmBackend::Cuda12, HostArch::X86_64) => ("vllm-openai", "x86_64-cu129"),
@@ -454,7 +464,7 @@ impl VllmBackend {
     /// for CUDA 13 (`latest` floating), `<v>-cu129` for CUDA 12 (retired
     /// upstream after v0.5.19). ROCm tags name a ROCm release and a GPU
     /// family (`v0.5.19-rocm700-mi30x`) with no floating alias, so
-    /// `version` must be the whole tag, as for `rocm/vllm`. The CPU
+    /// `version` must be the whole tag. The CPU
     /// (`-xeon`) images need Intel AMX and flags llmman does not pass.
     fn sglang_image_ref(self, arch: HostArch, version: Option<&str>) -> Result<String> {
         let v = version.unwrap_or("latest");
@@ -503,7 +513,7 @@ impl VllmBackend {
 pub enum ContainerEngine {
     /// `ghcr.io/ggml-org/llama.cpp` (GGUF and diffusion models).
     LlamaServer,
-    /// `vllm/vllm-openai`, `rocm/vllm` or `vllm/vllm-openai-cpu` (safetensors).
+    /// `vllm/vllm-openai`, `-rocm` or `-cpu` (safetensors).
     Vllm,
     /// `vllm/vllm-omni` (Diffusers-layout safetensors: `vllm serve --omni`).
     VllmOmni,
@@ -1731,8 +1741,8 @@ impl ContainerEngine {
     /// The safetensors engines' image, launcher (`--entrypoint`, then
     /// argv ahead of the serve flags) and the env-var prefix forwarded
     /// into the container; `None` for llama-server (see [`spawn`]).
-    /// `--entrypoint` is explicit because `rocm/vllm`'s default is a
-    /// shell, `vllm/vllm-omni`'s empty and `lmsysorg/sglang`'s a shell;
+    /// `--entrypoint` is explicit because a `--vllm-image` may have another
+    /// one, `vllm/vllm-omni`'s is empty and `lmsysorg/sglang`'s a shell;
     /// `python3 -m sglang.launch_server` is SGLang's own Docker recipe.
     fn launcher(self) -> Option<(&'static [&'static str], &'static str)> {
         match self {
@@ -1803,17 +1813,19 @@ pub fn spawn_engine(
         let dir = mount_source(dir)?;
         prefix.extend(["-v".into(), format!("{dir}:{ENGINE_DRAFT_DIR}:ro")]);
     }
-    run(
+    let mut container = run(
         ociman,
         engine_run_args(
             prefix,
             &scratch_tmpfs,
-            image,
+            image.clone(),
             launcher,
             &model_dir,
             serve_args,
         ),
-    )
+    )?;
+    container.image = Some(image);
+    Ok(container)
 }
 
 /// A bind-mount source: absolute (a relative `-v` source is a named
@@ -1881,6 +1893,7 @@ fn run_via(cli: PathBuf, mut args: Vec<String>) -> Result<Container> {
         child,
         cli,
         name,
+        image: None,
         create_wait: CREATE_WAIT,
         unconfirmed: false,
         stop: StopState::Running,
@@ -1917,6 +1930,8 @@ pub struct Container {
     child: tokio::process::Child,
     cli: PathBuf,
     name: String,
+    /// The image of an engine [`spawn_engine`] started.
+    image: Option<String>,
     create_wait: Duration,
     /// A stop that could not confirm the container gone.
     unconfirmed: bool,
@@ -1996,6 +2011,10 @@ pub fn wait_for_stops(timeout: Duration) {
 }
 
 impl Container {
+    pub fn image(&self) -> Option<&str> {
+        self.image.as_deref()
+    }
+
     /// The container's name, for the runtime's own commands.
     #[cfg(all(test, unix))]
     pub(crate) fn name(&self) -> &str {
@@ -2833,28 +2852,50 @@ mod tests {
     fn vllm_image_refs_match_docker_hub_tag_spellings() {
         assert_eq!(
             VllmBackend::Cuda13
-                .image_ref(HostArch::X86_64, None)
+                .image_ref(HostArch::X86_64, Some("latest"))
                 .unwrap(),
             "docker.io/vllm/vllm-openai:latest-x86_64"
         );
-        assert_eq!(
-            VllmBackend::Cuda13
-                .image_ref(HostArch::Aarch64, None)
-                .unwrap(),
-            "docker.io/vllm/vllm-openai:latest-aarch64"
-        );
-        assert_eq!(
-            VllmBackend::Rocm.image_ref(HostArch::X86_64, None).unwrap(),
-            "docker.io/rocm/vllm:latest"
-        );
-        assert_eq!(
-            VllmBackend::Cpu.image_ref(HostArch::X86_64, None).unwrap(),
-            "docker.io/vllm/vllm-openai-cpu:latest-x86_64"
-        );
-        assert_eq!(
-            VllmBackend::Cpu.image_ref(HostArch::Aarch64, None).unwrap(),
-            "docker.io/vllm/vllm-openai-cpu:latest-arm64"
-        );
+    }
+
+    #[test]
+    fn vllm_runs_the_pinned_release_by_default() {
+        let pin = default_vllm_release();
+        let numbers: Vec<&str> = pin.strip_prefix('v').expect(pin).split('.').collect();
+        assert_eq!(numbers.len(), 3, "{pin}");
+        assert!(numbers.iter().all(|n| n.parse::<u32>().is_ok()), "{pin}");
+        for (backend, arch, image) in [
+            (
+                VllmBackend::Cuda13,
+                HostArch::X86_64,
+                "vllm-openai:{pin}-x86_64",
+            ),
+            (
+                VllmBackend::Cuda13,
+                HostArch::Aarch64,
+                "vllm-openai:{pin}-aarch64",
+            ),
+            (
+                VllmBackend::Rocm,
+                HostArch::X86_64,
+                "vllm-openai-rocm:{pin}",
+            ),
+            (
+                VllmBackend::Cpu,
+                HostArch::X86_64,
+                "vllm-openai-cpu:{pin}-x86_64",
+            ),
+            (
+                VllmBackend::Cpu,
+                HostArch::Aarch64,
+                "vllm-openai-cpu:{pin}-arm64",
+            ),
+        ] {
+            assert_eq!(
+                backend.image_ref(arch, None).unwrap(),
+                format!("docker.io/vllm/{}", image.replace("{pin}", pin))
+            );
+        }
     }
 
     #[test]
@@ -2898,15 +2939,11 @@ mod tests {
                 .unwrap(),
             "docker.io/vllm/vllm-openai-cpu:v0.11.0-arm64"
         );
-        // rocm/vllm's tags carry no arch suffix: the pin is the whole tag.
         assert_eq!(
             VllmBackend::Rocm
-                .image_ref(
-                    HostArch::X86_64,
-                    Some("rocm7.14.1_cdna_ubuntu24.04_py3.14_pytorch_2.11_vllm_0.23.0")
-                )
+                .image_ref(HostArch::X86_64, Some("v0.35.0"))
                 .unwrap(),
-            "docker.io/rocm/vllm:rocm7.14.1_cdna_ubuntu24.04_py3.14_pytorch_2.11_vllm_0.23.0"
+            "docker.io/vllm/vllm-openai-rocm:v0.35.0"
         );
     }
 
@@ -2916,7 +2953,7 @@ mod tests {
             .image_ref(HostArch::Aarch64, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rocm/vllm"), "{err}");
+        assert!(err.contains("vllm/vllm-openai-rocm"), "{err}");
         assert!(err.contains("LLMMAN_LLM_LIBRARY=cpu"), "{err}");
     }
 

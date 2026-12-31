@@ -7,9 +7,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{HttpDownload, PackFile, Target};
-use crate::hf::oci;
-use crate::hf::progress;
+use super::{Listed, Target};
 
 /// One entry from the ModelScope tree API. The field names are
 /// capitalized in the wire format, unlike almost every other JSON API
@@ -29,7 +27,6 @@ struct MsFile {
     #[serde(rename = "Type")]
     #[serde(default)]
     kind: String,
-    /// The listing's sha256, used only to recognise content the layout already holds.
     #[serde(rename = "Sha256")]
     #[serde(default)]
     sha256: Option<String>,
@@ -38,13 +35,6 @@ struct MsFile {
 impl MsFile {
     fn is_dir(&self) -> bool {
         self.kind == "tree"
-    }
-
-    /// Whether the content-addressed blob store already holds this file (by sha256 and size).
-    fn is_stored(&self, target: &Target<'_>) -> bool {
-        self.sha256.as_deref().is_some_and(|hex| {
-            oci::touch_stored_blob(target.layout_dir, &hex.to_ascii_lowercase(), self.size)
-        })
     }
 }
 
@@ -103,67 +93,25 @@ pub(crate) async fn pull(reference: &str, ms_ref: &str, target: &Target<'_>) -> 
         });
     }
     let listing: MsListing = resp.json().await.context("ModelScope list decode")?;
-    let packable = super::packable_paths(
+    let files = super::packable(
         listing
             .data
             .files
-            .iter()
+            .into_iter()
             .filter(|f| !f.is_dir())
-            .map(|f| f.path.as_str()),
+            .map(|f| Listed::new(f.path, f.size, f.sha256.as_deref()))
+            .collect(),
     );
-    let files: Vec<&MsFile> = listing
-        .data
-        .files
-        .iter()
-        .filter(|f| !f.is_dir() && packable.contains(f.path.as_str()))
-        .collect();
-    super::ensure_room(
-        reference,
-        target,
-        files
-            .iter()
-            .filter(|f| !f.is_stored(target))
-            .map(|f| f.size),
-    )?;
-
-    let dl = &crate::hf::download_client()?;
-    let token = &token;
-    // Bounded by LLMMAN_MAX_TRANSFER_STREAMS; the manifest keeps the listing's order.
-    let packed = super::download_all(files, |f| async move {
-        if f.is_stored(target) {
-            eprintln!("Cached   {}", f.path.rsplit('/').next().unwrap_or(&f.path));
-            progress::add_total(target.progress_key, f.size);
-            progress::add_completed(target.progress_key, f.size);
-            let hex = f.sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
-            return Ok(PackFile::already_stored(&f.path, &hex, f.size));
+    let dl = crate::hf::download_client()?;
+    let packed = super::fetch_listed(reference, target, "ms", "ModelScope", &files, |f| {
+        let req = dl.get(format!(
+            "{endpoint}/{owner}/{repo}/resolve/{revision}/{}",
+            f.path
+        ));
+        match &token {
+            Some(t) => req.header(reqwest::header::AUTHORIZATION, format!("Token {t}")),
+            None => req,
         }
-        let url = format!("{endpoint}/{owner}/{repo}/resolve/{revision}/{}", f.path);
-        let request = || {
-            let req = dl.get(&url);
-            match token {
-                Some(t) => req.header(reqwest::header::AUTHORIZATION, format!("Token {t}")),
-                None => req,
-            }
-        };
-        let download = HttpDownload::new(format!("ModelScope download {}", f.path), request);
-        // A large file with a listed sha256 is read over several connections.
-        if let Some(pack) = super::download_ranged_to_pack_file(
-            target,
-            "ms",
-            "ModelScope",
-            &f.path,
-            f.size,
-            f.sha256.as_deref(),
-            request,
-        )
-        .await
-        {
-            return Ok(pack);
-        }
-        super::download_to_pack_file(target, "ms", "ModelScope", &f.path, f.size, |offset| {
-            download.open(offset)
-        })
-        .await
     })
     .await?;
 
@@ -211,6 +159,7 @@ fn parse_ref(ms_ref: &str) -> Result<(&str, &str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hf::oci;
 
     /// Regression test for the bug this port inherited and fixed:
     /// ModelScope labels files `"blob"`, not `"file"`, so filtering on
@@ -322,7 +271,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         std::env::set_var("MODELSCOPE_ENDPOINT", format!("http://{addr}"));
 
-        crate::sources::pull("ms://o/r", dir.path(), "")
+        crate::sources::pull("ms://o/r", dir.path(), "", None)
             .await
             .unwrap();
 
@@ -367,22 +316,18 @@ mod tests {
             layout_dir: dir.path(),
             progress_key: "",
             store_as: None,
+            replaces: None,
         };
-        let file = |sha: Option<&str>| MsFile {
-            path: "f".into(),
-            size: 3,
-            kind: "blob".into(),
-            sha256: sha.map(str::to_string),
-        };
+        let file = |sha: Option<&str>| Listed::new("f".into(), 3, sha);
         let stored = oci::write_blob(dir.path(), "x", b"abc").unwrap();
         let hex = stored.digest.trim_start_matches("sha256:").to_string();
-        assert!(file(Some(&hex)).is_stored(&target));
-        assert!(!file(None).is_stored(&target));
+        assert!(file(Some(&hex)).stored(&target).is_some());
+        assert!(file(None).stored(&target).is_none());
         // A git sha1, a path, and the right hash with the wrong size.
-        assert!(!file(Some(&"a".repeat(40))).is_stored(&target));
-        assert!(!file(Some("../../etc/passwd")).is_stored(&target));
+        assert!(file(Some(&"a".repeat(40))).stored(&target).is_none());
+        assert!(file(Some("../../etc/passwd")).stored(&target).is_none());
         let mut wrong_size = file(Some(&hex));
         wrong_size.size = 4;
-        assert!(!wrong_size.is_stored(&target));
+        assert!(wrong_size.stored(&target).is_none());
     }
 }

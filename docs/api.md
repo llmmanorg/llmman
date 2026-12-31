@@ -651,8 +651,10 @@ a reranker gets a `400` that says so. A reranker is loaded as an embedding model
 is, so `LLMMAN_EMBEDDING_CONTEXT_LENGTH` sets its context.
 
 `/v1/systemone` answers typed questions about a `state` with a decision model
-(a GGUF with a `<arch>.decision.type`, such as Clef), with a probability for
-each answer; `llmman run MODEL --ask ...` is its client. It is
+(a GGUF with a `<arch>.decision.type`, such as Clef, or a safetensors model whose
+architecture ends in `ForDecision`), with a probability for
+each answer; `llmman run MODEL --ask ...` is its client. A safetensors model gets
+vLLM's own route of that name. For a GGUF it is
 `llama-server`'s [own route](https://github.com/ggml-org/llama.cpp/tree/master/tools/server#post-v1systemone-typesafe-compatible-system-one-api),
 plus what Ollama's takes: `images` as bare base64 and `keep_alive`. The reply
 names the model as the request did, and `questions` and `answers` keep the
@@ -662,7 +664,7 @@ Such a model generates no text and makes no embeddings, so chat, completion,
 responses, messages and embedding requests get a `400`, as in Ollama, without
 loading it. `/api/show` reports it as `decision`.
 
-It reads its whole prompt in one batch: `LLMMAN_CONTEXT_LENGTH` up to the
+A GGUF one reads its whole prompt in one batch: `LLMMAN_CONTEXT_LENGTH` up to the
 trained context, `8192` tokens when unset. A longer text is a `400`. Bodies up
 to 32 MiB are accepted.
 

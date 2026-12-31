@@ -34,9 +34,9 @@ enum Commands {
     Run(Box<cmd::run::RunArgs>),
     /// Package model files into a local OCI image
     Build(cmd::build::BuildArgs),
-    /// Log in to a container registry or HuggingFace
+    /// Log in to a container registry, HuggingFace or NVIDIA NGC
     Login(cmd::login::LoginArgs),
-    /// Log out from a container registry or HuggingFace
+    /// Log out from a container registry, HuggingFace or NVIDIA NGC
     Logout(cmd::logout::LogoutArgs),
     /// Push a local image to a registry
     Push(cmd::push::PushArgs),

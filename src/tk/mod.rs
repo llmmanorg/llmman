@@ -22,7 +22,7 @@ mod js;
 mod pytest;
 mod search;
 pub(crate) mod shell;
-mod text;
+pub(crate) mod text;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};

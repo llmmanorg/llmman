@@ -29,8 +29,8 @@ The Homebrew and RPM packages install the same as man pages: `man llmman`, `man 
 | `profile` | `list`, `show`, `rm`, `push` and `pull` the profiles `tune` saves ([tuning.md](tuning.md#profiles)) |
 | `scan`    | Statically scan a model (GGUF, safetensors, pickle, sidecar files) for hidden malware and payloads, without running anything; pulls a model not in the store unless `--no-pull`; `--json`, `--fail-on` (see [scan.md](scan.md)) |
 | `hub`     | `hub serve` runs llmman-hub, a registry that speaks the OCI Distribution and Hugging Face Hub APIs over one deduplicating store, serves ordinary container images too, scans and signs what it stores; `hub push` and `hub pull` move only the chunks the other side lacks; `hub copy SRC DST` copies an image from any registry, every platform; `hub gc`, `fsck`, `reindex`, `stats` and `rescan` operate it (see [hub.md](hub.md)) |
-| `login`   | Log in to a container registry, HuggingFace, or (`--provider`) a [hosted provider](providers.md#logging-in) or (`--search`) a [web search](web-search.md) service; `--param KEY=VALUE` passes a method its settings |
-| `logout`  | Log out from a container registry, HuggingFace, or (`--provider`, `--search`) a hosted provider or web search service |
+| `login`   | Log in to a container registry, HuggingFace, [NVIDIA NGC](configuration.md#nvidia-ngc-models), or (`--provider`) a [hosted provider](providers.md#logging-in) or (`--search`) a [web search](web-search.md) service; `--param KEY=VALUE` passes a method its settings |
+| `logout`  | Log out from a container registry, HuggingFace, NVIDIA NGC, or (`--provider`, `--search`) a hosted provider or web search service |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
 | `completion` | Print a script that completes commands and flags in bash, zsh, fish, PowerShell or Elvish (see [Shell completion](#shell-completion)) |
