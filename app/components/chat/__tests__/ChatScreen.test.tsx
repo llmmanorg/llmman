@@ -7,6 +7,7 @@ import type { Phase } from "@/lib/chatStore";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
 import { readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILE_CHARS, MAX_TOTAL_CHARS } from "@/lib/files";
+import { CONTINUE_INSTRUCTION } from "@/lib/modify";
 import { idleDictation } from "@/test/dictation";
 import type { Dictation } from "@/lib/voice/useDictation";
 
@@ -95,7 +96,10 @@ jest.mock("@/components/shell/Header", () => ({
   usePageSides: () => ({ paddingLeft: 0, paddingRight: 0 }),
   useWide: () => false,
 }));
-jest.mock("@/components/chat/MessageView", () => ({ MessageView: () => null }));
+const mockMessageView = jest.fn((_props: Record<string, unknown>) => null);
+jest.mock("@/components/chat/MessageView", () => ({
+  MessageView: (props: Record<string, unknown>) => mockMessageView(props),
+}));
 jest.mock("@/lib/attachments", () => ({ MAX_IMAGES: 4, pickImages: jest.fn(), prepareImage: jest.fn() }));
 const mockPickFiles = jest.fn();
 jest.mock("@/lib/fileAttach", () => ({
@@ -730,5 +734,32 @@ describe("jump to the latest message", () => {
     } finally {
       scrollToOffset.mockRestore();
     }
+  });
+});
+
+describe("continue a cut-off reply", () => {
+  it("passes onContinue only to the last reply and sends CONTINUE_INSTRUCTION when called", async () => {
+    mockConv = {
+      ...mockConv,
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "first", finishReason: "length" },
+        { role: "user", content: "q2" },
+        { role: "assistant", content: "second", finishReason: "length" },
+      ],
+    };
+    await render(<ChatScreen id="a" />);
+
+    const propsFor = (text: string) =>
+      mockMessageView.mock.calls
+        .map(([p]) => p)
+        .find((p) => (p.message as { content?: string })?.content === text);
+
+    expect(propsFor("first")?.onContinue).toBeUndefined();
+    const onContinue = propsFor("second")?.onContinue as (() => void) | undefined;
+    expect(onContinue).toBeDefined();
+
+    onContinue!();
+    expect(mockSend).toHaveBeenCalledWith(expect.anything(), "a", CONTINUE_INSTRUCTION, expect.anything());
   });
 });
