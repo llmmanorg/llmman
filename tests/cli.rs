@@ -697,20 +697,20 @@ fn fake_ollama() -> (String, Seen) {
 
 /// [`fake_ollama`] with `version` as the body of `/api/version`.
 fn fake_server(version: String) -> (String, Seen) {
-    fake_server_with(version, false)
+    fake_server_with("127.0.0.1", version, false)
 }
 
 /// [`fake_ollama`] whose `/api/show` is a 404 until the first `/api/pull`.
 #[cfg(unix)]
 fn fake_ollama_without_the_model() -> (String, Seen) {
-    fake_server_with(r#"{"version":"0.40.17"}"#.to_string(), true)
+    fake_server_with("127.0.0.1", r#"{"version":"0.40.17"}"#.to_string(), true)
 }
 
-fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, Seen) {
+fn fake_server_with(ip: &str, version: String, missing_until_pulled: bool) -> (String, Seen) {
     use std::io::{BufRead, Read, Write};
     let pulled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -989,8 +989,19 @@ fn pull_reuses_an_ollama_at_llmman_host() {
 /// reach this machine's loopback.
 #[test]
 fn http_proxy_is_not_used_for_a_loopback_server() {
+    assert_http_proxy_is_not_used_at("127.0.0.1");
+}
+
+/// macOS gives its loopback interface 127.0.0.1 alone.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn http_proxy_is_not_used_for_another_loopback_address() {
+    assert_http_proxy_is_not_used_at("127.0.0.2");
+}
+
+fn assert_http_proxy_is_not_used_at(ip: &str) {
     let home = tempfile::tempdir().unwrap();
-    let (addr, seen) = fake_ollama();
+    let (addr, seen) = fake_server_with(ip, r#"{"version":"0.40.17"}"#.to_string(), false);
     let (proxy, proxied) = fake_ollama();
     let mut cmd = llmman_at(&addr, home.path());
     for name in ["NO_PROXY", "no_proxy", "http_proxy"] {

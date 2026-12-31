@@ -1434,8 +1434,12 @@ pub fn disable_std_handle_inheritance() {
     win_handles::disable_std_handle_inheritance();
 }
 
+/// The loopback entries for `NO_PROXY`. `127.0.0.1` stands beside its range
+/// because some clients, such as Python's `urllib`, read no ranges.
+const LOOPBACK_NO_PROXY: [&str; 4] = ["127.0.0.1", "127.0.0.0/8", "localhost", "::1"];
+
 /// Keeps requests to this machine away from a proxy, which cannot reach it:
-/// adds the loopback names to `NO_PROXY` and `no_proxy`, for this process and
+/// adds [`LOOPBACK_NO_PROXY`] to `NO_PROXY` and `no_proxy`, for this process and
 /// those it starts. On Windows, only where the environment sets up the proxy
 /// or its exceptions. Must be called in `main()` before any of our threads or
 /// HTTP clients exist.
@@ -1449,7 +1453,7 @@ pub fn bypass_proxy_for_loopback() {
         return;
     }
     for (name, value) in no_proxy_env(
-        &["127.0.0.1", "localhost", "::1"],
+        &LOOPBACK_NO_PROXY,
         std::env::var("NO_PROXY").ok().as_deref(),
         std::env::var("no_proxy").ok().as_deref(),
     ) {
@@ -2715,10 +2719,10 @@ mod tests {
 
     #[test]
     fn no_proxy_gains_the_missing_hosts_and_keeps_the_rest() {
-        let all = "127.0.0.1,localhost,::1";
-        let after_a = "a.test,127.0.0.1,localhost,::1";
-        let after_b = "b.test,127.0.0.1,localhost,::1";
-        let merged = "LOCALHOST, a.test,127.0.0.1,::1";
+        let all = "127.0.0.1,127.0.0.0/8,localhost,::1";
+        let after_a = "a.test,127.0.0.1,127.0.0.0/8,localhost,::1";
+        let after_b = "b.test,127.0.0.1,127.0.0.0/8,localhost,::1";
+        let merged = "LOCALHOST, a.test,127.0.0.1,127.0.0.0/8,::1";
         for (upper, lower, want_upper, want_lower) in [
             (None, None, all, all),
             (Some(""), Some(" "), all, all),
@@ -2729,7 +2733,7 @@ mod tests {
             (Some(all), Some("*"), all, "*"),
         ] {
             assert_eq!(
-                no_proxy_env(&["127.0.0.1", "localhost", "::1"], upper, lower),
+                no_proxy_env(&LOOPBACK_NO_PROXY, upper, lower),
                 [
                     ("NO_PROXY", want_upper.to_string()),
                     ("no_proxy", want_lower.to_string())
