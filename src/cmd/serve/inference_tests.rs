@@ -360,6 +360,70 @@ async fn a_forwarded_legacy_embedding_preserves_prompt_usage() {
 }
 
 #[tokio::test]
+async fn a_forwarded_embed_preserves_incomplete_usage() {
+    let model = "docker.io/ai/peer-embed-usage:latest";
+    let peer = Daemon::new().await;
+    peer.load(model).await;
+    let store = tempfile::tempdir().unwrap();
+    let mut inner = test_inner(store.path().to_path_buf());
+    inner.peers = vec![peer.base.clone()];
+    let origin = serve_router_with(AppState(Arc::new(inner)), true).await;
+    let client = Client::new();
+
+    for (input, vectors, count, requests, tokens, without_usage) in [
+        (json!("hi"), 1, 10, 1.0, 10.0, 0.0),
+        (json!("ZERO"), 1, 0, 2.0, 10.0, 0.0),
+        (json!("UNCOUNTED"), 1, 0, 3.0, 10.0, 1.0),
+        (json!(["hi", "UNCOUNTED"]), 2, 10, 4.0, 20.0, 2.0),
+        (json!(""), 0, 0, 4.0, 20.0, 2.0),
+    ] {
+        let reply = client
+            .post(format!("{origin}/api/embed"))
+            .json(&json!({ "model": model, "input": input, "options": { "num_thread": 2 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{input}");
+        assert!(!reply
+            .headers()
+            .contains_key("x-llmman-embed-usage-incomplete"));
+        let body = reply.json::<Value>().await.unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": model,
+                "embeddings": vec![[1.0, 0.0]; vectors],
+                "total_duration": body["total_duration"].as_u64().unwrap(),
+                "load_duration": body["load_duration"].as_u64().unwrap(),
+                "prompt_eval_count": count,
+            }),
+            "{input}"
+        );
+
+        for target in ["local", "peer"] {
+            finished(model, target, "ok", requests).await;
+            assert_eq!(value(model, target, "prompt_tokens_total", ""), tokens);
+            assert_eq!(
+                value(model, target, "inference_requests_without_usage_total", ""),
+                without_usage,
+                "{input} via {target}"
+            );
+        }
+    }
+
+    let reply = peer
+        .ask("/api/embed", model, "UNCOUNTED", false)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(!reply
+        .headers()
+        .contains_key("x-llmman-embed-usage-incomplete"));
+    reply.bytes().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_reply_without_usage_is_counted_as_one() {
     let daemon = Daemon::new().await;
     for (route, stream) in [
