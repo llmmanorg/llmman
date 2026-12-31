@@ -1,9 +1,11 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react-native";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
 import { pickImages } from "@/lib/attachments";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
+import { readTextFiles } from "@/lib/fileAttach";
+import { MAX_FILE_CHARS, MAX_TOTAL_CHARS } from "@/lib/files";
 import { idleDictation } from "@/test/dictation";
 import type { Dictation } from "@/lib/voice/useDictation";
 
@@ -88,8 +90,8 @@ jest.mock("@/components/chat/MessageView", () => ({ MessageView: () => null }));
 jest.mock("@/lib/attachments", () => ({ MAX_IMAGES: 4, pickImages: jest.fn(), prepareImage: jest.fn() }));
 const mockPickFiles = jest.fn();
 jest.mock("@/lib/fileAttach", () => ({
+  ...jest.requireActual("@/lib/fileAttach"),
   pickTextFiles: (...a: unknown[]) => mockPickFiles(...a),
-  readTextFiles: jest.fn(),
 }));
 
 beforeEach(() => {
@@ -248,6 +250,125 @@ describe("Enter on the web", () => {
 });
 
 describe("unsent messages", () => {
+  const image = "data:image/png;base64,YQ==";
+  const file = { name: "draft.md", text: "hi", bytes: 2, truncated: false };
+
+  describe.each(["Photos", "Files"])("pending %s", (source) => {
+    const remove = source === "Photos" ? "Remove image 1" : "Remove draft.md";
+
+    async function startPicking() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      if (source === "Photos") jest.mocked(pickImages).mockReturnValueOnce(promise.then(() => [image]));
+      else mockPickFiles.mockReturnValueOnce(promise.then(() => ({ files: [file], problems: [] })));
+
+      await fireEvent.press(screen.getByRole("button", { name: "Add to the message" }));
+      await fireEvent.press(screen.getByRole("button", { name: source }));
+      await waitFor(() => expect(source === "Photos" ? pickImages : mockPickFiles).toHaveBeenCalled());
+      return () => act(async () => resolve());
+    }
+
+    async function switchTo(id: string) {
+      mockConv = { ...mockConv, id };
+      await screen.rerender(<ChatScreen key={id} id={id} />);
+    }
+
+    it("keeps the attachment with the original empty draft when it finishes in another chat", async () => {
+      await render(<ChatScreen key="a" id="a" />);
+      const finish = await startPicking();
+      await switchTo("b");
+      await finish();
+      expect(getDraft("b")).toBeUndefined();
+      expect(screen.queryByRole("button", { name: remove })).toBeNull();
+
+      await switchTo("a");
+      expect(screen.getByRole("button", { name: remove })).toBeTruthy();
+    });
+
+    it("updates the reopened chat without replacing newer text", async () => {
+      await render(<ChatScreen key="a" id="a" />);
+      await fireEvent.changeText(field(), "original");
+      const finish = await startPicking();
+      await switchTo("b");
+      await switchTo("a");
+      expect(screen.getByLabelText("Attaching")).toBeTruthy();
+      await fireEvent.changeText(field(), "edited");
+      await finish();
+      expect(field().props.value).toBe("edited");
+      expect(screen.getByRole("button", { name: remove })).toBeTruthy();
+    });
+
+    it("discards a late result after send, even if another draft has started", async () => {
+      await render(<ChatScreen id="a" />);
+      await fireEvent.changeText(field(), "send now");
+      const finish = await startPicking();
+      await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+      await fireEvent.changeText(field(), "next message");
+      await finish();
+      expect(getDraft("a")).toEqual({ text: "next message", images: [], files: [] });
+    });
+
+    it("does not restore a deleted chat's draft while the screen is still mounted", async () => {
+      const { dropConversation } = jest.requireActual<typeof import("@/lib/chatStore")>("@/lib/chatStore");
+      await render(<ChatScreen id="a" />);
+      await fireEvent.changeText(field(), "delete me");
+      const finish = await startPicking();
+      await act(() => dropConversation("a"));
+      expect(getDraft("a")).toBeUndefined();
+      await finish();
+      expect(getDraft("a")).toBeUndefined();
+    });
+  });
+
+  describe("file limits while reading", () => {
+    const existing = (name: string, bytes: number) => ({
+      name,
+      bytes,
+      text: "x".repeat(bytes),
+      truncated: false,
+    });
+    const almostFull = [
+      existing("first.txt", MAX_FILE_CHARS),
+      existing("second.txt", MAX_FILE_CHARS),
+      existing("third.txt", MAX_TOTAL_CHARS - 2 * MAX_FILE_CHARS - 7),
+    ];
+
+    async function startReading() {
+      const { promise, resolve } = Promise.withResolvers<string>();
+      mockPickFiles.mockImplementationOnce((have) =>
+        readTextFiles([{ name: "late.txt", text: () => promise }], have),
+      );
+      await render(<ChatScreen id="a" />);
+      await fireEvent.press(screen.getByRole("button", { name: "Add to the message" }));
+      await fireEvent.press(screen.getByRole("button", { name: "Files" }));
+      await waitFor(() => expect(mockPickFiles).toHaveBeenCalled());
+      return () => act(async () => resolve("y".repeat(MAX_FILE_CHARS)));
+    }
+
+    it("fits a late file into the space left by another read", async () => {
+      const finish = await startReading();
+      await act(() => setDraft("a", { files: almostFull }));
+      await finish();
+      const files = getDraft("a")!.files;
+      expect(files.slice(0, -1)).toEqual(almostFull);
+      expect(files.at(-1)).toEqual({
+        name: "late.txt",
+        text: "yyyyyyy",
+        bytes: MAX_FILE_CHARS,
+        truncated: true,
+      });
+    });
+
+    it("uses space freed by removing a file before the read finishes", async () => {
+      setDraft("a", { files: almostFull });
+      const finish = await startReading();
+      await fireEvent.press(screen.getByRole("button", { name: "Remove first.txt" }));
+      await finish();
+      const added = getDraft("a")!.files.at(-1)!;
+      expect(added.text).toHaveLength(MAX_FILE_CHARS);
+      expect(added).toMatchObject({ name: "late.txt", truncated: false });
+    });
+  });
+
   it("prefers a prompt from a link to the previous text", async () => {
     setDraft("a", { text: "previous", images: [], files: [] });
     await render(<ChatScreen id="a" initialDraft="from a link" />);
@@ -255,8 +376,6 @@ describe("unsent messages", () => {
   });
 
   it("restores only this chat's text and attachments until the message is sent", async () => {
-    const image = "data:image/png;base64,YQ==";
-    const file = { name: "draft.md", text: "hi", bytes: 2, truncated: false };
     jest.mocked(pickImages).mockResolvedValueOnce([image]);
     mockPickFiles.mockResolvedValueOnce({ files: [file], problems: [] });
 

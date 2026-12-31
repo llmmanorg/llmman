@@ -41,10 +41,9 @@ import {
   stop,
   useConversation,
 } from "@/lib/chatStore";
-import { clearDraft, getDraft, setDraft as saveDraft } from "@/lib/drafts";
+import { attachToDraft, clearDraft, getDraft, setDraft, useDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/errorText";
-import { pickTextFiles, readTextFiles } from "@/lib/fileAttach";
-import { MAX_FILES, type AttachedFile } from "@/lib/files";
+import { fitTextFiles, pickTextFiles, readTextFiles, type PickedFiles } from "@/lib/fileAttach";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
 import type { Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
@@ -104,13 +103,13 @@ export function ChatScreen({
   useEffect(() => {
     if (known && focused && conv) void activate(conv.server);
   }, [known, focused, conv, activate]);
-  const [draft, setDraft] = useState(() => initialDraft ?? getDraft(id)?.text ?? "");
-  const [images, setImages] = useState<string[]>(() => getDraft(id)?.images ?? []);
-  const [files, setFiles] = useState<AttachedFile[]>(() => getDraft(id)?.files ?? []);
+  const autoSent = useRef(false);
+  const { text: draft, images, files, attaching } = useDraft(id);
+  const setText = (text: string | ((previous: string) => string)) =>
+    setDraft(id, { text: typeof text === "function" ? text(getDraft(id)?.text ?? "") : text });
   useEffect(() => {
-    saveDraft(id, { text: draft, images, files });
-  }, [id, draft, images, files]);
-  const [attaching, setAttaching] = useState(false);
+    if (initialDraft !== undefined && !autoSent.current) setDraft(id, { text: initialDraft });
+  }, [id, initialDraft]);
   const [sheet, setSheet] = useState(false);
   const [missing, setMissing] = useState(false);
   // Not kept: a new chat starts in Chat (the home screen remounts this per chat).
@@ -166,9 +165,9 @@ export function ChatScreen({
   const tasksBefore = useRef<number | null>(null);
   useEffect(() => {
     if (!focused || tasksBefore.current === null) return;
-    if (getTasks().length > tasksBefore.current) setDraft("");
+    if (getTasks().length > tasksBefore.current) setDraft(id, { text: "" });
     tasksBefore.current = null;
-  }, [focused]);
+  }, [focused, id]);
 
   // Task mode: the text goes to the New task form; nothing is sent until it is saved there.
   const startTask = () => {
@@ -188,11 +187,7 @@ export function ChatScreen({
     if (!client || !model || (!text.trim() && !withImages.length && !withFiles.length) || busy || !conv)
       return;
     if (withImages.length && !canAttach) return;
-    // The first send can open the chat at its new address before the effect runs.
     clearDraft(id);
-    setDraft("");
-    setImages([]);
-    setFiles([]);
     if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     void send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
       models.markLoaded(model),
@@ -200,7 +195,6 @@ export function ChatScreen({
   };
 
   // A link's prompt (llmman://new?prompt=…&send=1) is sent once the chat can take it.
-  const autoSent = useRef(false);
   useEffect(() => {
     if (!autoSend || autoSent.current || !initialDraft || !client || !model || !conv) return;
     autoSent.current = true;
@@ -211,12 +205,7 @@ export function ChatScreen({
 
   const edit = async (index: number) => {
     if (!conv) return;
-    const back = await editFrom(conv.id, index);
-    if (!back) return;
-    setDraft(back.text);
-    setImages(back.images);
-    setFiles(back.files ?? []);
-    composer.current?.focus();
+    if (await editFrom(conv.id, index)) composer.current?.focus();
   };
 
   // A chat whose model the server no longer offers says so, as the web UI does.
@@ -229,29 +218,17 @@ export function ChatScreen({
     !models.loading &&
     !isAvailable(model, models.local, models.providers);
 
-  const attach = async (what: string, run: () => Promise<void>) => {
-    setAttaching(true);
-    try {
-      await run();
-    } catch (e) {
-      alert(`Could not attach the ${what}`, errorText(e));
-    } finally {
-      setAttaching(false);
-    }
-  };
-
   const addImages = (load: () => Promise<string[]>) =>
-    attach("image", async () => {
-      const added = await load();
-      setImages((list) => [...list, ...added].slice(0, MAX_IMAGES));
-    });
+    attachToDraft(id, load, (current, added) => {
+      if (added.length) setDraft(id, { images: [...current.images, ...added].slice(0, MAX_IMAGES) });
+    }).catch((e) => alert("Could not attach the image", errorText(e)));
 
-  const addFiles = (load: (have: AttachedFile[]) => Promise<{ files: AttachedFile[]; problems: string[] }>) =>
-    attach("file", async () => {
-      const { files: added, problems } = await load(files);
-      if (added.length) setFiles((list) => [...list, ...added].slice(0, MAX_FILES));
+  const addFiles = (load: () => Promise<PickedFiles>) =>
+    attachToDraft(id, load, (current, picked) => {
+      const { files: added, problems } = fitTextFiles(picked, current.files);
+      if (added.length) setDraft(id, { files: [...current.files, ...added] });
       if (problems.length) alert("Some files were not attached", problems.join("\n"));
-    });
+    }).catch((e) => alert("Could not attach the file", errorText(e)));
 
   // The web also takes a pasted or dropped image or text file, as long as this chat is on screen.
   useEffect(() => {
@@ -275,10 +252,9 @@ export function ChatScreen({
           ),
         );
       if (others.length)
-        void addFiles((have) =>
+        void addFiles(() =>
           readTextFiles(
             others.map((f) => ({ name: f.name, size: f.size, mimeType: f.type, text: () => f.text() })),
-            have,
           ),
         );
       return true;
@@ -300,9 +276,9 @@ export function ChatScreen({
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("drop", onDrop);
     };
-    // The handlers read the lists as they are when a file arrives.
+    // The handlers only need to change with the chat or its attachment capabilities.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focused, canAttach, generating, files]);
+  }, [id, focused, canAttach, generating]);
 
   // On the web, Enter sends (Shift+Enter is a newline), or Cmd/Ctrl+Enter
   // does when Settings says so, as in the web UI.
@@ -483,7 +459,7 @@ export function ChatScreen({
         >
           <Composer
             draft={draft}
-            setDraft={setDraft}
+            setDraft={setText}
             ref={composer}
             inputLabel={task ? "Task" : generating ? "Prompt" : "Message"}
             inputProps={{
@@ -501,9 +477,9 @@ export function ChatScreen({
                     : "Ask llmman"
             }
             images={images}
-            onRemoveImage={(i) => setImages((list) => list.filter((_, k) => k !== i))}
+            onRemoveImage={(i) => setDraft(id, { images: images.filter((_, k) => k !== i) })}
             files={files}
-            onRemoveFile={(i) => setFiles((list) => list.filter((_, k) => k !== i))}
+            onRemoveFile={(i) => setDraft(id, { files: files.filter((_, k) => k !== i) })}
             onPlus={() => setSheet(true)}
             plusDisabled={!model || task}
             attaching={attaching}
@@ -554,7 +530,7 @@ export function ChatScreen({
         createLabel={createModel ? models.displayName(createModel.id) : undefined}
         onCamera={() => void addImages(() => pickImages("camera", 1))}
         onPhotos={() => void addImages(() => pickImages("library", MAX_IMAGES - images.length))}
-        onFiles={() => void addFiles((have) => pickTextFiles(have))}
+        onFiles={() => void addFiles(pickTextFiles)}
         onCreate={() => conv && createModel && setModel(conv.id, createModel.id)}
       />
     </View>

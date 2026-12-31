@@ -26,7 +26,7 @@ import {
   type MediaOptions,
 } from "@/lib/media";
 import { removeConversationMedia, removeMedia, storeMedia } from "@/lib/mediaFiles";
-import { clearDraft } from "@/lib/drafts";
+import { clearDraft, setDraft } from "@/lib/drafts";
 import { promptWithFiles, type AttachedFile } from "@/lib/files";
 
 export type Phase = "idle" | "loading-model" | "thinking" | "streaming" | "generating";
@@ -308,7 +308,7 @@ export async function retry(
 
 /**
  * Takes a user message back to edit: the conversation is cut at it, and its
- * text and images are returned for the composer. A conversation left with
+ * text and attachments go back into the composer. A conversation left with
  * nothing is removed from storage until it is sent again.
  */
 export async function editFrom(
@@ -321,10 +321,18 @@ export async function editFrom(
   const { kept, dropped } = cutAt(conv.messages, index);
   for (const m of dropped) if (m.media) void removeMedia(m.media);
   const next: Conversation = { ...conv, messages: kept, updatedAt: Date.now() };
+  // Replace the draft and its pending reads now. Storage may finish after the next keystroke.
+  const back = {
+    text: msg.content,
+    images: msg.images ?? [],
+    ...(msg.files?.length ? { files: msg.files } : {}),
+  };
+  clearDraft(id);
+  setDraft(id, back);
   set(id, { conv: next });
   if (kept.length) await saveConversation(next).catch(() => {});
   else await deleteConversation(id).catch(() => {});
-  return { text: msg.content, images: msg.images ?? [], ...(msg.files?.length ? { files: msg.files } : {}) };
+  return back;
 }
 
 /** How often the screen sees new tokens; they arrive faster than is worth rendering. */
