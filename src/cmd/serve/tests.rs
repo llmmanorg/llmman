@@ -1897,6 +1897,138 @@ async fn a_pair_reaches_a_peer_as_its_chosen_half() {
     assert_eq!(body["model"], "docker.io/ai/m:latest");
 }
 
+#[tokio::test]
+async fn ollama_embed_sends_load_options_to_the_peer() {
+    assert_embedding_options_reach_peer("/api/embed", "input").await;
+}
+
+#[tokio::test]
+async fn ollama_embeddings_sends_load_options_to_the_peer() {
+    assert_embedding_options_reach_peer("/api/embeddings", "prompt").await;
+}
+
+async fn assert_embedding_options_reach_peer(route: &str, input_field: &str) {
+    use serde_json::{json, Value};
+    use tower::ServiceExt as _;
+
+    const MODEL: &str = "docker.io/ai/m:latest";
+    const HYBRID: &str = "llmman.hybrid/docker.io/ai/m,anthropic/claude-sonnet-5";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let peer = Router::new()
+        .route(
+            "/llmman/node",
+            get(|| async { Json(node(8 << 30, &[MODEL], &[])) }),
+        )
+        .fallback(
+            move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+                let path = uri.path();
+                let load_only = body["input"] == "" || body["prompt"] == "";
+                let embedding: &[f64] = if load_only { &[] } else { &[0.6, 0.8] };
+                let reply = match path {
+                    "/api/embed" => json!({
+                        "model": body["model"],
+                        "embeddings": if load_only { json!([]) } else { json!([embedding]) },
+                        "total_duration": 31,
+                        "load_duration": 13,
+                        "prompt_eval_count": if load_only { 0 } else { 2 },
+                    }),
+                    "/api/embeddings" => json!({ "embedding": embedding }),
+                    "/v1/embeddings" => json!({
+                        "data": [{ "index": 0, "embedding": [3.0, 4.0] }],
+                        "usage": { "prompt_tokens": 2 },
+                    }),
+                    _ => panic!("unexpected embedding route {path}"),
+                };
+                captured
+                    .lock()
+                    .await
+                    .push((path.to_string(), headers, body));
+                Json(reply)
+            },
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let mut inner = inner_with_peers(vec![origin], 0);
+    inner.peer_key = Some("fixture-peer-key".to_string());
+    let app = build_router(AppState(Arc::new(inner)), false);
+    let mut request = json!({ "model": HYBRID, "keep_alive": "30m" });
+    request[input_field] = json!("sample");
+    if route == "/api/embed" {
+        request["options"] = json!({ "num_ctx": 2048 });
+        request["dimensions"] = json!(2);
+        request["truncate"] = json!(false);
+    } else {
+        request["options"] = json!({ "num_thread": 3 });
+    }
+    let mut preload = request.clone();
+    preload[input_field] = json!("");
+    preload["options"] = json!({ "num_ctx": 3072, "num_thread": 4 });
+    let mut default = request.clone();
+    default.as_object_mut().unwrap().remove("options");
+
+    let send = async |body: &Value, hopped: bool| {
+        let mut req = axum::http::Request::post(route)
+            .header("content-type", "application/json")
+            .header(crate::hybrid::ROUTE_HEADER, "local")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        if hopped {
+            req.headers_mut()
+                .insert(aggregation::HOP, "1".parse().unwrap());
+        }
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1,
+            ))));
+        app.clone().oneshot(req).await.unwrap()
+    };
+    let mut replies = Vec::new();
+    for body in [&request, &preload, &default] {
+        let response = send(body, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        replies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+    }
+    // A forwarded request tries the local fixture, which has no model blobs.
+    assert_eq!(
+        send(&request, true).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    let calls = calls.lock().await;
+    let paths: Vec<&str> = calls.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [route, route, "/v1/embeddings"],
+        "embedding and load-only peer calls, followed by the default route"
+    );
+    for ((_, headers, actual), expected) in calls.iter().zip([&request, &preload]) {
+        assert_eq!(headers[aggregation::HOP], "1");
+        assert_eq!(headers["authorization"], "Bearer fixture-peer-key");
+        let mut expected = expected.clone();
+        expected["model"] = json!(MODEL);
+        assert_eq!(actual, &expected);
+    }
+    if route == "/api/embed" {
+        assert_eq!(replies[0]["model"], MODEL);
+        assert_eq!(replies[0]["embeddings"], json!([[0.6, 0.8]]));
+        assert_eq!(replies[0]["total_duration"], 31);
+        assert_eq!(replies[0]["load_duration"], 13);
+        assert_eq!(replies[0]["prompt_eval_count"], 2);
+        assert_eq!(replies[1]["embeddings"], json!([]));
+        assert_eq!(replies[1]["prompt_eval_count"], 0);
+    } else {
+        assert_eq!(replies[0], json!({ "embedding": [0.6, 0.8] }));
+        assert_eq!(replies[1], json!({ "embedding": [] }));
+    }
+}
+
 /// `llmman stop` reaches a model wherever the aggregation loaded it.
 #[tokio::test]
 async fn an_unload_is_forwarded_to_every_peer() {
@@ -11353,6 +11485,50 @@ async fn body_bytes(resp: Response) -> Bytes {
     axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap()
+}
+
+/// Both embedding routes pass the requested window to the model loader.
+#[tokio::test]
+async fn ollama_embedding_routes_respect_requested_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "embed-test";
+    let state = with_mounted(test_inner(dir.path().to_path_buf()), name, dir.path());
+    let mut model = running_model_fixture(None, Duration::ZERO, 0);
+    model.context_window = Some(4096);
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(name.into(), model);
+    let app = build_router(state, false);
+
+    // This is a load-only request, so reusing the running fixture needs no
+    // backend connection. A request for a different window takes the cold-load
+    // path, which cannot resolve a model in the empty fixture directory.
+    for (options, expected) in [
+        (None, StatusCode::OK),
+        (Some(serde_json::json!({"num_ctx": 0})), StatusCode::OK),
+        (
+            Some(serde_json::json!({"num_ctx": 4096, "num_thread": 4})),
+            StatusCode::OK,
+        ),
+        (
+            Some(serde_json::json!({"num_ctx": 2048, "num_thread": 4})),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        let mut statuses = Vec::new();
+        for (route, input_key) in [("/api/embed", "input"), ("/api/embeddings", "prompt")] {
+            let mut request = serde_json::json!({"model": name, (input_key): ""});
+            if let Some(options) = &options {
+                request["options"] = options.clone();
+            }
+            statuses.push(post_in_memory(&app, route, Body::from(request.to_string())).await);
+        }
+        assert_eq!(statuses, [expected; 2], "options: {options:?}");
+    }
 }
 
 /// A local 501 is about the model, not the length of the input.

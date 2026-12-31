@@ -2545,7 +2545,7 @@ async fn resolve_remote_target(
 ///
 /// `request_threads` is the caller's Ollama `options.num_thread` (see
 /// [`ollama::opt_num_thread`]); `None` from every surface without an Ollama
-/// options blob (OpenAI-compat, Anthropic, embeddings, preload).
+/// options blob (OpenAI-compat, Anthropic, preload).
 /// Precedence for the thread count a local llama-server ends up with:
 /// request option > `LLAMA_ARG_THREADS` > the derived `state.threads`
 /// (see [`threads_from_env_or_host`]) > llama-server's own
