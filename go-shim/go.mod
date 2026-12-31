@@ -56,6 +56,9 @@ require (
 	// Free disk space on Windows (diskspace_windows.go)
 	golang.org/x/sys v0.50.0
 
+	// Terminal detection for transfer progress
+	golang.org/x/term v0.48.0
+
 	// protojson, for the TrustedRoot JSON (sigstore.go)
 	google.golang.org/protobuf v1.36.12
 )
@@ -137,7 +140,6 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/crypto/openpgp v0.1.0-deprecated // indirect
 	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261026165753-2ffab32bce7e // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261026165753-2ffab32bce7e // indirect
