@@ -2065,14 +2065,21 @@ async fn resolve_embedding_backend(
     })
 }
 
-/// Returns vectors in input order, any reported prompt tokens, and the load time.
+struct EmbedResult {
+    embeddings: Vec<Vec<f32>>,
+    tokens: Option<u64>,
+    loaded: Duration,
+    incomplete_usage: bool,
+}
+
+/// Returns vectors in input order and the prompt usage the engine reported.
 async fn embed_via_backend(
     state: &AppState,
     backend: EmbeddingBackend,
     inputs: &[String],
     truncate: bool,
     keep_alive: &Option<serde_json::Value>,
-) -> Result<(Vec<Vec<f32>>, Option<u64>, Duration), AppError> {
+) -> Result<EmbedResult, AppError> {
     let EmbeddingBackend {
         model,
         target,
@@ -2083,7 +2090,12 @@ async fn embed_via_backend(
     let keep_alive = resolve_keep_alive(keep_alive);
     if inputs.is_empty() {
         refresh_activity(guard, keep_alive).await;
-        return Ok((Vec::new(), None, loaded));
+        return Ok(EmbedResult {
+            embeddings: Vec::new(),
+            tokens: None,
+            loaded,
+            incomplete_usage: false,
+        });
     }
     let _activity = begin_activity(guard, Some(keep_alive)).await;
     let wire_model = backend_wire_model(state, &target, &model).await;
@@ -2099,7 +2111,11 @@ async fn embed_via_backend(
         .buffered(EMBED_CONCURRENCY)
         .try_collect()
         .await?;
-    let total_tokens = results.iter().filter_map(|(_, n)| *n).reduce(|a, b| a + b);
+    let tokens = results.iter().filter_map(|(_, n)| *n).reduce(|a, b| a + b);
+    let incomplete_usage = results.iter().any(|(_, tokens)| tokens.is_none());
+    if incomplete_usage {
+        inference::note_uncounted();
+    }
     let embeddings = results
         .into_iter()
         .map(|(mut v, _)| {
@@ -2108,7 +2124,12 @@ async fn embed_via_backend(
             Ok(v)
         })
         .collect::<Result<_, AppError>>()?;
-    Ok((embeddings, total_tokens, loaded))
+    Ok(EmbedResult {
+        embeddings,
+        tokens,
+        loaded,
+        incomplete_usage,
+    })
 }
 
 /// Whether llama-server's error says an embeddings input is past its batch.
@@ -2235,11 +2256,7 @@ async fn post_embeddings(
                 format!("{} returned no embedding", target.describe()),
             )
         })?;
-    let tokens = parsed.usage.prompt_tokens;
-    if tokens.is_none() {
-        inference::note_uncounted();
-    }
-    Ok((vector, tokens))
+    Ok((vector, parsed.usage.prompt_tokens))
 }
 
 /// Bounds the two token-conversion calls in `truncate_to_tokens`: both
@@ -2327,6 +2344,9 @@ pub(super) fn truncate_embedding(v: &mut Vec<f32>, dims: usize) -> Result<(), Ap
     Ok(())
 }
 
+/// An embedding batch can have a token count even when some inputs lack usage.
+const PEER_EMBED_USAGE_INCOMPLETE: &str = "x-llmman-embed-usage-incomplete";
+
 /// Mirrors `ollama.EmbedHandler`; durations are nanoseconds, as there.
 pub(super) async fn handle_embed(
     State(state): State<AppState>,
@@ -2349,9 +2369,24 @@ pub(super) async fn handle_embed(
     )
     .await?;
     if backend.forward_options {
-        return backend.forward(&state, "/api/embed", &headers, &req).await;
+        let mut response = backend
+            .forward(&state, "/api/embed", &headers, &req)
+            .await?;
+        let incomplete_usage = response
+            .headers_mut()
+            .remove(PEER_EMBED_USAGE_INCOMPLETE)
+            .is_some();
+        if incomplete_usage && response.status().is_success() {
+            inference::note_uncounted();
+        }
+        return Ok(response);
     }
-    let (mut embeddings, tokens, loaded) = embed_via_backend(
+    let EmbedResult {
+        mut embeddings,
+        tokens,
+        loaded,
+        incomplete_usage,
+    } = embed_via_backend(
         &state,
         backend,
         &inputs,
@@ -2364,14 +2399,20 @@ pub(super) async fn handle_embed(
             truncate_embedding(v, dims)?;
         }
     }
-    Ok(Json(OllamaEmbedResponse {
+    let mut response = Json(OllamaEmbedResponse {
         model: req.model,
         embeddings,
         total_duration: started.elapsed().as_nanos() as u64,
         load_duration: loaded.as_nanos() as u64,
         prompt_eval_count: tokens.unwrap_or_default(),
     })
-    .into_response())
+    .into_response();
+    if incomplete_usage && headers.contains_key(aggregation::HOP) {
+        response
+            .headers_mut()
+            .insert(PEER_EMBED_USAGE_INCOMPLETE, HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }
 
 /// Carries prompt usage between peers alongside the legacy JSON reply.
@@ -2414,8 +2455,9 @@ pub(super) async fn handle_embeddings(
     } else {
         std::slice::from_ref(&req.prompt)
     };
-    let (embeddings, tokens, _loaded) =
-        embed_via_backend(&state, backend, inputs, true, &req.keep_alive).await?;
+    let EmbedResult {
+        embeddings, tokens, ..
+    } = embed_via_backend(&state, backend, inputs, true, &req.keep_alive).await?;
     inference::note_prompt(tokens.unwrap_or_default());
     let embedding = embeddings
         .into_iter()
