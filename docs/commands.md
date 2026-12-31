@@ -12,7 +12,7 @@ Use `llmman <command> --help` for details on a specific command.
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)). `--json` prints the name, digest, size in bytes and modification time of each stored model |
 | `ps`      | List models currently loaded; `--json` for scripts |
-| `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
+| `log`     | Show the prompts `serve` has seen, newest first, like `git log`; `--json` for scripts |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
 | `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
 | `stop`    | Stop (unload) a running model |
