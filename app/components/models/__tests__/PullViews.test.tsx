@@ -17,6 +17,7 @@ const failed = (message: string): Pull => ({
   status: "",
   total: 0,
   completed: 0,
+  samples: [],
   notices: [],
   done: false,
   error: new ApiError(message, 200, "protocol"),
@@ -47,4 +48,38 @@ it("sends the typed token with the retry once and clears the field", async () =>
 it("has no token field for other failures", async () => {
   await panel(failed("GET x: HTTP 500"));
   expect(screen.queryByLabelText("Hugging Face token (optional)")).toBeNull();
+});
+
+it("shows download speed and time left while pulling, and hides them when done", async () => {
+  const now = Date.now();
+  const MB = 1024 * 1024;
+  const GB = 1024 * MB;
+  const completed = Math.round(1.2 * GB);
+  const total = Math.round(4.7 * GB);
+  const pulling: Pull = {
+    ref: REF,
+    status: "pulling",
+    total,
+    completed,
+    samples: [
+      { at: now - 2000, completed: completed - 76 * MB },
+      { at: now, completed },
+    ],
+    notices: [],
+    done: false,
+    error: null,
+  };
+  const view = await panel(pulling);
+  expect(screen.getByText("1.2 GB of 4.7 GB · 25% · 38 MB/s · about 2 min left")).toBeTruthy();
+
+  await view.rerender(
+    <PullPanel
+      pull={{ ...pulling, done: true }}
+      onStop={jest.fn()}
+      onRetry={jest.fn()}
+      onDismiss={jest.fn()}
+    />,
+  );
+  expect(screen.getByText("1.2 GB of 4.7 GB · 25%")).toBeTruthy();
+  expect(screen.queryByText(/MB\/s|min left/)).toBeNull();
 });
