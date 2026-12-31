@@ -422,6 +422,9 @@ const NUMBER_OPTIONS: [&str; 9] = [
     "min_p",
 ];
 
+/// Ollama options that are read as integers.
+const INTEGER_OPTIONS: [&str; 5] = ["num_predict", "seed", "top_k", "num_ctx", "num_thread"];
+
 /// The 400 for an option llmman reads whose type it would otherwise ignore.
 /// Only the options that are read are checked, unknown ones stay ignored,
 /// null counts as not set, and negative numbers stay valid (num_predict: -1
@@ -430,15 +433,19 @@ pub fn check_options(options: &Option<serde_json::Value>) -> anyhow::Result<()> 
     let Some(opts) = options.as_ref().and_then(|o| o.as_object()) else {
         return Ok(());
     };
-    for key in NUMBER_OPTIONS
-        .iter()
-        .copied()
-        .chain(["num_ctx", "num_thread"])
-    {
+    for key in NUMBER_OPTIONS {
         match opts.get(key) {
             None | Some(serde_json::Value::Null) => {}
             Some(v) if v.is_number() => {}
             Some(_) => anyhow::bail!("option \"{key}\" must be a number"),
+        }
+    }
+    // The integer readers use as_u64, which drops a fraction such as 10.5.
+    for key in INTEGER_OPTIONS {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) if v.is_i64() || v.is_u64() => {}
+            Some(_) => anyhow::bail!("option \"{key}\" must be an integer"),
         }
     }
     match opts.get("stop") {
@@ -1097,11 +1104,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"num_ctx": "4096"}),
-                "option \"num_ctx\" must be a number",
+                "option \"num_ctx\" must be an integer",
             ),
             (
                 serde_json::json!({"num_thread": [4]}),
-                "option \"num_thread\" must be a number",
+                "option \"num_thread\" must be an integer",
             ),
             (
                 serde_json::json!({"stop": 3}),
@@ -1110,6 +1117,22 @@ mod tests {
             (
                 serde_json::json!({"stop": ["a", 1]}),
                 "option \"stop\" must be a string or a list of strings",
+            ),
+            (
+                serde_json::json!({"num_predict": 10.5}),
+                "option \"num_predict\" must be an integer",
+            ),
+            (
+                serde_json::json!({"top_k": 2.5}),
+                "option \"top_k\" must be an integer",
+            ),
+            (
+                serde_json::json!({"seed": "7"}),
+                "option \"seed\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_ctx": 4096.5}),
+                "option \"num_ctx\" must be an integer",
             ),
         ] {
             let err = check(bad.clone()).unwrap_err().to_string();
