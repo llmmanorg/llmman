@@ -43,6 +43,17 @@ async fn engine(uri: axum::http::Uri, Json(request): Json<Value>) -> Response {
         let mut reply =
             json!({ "object": "list", "data": [{ "index": 0, "embedding": [1.0, 0.0] }] });
         if !told("UNCOUNTED") {
+            let tokens = if told("ZERO") { 0 } else { 10 };
+            reply["usage"] = json!({ "prompt_tokens": tokens, "total_tokens": tokens });
+        }
+        return Json(reply).into_response();
+    }
+    if uri.path() == "/v1/rerank" {
+        let mut reply =
+            json!({ "object": "list", "results": [{ "index": 0, "relevance_score": 0.9 }] });
+        if told("TIMED") {
+            reply["timings"] = timings();
+        } else if !told("UNCOUNTED") {
             reply["usage"] = json!({ "prompt_tokens": 10, "total_tokens": 10 });
         }
         return Json(reply).into_response();
@@ -149,6 +160,7 @@ fn request(route: &str, model: &str, text: &str, stream: bool) -> (String, Value
             json!({ "model": model, "input": text, "stream": stream })
         }
         "/api/embeddings" => json!({ "model": model, "prompt": text }),
+        "/v1/rerank" => json!({ "model": model, "query": text, "documents": ["a"] }),
         "gemini" => {
             let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
             let method = match stream {
@@ -257,9 +269,14 @@ async fn every_route_counts_the_engines_tokens_and_times_them() {
 }
 
 #[tokio::test]
-async fn embeddings_count_their_prompt_and_time_no_token() {
+async fn embeddings_and_reranking_count_their_prompt_and_time_no_token() {
     let daemon = Daemon::new().await;
-    for route in ["/v1/embeddings", "/api/embed", "/api/embeddings"] {
+    for route in [
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/api/embed",
+        "/api/embeddings",
+    ] {
         let model = model_for("embedded", route, false);
         daemon.load(&model).await;
         let reply = daemon.ask(route, &model, "hi", false).send().await.unwrap();
@@ -274,6 +291,138 @@ async fn embeddings_count_their_prompt_and_time_no_token() {
     }
 }
 
+/// A rerank times no token even when the engine sends timings; a chat reply
+/// with the same timings is timed.
+#[tokio::test]
+async fn a_rerank_the_engine_timed_times_no_token() {
+    let daemon = Daemon::new().await;
+    for (route, timed) in [("/v1/chat/completions", 1.0), ("/v1/rerank", 0.0)] {
+        let model = model_for("timed", route, false);
+        daemon.load(&model).await;
+        let reply = daemon
+            .ask(route, &model, "TIMED", false)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{model}");
+        reply.bytes().await.unwrap();
+        finished(&model, "local", "ok", 1.0).await;
+        let of = |family| value(&model, "local", family, "");
+        assert_eq!(of("generated_tokens_total"), 5.0, "{model}");
+        assert_eq!(of("time_per_output_token_seconds_count"), timed, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_legacy_embedding_preserves_prompt_usage() {
+    let model = "docker.io/ai/legacy-peer-embedding:latest";
+    let peer = Daemon::new().await;
+    peer.load(model).await;
+    let store = tempfile::tempdir().unwrap();
+    let mut inner = test_inner(store.path().to_path_buf());
+    inner.peers = vec![peer.base.clone()];
+    let origin = serve_router_with(AppState(Arc::new(inner)), true).await;
+    let client = Client::new();
+
+    for (prompt, requests, tokens, without_usage) in [
+        ("hi", 1.0, 10.0, 0.0),
+        ("ZERO", 2.0, 10.0, 0.0),
+        ("UNCOUNTED", 3.0, 10.0, 1.0),
+        ("", 3.0, 10.0, 1.0),
+    ] {
+        let reply = client
+            .post(format!("{origin}/api/embeddings"))
+            .json(&json!({ "model": model, "prompt": prompt, "options": { "num_thread": 2 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key("x-llmman-prompt-tokens"));
+        let vector = if prompt.is_empty() {
+            &[][..]
+        } else {
+            &[1.0, 0.0]
+        };
+        assert_eq!(
+            reply.json::<Value>().await.unwrap(),
+            json!({ "embedding": vector })
+        );
+
+        for target in ["peer", "local"] {
+            finished(model, target, "ok", requests).await;
+            assert_eq!(value(model, target, "prompt_tokens_total", ""), tokens);
+            assert_eq!(
+                value(model, target, "inference_requests_without_usage_total", ""),
+                without_usage
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_embed_preserves_incomplete_usage() {
+    let model = "docker.io/ai/peer-embed-usage:latest";
+    let peer = Daemon::new().await;
+    peer.load(model).await;
+    let store = tempfile::tempdir().unwrap();
+    let mut inner = test_inner(store.path().to_path_buf());
+    inner.peers = vec![peer.base.clone()];
+    let origin = serve_router_with(AppState(Arc::new(inner)), true).await;
+    let client = Client::new();
+
+    for (input, vectors, count, requests, tokens, without_usage) in [
+        (json!("hi"), 1, 10, 1.0, 10.0, 0.0),
+        (json!("ZERO"), 1, 0, 2.0, 10.0, 0.0),
+        (json!("UNCOUNTED"), 1, 0, 3.0, 10.0, 1.0),
+        (json!(["hi", "UNCOUNTED"]), 2, 10, 4.0, 20.0, 2.0),
+        (json!(""), 0, 0, 4.0, 20.0, 2.0),
+    ] {
+        let reply = client
+            .post(format!("{origin}/api/embed"))
+            .json(&json!({ "model": model, "input": input, "options": { "num_thread": 2 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{input}");
+        assert!(!reply
+            .headers()
+            .contains_key("x-llmman-embed-usage-incomplete"));
+        let body = reply.json::<Value>().await.unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": model,
+                "embeddings": vec![[1.0, 0.0]; vectors],
+                "total_duration": body["total_duration"].as_u64().unwrap(),
+                "load_duration": body["load_duration"].as_u64().unwrap(),
+                "prompt_eval_count": count,
+            }),
+            "{input}"
+        );
+
+        for target in ["local", "peer"] {
+            finished(model, target, "ok", requests).await;
+            assert_eq!(value(model, target, "prompt_tokens_total", ""), tokens);
+            assert_eq!(
+                value(model, target, "inference_requests_without_usage_total", ""),
+                without_usage,
+                "{input} via {target}"
+            );
+        }
+    }
+
+    let reply = peer
+        .ask("/api/embed", model, "UNCOUNTED", false)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(!reply
+        .headers()
+        .contains_key("x-llmman-embed-usage-incomplete"));
+    reply.bytes().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_reply_without_usage_is_counted_as_one() {
     let daemon = Daemon::new().await;
@@ -281,6 +430,7 @@ async fn a_reply_without_usage_is_counted_as_one() {
         ("/v1/chat/completions", true),
         ("/v1/chat/completions", false),
         ("/v1/embeddings", false),
+        ("/v1/rerank", false),
         ("/api/embed", false),
         ("/api/embeddings", false),
     ] {

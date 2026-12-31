@@ -382,6 +382,9 @@ pub struct ReplyContext {
     pub json_tool: Option<String>,
     /// Which Ollama endpoint the request was.
     pub ollama: Option<ollama::Endpoint>,
+    /// An Ollama request's `top_logprobs`: how many of the likeliest tokens
+    /// the reply lists beside each one.
+    pub top_logprobs: Option<i64>,
     /// Bounds on the reply: the longest line of the upstream's stream for
     /// every dialect, and for a Responses client also the most tool calls and
     /// the most bytes the reply may hold. Unbounded when `None`.
@@ -533,6 +536,8 @@ fn ollama_to_chat(
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
         ollama::check_options(&req.options)?;
+        ollama::check_top_logprobs(req.top_logprobs)?;
+        reply.top_logprobs = req.top_logprobs;
         let chat = ollama::chat_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Chat, req.stream)
     } else {
@@ -543,6 +548,8 @@ fn ollama_to_chat(
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
         ollama::check_options(&req.options)?;
+        ollama::check_top_logprobs(req.top_logprobs)?;
+        reply.top_logprobs = req.top_logprobs;
         let chat = ollama::generate_request(&req, target.model.clone(), &req.think);
         (chat, ollama::Endpoint::Generate, req.stream)
     };
@@ -619,10 +626,13 @@ impl Transcoder {
                 reply.tool_names.clone(),
             ))),
             Dialect::Gemini => Mode::Convert(Box::new(gemini::StreamConverter::new())),
-            Dialect::Ollama => Mode::Convert(Box::new(ollama::StreamConverter::new(
-                reply.ollama.unwrap_or(ollama::Endpoint::Chat),
-                &reply.model,
-            ))),
+            Dialect::Ollama => Mode::Convert(Box::new(
+                ollama::StreamConverter::new(
+                    reply.ollama.unwrap_or(ollama::Endpoint::Chat),
+                    &reply.model,
+                )
+                .top_logprobs(reply.top_logprobs),
+            )),
         };
         Self {
             dialect: dialect_out,
@@ -925,9 +935,9 @@ fn whole_chat_completion(body: &[u8]) -> TranslatedResponse {
 }
 
 /// One chat completion replayed as the chat-completions stream that would
-/// have made it: its text, then its tool calls, then the finish reason and
-/// usage, then `[DONE]`. A tool call that is not an object is a malformed
-/// reply.
+/// have made it: its text with its `logprobs`, then its tool calls, then the
+/// finish reason and usage, then `[DONE]`. A tool call that is not an object
+/// is a malformed reply.
 fn completion_as_stream(completion: &Value) -> Result<String, Failure> {
     let chunk = |delta: Value, finish_reason: Value| {
         json!({
@@ -951,7 +961,11 @@ fn completion_as_stream(completion: &Value) -> Result<String, Failure> {
             text[key] = value.clone();
         }
     }
-    chunks.push(chunk(text, Value::Null));
+    let mut text = chunk(text, Value::Null);
+    if let Some(logprobs) = choice.and_then(|c| c.get("logprobs")) {
+        text["choices"][0]["logprobs"] = logprobs.clone();
+    }
+    chunks.push(text);
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         let mut indexed = Vec::with_capacity(calls.len());
         for (index, call) in calls.iter().enumerate() {
@@ -1476,6 +1490,80 @@ mod tests {
         }
         let ok = json!({ "model": "m", "prompt": "prefix", "raw": false, "suffix": "" });
         assert!(translate_request(Dialect::Ollama, Wire::OpenAi, &ok, &target).is_ok());
+    }
+
+    /// An Ollama request's `top_logprobs` reaches the reply, and one out of
+    /// range is refused, `logprobs` or not.
+    #[test]
+    fn an_ollama_top_logprobs_is_checked_and_shapes_the_reply() {
+        let target = Target::new("up");
+        for route in [json!({ "messages": [] }), json!({ "prompt": "hi" })] {
+            let translate = |top_logprobs: i64, logprobs: bool| {
+                let mut body = route.clone();
+                body["model"] = json!("m");
+                body["logprobs"] = json!(logprobs);
+                body["top_logprobs"] = json!(top_logprobs);
+                translate_request(Dialect::Ollama, Wire::OpenAi, &body, &target)
+            };
+            for bad in [-1, 21] {
+                for logprobs in [true, false] {
+                    let err = translate(bad, logprobs).unwrap_err();
+                    assert_eq!(err.to_string(), "top_logprobs must be between 0 and 20");
+                }
+            }
+            for (top_logprobs, listed) in [(0, false), (1, true), (20, true)] {
+                let translated = translate(top_logprobs, true).unwrap();
+                // The engine is asked for at least one, and sends as many.
+                let asked = top_logprobs.max(1);
+                assert_eq!(translated.body["top_logprobs"], asked);
+                let alternatives: Vec<Value> = (0..asked)
+                    .map(|i| json!({ "token": format!("t{i}"), "logprob": -0.5 - i as f64 }))
+                    .collect();
+                let mut transcoder =
+                    Transcoder::new(Dialect::Ollama, Wire::OpenAi, &translated.reply, true);
+                let piece = json!({ "choices": [{ "delta": { "content": "Hi" }, "logprobs": { "content": [{
+                    "token": "Hi", "logprob": -0.5, "top_logprobs": alternatives
+                }] } }] });
+                let line = transcoder.feed(format!("data: {piece}\n\n").as_bytes());
+                let line: Value = serde_json::from_slice(&line).unwrap();
+                let token = &line["logprobs"][0];
+                assert_eq!(token["logprob"], -0.5, "{line}");
+                let expected = listed.then(|| json!(alternatives));
+                assert_eq!(token.get("top_logprobs"), expected.as_ref(), "{line}");
+            }
+        }
+    }
+
+    /// A whole completion keeps its `logprobs` for an Ollama request on
+    /// either endpoint, as a stream does.
+    #[test]
+    fn a_whole_completion_keeps_its_logprobs_for_ollama() {
+        let target = Target::new("up");
+        let completion = json!({ "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "Hi" },
+            "logprobs": { "content": [{ "token": "Hi", "logprob": -0.5,
+                "top_logprobs": [{ "token": "Hi", "logprob": -0.5 }] }] }
+        }] });
+        let bytes = completion.to_string();
+        for route in [json!({ "messages": [] }), json!({ "prompt": "hi" })] {
+            let mut body = route;
+            body["model"] = json!("m");
+            body["logprobs"] = json!(true);
+            body["top_logprobs"] = json!(1);
+            let reply = translate_request(Dialect::Ollama, Wire::OpenAi, &body, &target)
+                .unwrap()
+                .reply;
+            let t = translate_response(Dialect::Ollama, Wire::OpenAi, &reply, bytes.as_bytes());
+            assert!(t.ok, "{}", t.body);
+            assert_eq!(
+                t.body["logprobs"],
+                json!([{ "token": "Hi", "logprob": -0.5,
+                    "top_logprobs": [{ "token": "Hi", "logprob": -0.5 }] }]),
+                "{}",
+                t.body
+            );
+        }
     }
 
     /// A chat request that is not an object is an error to answer, not a

@@ -697,20 +697,20 @@ fn fake_ollama() -> (String, Seen) {
 
 /// [`fake_ollama`] with `version` as the body of `/api/version`.
 fn fake_server(version: String) -> (String, Seen) {
-    fake_server_with(version, false)
+    fake_server_with("127.0.0.1", version, false)
 }
 
 /// [`fake_ollama`] whose `/api/show` is a 404 until the first `/api/pull`.
 #[cfg(unix)]
 fn fake_ollama_without_the_model() -> (String, Seen) {
-    fake_server_with(r#"{"version":"0.40.17"}"#.to_string(), true)
+    fake_server_with("127.0.0.1", r#"{"version":"0.40.17"}"#.to_string(), true)
 }
 
-fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, Seen) {
+fn fake_server_with(ip: &str, version: String, missing_until_pulled: bool) -> (String, Seen) {
     use std::io::{BufRead, Read, Write};
     let pulled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -779,6 +779,13 @@ fn fake_server_with(version: String, missing_until_pulled: bool) -> (String, See
                             "404 Not Found",
                             "{\"error\":\"model not found: docker.io/ai/refused-model\"}\n".to_string(),
                         )
+                    }
+                    ("POST", "/api/generate") if body.contains("\"missing-model\"") => (
+                        "404 Not Found",
+                        "{\"error\":\"model 'missing-model' not found\"}\n".to_string(),
+                    ),
+                    ("POST", "/api/generate") if body.contains("\"keep_alive\":0") => {
+                        ("200 OK", "{\"done\":true}\n".to_string())
                     }
                     ("POST", "/api/push") if body.contains("behind-a-proxy") => {
                         ("502 Bad Gateway", "<h1>Bad Gateway</h1>\n".to_string())
@@ -989,8 +996,19 @@ fn pull_reuses_an_ollama_at_llmman_host() {
 /// reach this machine's loopback.
 #[test]
 fn http_proxy_is_not_used_for_a_loopback_server() {
+    assert_http_proxy_is_not_used_at("127.0.0.1");
+}
+
+/// macOS gives its loopback interface 127.0.0.1 alone.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn http_proxy_is_not_used_for_another_loopback_address() {
+    assert_http_proxy_is_not_used_at("127.0.0.2");
+}
+
+fn assert_http_proxy_is_not_used_at(ip: &str) {
     let home = tempfile::tempdir().unwrap();
-    let (addr, seen) = fake_ollama();
+    let (addr, seen) = fake_server_with(ip, r#"{"version":"0.40.17"}"#.to_string(), false);
     let (proxy, proxied) = fake_ollama();
     let mut cmd = llmman_at(&addr, home.path());
     for name in ["NO_PROXY", "no_proxy", "http_proxy"] {
@@ -1047,6 +1065,59 @@ fn a_refused_pull_push_or_stop_prints_the_servers_message() {
     assert!(
         proxied.contains("server returned 502 Bad Gateway: <h1>Bad Gateway</h1>"),
         "{proxied}"
+    );
+}
+
+/// Each model is confirmed by the name typed, and one that is not known does
+/// not keep the others loaded.
+#[test]
+fn stop_takes_several_models_and_goes_on_past_an_unknown_one() {
+    let home = tempfile::tempdir().unwrap();
+    let stop = |models: &[&str]| {
+        let (addr, seen) = fake_ollama();
+        let out = llmman_at(&addr, home.path())
+            .arg("stop")
+            .args(models)
+            .output()
+            .unwrap();
+        let unloaded: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST /api/generate "))
+            .map(|body| {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["keep_alive"], 0);
+                body["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            unloaded,
+        )
+    };
+
+    let (code, stdout, stderr, unloaded) = stop(&["qwen3", "gemma4"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "Stopped qwen3\nStopped gemma4\n");
+    assert_eq!(unloaded, ["qwen3", "gemma4"]);
+
+    let (code, stdout, stderr, unloaded) = stop(&["missing-model", "gemma4"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "Stopped gemma4\n");
+    assert!(
+        stderr.contains("couldn't find model \"missing-model\" to stop"),
+        "{stderr}"
+    );
+    assert_eq!(unloaded, ["missing-model", "gemma4"]);
+
+    let (code, stdout, stderr, _) = stop(&["missing-model"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(
+        stderr.trim_end(),
+        "Error: couldn't find model \"missing-model\" to stop"
     );
 }
 
@@ -1471,6 +1542,23 @@ fn llama_cpp_assets_is_listed_in_the_help() {
         stdout.contains("--llama-cpp-version") && stdout.contains("--json"),
         "{stdout}"
     );
+}
+
+#[test]
+fn completion_prints_a_script_for_each_shell() {
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        let out = llmman()
+            .args(["completion", shell])
+            .output()
+            .expect("spawn llmman");
+        assert!(out.status.success(), "{shell}: {}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("llmman") && stdout.contains("pull"),
+            "{shell}: {stdout}"
+        );
+        assert!(!stdout.contains("store-serve"), "{shell}: hidden command");
+    }
 }
 
 /// Repo and pin errors come before any network access.
@@ -2016,24 +2104,79 @@ fn scan_resolves_a_model_in_the_local_store_and_scans_every_layer() {
         .any(|f| f["id"] == "LLMMAN-TEMPLATE-SSTI" && f["file"] == "tokenizer_config.json"));
 }
 
+fn store_with_tiny_gguf(
+    model: &str,
+    fields: &[(&str, &str)],
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    use llmman::storage::OciStore;
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(fields)).unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(src.path(), model, &Default::default(), true)
+        .unwrap();
+    (home, store_path)
+}
+
+#[test]
+fn show_missing_fields_leave_stdout_empty() {
+    let model = "docker.io/test/missing:latest";
+    let blank = [
+        ("general.license", "   "),
+        ("tokenizer.chat_template", "\n"),
+    ];
+    for fields in [&[][..], &blank[..]] {
+        let (home, store_path) = store_with_tiny_gguf(model, fields);
+        for (flag, field) in [
+            ("--license", "license text"),
+            ("--template", "chat template"),
+        ] {
+            let out = llmman_with_store(home.path(), &store_path)
+                .args(["show", flag, model])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(&format!("{model} has no {field}")), "{err}");
+        }
+    }
+}
+
+/// A blank LICENSE file and a blank `general.license` leave the license to the
+/// next place that names one.
+#[test]
+fn show_license_skips_blank_text() {
+    use llmman::storage::OciStore;
+    let model = "docker.io/test/blank-license:latest";
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let fields = [
+        ("general.license", " "),
+        ("general.license.name", "Apache 2.0"),
+    ];
+    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&fields)).unwrap();
+    std::fs::write(src.path().join("LICENSE"), "\n").unwrap();
+    let store_path = home.path().join("store");
+    OciStore::open(&store_path)
+        .unwrap()
+        .build(src.path(), model, &Default::default(), true)
+        .unwrap();
+    let out = llmman_with_store(home.path(), &store_path)
+        .args(["show", "--license", model])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Apache 2.0\n");
+}
+
 /// The ID `ls` shows names a stored model; a stored name wins over it, and
 /// an ID held by several tags is refused.
 #[test]
 fn stored_models_are_named_by_the_id_ls_shows() {
-    use llmman::storage::OciStore;
-    let home = tempfile::tempdir().unwrap();
-    let src = tempfile::tempdir().unwrap();
-    std::fs::write(src.path().join("model.gguf"), tiny_gguf(&[])).unwrap();
-    let store_path = home.path().join("store");
-    OciStore::open(&store_path)
-        .unwrap()
-        .build(
-            src.path(),
-            "docker.io/test/by-id:latest",
-            &Default::default(),
-            true,
-        )
-        .unwrap();
+    let (home, store_path) = store_with_tiny_gguf("docker.io/test/by-id:latest", &[]);
     let run = |args: &[&str]| {
         let out = llmman_with_store(home.path(), &store_path)
             .args(args)

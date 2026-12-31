@@ -49,6 +49,9 @@ pub struct LogArgs {
     /// One line per prompt: its abbreviated id and first line
     #[arg(long)]
     pub oneline: bool,
+    /// Print each prompt as a JSON line
+    #[arg(long, conflicts_with = "oneline")]
+    pub json: bool,
     /// Oldest first
     #[arg(long)]
     pub reverse: bool,
@@ -109,14 +112,22 @@ pub fn run(args: &LogArgs) -> anyhow::Result<()> {
         args,
         color,
         &mut false,
-    );
-    crate::pager::emit("log", &out, !args.no_pager)
+    )?;
+    crate::pager::emit("log", &out, !args.no_pager && !args.json)
 }
 
-fn render(entries: &[&Entry], args: &LogArgs, color: bool, has_output: &mut bool) -> String {
+fn render(
+    entries: &[&Entry],
+    args: &LogArgs,
+    color: bool,
+    has_output: &mut bool,
+) -> anyhow::Result<String> {
     let mut out = String::new();
     for entry in entries {
-        if args.oneline {
+        if args.json {
+            out.push_str(&serde_json::to_string(entry)?);
+            out.push('\n');
+        } else if args.oneline {
             oneline(entry, color, &mut out);
         } else {
             if *has_output {
@@ -126,7 +137,7 @@ fn render(entries: &[&Entry], args: &LogArgs, color: bool, has_output: &mut bool
         }
         *has_output = true;
     }
-    out
+    Ok(out)
 }
 
 fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyhow::Result<()> {
@@ -141,7 +152,7 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
             args,
             color,
             &mut has_output,
-        );
+        )?;
         if !write_follow(&out)? {
             return Ok(());
         }
@@ -156,7 +167,7 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     let entries = tail.read(path)?;
                     let shown: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
-                    let out = render(&shown, args, color, &mut has_output);
+                    let out = render(&shown, args, color, &mut has_output)?;
                     if !write_follow(&out)? {
                         return Ok(());
                     }
@@ -694,5 +705,53 @@ mod tests {
         assert!(patterns(&["(?P<x>a)".into(), "(?P<x>b)".into()], false).is_ok());
         assert!(patterns(&[], false).unwrap().is_none());
         assert!(patterns(&["(".into()], false).is_err());
+    }
+
+    fn json_args() -> LogArgs {
+        LogArgs {
+            follow: false,
+            max_count: None,
+            skip: 0,
+            since: None,
+            until: None,
+            model: Vec::new(),
+            grep: Vec::new(),
+            ignore_case: false,
+            oneline: false,
+            json: true,
+            reverse: false,
+            no_pager: false,
+        }
+    }
+
+    #[test]
+    fn json_writes_one_entry_per_line_with_full_prompt_and_no_color() {
+        let first = entry();
+        let second = Entry {
+            id: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            client: None,
+            ..entry()
+        };
+        let out = render(&[&first, &second], &json_args(), true, &mut false).unwrap();
+        assert!(!out.contains('\x1b'));
+        assert!(out.ends_with('\n'));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(r"\n"));
+        assert_eq!(serde_json::from_str::<Entry>(lines[0]).unwrap(), first);
+        assert_eq!(serde_json::from_str::<Entry>(lines[1]).unwrap(), second);
+    }
+
+    #[test]
+    fn json_conflicts_with_oneline() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            log: LogArgs,
+        }
+        assert!(Cli::try_parse_from(["llmman", "--json", "--oneline"]).is_err());
+        let parsed = Cli::try_parse_from(["llmman", "--json"]).unwrap();
+        assert!(parsed.log.json);
     }
 }

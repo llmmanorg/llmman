@@ -12,10 +12,10 @@ Use `llmman <command> --help` for details on a specific command.
 | `search`  | Search for models on Docker Hub and Hugging Face (Docker Hub results first), with a `FIT` column: how much of this machine's model memory each default download takes |
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)). `--json` prints the name, digest, size in bytes and modification time of each stored model |
 | `ps`      | List models currently loaded; `--json` for scripts |
-| `log`     | Show the prompts `serve` has seen, newest first, like `git log` |
+| `log`     | Show the prompts `serve` has seen, newest first, like `git log`; `--json` for scripts |
 | `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
-| `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services |
-| `stop`    | Stop (unload) a running model |
+| `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services; `--json` for scripts |
+| `stop`    | Stop (unload) one or more running models |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
 | `build`   | Package model files into a local OCI image; `--raw` stores each file without a tar wrapper, so the layer digest is the file's SHA-256, and `SOURCE_DATE_EPOCH` fixes the config timestamp for reproducible manifests (see [Building images](#building-images)) |
 | `push`    | Push a local image to a registry, or to another machine that runs llmman over ssh (`llmman push user@host:gemma4`; `--as NAME`, `--force`, `--dry-run`, `--quiet`, `--ssh-command`, `--remote-llmman`, see [ssh.md](ssh.md)) |
@@ -32,6 +32,54 @@ Use `llmman <command> --help` for details on a specific command.
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`, `--search`) a hosted provider or web search service |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
+| `completion` | Print a script that completes commands and flags in bash, zsh, fish, PowerShell or Elvish (see [Shell completion](#shell-completion)) |
+
+## Shell completion
+
+For bash (with its `bash-completion` package) and fish, save the script where the shell looks for it:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+llmman completion bash > ~/.local/share/bash-completion/completions/llmman
+
+mkdir -p ~/.config/fish/completions
+llmman completion fish > ~/.config/fish/completions/llmman.fish
+```
+
+For zsh, save the script in a directory of your own:
+
+```sh
+mkdir -p ~/.zfunc
+llmman completion zsh > ~/.zfunc/_llmman
+```
+
+Then add these lines to `~/.zshrc`. If it already runs `compinit`, only add the first one, above it:
+
+```sh
+fpath=(~/.zfunc $fpath)
+autoload -Uz compinit && compinit
+```
+
+After an update of llmman, save the script again to complete new commands and flags.
+
+For PowerShell, add this line to `$PROFILE`:
+
+```powershell
+llmman completion powershell | Out-String | Invoke-Expression
+```
+
+For Elvish, add this line to `~/.config/elvish/rc.elv`:
+
+```elvish
+eval (llmman completion elvish | slurp)
+```
+
+In PowerShell and Elvish, flags are completed only before the first argument: `llmman pull --`, not
+`llmman pull gemma4 --`.
+
+Registry-to-registry transfers show progress bars on terminal stderr. When
+stderr is redirected, they print per-blob byte counts and percentages at 10%
+steps or after 30 seconds of updates. Zero-byte blobs use the final summary.
 
 ## Exit codes
 
@@ -42,9 +90,12 @@ Use `llmman <command> --help` for details on a specific command.
 | `2` | A usage error, such as an unknown option. |
 
 * `list` exits `0` even when the local store is empty or no model matches.
+* `show` with `--license`, `--template` or `--verbose` exits `1` and leaves stdout empty
+  if the requested information is missing.
 * `config get` exits `1` if the key is unset.
 * `rm` exits `1` if any removal fails, even if it removed other models.
 * `ps` and `stop` exit `1` if the server is not running.
+* `stop` exits `1` if any model could not be stopped, even if it stopped others.
 * `launch` exits `1` if setup fails, for example during OpenClaw onboarding. Once the main
   agent starts, `launch` passes through its exit code and stderr. The agent can exit `1`
   without printing `Error:` or use `2` for its own errors.

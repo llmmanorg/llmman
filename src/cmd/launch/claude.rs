@@ -7,8 +7,8 @@ use super::common;
 use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::{Addition, Optimizer};
 use super::{
-    before_terminator, exec_with_env_removing, find_on_path, has_flag, has_forwarded_model_flag,
-    server, UNKNOWN_CONTEXT_WINDOW,
+    before_terminator, exec_with_env_removing, has_flag, has_forwarded_model_flag, server,
+    UNKNOWN_CONTEXT_WINDOW,
 };
 
 /// The model claude last ran, which `/model` saved to its user settings.
@@ -73,7 +73,8 @@ pub(super) fn launch_claude(
     extra_args: &[String],
     optimizer: Optimizer,
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("claude").ok_or_else(|| super::not_installed("claude"))?;
+    let bin = common::find_on_path_or_local_bin("claude")
+        .ok_or_else(|| super::not_installed("claude"))?;
     let added = optimizer.addition("claude")?;
     let server = added.server.clone().unwrap_or_else(server);
     let session_model = session_model(model, extra_args);

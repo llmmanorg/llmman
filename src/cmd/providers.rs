@@ -21,6 +21,10 @@ pub struct ProvidersArgs {
     /// Do not pipe the output into a pager
     #[arg(long)]
     pub no_pager: bool,
+
+    /// Print the providers as JSON
+    #[arg(long, conflicts_with = "search")]
+    pub json: bool,
 }
 
 pub fn run(args: &ProvidersArgs) -> anyhow::Result<()> {
@@ -34,6 +38,10 @@ pub fn run(args: &ProvidersArgs) -> anyhow::Result<()> {
     }
 
     let shown = daemon::providers()?;
+
+    if args.json {
+        return crate::pager::emit("providers", &providers_json(&shown)?, false);
+    }
 
     if shown.is_empty() {
         // A header with no rows would read as "there are none".
@@ -182,6 +190,25 @@ fn with_kind(base: &str, credential: Option<&daemon::CredentialStatus>) -> Strin
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderJson<'a> {
+    #[serde(flatten)]
+    summary: &'a ProviderSummary,
+    key_here: bool,
+}
+
+fn providers_json(providers: &[ProviderSummary]) -> anyhow::Result<String> {
+    let rows: Vec<_> = providers
+        .iter()
+        .map(|summary| ProviderJson {
+            summary,
+            key_here: summary.key_here(),
+        })
+        .collect();
+    Ok(format!("{}\n", serde_json::to_string_pretty(&rows)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +252,69 @@ mod tests {
         p.key_set = true;
         p.key_usable = true;
         assert_eq!(key_status(&p), "set");
+    }
+
+    #[test]
+    fn providers_json_uses_camel_case_and_only_status_fields() {
+        let mut p = summary("llmman-test-provider", "Test");
+        p.key_set = true;
+        p.key_usable = true;
+        p.models = 42;
+        p.credential = Some(daemon::CredentialStatus {
+            kind: "oauth".to_string(),
+            state: "ready".to_string(),
+            expires_at_ms: Some(1234),
+        });
+
+        let out = providers_json(&[p]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{
+                "id": "llmman-test-provider",
+                "name": "Test",
+                "keyEnv": "LLMMAN_TEST_PROVIDER_KEY_UNSET",
+                "keySet": true,
+                "keyUsable": true,
+                "keyOptional": false,
+                "keyHere": false,
+                "credential": {
+                    "kind": "oauth",
+                    "state": "ready",
+                    "expiresAtMs": 1234
+                },
+                "models": 42
+            }])
+        );
+
+        // Deserializing snake_case from the daemon still works unchanged.
+        let wire = r#"{"id":"openai","name":"OpenAI","key_env":"OPENAI_API_KEY",
+            "key_set":true,"key_usable":true,"key_optional":false,
+            "credential":{"kind":"env","state":"ready","expires_at_ms":99},"models":1}"#;
+        let round: ProviderSummary = serde_json::from_str(wire).unwrap();
+        assert_eq!(round.key_env.as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(round.credential.unwrap().expires_at_ms, Some(99));
+    }
+
+    #[test]
+    fn providers_json_prints_an_empty_list() {
+        assert_eq!(providers_json(&[]).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn json_conflicts_with_search() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            providers: ProvidersArgs,
+        }
+        assert!(Cli::try_parse_from(["llmman", "--json", "--search"]).is_err());
+        assert!(
+            Cli::try_parse_from(["llmman", "--json"])
+                .unwrap()
+                .providers
+                .json
+        );
     }
 }

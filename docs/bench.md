@@ -84,7 +84,8 @@ Responses requests are not read.
 | `LONGEST` | The longest prompt. A slot's context must hold it plus `--max-tokens`. |
 | `CACHED tok` | Prompt tokens the server took from its prefix cache. `unknown` when it does not say; `>=` when only some replies did. |
 
-`--format csv` and `--format json` have the same numbers, and JSON the time to
+`--format markdown` prints the same table as Markdown, for pasting into an
+issue or chat. `--format csv` and `--format json` have the same numbers, and JSON the time to
 the end of a reply (`reply_p50_ms`, `reply_p95_ms`). The exit status is 1
 when a request failed: the level then had less load than it says.
 

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use toml_edit::{DocumentMut, Item};
 
+use super::common;
 use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::Optimizer;
-use super::{exec_with_env, find_on_path, server, UNKNOWN_CONTEXT_WINDOW};
+use super::{exec_with_env, server, UNKNOWN_CONTEXT_WINDOW};
 
 /// codex: a provider named `llmman` at our /v1 endpoint, set by `-c`
 /// overrides, `api_key` as OPENAI_API_KEY and, for a launch with a model, a
@@ -45,7 +46,8 @@ pub(super) fn launch_codex(
     // @openai/codex` installs a "codex.cmd" shim on Windows, not a
     // "codex.exe", every real Windows codex launch failed with "program
     // not found" — a real E2E-verified failure, not a theoretical one.
-    let bin = find_on_path("codex").ok_or_else(|| super::not_installed("codex"))?;
+    let bin =
+        common::find_on_path_or_local_bin("codex").ok_or_else(|| super::not_installed("codex"))?;
 
     let args = codex_args(
         model,

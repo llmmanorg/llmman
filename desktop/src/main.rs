@@ -1,5 +1,5 @@
-//! llmman's tray icon: a left click opens the web UI, Quit is the only menu
-//! item, and `llmman serve` is kept running behind it.
+//! llmman's tray icon: a left click opens the web UI, the menu has Open llmman
+//! and Quit, and `llmman serve` is kept running behind it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

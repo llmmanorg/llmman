@@ -719,6 +719,7 @@ installed:
 You can also use `claude-code`, `gemini-cli`, `antigravity`, `qwen-code`,
 `kimi-code`, `kimi-cli`, `mistral-vibe`, `grok-build`, `hermes-agent` and
 `deepseek-harness` in `llmman launch` and `[launch.<name>]` settings.
+Run `llmman launch --help` to see which integration each alias selects.
 
 Any extra arguments after `--` are forwarded to the integration's own CLI.
 

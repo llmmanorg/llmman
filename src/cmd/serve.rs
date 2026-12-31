@@ -76,8 +76,8 @@ use crate::wire::gemini::gemini_method;
 use apierror::{Checked, Json};
 pub(crate) use backend::find_free_port;
 use backend::{
-    backend_json, ds4_context_length, gguf_arm, gguf_engine_from_env, gguf_goes_to_ds4,
-    llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
+    backend_json, ds4_context_length, failed_for_memory, gguf_arm, gguf_engine_from_env,
+    gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
     sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
     spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
     tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args,
@@ -88,12 +88,11 @@ pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
     backend_ctx_size, container_cpu_limit, effective_num_parallel,
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
-    gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, looks_like_oom,
-    max_loaded_models_from_env, max_queue_from_env, metrics_access_from_env,
-    metrics_forced_from_env, next_ctx_size_after_oom, num_parallel_from_env,
-    num_thread_oversubscription_warning, sched_spread_from_env, supports_context_shift,
-    threads_from_env_or_host, tls_from_env, whole_prompt_batch, MetricsAccess,
-    MAX_CTX_SHRINK_ATTEMPTS,
+    gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, max_loaded_models_from_env,
+    max_queue_from_env, metrics_access_from_env, metrics_forced_from_env, next_ctx_size_after_oom,
+    num_parallel_from_env, num_thread_oversubscription_warning, sched_spread_from_env,
+    supports_context_shift, threads_from_env_or_host, tls_from_env, whole_prompt_batch,
+    MetricsAccess, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_pinned_gemini, routed_model};
@@ -105,9 +104,10 @@ use ollama::{
 };
 use openai::{
     handle_openai_chat, handle_openai_completions, handle_openai_embeddings, handle_openai_images,
-    handle_openai_model, handle_openai_models, handle_openai_speech, handle_openai_systemone,
-    handle_openai_transcriptions, handle_openai_translations, handle_openai_video_get,
-    handle_openai_videos, handle_tts, local_engine, TRANSCRIPTION_BODY_LIMIT_BYTES,
+    handle_openai_model, handle_openai_models, handle_openai_rerank, handle_openai_speech,
+    handle_openai_systemone, handle_openai_transcriptions, handle_openai_translations,
+    handle_openai_video_get, handle_openai_videos, handle_tts, local_engine,
+    TRANSCRIPTION_BODY_LIMIT_BYTES,
 };
 use relay::proxy;
 pub use runtime::Runtime;
@@ -146,7 +146,7 @@ Environment Variables:
       LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
       LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
       LLMMAN_RANGE_STREAMS           Connections used to download one large file over plain HTTP (default 4, at most 16; 0 or 1: one)
-      LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
+      LLMMAN_MAX_QUEUE               Maximum number of requests waiting for a model to load (default 512)
       LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics: 1 or 0 (default: on a loopback bind or with API keys)
       LLMMAN_MODELS                  The path to the models directory
       LLMMAN_MODEL_DIRS              Comma-separated NAME=/absolute/directory models to serve where they are, without importing them
@@ -2544,7 +2544,7 @@ async fn resolve_remote_target(
 ///
 /// `request_threads` is the caller's Ollama `options.num_thread` (see
 /// [`ollama::opt_num_thread`]); `None` from every surface without an Ollama
-/// options blob (OpenAI-compat, Anthropic, embeddings, preload).
+/// options blob (OpenAI-compat, Anthropic, preload).
 /// Precedence for the thread count a local llama-server ends up with:
 /// request option > `LLAMA_ARG_THREADS` > the derived `state.threads`
 /// (see [`threads_from_env_or_host`]) > llama-server's own
@@ -2989,6 +2989,7 @@ async fn resolve_target(
     let trained_ctx = gguf_info.as_ref().and_then(gguf_trained_ctx);
     // `Some` marks an embedding model; see embedding_model_ctx.
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
+    let reranker = gguf_info.as_ref().is_some_and(|info| info.is_reranker());
     // Both refused before anything is evicted or spawned.
     let decision = gguf_info.as_ref().is_some_and(|info| info.is_decision());
     // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
@@ -3170,6 +3171,7 @@ async fn resolve_target(
             split_mode,
             num_parallel,
             embeddings: embedding_ctx.is_some(),
+            reranking: reranker,
             batch_size: whole_prompt_batch(
                 embedding_ctx.is_some(),
                 decision,
@@ -3439,7 +3441,7 @@ async fn resolve_target(
         match ready {
             Ok(()) => break,
             // Only prompts that arrive together need it: the first to go.
-            Err(e) if full_window && looks_like_oom(&e.to_string()) => {
+            Err(e) if full_window && failed_for_memory(&e) => {
                 let _ = process.stop_and_wait().await;
                 eprintln!("[llmman] {model_ref}: loading it without --swa-full: {e:#}");
                 full_window = false;
@@ -3449,8 +3451,7 @@ async fn resolve_target(
             // on the model itself would only come again, unless it is memory.
             Err(e)
                 if default_draft
-                    && (looks_like_oom(&e.to_string())
-                        || !tail.is_some_and(|t| t.model_failed())) =>
+                    && (failed_for_memory(&e) || !tail.is_some_and(|t| t.model_failed())) =>
             {
                 let _ = process.stop_and_wait().await;
                 eprintln!(
@@ -3475,7 +3476,7 @@ async fn resolve_target(
                 return Err(e.into());
             }
             Err(e) => {
-                let looks_oom = oom_retryable && looks_like_oom(&e.to_string());
+                let looks_oom = oom_retryable && failed_for_memory(&e);
                 if !looks_oom {
                     // A container that only fails hardened (a store
                     // written with umask 077 behind `--cap-drop all`)
@@ -3572,13 +3573,6 @@ async fn resolve_target(
             }
         }
     }
-    eprintln!("[llmman] {model_ref} ready on port {port}");
-    if let Some(n) = state.0.num_parallel {
-        let note = backend::num_parallel_note(process.engine(), n, backend::extra_args_from_env);
-        if let Some(note) = note {
-            eprintln!("[llmman] {model_ref}: {note}");
-        }
-    }
 
     // See RunningModel::backend_model_path.
     let backend_model_path = match process.engine() {
@@ -3633,6 +3627,21 @@ async fn resolve_target(
             configured_window
         ),
     );
+    eprintln!(
+        "[llmman] {}",
+        ready_line(
+            model_ref,
+            port,
+            parallel_slots,
+            reported_context(&model_facts)
+        )
+    );
+    if let Some(n) = state.0.num_parallel {
+        let note = backend::num_parallel_note(process.engine(), n, backend::extra_args_from_env);
+        if let Some(note) = note {
+            eprintln!("[llmman] {model_ref}: {note}");
+        }
+    }
     let mut mgr = state.0.manager.lock().await;
     let runner_id = sched::next_runner_id();
     mgr.running.insert(
@@ -3677,6 +3686,30 @@ async fn resolve_target(
         Target::Local(port),
         ActivityGuard::for_runner(state, model_ref, runner_id),
     ))
+}
+
+/// The context each request gets, as the backend reported it in `facts`
+/// ([`resolve_model_facts`]). Not the configured window: the user's own
+/// backend arguments can override that one.
+fn reported_context(facts: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    facts
+        .get("context_length")
+        .or_else(|| facts.get("meta")?.get("n_ctx"))?
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+/// The log line for a finished load: how many requests the model serves at
+/// once and the context each of them gets, leaving out what is not known.
+fn ready_line(model_ref: &str, port: u16, slots: Option<u32>, context: Option<u64>) -> String {
+    let slots = slots.map(|n| format!("{n} slot{}", if n == 1 { "" } else { "s" }));
+    let context = context.map(|n| format!("context {n}"));
+    let known: Vec<String> = slots.into_iter().chain(context).collect();
+    let line = format!("{model_ref} ready on port {port}");
+    if known.is_empty() {
+        return line;
+    }
+    format!("{line} ({})", known.join(", "))
 }
 
 /// The window for local budgeting and the fields to show in `/v1/models`.
@@ -5853,6 +5886,7 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         .route("/v1/models", get(handle_openai_models))
         .route("/v1/models/*model", get(handle_openai_model))
         .route("/v1/embeddings", post(handle_openai_embeddings))
+        .route("/v1/rerank", post(handle_openai_rerank))
         .route(
             "/v1/systemone",
             post(handle_openai_systemone).layer(DefaultBodyLimit::max(GENERATION_BODY_LIMIT_BYTES)),

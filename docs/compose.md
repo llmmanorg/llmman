@@ -29,16 +29,41 @@ To have the daemon check keys itself, clear that and set the keys —
 then asks for one.
 
 The service runs the published `ai/llmman:server` image
-([backends.md](backends.md#in-a-container)). Pin a release, or pick a GPU
-variant, with `LLMMAN_TAG`:
+([backends.md](backends.md#in-a-container)), the CPU variant. Pin a release
+with `LLMMAN_TAG`:
 
 ```sh
 LLMMAN_TAG=server-0.1.400 docker compose -f examples/compose/compose.yaml up
 ```
 
+To run the model on a GPU, add the matching overlay next to
+`compose.yaml`, which switches the image to the GPU variant and gives the
+container the device it needs (the same flags llmman itself passes, see
+[`src/container.rs`](../src/container.rs)):
+
+```sh
+# NVIDIA (needs the NVIDIA Container Toolkit on the host;
+# for a CUDA 13 driver: LLMMAN_TAG=server-cuda13)
+docker compose -f examples/compose/compose.yaml \
+  -f examples/compose/compose.cuda.yaml up
+
+# AMD ROCm (x86_64 only; needs the amdgpu driver, with /dev/kfd and /dev/dri,
+# on the host)
+docker compose -f examples/compose/compose.yaml \
+  -f examples/compose/compose.rocm.yaml up
+
+# Vulkan (AMD or Intel; on NVIDIA use the CUDA overlay)
+docker compose -f examples/compose/compose.yaml \
+  -f examples/compose/compose.vulkan.yaml up
+```
+
+Each overlay still honors `LLMMAN_TAG`, so a GPU variant can be pinned to a
+release the same way, e.g. `LLMMAN_TAG=server-cuda-0.1.981`.
+
 To upgrade, run `docker compose -f examples/compose/compose.yaml pull` then
 `up -d`, which recreates the service with its environment; `restart` reuses the
-old image.
+old image. Give both commands the same `-f` overlay and `LLMMAN_TAG`, if any:
+without them the service goes back to the CPU image.
 
 The `llmman-data` volume is mounted at `/root/.local/share/llmman`, the store
 and cache's default location. Remove the deployment while retaining its models

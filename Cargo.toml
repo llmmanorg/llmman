@@ -102,6 +102,7 @@ required-features = ["daemon"]
 [dependencies]
 # `env`: `serve --runtime` doubles as LLMMAN_RUNTIME (cmd::serve::runtime).
 clap       = { version = "4", features = ["derive", "env", "wrap_help"], optional = true }
+clap_complete = { version = "4", optional = true }
 serde      = { version = "1", features = ["derive"] }
 # `preserve_order`: a model fills a schema in the order it is written. Remove
 # from a `Map` with `shift_remove`: `remove` moves the last member up.
@@ -240,6 +241,7 @@ daemon = [
 	"client",
 	"sigv4",
 	"dep:clap",
+	"dep:clap_complete",
 	"dep:yaml_serde",
 	"dep:sha2",
 	"dep:hex",

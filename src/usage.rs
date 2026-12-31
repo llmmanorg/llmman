@@ -343,7 +343,9 @@ impl Dialect {
     pub fn of_route(route: &str) -> Option<Self> {
         match route {
             "/api/chat" | "/api/generate" | "/api/embed" => Some(Self::Ollama),
-            "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" => Some(Self::OpenAi),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/rerank" => {
+                Some(Self::OpenAi)
+            }
             "/v1/messages" => Some(Self::Anthropic),
             "/v1/responses" => Some(Self::Responses),
             "/gemini/:model/*gemini_path" => Some(Self::Gemini),

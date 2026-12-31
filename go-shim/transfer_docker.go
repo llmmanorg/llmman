@@ -205,6 +205,10 @@ func streamBlobFromFetcher(ctx context.Context, fetcher remotes.Fetcher, pusher 
 		if err != nil {
 			return nil, fmt.Errorf("fetch %s: %w", desc.Digest, err)
 		}
-		return newStallReadCloser(rc, dlStallTimeout, cancel), nil
+		r := newStallReadCloser(rc, dlStallTimeout, cancel)
+		if progress := newTransferProgress("Transferring "+shortDigest(desc.Digest), desc.Size); progress != nil {
+			return &transferProgressReader{ReadCloser: r, progress: progress}, nil
+		}
+		return r, nil
 	})
 }

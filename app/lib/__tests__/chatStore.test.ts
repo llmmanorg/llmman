@@ -21,7 +21,7 @@ import {
   stop,
 } from "../chatStore";
 import { loadConversation, newConversation } from "../conversations";
-import { getDraft, setDraft } from "../drafts";
+import { attachToDraft, getDraft, setDraft } from "../drafts";
 import { adoptTemporary, endTemporary } from "../temporaryChat";
 
 jest.mock("expo-crypto", () => {
@@ -144,7 +144,7 @@ it("words a rejected key and a dead connection the way the Models tab does", asy
     server: { name: "studio", url: URL },
   });
   expect(state(id).conv!.messages[1]).toMatchObject({
-    error: "studio rejected this phone's API key. Check it against LLMMAN_API_KEYS on the computer.",
+    error: "studio rejected this device's API key. Check it against LLMMAN_API_KEYS on the computer.",
     errorDetail: expect.stringMatching(/requires an API key/),
     keyRejected: true,
   });
@@ -156,7 +156,7 @@ it("words a rejected key and a dead connection the way the Models tab does", asy
   await send(new ApiClient({ url: URL }, down), id2, "hi");
   const msg = state(id2).conv!.messages[1]!;
   expect(msg.error).toBe(
-    "10.0.0.5:17434 isn't answering. Is llmman serve running there, and is this phone on the same network?",
+    "10.0.0.5:17434 isn't answering. Is llmman serve running there, and is this device on the same network?",
   );
   expect(msg.errorDetail).toMatch(/Promise\.swift/);
   expect(msg).not.toHaveProperty("keyRejected");
@@ -254,6 +254,40 @@ it("edits a user message: the conversation is cut there and its text comes back"
   // Not a reply, and not past the end.
   expect(await editFrom(id, 1)).toBeNull();
   expect(await editFrom(id, 9)).toBeNull();
+});
+
+it("installs the edited draft before storage finishes and keeps later typing", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const images = ["data:image/png;base64,YQ=="];
+  const files = [{ name: "note.txt", text: "abc", bytes: 3, truncated: false }];
+  await send(new ApiClient({ url: URL }, fetch), id, "edit me", {}, images, { files });
+  const { promise, resolve } = Promise.withResolvers<string[]>();
+  const previous = attachToDraft(
+    id,
+    () => promise,
+    (_, added) => setDraft(id, { images: added }),
+  );
+
+  const saving = editFrom(id, 0);
+  expect(getDraft(id)).toEqual({ text: "edit me", images, files });
+  setDraft(id, { text: "new text" });
+  resolve(["old selection"]);
+  await Promise.all([saving, previous]);
+  expect(getDraft(id)).toEqual({ text: "new text", images, files });
+});
+
+it("does not bring back a draft dropped while an edit is saving", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const client = new ApiClient({ url: URL }, fetch);
+  await send(client, id, "first");
+  await send(client, id, "second");
+  const saving = editFrom(id, 2);
+  expect(getDraft(id)?.text).toBe("second");
+  dropConversation(id);
+  await saving;
+  expect(getDraft(id)).toBeUndefined();
 });
 
 it("editing the first message leaves an empty chat, removed from storage", async () => {

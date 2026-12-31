@@ -910,6 +910,17 @@ fn verify_args(
     args
 }
 
+/// The flag [`LlamaOptions::embeddings`] and [`LlamaOptions::reranking`]
+/// start llama-server with. `--reranking` covers `--embeddings` and sets the
+/// pooling `/v1/rerank` needs, so a reranker gets it alone.
+pub(crate) fn pooling_flag(embeddings: bool, reranking: bool) -> Option<&'static str> {
+    match (reranking, embeddings) {
+        (true, _) => Some("--reranking"),
+        (false, true) => Some("--embeddings"),
+        (false, false) => None,
+    }
+}
+
 /// Every `llama-server` knob `cmd::serve` resolves once per load and
 /// forwards identically to both a local child
 /// (`cmd::serve::backend::spawn_llama_server`) and a containerized one ([`spawn`]).
@@ -952,6 +963,10 @@ pub struct LlamaOptions<'a> {
     /// `cmd::serve::config::embedding_model_ctx`) gets 501 on `/v1/embeddings`
     /// without it.
     pub embeddings: bool,
+
+    /// `--reranking`, in place of `--embeddings`: a reranker (see
+    /// [`crate::gguf::Info::is_reranker`]) gets 501 on `/v1/rerank` without it.
+    pub reranking: bool,
 
     /// `-b`/`-ub`, for an embedding or decision model (see
     /// `cmd::serve::config::whole_prompt_batch`): llama-server needs a whole
@@ -1072,6 +1087,7 @@ fn llama_run_args(
         split_mode,
         num_parallel,
         embeddings,
+        reranking,
         batch_size,
         threads,
         cpus,
@@ -1152,8 +1168,8 @@ fn llama_run_args(
         args.push("--parallel".into());
         args.push(n.to_string());
     }
-    if embeddings {
-        args.push("--embeddings".into());
+    if let Some(flag) = pooling_flag(embeddings, reranking) {
+        args.push(flag.into());
     }
     if let Some(n) = batch_size {
         args.push("-b".into());
@@ -3556,6 +3572,7 @@ mod tests {
             split_mode: None,
             num_parallel: None,
             embeddings: false,
+            reranking: false,
             batch_size: None,
             threads: None,
             cpus: Some(2.0),
@@ -3842,6 +3859,7 @@ mod tests {
             split_mode: None,
             num_parallel: None,
             embeddings: false,
+            reranking: false,
             batch_size: None,
             threads,
             cpus,
@@ -3887,6 +3905,7 @@ mod tests {
             split_mode: None,
             num_parallel: None,
             embeddings: false,
+            reranking: false,
             batch_size: None,
             threads: None,
             cpus: None,
@@ -3911,6 +3930,47 @@ mod tests {
     }
 
     #[test]
+    fn llama_container_gets_reranking_in_place_of_embeddings() {
+        let args = |embeddings, reranking| {
+            let opts = LlamaOptions {
+                port: 8080,
+                ctx_size: None,
+                flash_attention: None,
+                kv_cache_type: None,
+                context_shift: true,
+                split_mode: None,
+                num_parallel: None,
+                embeddings,
+                reranking,
+                batch_size: None,
+                threads: None,
+                cpus: None,
+                hardened: false,
+                draft: None,
+                extra_args: &[],
+            };
+            let args = llama_run_args(
+                GpuBackend::Cpu,
+                "ghcr.io/ggml-org/llama.cpp:server".into(),
+                "/cache/blobs",
+                "sha256-abc",
+                None,
+                None,
+                &[],
+                opts,
+                None,
+            );
+            let pooling = |arg: &String| matches!(arg.as_str(), "--embeddings" | "--reranking");
+            args.into_iter().filter(pooling).collect::<Vec<_>>()
+        };
+        assert_eq!(args(false, false), [""; 0]);
+        assert_eq!(args(true, false), ["--embeddings"]);
+        // A reranker is a pooling model too, and gets the one flag.
+        assert_eq!(args(true, true), ["--reranking"]);
+        assert_eq!(args(false, true), ["--reranking"]);
+    }
+
+    #[test]
     fn an_image_identity_leaves_out_the_registry() {
         let digest = format!("sha256:{}", "a".repeat(64));
         assert_eq!(
@@ -3932,6 +3992,7 @@ mod tests {
             split_mode: None,
             num_parallel: None,
             embeddings: false,
+            reranking: false,
             batch_size: None,
             threads: Some(2),
             cpus: None,
@@ -4027,6 +4088,7 @@ mod tests {
             split_mode: None,
             num_parallel: None,
             embeddings: false,
+            reranking: false,
             batch_size: None,
             threads: None,
             cpus: None,

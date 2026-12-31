@@ -74,6 +74,8 @@ binary (best effort) needs glibc 2.35.
 irm https://llmmanorg.github.io/install.ps1 | iex
 ```
 
+If your agent runs in Linux, see [WSL2 with an NVIDIA GPU](docs/wsl.md).
+
 **Homebrew:**
 
 ```sh
@@ -690,12 +692,15 @@ The modules, the extension points and how to add a dialect or a wire are in
 
 | | |
 |---|---|
+| [docs/troubleshooting.md](docs/troubleshooting.md) | When the first run goes wrong: symptoms, causes and fixes |
 | [docs/commands.md](docs/commands.md) | Every subcommand, one line each |
 | [docs/api.md](docs/api.md) | Every HTTP endpoint, and per-API notes |
 | [Python examples](examples/python/) | Chat, streaming, tool calls and embeddings with the OpenAI client |
 | [docs/aggregation.md](docs/aggregation.md) | Pooling several machines into one endpoint |
 | [docs/android.md](docs/android.md) | The Android app: install, what runs on the phone, building the APK |
 | [docs/backends.md](docs/backends.md) | llama.cpp, vLLM, SGLang, MLX, containers, and building from source |
+| [docs/intel-gpu.md](docs/intel-gpu.md) | Discrete Intel Arc and integrated GPUs (Intel or AMD) through Vulkan |
+| [docs/wsl.md](docs/wsl.md) | Run llmman on Windows with WSL2 and an NVIDIA GPU |
 | [docs/compose.md](docs/compose.md) | Compose deployment behind a gateway, with persistent model storage |
 | [docs/kubernetes.md](docs/kubernetes.md) | The CSI driver that mounts ModelPack models into pods, and its Helm chart |
 | [docs/configuration.md](docs/configuration.md) | `llmman.conf`, `llmman config`, registry mirrors, environment variables, store layout |

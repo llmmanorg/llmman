@@ -3,7 +3,7 @@
 import * as Haptics from "expo-haptics";
 import { router, Stack } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FlatList,
   Platform,
@@ -11,6 +11,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type NativeScrollEvent,
   type NativeSyntheticEvent,
   type TextInputInstance,
   type TextInputKeyPressEvent,
@@ -41,10 +42,9 @@ import {
   stop,
   useConversation,
 } from "@/lib/chatStore";
-import { clearDraft, getDraft, setDraft as saveDraft } from "@/lib/drafts";
+import { attachToDraft, clearDraft, getDraft, setDraft, useDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/errorText";
-import { pickTextFiles, readTextFiles } from "@/lib/fileAttach";
-import { MAX_FILES, type AttachedFile } from "@/lib/files";
+import { fitTextFiles, pickTextFiles, readTextFiles, type PickedFiles } from "@/lib/fileAttach";
 import { optionsFor, PLACEHOLDERS, type MediaKind } from "@/lib/media";
 import type { Modification } from "@/lib/modify";
 import { isAvailable } from "@/lib/modelName";
@@ -104,18 +104,36 @@ export function ChatScreen({
   useEffect(() => {
     if (known && focused && conv) void activate(conv.server);
   }, [known, focused, conv, activate]);
-  const [draft, setDraft] = useState(() => initialDraft ?? getDraft(id)?.text ?? "");
-  const [images, setImages] = useState<string[]>(() => getDraft(id)?.images ?? []);
-  const [files, setFiles] = useState<AttachedFile[]>(() => getDraft(id)?.files ?? []);
+  const autoSent = useRef(false);
+  const { text: draft, images, files, attaching } = useDraft(id);
+  const setText = (text: string | ((previous: string) => string)) =>
+    setDraft(id, { text: typeof text === "function" ? text(getDraft(id)?.text ?? "") : text });
   useEffect(() => {
-    saveDraft(id, { text: draft, images, files });
-  }, [id, draft, images, files]);
-  const [attaching, setAttaching] = useState(false);
+    if (initialDraft !== undefined && !autoSent.current) setDraft(id, { text: initialDraft });
+  }, [id, initialDraft]);
   const [sheet, setSheet] = useState(false);
   const [missing, setMissing] = useState(false);
   // Not kept: a new chat starts in Chat (the home screen remounts this per chat).
   const [picked, setPicked] = useState<PromptMode>("chat");
   const composer = useRef<TextInputInstance>(null);
+  const list = useRef<FlatList<NonNullable<typeof conv>["messages"][number]>>(null);
+  const [showJump, setShowJump] = useState(false);
+  const wasAway = useRef(false);
+
+  const attachList = useCallback((instance: typeof list.current) => {
+    list.current = instance;
+    if (instance && wasAway.current) {
+      wasAway.current = false;
+      setShowJump(false);
+    }
+  }, []);
+
+  function onScroll(e: NativeSyntheticEvent<NativeScrollEvent>) {
+    const away = e.nativeEvent.contentOffset.y > JUMP_THRESHOLD;
+    if (away === wasAway.current) return;
+    wasAway.current = away;
+    setShowJump(away);
+  }
   const wide = useWide();
 
   useEffect(() => {
@@ -166,9 +184,9 @@ export function ChatScreen({
   const tasksBefore = useRef<number | null>(null);
   useEffect(() => {
     if (!focused || tasksBefore.current === null) return;
-    if (getTasks().length > tasksBefore.current) setDraft("");
+    if (getTasks().length > tasksBefore.current) setDraft(id, { text: "" });
     tasksBefore.current = null;
-  }, [focused]);
+  }, [focused, id]);
 
   // Task mode: the text goes to the New task form; nothing is sent until it is saved there.
   const startTask = () => {
@@ -188,19 +206,15 @@ export function ChatScreen({
     if (!client || !model || (!text.trim() && !withImages.length && !withFiles.length) || busy || !conv)
       return;
     if (withImages.length && !canAttach) return;
-    // The first send can open the chat at its new address before the effect runs.
     clearDraft(id);
-    setDraft("");
-    setImages([]);
-    setFiles([]);
     if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    list.current?.scrollToOffset({ offset: 0, animated: true });
     void send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
       models.markLoaded(model),
     );
   };
 
   // A link's prompt (llmman://new?prompt=…&send=1) is sent once the chat can take it.
-  const autoSent = useRef(false);
   useEffect(() => {
     if (!autoSend || autoSent.current || !initialDraft || !client || !model || !conv) return;
     autoSent.current = true;
@@ -211,12 +225,7 @@ export function ChatScreen({
 
   const edit = async (index: number) => {
     if (!conv) return;
-    const back = await editFrom(conv.id, index);
-    if (!back) return;
-    setDraft(back.text);
-    setImages(back.images);
-    setFiles(back.files ?? []);
-    composer.current?.focus();
+    if (await editFrom(conv.id, index)) composer.current?.focus();
   };
 
   // A chat whose model the server no longer offers says so, as the web UI does.
@@ -229,29 +238,17 @@ export function ChatScreen({
     !models.loading &&
     !isAvailable(model, models.local, models.providers);
 
-  const attach = async (what: string, run: () => Promise<void>) => {
-    setAttaching(true);
-    try {
-      await run();
-    } catch (e) {
-      alert(`Could not attach the ${what}`, errorText(e));
-    } finally {
-      setAttaching(false);
-    }
-  };
-
   const addImages = (load: () => Promise<string[]>) =>
-    attach("image", async () => {
-      const added = await load();
-      setImages((list) => [...list, ...added].slice(0, MAX_IMAGES));
-    });
+    attachToDraft(id, load, (current, added) => {
+      if (added.length) setDraft(id, { images: [...current.images, ...added].slice(0, MAX_IMAGES) });
+    }).catch((e) => alert("Could not attach the image", errorText(e)));
 
-  const addFiles = (load: (have: AttachedFile[]) => Promise<{ files: AttachedFile[]; problems: string[] }>) =>
-    attach("file", async () => {
-      const { files: added, problems } = await load(files);
-      if (added.length) setFiles((list) => [...list, ...added].slice(0, MAX_FILES));
+  const addFiles = (load: () => Promise<PickedFiles>) =>
+    attachToDraft(id, load, (current, picked) => {
+      const { files: added, problems } = fitTextFiles(picked, current.files);
+      if (added.length) setDraft(id, { files: [...current.files, ...added] });
       if (problems.length) alert("Some files were not attached", problems.join("\n"));
-    });
+    }).catch((e) => alert("Could not attach the file", errorText(e)));
 
   // The web also takes a pasted or dropped image or text file, as long as this chat is on screen.
   useEffect(() => {
@@ -275,10 +272,9 @@ export function ChatScreen({
           ),
         );
       if (others.length)
-        void addFiles((have) =>
+        void addFiles(() =>
           readTextFiles(
             others.map((f) => ({ name: f.name, size: f.size, mimeType: f.type, text: () => f.text() })),
-            have,
           ),
         );
       return true;
@@ -300,9 +296,9 @@ export function ChatScreen({
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("drop", onDrop);
     };
-    // The handlers read the lists as they are when a file arrives.
+    // The handlers only need to change with the chat or its attachment capabilities.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focused, canAttach, generating, files]);
+  }, [id, focused, canAttach, generating]);
 
   // On the web, Enter sends (Shift+Enter is a newline), or Cmd/Ctrl+Enter
   // does when Settings says so, as in the web UI.
@@ -393,63 +389,90 @@ export function ChatScreen({
             />
           </View>
         ) : (
-          <FlatList
-            inverted
-            data={reversed}
-            keyExtractor={(_, i) => String(messages.length - 1 - i)}
-            contentContainerStyle={[
-              styles.list,
-              listSides,
-              { maxWidth: 720, width: "100%", alignSelf: "center" },
-            ]}
-            keyboardDismissMode="interactive"
-            keyboardShouldPersistTaps="handled"
-            renderItem={({ item, index }) => {
-              const k = messages.length - 1 - index;
-              const isLast = k === lastIndex;
-              const key = `${id}:${k}`;
-              const reply = item.role === "assistant" && !!item.content;
-              return (
-                <MessageView
-                  message={item}
-                  live={busy && isLast && item.role === "assistant"}
-                  last={isLast}
-                  phase={phase}
-                  generation={isLast ? generation : undefined}
-                  modelName={item.model ? models.displayName(item.model) : undefined}
-                  onRetry={
-                    !busy && item.role === "assistant" && client
-                      ? () => void retry(client, conv!.id, turn(), k)
-                      : undefined
-                  }
-                  onEdit={!busy && item.role === "user" ? () => void edit(k) : undefined}
-                  onFixKey={
-                    active
-                      ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
-                      : undefined
-                  }
-                  reading={readAloud.reading === key}
-                  onRead={reply ? () => readAloud.toggle(key, item.content) : undefined}
-                  onShare={
-                    reply
-                      ? () =>
-                          void shareText(item.content, exportName(conv?.title || "reply")).catch((e) =>
-                            alert("Could not share", errorText(e)),
-                          )
-                      : undefined
-                  }
-                  onModify={
-                    reply && isLast && !busy && client && !generating
-                      ? (m: Modification) =>
-                          void send(client, conv!.id, m.instruction, turn()).then(() =>
-                            models.markLoaded(model),
-                          )
-                      : undefined
-                  }
-                />
-              );
-            }}
-          />
+          <View style={styles.messages}>
+            <FlatList
+              ref={attachList}
+              testID="message-list"
+              inverted
+              data={reversed}
+              onScroll={onScroll}
+              scrollEventThrottle={100}
+              keyExtractor={(_, i) => String(messages.length - 1 - i)}
+              contentContainerStyle={[
+                styles.list,
+                listSides,
+                { maxWidth: 720, width: "100%", alignSelf: "center" },
+              ]}
+              keyboardDismissMode="interactive"
+              keyboardShouldPersistTaps="handled"
+              renderItem={({ item, index }) => {
+                const k = messages.length - 1 - index;
+                const isLast = k === lastIndex;
+                const key = `${id}:${k}`;
+                const reply = item.role === "assistant" && !!item.content;
+                return (
+                  <MessageView
+                    message={item}
+                    live={busy && isLast && item.role === "assistant"}
+                    last={isLast}
+                    phase={phase}
+                    generation={isLast ? generation : undefined}
+                    modelName={item.model ? models.displayName(item.model) : undefined}
+                    onRetry={
+                      !busy && item.role === "assistant" && client
+                        ? () => void retry(client, conv!.id, turn(), k)
+                        : undefined
+                    }
+                    onEdit={!busy && item.role === "user" ? () => void edit(k) : undefined}
+                    onFixKey={
+                      active
+                        ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
+                        : undefined
+                    }
+                    reading={readAloud.reading === key}
+                    onRead={reply ? () => readAloud.toggle(key, item.content) : undefined}
+                    onShare={
+                      reply
+                        ? () =>
+                            void shareText(item.content, exportName(conv?.title || "reply")).catch((e) =>
+                              alert("Could not share", errorText(e)),
+                            )
+                        : undefined
+                    }
+                    onModify={
+                      reply && isLast && !busy && client && !generating
+                        ? (m: Modification) =>
+                            void send(client, conv!.id, m.instruction, turn()).then(() =>
+                              models.markLoaded(model),
+                            )
+                        : undefined
+                    }
+                  />
+                );
+              }}
+            />
+            {showJump ? (
+              <View pointerEvents="box-none" style={styles.jumpWrap}>
+                <Pressable
+                  onPress={() => list.current?.scrollToOffset({ offset: 0, animated: true })}
+                  accessibilityRole="button"
+                  accessibilityLabel="Jump to the latest message"
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.jump,
+                    {
+                      backgroundColor: c.surface,
+                      borderColor: c.border,
+                      shadowColor: "#000",
+                      opacity: pressed ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name={{ ios: "arrow.down", android: "arrow_downward" }} color={c.text} size={18} />
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
         )}
 
         {elsewhere && !known ? (
@@ -483,7 +506,7 @@ export function ChatScreen({
         >
           <Composer
             draft={draft}
-            setDraft={setDraft}
+            setDraft={setText}
             ref={composer}
             inputLabel={task ? "Task" : generating ? "Prompt" : "Message"}
             inputProps={{
@@ -501,9 +524,9 @@ export function ChatScreen({
                     : "Ask llmman"
             }
             images={images}
-            onRemoveImage={(i) => setImages((list) => list.filter((_, k) => k !== i))}
+            onRemoveImage={(i) => setDraft(id, { images: images.filter((_, k) => k !== i) })}
             files={files}
-            onRemoveFile={(i) => setFiles((list) => list.filter((_, k) => k !== i))}
+            onRemoveFile={(i) => setDraft(id, { files: files.filter((_, k) => k !== i) })}
             onPlus={() => setSheet(true)}
             plusDisabled={!model || task}
             attaching={attaching}
@@ -554,12 +577,14 @@ export function ChatScreen({
         createLabel={createModel ? models.displayName(createModel.id) : undefined}
         onCamera={() => void addImages(() => pickImages("camera", 1))}
         onPhotos={() => void addImages(() => pickImages("library", MAX_IMAGES - images.length))}
-        onFiles={() => void addFiles((have) => pickTextFiles(have))}
+        onFiles={() => void addFiles(pickTextFiles)}
         onCreate={() => conv && createModel && setModel(conv.id, createModel.id)}
       />
     </View>
   );
 }
+
+const JUMP_THRESHOLD = 300;
 
 const styles = StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
@@ -588,4 +613,24 @@ const styles = StyleSheet.create({
   // No vertical padding (emptySides at the sides): in landscape with the keyboard up it must shrink to nothing.
   empty: { flex: 1, overflow: "hidden" },
   plus: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center" },
+  messages: { flex: 1 },
+  jumpWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: spacing.md,
+    alignItems: "center",
+  },
+  jump: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    shadowOpacity: 0.08,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 1,
+  },
 });

@@ -56,7 +56,7 @@ function describe(e: ApiError, url: string, hadKey: boolean): ConnectionResult &
         ok: false,
         problem: "unreachable",
         message:
-          `Nothing answered at ${url}. Check the address and port, that the phone is on the same network, ` +
+          `Nothing answered at ${url}. Check the address and port, that this device is on the same network, ` +
           "and that llmman serve listens beyond loopback (LLMMAN_HOST=0.0.0.0)." +
           portHint(url),
         detail,
@@ -66,7 +66,7 @@ function describe(e: ApiError, url: string, hadKey: boolean): ConnectionResult &
         ok: false,
         problem: "timeout",
         message:
-          `${url} did not answer in time. Check the address and that the phone is on the same network.` +
+          `${url} did not answer in time. Check the address and that this device is on the same network.` +
           portHint(url),
         detail,
       };

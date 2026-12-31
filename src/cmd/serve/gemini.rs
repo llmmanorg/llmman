@@ -61,10 +61,10 @@ pub(super) async fn handle_pinned_gemini(
     let selected_model = routed_model(selected_model, path_model);
     // `countTokens` may wrap the request in `generateContentRequest`.
     let mut body = body;
-    if let Some(inner) = body
-        .get_mut("generateContentRequest")
+    if let Some(inner) = ["generateContentRequest", "generate_content_request"]
+        .into_iter()
         .filter(|_| method == GeminiMethod::CountTokens)
-        .map(serde_json::Value::take)
+        .find_map(|key| Some(body.get_mut(key)?.take()))
     {
         body = inner;
     }
@@ -381,6 +381,35 @@ mod tests {
         assert_eq!(requests[0]["stream"], false);
         assert_eq!(requests[0]["max_tokens"], 1);
         assert!(requests[0].get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn count_tokens_reads_a_wrapped_request_in_either_spelling() {
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+        loaded.port = mock_backend(seen.clone()).await;
+        let state = test_state();
+        let key = running_key(&state, "gemma4");
+        state.0.manager.lock().await.running.insert(key, loaded);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("gemma4");
+        let url = format!(
+            "{}/gemini/{encoded}/v1beta/models/m:countTokens",
+            serve_router(state).await
+        );
+
+        for wrapper in ["generateContentRequest", "generate_content_request"] {
+            let response = reqwest::Client::new()
+                .post(&url)
+                .json(&serde_json::json!({
+                    wrapper: {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{wrapper}");
+            let sent = seen.lock().await.pop().unwrap();
+            assert_eq!(sent["messages"][0]["content"], "ping", "{wrapper}");
+        }
     }
 
     #[test]

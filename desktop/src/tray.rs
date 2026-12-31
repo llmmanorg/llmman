@@ -42,8 +42,9 @@ pub fn run() -> ! {
         let _ = proxy.send_event(UserEvent::Tooltip(tooltip));
     });
 
+    let open = MenuItem::new("Open llmman", true, None);
     let quit = MenuItem::new("Quit", true, None);
-    let menu = Menu::with_items(&[&quit]).expect("tray menu");
+    let menu = Menu::with_items(&[&open, &quit]).expect("tray menu");
     let mut tray = None;
 
     event_loop.run(move |event, _, flow| {
@@ -69,6 +70,9 @@ pub fn run() -> ! {
                 button_state: MouseButtonState::Up,
                 ..
             })) => daemon.start(true),
+            Event::UserEvent(UserEvent::Menu(event)) if event.id == *open.id() => {
+                daemon.start(true);
+            }
             Event::UserEvent(UserEvent::Menu(event)) if event.id == *quit.id() => {
                 daemon.stop();
                 // Without this the icon lingers in the tray until hovered.

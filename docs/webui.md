@@ -25,7 +25,8 @@ start another chat or open another page.
   (`/llmman/providers`; see [providers.md](providers.md)). Replies stream
   over `/v1/chat/completions`; a model's reasoning, when it emits any,
   is shown collapsed above the answer. Each chat keeps unsent text, images and
-  files in memory while you switch chats. Sending the message, deleting the chat
+  files in memory while you switch chats. Images and files still loading stay
+  with the chat where you added them. Sending the message, deleting the chat
   or reloading the page clears the draft. The home screen is a new chat. **+**
   offers Camera, Photos, Files and, with a media model, _Create image or
   video_. The field grows to about five lines, then scrolls; empty it shows a

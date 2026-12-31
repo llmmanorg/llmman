@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use base64::Engine as _;
 
-use super::{exec_with_env, find_on_path, server};
+use super::common;
+use super::{exec_with_env, server};
 
 /// AGY speaks Gemini's native generation protocol. The encoded model in the
 /// base URL is llmman's routing instruction; AGY also makes auxiliary calls
@@ -30,7 +31,8 @@ pub(super) fn launch_agy(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("agy").ok_or_else(|| super::not_installed("agy"))?;
+    let bin =
+        common::find_on_path_or_local_bin("agy").ok_or_else(|| super::not_installed("agy"))?;
     anyhow::ensure!(
         !extra_args
             .iter()

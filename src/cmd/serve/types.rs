@@ -146,20 +146,22 @@ pub(super) struct OllamaCreateRequest {
 }
 
 /// `POST /api/embed` — ollama's `api.EmbedRequest`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct OllamaEmbedRequest {
     pub(super) model: String,
     /// A string or an array of strings.
     #[serde(default)]
     pub(super) input: serde_json::Value,
     /// Defaults to true, as on ollama; `false` makes an over-long input a 400.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) truncate: Option<bool>,
     /// Cut each vector to this many values and re-normalise.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) dimensions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) options: Option<serde_json::Value>,
     /// See `OllamaGenerateRequest::keep_alive`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) keep_alive: Option<serde_json::Value>,
 }
 
@@ -174,12 +176,14 @@ pub(super) struct OllamaEmbedResponse {
 }
 
 /// `POST /api/embeddings` — ollama's legacy single-prompt `api.EmbeddingRequest`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct OllamaEmbeddingsRequest {
     pub(super) model: String,
     #[serde(default)]
     pub(super) prompt: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) options: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) keep_alive: Option<serde_json::Value>,
 }
 

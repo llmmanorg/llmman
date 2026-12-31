@@ -90,12 +90,16 @@ enum Commands {
     LlamaCppAssets(cmd::llama_cpp_assets::LlamaCppAssetsArgs),
     /// Read and write llmman.conf settings
     Config(cmd::config::ConfigArgs),
+    /// Print a shell completion script for llmman
+    ///
+    /// Example: llmman completion bash > ~/.local/share/bash-completion/completions/llmman
+    Completion(cmd::completion::CompletionArgs),
     /// Copy a local image to a new reference
     Cp(cmd::cp::CpArgs),
     /// Remove a local image, freeing its blobs and extracted cache no
     /// longer referenced by any other model (set LLMMAN_NOPRUNE to skip)
     Rm(cmd::rm::RmArgs),
-    /// Stop (unload) a running model
+    /// Stop (unload) one or more running models
     Stop(cmd::stop::StopArgs),
     /// Pair a phone with `llmman serve`: a QR code with a one-time code
     Pair(cmd::pair::PairArgs),
@@ -260,6 +264,7 @@ fn main() {
         Commands::Providers(a) => cmd::providers::run(a),
         Commands::LlamaCppAssets(a) => cmd::llama_cpp_assets::run(a),
         Commands::Config(a) => cmd::config::run(a),
+        Commands::Completion(a) => cmd::completion::run(a, &Cli::command()),
         Commands::Cp(a) => cmd::cp::run(a),
         Commands::Rm(a) => cmd::rm::run(a),
         Commands::Stop(a) => cmd::stop::run(a),

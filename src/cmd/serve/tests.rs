@@ -1852,6 +1852,52 @@ async fn listings_cover_the_aggregation_except_for_a_peer_asking() {
     assert_eq!(own["data"].as_array().unwrap().len(), 0);
 }
 
+/// A peer that never answers is left out of the next listing without being
+/// asked; one that answers with an error is asked every time.
+#[tokio::test]
+async fn a_listing_does_not_wait_again_for_a_peer_that_gave_no_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asleep = format!("http://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = silent.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(conn);
+        }
+    });
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hit = hits.clone();
+    let app = Router::new().fallback(move || async move {
+        hit.fetch_add(1, Ordering::SeqCst);
+        StatusCode::NOT_FOUND
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let missing = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = state_with_peers(vec![asleep, missing], 0);
+
+    let list = || async {
+        let started = std::time::Instant::now();
+        let resp = handle_ps(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.into_response().status(), StatusCode::OK);
+        started.elapsed()
+    };
+    list().await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let again = list().await;
+    assert!(again < Duration::from_secs(1), "{again:?}");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the silent peer is left alone"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "a 404 is an answer");
+}
+
 /// An Ollama request bound for a peer goes there as-is.
 #[tokio::test]
 async fn an_ollama_request_reaches_a_peer_natively() {
@@ -1895,6 +1941,138 @@ async fn a_pair_reaches_a_peer_as_its_chosen_half() {
     let calls = seen.lock().await;
     let body: serde_json::Value = serde_json::from_slice(&calls[0].2).unwrap();
     assert_eq!(body["model"], "docker.io/ai/m:latest");
+}
+
+#[tokio::test]
+async fn ollama_embed_sends_load_options_to_the_peer() {
+    assert_embedding_options_reach_peer("/api/embed", "input").await;
+}
+
+#[tokio::test]
+async fn ollama_embeddings_sends_load_options_to_the_peer() {
+    assert_embedding_options_reach_peer("/api/embeddings", "prompt").await;
+}
+
+async fn assert_embedding_options_reach_peer(route: &str, input_field: &str) {
+    use serde_json::{json, Value};
+    use tower::ServiceExt as _;
+
+    const MODEL: &str = "docker.io/ai/m:latest";
+    const HYBRID: &str = "llmman.hybrid/docker.io/ai/m,anthropic/claude-sonnet-5";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let peer = Router::new()
+        .route(
+            "/llmman/node",
+            get(|| async { Json(node(8 << 30, &[MODEL], &[])) }),
+        )
+        .fallback(
+            move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+                let path = uri.path();
+                let load_only = body["input"] == "" || body["prompt"] == "";
+                let embedding: &[f64] = if load_only { &[] } else { &[0.6, 0.8] };
+                let reply = match path {
+                    "/api/embed" => json!({
+                        "model": body["model"],
+                        "embeddings": if load_only { json!([]) } else { json!([embedding]) },
+                        "total_duration": 31,
+                        "load_duration": 13,
+                        "prompt_eval_count": if load_only { 0 } else { 2 },
+                    }),
+                    "/api/embeddings" => json!({ "embedding": embedding }),
+                    "/v1/embeddings" => json!({
+                        "data": [{ "index": 0, "embedding": [3.0, 4.0] }],
+                        "usage": { "prompt_tokens": 2 },
+                    }),
+                    _ => panic!("unexpected embedding route {path}"),
+                };
+                captured
+                    .lock()
+                    .await
+                    .push((path.to_string(), headers, body));
+                Json(reply)
+            },
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+
+    let mut inner = inner_with_peers(vec![origin], 0);
+    inner.peer_key = Some("fixture-peer-key".to_string());
+    let app = build_router(AppState(Arc::new(inner)), false);
+    let mut request = json!({ "model": HYBRID, "keep_alive": "30m" });
+    request[input_field] = json!("sample");
+    if route == "/api/embed" {
+        request["options"] = json!({ "num_ctx": 2048 });
+        request["dimensions"] = json!(2);
+        request["truncate"] = json!(false);
+    } else {
+        request["options"] = json!({ "num_thread": 3 });
+    }
+    let mut preload = request.clone();
+    preload[input_field] = json!("");
+    preload["options"] = json!({ "num_ctx": 3072, "num_thread": 4 });
+    let mut default = request.clone();
+    default.as_object_mut().unwrap().remove("options");
+
+    let send = async |body: &Value, hopped: bool| {
+        let mut req = axum::http::Request::post(route)
+            .header("content-type", "application/json")
+            .header(crate::hybrid::ROUTE_HEADER, "local")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        if hopped {
+            req.headers_mut()
+                .insert(aggregation::HOP, "1".parse().unwrap());
+        }
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1,
+            ))));
+        app.clone().oneshot(req).await.unwrap()
+    };
+    let mut replies = Vec::new();
+    for body in [&request, &preload, &default] {
+        let response = send(body, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        replies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+    }
+    // A forwarded request tries the local fixture, which has no model blobs.
+    assert_eq!(
+        send(&request, true).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    let calls = calls.lock().await;
+    let paths: Vec<&str> = calls.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [route, route, "/v1/embeddings"],
+        "embedding and load-only peer calls, followed by the default route"
+    );
+    for ((_, headers, actual), expected) in calls.iter().zip([&request, &preload]) {
+        assert_eq!(headers[aggregation::HOP], "1");
+        assert_eq!(headers["authorization"], "Bearer fixture-peer-key");
+        let mut expected = expected.clone();
+        expected["model"] = json!(MODEL);
+        assert_eq!(actual, &expected);
+    }
+    if route == "/api/embed" {
+        assert_eq!(replies[0]["model"], MODEL);
+        assert_eq!(replies[0]["embeddings"], json!([[0.6, 0.8]]));
+        assert_eq!(replies[0]["total_duration"], 31);
+        assert_eq!(replies[0]["load_duration"], 13);
+        assert_eq!(replies[0]["prompt_eval_count"], 2);
+        assert_eq!(replies[1]["embeddings"], json!([]));
+        assert_eq!(replies[1]["prompt_eval_count"], 0);
+    } else {
+        assert_eq!(replies[0], json!({ "embedding": [0.6, 0.8] }));
+        assert_eq!(replies[1], json!({ "embedding": [] }));
+    }
 }
 
 /// `llmman stop` reaches a model wherever the aggregation loaded it.
@@ -2601,6 +2779,33 @@ async fn generate_refuses_what_it_cannot_render() {
     )
     .unwrap();
     assert!(!req.raw);
+}
+
+/// Ollama's own range and message, on both routes, before a model is loaded.
+#[tokio::test]
+async fn ollama_routes_refuse_a_top_logprobs_out_of_range() {
+    for top_logprobs in [-1, 21] {
+        let body = serde_json::json!({
+            "model": "docker.io/ai/m", "prompt": "x", "logprobs": true, "top_logprobs": top_logprobs,
+            "messages": [{ "role": "user", "content": "x" }],
+        });
+        let req: OllamaGenerateRequest = serde_json::from_value(body.clone()).unwrap();
+        let generate =
+            handle_ollama_generate(State(test_state()), HeaderMap::new(), Json(req)).await;
+        let chat = handle_ollama_chat(
+            State(test_state()),
+            HeaderMap::new(),
+            Json(chat_request(body)),
+        )
+        .await;
+        for reply in [generate, chat] {
+            let Err(err) = reply else {
+                panic!("{top_logprobs} accepted");
+            };
+            assert_eq!(err.1, StatusCode::BAD_REQUEST);
+            assert_eq!(err.0.to_string(), "top_logprobs must be between 0 and 20");
+        }
+    }
 }
 
 #[test]
@@ -3980,6 +4185,65 @@ fn the_busy_error_names_every_busy_model_in_alphabetical_order() {
         "cannot load wanted now: LLMMAN_MAX_LOADED_MODELS is 3 and a, b, c are busy. \
          Try again when one of them is done, or raise the limit."
     );
+}
+
+#[test]
+fn the_ready_line_shows_the_slots_and_context_that_are_known() {
+    let line = |slots, context| ready_line("m", 40123, slots, context);
+    assert_eq!(
+        line(Some(4), Some(65536)),
+        "m ready on port 40123 (4 slots, context 65536)"
+    );
+    assert_eq!(line(Some(1), None), "m ready on port 40123 (1 slot)");
+    assert_eq!(
+        line(None, Some(4096)),
+        "m ready on port 40123 (context 4096)"
+    );
+    assert_eq!(line(None, None), "m ready on port 40123");
+}
+
+/// Each backend says a different window than the 2048 configured here.
+#[tokio::test]
+async fn the_ready_line_context_is_the_one_the_backend_reports() {
+    let cases = [
+        (
+            Engine::LlamaServer,
+            serde_json::json!({"meta": {"n_ctx": 4096, "n_ctx_train": 32768}}),
+            Some(4096),
+        ),
+        (
+            Engine::Vllm,
+            serde_json::json!({"max_model_len": 8192}),
+            Some(8192),
+        ),
+        (
+            Engine::Sglang,
+            serde_json::json!({"max_model_len": 8192}),
+            Some(8192),
+        ),
+        (
+            Engine::Ds4,
+            serde_json::json!({"context_length": 16384}),
+            Some(16384),
+        ),
+        (Engine::LlamaServer, serde_json::json!({}), None),
+        (Engine::Vllm, serde_json::json!({}), None),
+        (Engine::Ds4, serde_json::json!({}), None),
+    ];
+    for (engine, entry, expected) in cases {
+        let case = format!("{engine:?} {entry}");
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || async move { Json(serde_json::json!({"data": [entry]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_, facts) =
+            resolve_model_facts(&reqwest::Client::new(), engine, false, port, Some(2048)).await;
+        assert_eq!(reported_context(&facts), expected, "{case}");
+    }
 }
 
 /// Regression test: a second concurrent load of a *different* model
@@ -6340,6 +6604,7 @@ async fn run_stream_ollama_sse(
             },
             done: delta.done,
             done_reason: delta.done_reason,
+            logprobs: delta.logprobs,
             metrics: delta.metrics,
         },
     )
@@ -8301,6 +8566,38 @@ async fn the_usage_ledger_records_each_reply_and_leaves_the_stream_as_asked() {
     }
 }
 
+/// A rerank reply reports the prompt tokens it read, as an embeddings one does.
+#[tokio::test]
+async fn the_usage_ledger_records_a_rerank_reply() {
+    let node = node(8 << 30, &["docker.io/ai/m:latest"], &[]);
+    let reply = serde_json::json!({
+        "results": [{ "index": 0, "relevance_score": 0.9 }],
+        "usage": { "prompt_tokens": 20, "total_tokens": 20 },
+    });
+    let app = Router::new()
+        .route("/llmman/node", get(move || async move { Json(node) }))
+        .route("/v1/rerank", post(move || async move { Json(reply) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let usage_log = temp_log("usage-rerank");
+    let mut inner = inner_with_peers(vec![origin], 0);
+    inner.usage_log = Some(usage_log.clone());
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    let ask = serde_json::json!({ "model": "docker.io/ai/m", "query": "q", "documents": ["d"] });
+    let resp = post_with(&base, "/v1/rerank", ask, serde_json::json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.bytes().await.unwrap();
+
+    let entries = ledger_of(&usage_log, 1).await;
+    let _ = std::fs::remove_file(&usage_log);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].route, "/v1/rerank");
+    assert_eq!(entries[0].model, "docker.io/ai/m:latest");
+    assert_eq!(entries[0].tokens, crate::usage::Tokens::new(20, 0, 0, 0));
+}
+
 /// A provider's reply is priced and keeps its `Content-Length`, even under
 /// a (client-settable) hop header; a provider stream is asked for usage,
 /// which the client then doesn't see. No target, a failure, or a local
@@ -9662,6 +9959,34 @@ async fn a_load_short_of_memory_drops_the_full_window_before_the_draft() {
             assert_eq!(shifts, !had(line, "--swa-full"), "{name}: {line}");
         }
         assert!(loaded.is_ok(), "{name}");
+    }
+}
+
+/// A reranker's header starts llama-server with `--reranking`, another
+/// pooling model's with `--embeddings`, and a chat model's with neither.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reranker_is_started_with_reranking_in_place_of_embeddings() {
+    let fake = FakeLlamaServer::new("reranking");
+    for (name, pooling, want) in [
+        ("reranker", &[("llama.pooling_type", 4)][..], "--reranking"),
+        ("embedder", &[("llama.pooling_type", 1)], "--embeddings"),
+        ("chat", &[], ""),
+    ] {
+        let state = fake.state_with(name, pooling, &[], |_| {});
+        let model = format!("docker.io/ai/{name}");
+        let opts = LoadOptions::default();
+        let (_, _, guard) = ensure_model_for(&state, &model, None, opts, Task::Other)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {:#}", e.0));
+        drop(guard);
+        let log = std::fs::read_to_string(&fake.log).unwrap();
+        let start = log.lines().last().unwrap();
+        let given: Vec<&str> = start
+            .split_whitespace()
+            .filter(|arg| matches!(*arg, "--reranking" | "--embeddings"))
+            .collect();
+        assert_eq!(given.join(" "), want, "{name}: {start}");
     }
 }
 
@@ -11252,6 +11577,50 @@ async fn body_bytes(resp: Response) -> Bytes {
         .unwrap()
 }
 
+/// Both embedding routes pass the requested window to the model loader.
+#[tokio::test]
+async fn ollama_embedding_routes_respect_requested_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "embed-test";
+    let state = with_mounted(test_inner(dir.path().to_path_buf()), name, dir.path());
+    let mut model = running_model_fixture(None, Duration::ZERO, 0);
+    model.context_window = Some(4096);
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(name.into(), model);
+    let app = build_router(state, false);
+
+    // This is a load-only request, so reusing the running fixture needs no
+    // backend connection. A request for a different window takes the cold-load
+    // path, which cannot resolve a model in the empty fixture directory.
+    for (options, expected) in [
+        (None, StatusCode::OK),
+        (Some(serde_json::json!({"num_ctx": 0})), StatusCode::OK),
+        (
+            Some(serde_json::json!({"num_ctx": 4096, "num_thread": 4})),
+            StatusCode::OK,
+        ),
+        (
+            Some(serde_json::json!({"num_ctx": 2048, "num_thread": 4})),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        let mut statuses = Vec::new();
+        for (route, input_key) in [("/api/embed", "input"), ("/api/embeddings", "prompt")] {
+            let mut request = serde_json::json!({"model": name, (input_key): ""});
+            if let Some(options) = &options {
+                request["options"] = options.clone();
+            }
+            statuses.push(post_in_memory(&app, route, Body::from(request.to_string())).await);
+        }
+        assert_eq!(statuses, [expected; 2], "options: {options:?}");
+    }
+}
+
 /// A local 501 is about the model, not the length of the input.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_local_embeddings_501_names_the_model_without_retrying() {
@@ -11324,6 +11693,97 @@ async fn only_a_local_embeddings_501_names_the_model_without_retrying() {
         .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body_bytes(resp).await, "start with --embeddings");
+    }
+}
+
+/// `/v1/rerank` reaches the engine, and its answer the client. A local 501 is
+/// about the model: every reranker is started with `--reranking`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rerank_reaches_the_engine_and_only_a_local_501_names_the_model() {
+    use serde_json::{json, Value};
+
+    let model = "docker.io/ai/qwen3-reranker:0.6b";
+    let ranked = json!({
+        "model": model,
+        "object": "list",
+        "usage": { "prompt_tokens": 20, "total_tokens": 20 },
+        "results": [
+            { "index": 1, "relevance_score": 0.98 },
+            { "index": 0, "relevance_score": 0.01 },
+        ],
+    });
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (recorded, reply) = (asked.clone(), ranked.clone());
+    let reranker = Router::new().route(
+        "/v1/rerank",
+        post(move |Json(body): Json<Value>| {
+            recorded.lock().unwrap().push(body);
+            async move { Json(reply) }
+        }),
+    );
+    let base = serve_over(model, reranker).await;
+    let client = stand_in_client();
+    let ask = |model: &str| {
+        json!({
+            "model": model,
+            "query": "What is the capital of France?",
+            "documents": ["Berlin is in Germany.", "Paris is the capital of France."],
+            "top_n": 2,
+        })
+    };
+    let resp = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&ask(model))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.json::<Value>().await.unwrap(), ranked);
+    assert_eq!(*asked.lock().unwrap(), [ask(model)]);
+
+    // What llama-server says without `--reranking`.
+    let chat = "docker.io/ai/qwen3.5:2b";
+    let refusal = "This server does not support reranking. Start it with `--reranking`";
+    let not_reranker =
+        Router::new().fallback(move || async move { (StatusCode::NOT_IMPLEMENTED, refusal) });
+    let (base, state) = serve_over_state(chat, not_reranker, false).await;
+    let resp = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&ask(chat))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(reply["error"]["type"], "invalid_request_error");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("{chat} is not a reranker")),
+        "{message}"
+    );
+
+    // A peer or a provider answers for itself.
+    let port = state.0.manager.lock().await.running[&running_key(&state, chat)].port;
+    let origin = format!("http://127.0.0.1:{port}");
+    let provider = remote_target(&format!("{origin}/v1"));
+    let peer = Target::Peer(Arc::new(PeerTarget {
+        origin,
+        api_key: None,
+    }));
+    for target in [peer, provider] {
+        let resp = forward_openai_request(
+            &state,
+            &HeaderMap::new(),
+            ask(chat),
+            target,
+            ActivityGuard::new(&state, chat),
+            None,
+            "/v1/rerank",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body_bytes(resp).await, refusal);
     }
 }
 

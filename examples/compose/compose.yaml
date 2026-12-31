@@ -1,7 +1,7 @@
 services:
   llmman:
     # llmman inside the llama.cpp CPU image (docs/backends.md); pin with
-    # LLMMAN_TAG=server-<version>, or pick a GPU variant.
+    # LLMMAN_TAG=server-<version>, or add a GPU overlay (docs/compose.md).
     image: docker.io/ai/llmman:${LLMMAN_TAG:-server}
     entrypoint: llmman
     command: serve

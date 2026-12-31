@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,44 @@ import (
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+func TestTransferProgressWithRedirectedStderr(t *testing.T) {
+	isolateCredentials(t)
+	src := startRegistry(t)
+	destinations := []string{startRegistry(t), startRegistry(t)}
+	_, layers := seedImage(t, src, "org/progress", "v1", `{}`, "first layer", "second layer", "")
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() { os.Stderr = old; f.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := forEachBounded(ctx, 2, destinations, func(ctx context.Context, dst string) error {
+		_, _, err := transferBackend(ctx, src+"/org/progress:v1", dst+"/me/progress:v1")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, layer := range layers {
+		if layer.Size == 0 {
+			continue
+		}
+		want := shortDigest(layer.Digest) + ": " + humanSize(uint64(layer.Size)) + " of " + humanSize(uint64(layer.Size)) + " (100%)"
+		if got := strings.Count(string(out), want); got != 2 {
+			t.Errorf("got %d occurrences of %q, want 2 in redirected stderr: %q", got, want, out)
+		}
+	}
+	if bytes.ContainsAny(out, "\x1b\r") {
+		t.Errorf("terminal control characters in redirected stderr: %q", out)
+	}
+}
 
 func TestTransferStreamsFrom(t *testing.T) {
 	for _, tc := range []struct {
