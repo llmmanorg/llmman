@@ -422,8 +422,22 @@ pub fn options_to_oai(options: &Option<serde_json::Value>) -> OAIChatRequest {
         frequency_penalty: opt_f64(options, "frequency_penalty"),
         top_k: opt_u32(options, "top_k"),
         min_p: opt_f64(options, "min_p"),
+        typical_p: opt_f64(options, "typical_p"),
+        repeat_last_n: repeat_last_n(options, None),
         ..Default::default()
     }
+}
+
+/// Ollama's `repeat_last_n` for an engine loaded with a `window`-token
+/// context: a negative count is the whole window, and a larger one is cut to
+/// it, since llama-server allocates a buffer that size. With no window known,
+/// a negative count is left out.
+pub fn repeat_last_n(options: &Option<serde_json::Value>, window: Option<u32>) -> Option<u32> {
+    if opt_f64(options, "repeat_last_n")? <= -1.0 {
+        return window;
+    }
+    let n = opt_u64(options, "repeat_last_n")?;
+    u32::try_from(window.map_or(n, |w| n.min(u64::from(w)))).ok()
 }
 
 /// Ollama's `stop`: a string or an array of strings.
@@ -481,11 +495,13 @@ pub fn check_think(think: &Option<serde_json::Value>) -> anyhow::Result<()> {
 /// Ollama options that are read as numbers. A value sent as text, such as
 /// "0.2", would otherwise be dropped without a word. Integer options accept
 /// floats too, which their readers truncate toward zero.
-const NUMBER_OPTIONS: [&str; 11] = [
+const NUMBER_OPTIONS: [&str; 13] = [
     "temperature",
     "top_p",
     "num_predict",
     "repeat_penalty",
+    "repeat_last_n",
+    "typical_p",
     "seed",
     "presence_penalty",
     "frequency_penalty",
@@ -915,6 +931,7 @@ mod tests {
     fn options_to_oai_maps_the_documented_sampling_options() {
         let oai = options_to_oai(&Some(serde_json::json!({
             "temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.05,
+            "typical_p": 0.7, "repeat_last_n": 128,
             "seed": 42, "num_predict": -1, "repeat_penalty": 1.1,
             "presence_penalty": 0.1, "frequency_penalty": 0.2,
             "stop": ["a", "b"], "num_ctx": 8192
@@ -922,6 +939,8 @@ mod tests {
         assert_eq!(oai.temperature, Some(0.5));
         assert_eq!(oai.top_k, Some(40));
         assert_eq!(oai.min_p, Some(0.05));
+        assert_eq!(oai.typical_p, Some(0.7));
+        assert_eq!(oai.repeat_last_n, Some(128));
         assert_eq!(oai.seed, Some(42));
         assert_eq!(oai.max_tokens, None);
         assert_eq!(oai.presence_penalty, Some(0.1));
@@ -935,6 +954,29 @@ mod tests {
         ));
         assert_eq!(one.stop.as_deref(), Some(&["END".to_string()][..]));
         assert_eq!(one.max_tokens, Some(8));
+        // `repeat_last_n` is fitted to the loaded window: `-1` is all of
+        // it, a larger count is cut to it, and a smaller one is kept.
+        let last_n = |n: serde_json::Value| {
+            repeat_last_n(&Some(serde_json::json!({ "repeat_last_n": n })), Some(4096))
+        };
+        assert_eq!(last_n(serde_json::json!(-1)), Some(4096));
+        assert_eq!(last_n(serde_json::json!(8192)), Some(4096));
+        assert_eq!(last_n(serde_json::json!(4_294_967_297u64)), Some(4096));
+        assert_eq!(last_n(serde_json::json!(64)), Some(64));
+        assert_eq!(last_n(serde_json::json!(-2)), Some(4096));
+        assert_eq!(last_n(serde_json::json!(64.9)), Some(64));
+        assert_eq!(
+            repeat_last_n(&Some(serde_json::json!({})), Some(4096)),
+            None
+        );
+        assert_eq!(repeat_last_n(&None, Some(4096)), None);
+        // With no window known, `-1` is left out of the JSON, not sent.
+        let negative = options_to_oai(&Some(serde_json::json!({ "repeat_last_n": -1 })));
+        assert_eq!(negative.repeat_last_n, None);
+        assert!(serde_json::to_value(&negative)
+            .unwrap()
+            .get("repeat_last_n")
+            .is_none());
         assert_eq!(options_to_oai(&None).seed, None);
         // A count past `u32` is no limit, not a small wrapped one.
         let wide =
