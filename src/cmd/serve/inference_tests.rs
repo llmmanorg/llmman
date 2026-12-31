@@ -161,14 +161,20 @@ fn request(route: &str, model: &str, text: &str, stream: bool) -> (String, Value
         }
         "/api/embeddings" => json!({ "model": model, "prompt": text }),
         "/v1/rerank" => json!({ "model": model, "query": text, "documents": ["a"] }),
-        "gemini" => {
-            let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
+        "/v1beta/models" | "gemini" => {
             let method = match stream {
                 true => "streamGenerateContent?alt=sse",
                 false => "generateContent",
             };
+            let path = match route {
+                "gemini" => {
+                    let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
+                    format!("/gemini/{model}/v1beta/models/x:{method}")
+                }
+                route => format!("{route}/{model}:{method}"),
+            };
             return (
-                format!("/gemini/{model}/v1beta/models/x:{method}"),
+                path,
                 json!({ "contents": [{ "role": "user", "parts": [{ "text": text }] }] }),
             );
         }
@@ -177,13 +183,14 @@ fn request(route: &str, model: &str, text: &str, stream: bool) -> (String, Value
     (route.to_string(), body)
 }
 
-const GENERATING: [&str; 7] = [
+const GENERATING: [&str; 8] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
     "/v1/responses",
     "/api/chat",
     "/api/generate",
+    "/v1beta/models",
     "gemini",
 ];
 

@@ -1,5 +1,5 @@
-//! Gemini protocol translation for the AGY integration: the pinned route's
-//! handlers. The translation itself is [`crate::wire::gemini`].
+//! Gemini protocol translation: the handlers of Gemini's own route and of the
+//! one that pins AGY's model. The translation itself is [`crate::wire::gemini`].
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State};
@@ -23,7 +23,30 @@ use crate::wire::gemini::{
     GeminiMethod, GeminiRequest, StreamConverter,
 };
 
-// -- Gemini /gemini/<model>/v1beta/models/... ------------------------------
+// -- Gemini /v1beta/models/<model>:<method> --------------------------------
+
+/// The path a Gemini client calls. The model in it may hold `/` and `:`.
+pub(super) async fn handle_gemini(
+    State(state): State<AppState>,
+    Checked(UrlPath(path)): Checked<UrlPath<String>>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, AppError> {
+    let (model, method) = served_method(&path)?;
+    answer_gemini(&state, model, method, &headers, body).await
+}
+
+/// The model and method of `path`, or a 404 for a method that is not served.
+fn served_method(path: &str) -> Result<(&str, GeminiMethod), AppError> {
+    gemini_method(path).ok_or_else(|| {
+        AppError::status(
+            StatusCode::NOT_FOUND,
+            "supported Gemini methods are streamGenerateContent, generateContent and countTokens",
+        )
+    })
+}
+
+// -- AGY /gemini/<model>/v1beta/models/... ---------------------------------
 
 /// The model a pinned request is served by: the one AGY names in the path when it is a llmman
 /// reference (`llmman.provider/...`, `docker.io/ai/...`), else the pinned one. Google's own names
@@ -52,15 +75,19 @@ pub(super) async fn handle_pinned_gemini(
     let selected_model = String::from_utf8(model_bytes)
         .map_err(|_| AppError::status(StatusCode::BAD_REQUEST, "invalid AGY model route"))?;
 
-    let Some((path_model, method)) = gemini_method(&gemini_path) else {
-        return Err(AppError::status(
-            StatusCode::NOT_FOUND,
-            "AGY endpoint supports streamGenerateContent, generateContent and countTokens only",
-        ));
-    };
+    let (path_model, method) = served_method(&gemini_path)?;
     let selected_model = routed_model(selected_model, path_model);
+    answer_gemini(&state, &selected_model, method, &headers, body).await
+}
+
+async fn answer_gemini(
+    state: &AppState,
+    model: &str,
+    method: GeminiMethod,
+    headers: &HeaderMap,
+    mut body: serde_json::Value,
+) -> Result<Response, AppError> {
     // `countTokens` may wrap the request in `generateContentRequest`.
-    let mut body = body;
     if let Some(inner) = ["generateContentRequest", "generate_content_request"]
         .into_iter()
         .filter(|_| method == GeminiMethod::CountTokens)
@@ -72,16 +99,16 @@ pub(super) async fn handle_pinned_gemini(
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))?;
     let opening = req.contents.first().map(|c| &c.parts);
     let opts = LoadOptions {
-        session: aggregation::session(&state, &headers, None, opening),
+        session: aggregation::session(state, headers, None, opening),
         ..LoadOptions::default()
     };
     send_with_hybrid_fallback(
-        &state,
-        &selected_model,
-        Some(&headers),
+        state,
+        model,
+        Some(headers),
         opts,
         Reply::asked(req.generation_config.as_ref(), &["maxOutputTokens"]),
-        |model, target, guard| gemini_request_to(&state, &req, model, target, guard, method),
+        |model, target, guard| gemini_request_to(state, &req, model, target, guard, method),
     )
     .await
 }
@@ -409,6 +436,50 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{wrapper}");
             let sent = seen.lock().await.pop().unwrap();
             assert_eq!(sent["messages"][0]["content"], "ping", "{wrapper}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_standard_path_names_the_model_and_the_method() {
+        let model = "docker.io/ai/gemma4:e2b";
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+        loaded.port = mock_backend(seen.clone()).await;
+        let state = test_state();
+        let key = running_key(&state, model);
+        state.0.manager.lock().await.running.insert(key, loaded);
+        let base = serve_router(state).await;
+        let ask = |method: &str| {
+            reqwest::Client::new()
+                .post(format!("{base}/v1beta/models/{model}:{method}"))
+                .json(&serde_json::json!({
+                    "contents": [{"role": "user", "parts": [{"text": "ping"}]}]
+                }))
+                .send()
+        };
+
+        let reply = ask("generateContent").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: serde_json::Value = reply.json().await.unwrap();
+        assert_eq!(
+            reply["candidates"][0]["content"]["parts"][0]["text"],
+            "pong"
+        );
+        let reply = ask("streamGenerateContent?alt=sse").await.unwrap();
+        assert_eq!(reply.headers()["content-type"], "text/event-stream");
+        assert!(reply.text().await.unwrap().contains(r#""text":"ng""#));
+        let reply = ask("countTokens").await.unwrap();
+        let reply: serde_json::Value = reply.json().await.unwrap();
+        assert_eq!(reply, serde_json::json!({"totalTokens": 42}));
+        assert_eq!(seen.lock().await.len(), 3);
+
+        let reply = ask("embedContent").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        let reply: serde_json::Value = reply.json().await.unwrap();
+        assert_eq!(reply["error"]["status"], "NOT_FOUND");
+        let message = reply["error"]["message"].as_str().unwrap();
+        for method in ["streamGenerateContent", "generateContent", "countTokens"] {
+            assert!(message.contains(method), "{message}");
         }
     }
 

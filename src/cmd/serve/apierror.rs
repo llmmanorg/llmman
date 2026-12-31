@@ -37,7 +37,7 @@ fn api_of(path: &str) -> Option<Api> {
         ("v1" | "audio" | "chat" | "completions" | "embeddings" | "responses", _) => {
             Some(Api::OpenAi)
         }
-        ("gemini", _) => Some(Api::Gemini),
+        ("gemini" | "v1beta", _) => Some(Api::Gemini),
         _ => None,
     }
 }

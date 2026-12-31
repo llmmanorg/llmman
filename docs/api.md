@@ -2,13 +2,15 @@
 
 `llmman serve` listens on `127.0.0.1:17434` by default (`LLMMAN_HOST`
 changes it; see [configuration.md](configuration.md)) and speaks the
-Ollama, OpenAI and Anthropic wire formats, plus a small API of its own.
+Ollama, OpenAI, Anthropic and Gemini wire formats, plus a small API of its
+own.
 
 | API | Endpoints |
 |-----|-----------|
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version`, `/api/web_search`, `/api/web_fetch` ([web-search.md](web-search.md)) |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages` |
+| Gemini | `/v1beta/models/{model}:generateContent`, `/v1beta/models/{model}:streamGenerateContent`, `/v1beta/models/{model}:countTokens` |
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props` |
@@ -24,7 +26,7 @@ Use it as a drop-in Ollama server:
 OLLAMA_HOST=127.0.0.1:17434 ollama run unsloth/Qwen3.5-0.8B-GGUF
 ```
 
-Or with any Ollama, OpenAI or Anthropic client. `http://127.0.0.1:17434/`
+Or with any Ollama, OpenAI, Anthropic or Gemini client. `http://127.0.0.1:17434/`
 in a browser is llmman's own web UI ([webui.md](webui.md)).
 
 ## Use it from Python or JavaScript
@@ -124,6 +126,29 @@ const message = await client.messages.create({
   messages: [{ role: "user", content: "Say hello in one short sentence." }],
 });
 console.log(message.content[0].text);
+```
+
+### Gemini Python
+
+Recent `google-genai` releases call `/v1` paths unless told otherwise, so set
+`api_version` to `v1beta`:
+
+```python
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key="llmman",
+    http_options=types.HttpOptions(
+        base_url="http://127.0.0.1:17434", api_version="v1beta"
+    ),
+)
+
+response = client.models.generate_content(
+    model="unsloth/Qwen3.5-0.8B-GGUF",
+    contents="Say hello in one short sentence.",
+)
+print(response.text)
 ```
 
 ## Model lifecycle
@@ -291,7 +316,7 @@ An error the daemon makes itself has the shape its route's clients read:
 | `/api/*`, `/llmman/*`, `/tts`, `/props` | `{"error": "text"}` |
 | `/v1/*`, `/audio/*` | `{"error": {"message", "type", "param", "code"}}` |
 | `/v1/messages` | `{"type": "error", "error": {"type", "message"}}` |
-| `/gemini/*` | `{"error": {"code", "message", "status"}}` |
+| `/v1beta/*`, `/gemini/*` | `{"error": {"code", "message", "status"}}` |
 
 An unknown `/llmman/*` route, or a session to close that is not open, is a `404`
 with no body.

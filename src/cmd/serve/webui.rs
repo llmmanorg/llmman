@@ -72,7 +72,7 @@ fn no_route_message(path: &str) -> Option<String> {
             "no route {path}; the base URL has /v1 twice, remove one"
         )),
         _ => match first_segment(path) {
-            "api" | "v1" | "audio" | "gemini" => Some(format!("no route {path}")),
+            "api" | "v1" | "v1beta" | "audio" | "gemini" => Some(format!("no route {path}")),
             _ => None,
         },
     }
@@ -83,7 +83,7 @@ fn no_route_message(path: &str) -> Option<String> {
 /// a newer daemon, `/metrics` while it is off) stays a 404 for its client
 /// rather than a page of HTML.
 const API_SEGMENTS: &[&str] = &[
-    "api", "v1", "llmman", "ui", "gemini", "audio", "props", "metrics", "health",
+    "api", "v1", "v1beta", "llmman", "ui", "gemini", "audio", "props", "metrics", "health",
 ];
 
 /// Whether a request is a browser loading a page of the UI: a `GET` or
@@ -360,6 +360,7 @@ mod tests {
         for path in [
             "/api/nope",
             "/v1/nope",
+            "/v1beta/models",
             "/llmman/nope",
             "/ui/nope.js",
             "/gemini",

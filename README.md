@@ -374,13 +374,14 @@ To start the daemon only if needed and return once it is listening, use
 `--runtime` and other serve options are applied when it starts a new daemon;
 one that is already running keeps the options it started with.
 
-One endpoint on `127.0.0.1:17434` that speaks Ollama, OpenAI and Anthropic:
+One endpoint on `127.0.0.1:17434` that speaks Ollama, OpenAI, Anthropic and Gemini:
 
 | API | Endpoints |
 |-----|-----------|
 | Ollama | `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/ps`, `/api/pull`, `/api/push`, `/api/create`, ... |
 | OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/responses`, `/v1/audio/transcriptions` |
 | Anthropic | `/v1/messages` |
+| Gemini | `/v1beta/models/{model}:generateContent`, `/v1beta/models/{model}:streamGenerateContent`, `/v1beta/models/{model}:countTokens` |
 
 So any existing client works unchanged:
 

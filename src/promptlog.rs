@@ -61,6 +61,7 @@ pub fn is_generation_route(route: &str) -> bool {
             | "/v1/completions"
             | "/v1/responses"
             | "/v1/messages"
+            | "/v1beta/models/*path"
             | "/gemini/:model/*gemini_path"
     )
 }
@@ -510,6 +511,7 @@ mod tests {
             "/v1/completions",
             "/v1/responses",
             "/v1/messages",
+            "/v1beta/models/*path",
             "/gemini/:model/*gemini_path",
         ] {
             assert!(is_generation_route(r), "{r}");

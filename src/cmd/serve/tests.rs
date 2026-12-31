@@ -7462,6 +7462,7 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
         .route("/api/chat", echo())
         .route("/api/embed", echo())
         .route("/v1/chat/completions", echo())
+        .route("/v1beta/models/*path", echo())
         .route("/gemini/:model/*gemini_path", echo())
         .layer(middleware::from_fn_with_state(state.clone(), record_prompt))
         .with_state(state);
@@ -7552,6 +7553,11 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
         &[],
     )
     .await;
+    // Gemini's own path. It logs no count and no unknown method.
+    for method in ["generateContent", "countTokens", "embedContent"] {
+        let path = format!("/v1beta/models/docker.io/ai/gemma4:e2b:{method}");
+        assert_eq!(send(&path, gemini, &[]).await, gemini);
+    }
 
     let entries = crate::promptlog::read(&log).unwrap();
     let _ = std::fs::remove_file(&log);
@@ -7562,7 +7568,8 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
             "/api/chat",
             "/v1/chat/completions",
             "/gemini/:model/*gemini_path",
-            "/gemini/:model/*gemini_path"
+            "/gemini/:model/*gemini_path",
+            "/v1beta/models/*path"
         ],
         "{entries:?}"
     );
@@ -7573,10 +7580,12 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
     assert_eq!(entries[2].prompt, "describe this");
     assert_eq!(entries[2].client.as_deref(), Some("test-agent/1"));
     assert_eq!(entries[3].model, "llmman.provider/openai/gpt-5");
+    assert_eq!(entries[4].model, "docker.io/ai/gemma4:e2b");
+    assert_eq!(entries[4].prompt, "describe this");
 }
 
 /// Every route that takes a generation body.
-const GENERATION_ROUTES: [&str; 8] = [
+const GENERATION_ROUTES: [&str; 9] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
@@ -7584,6 +7593,7 @@ const GENERATION_ROUTES: [&str; 8] = [
     "/v1/responses/input_tokens",
     "/api/chat",
     "/api/generate",
+    "/v1beta/models/m:generateContent",
     "/gemini/m/v1beta/models/m:generateContent",
 ];
 
