@@ -1215,7 +1215,7 @@ fn sandbox_state(name: &str) -> anyhow::Result<Vec<sandbox::State>> {
             Dir(opencode::opencode_state_dir()?),
             Dir(xdg("XDG_CACHE_HOME", ".cache").join("opencode")),
         ],
-        "codex" => vec![Dir(codex::codex_dir()?)],
+        "codex" => codex::codex_state(codex::codex_dir()?, codex::codex_home()?),
         "pi" => vec![Dir(pi::pi_agent_dir()?)],
         "omp" => vec![Dir(omp::omp_agent_dir()?)],
         "cline" => vec![Dir(cline::cline_dir()?)],
