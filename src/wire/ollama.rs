@@ -416,6 +416,8 @@ pub fn options_to_oai(options: &Option<serde_json::Value>) -> OAIChatRequest {
         // `-1` and `-2` (no limit, fill the context) mean no cap.
         max_tokens: opt_u32(options, "num_predict"),
         repeat_penalty: opt_f64(options, "repeat_penalty"),
+        repeat_last_n: opt_u32(options, "repeat_last_n"),
+        typical_p: opt_f64(options, "typical_p"),
         seed: options.as_ref().and_then(|o| o.get("seed")?.as_u64()),
         stop: opt_stop(options),
         presence_penalty: opt_f64(options, "presence_penalty"),
