@@ -11,6 +11,9 @@ use std::time::Duration;
 
 pub const IDLE: &str = "llmman";
 const STARTING: &str = "llmman (starting...)";
+const FAILED: &str = "llmman (could not start, see Show log)";
+
+const LOG: &str = "-serve.log";
 
 #[cfg(windows)]
 const LLMMAN: &str = "llmman.exe";
@@ -75,7 +78,9 @@ impl Daemon {
         std::thread::spawn(move || {
             let host = host();
             let up = this.ensure(&host);
-            (this.report)(IDLE);
+            if let Some(tooltip) = outcome(up, this.stopped.load(Ordering::SeqCst)) {
+                (this.report)(tooltip);
+            }
             this.busy.store(false, Ordering::SeqCst);
             // After `busy` clears, and only on success: a click that raced a
             // failed start keeps its flag for the retry it spawned.
@@ -170,6 +175,25 @@ impl Daemon {
     }
 }
 
+/// The tooltip after a start: none when Quit ended it.
+fn outcome(up: bool, stopped: bool) -> Option<&'static str> {
+    match (up, stopped) {
+        (true, _) => Some(IDLE),
+        (false, true) => None,
+        (false, false) => Some(FAILED),
+    }
+}
+
+/// Opens the log of our last `llmman serve`, if there is one.
+pub fn show_log() {
+    let log = temp_file(LOG);
+    if log.exists()
+        && let Err(e) = open::that_detached(log)
+    {
+        eprintln!("llmman-desktop: could not open the log: {e}");
+    }
+}
+
 /// Whether llmman answers `GET /api/version`: the router is up, not just
 /// the socket.
 fn alive(host: &str) -> bool {
@@ -227,7 +251,7 @@ fn find_llmman(dirs: &[&Path]) -> PathBuf {
 /// `llmman serve` with its output in the log, where a failure to start
 /// goes too: there are no dialogs.
 fn spawn(host: &str) -> std::io::Result<Child> {
-    let log = private_file(&temp_file("-serve.log"), true)?;
+    let log = private_file(&temp_file(LOG), true)?;
     let exe = llmman();
     let mut cmd = Command::new(&exe);
     cmd.arg("serve")
@@ -376,6 +400,13 @@ mod tests {
         let daemon = Daemon::new(|_| panic!("started a daemon that was already up"));
         assert!(daemon.ensure(&serve_once("200 OK", LLMMAN_BODY)));
         assert!(daemon.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_start_shows_in_the_tooltip_unless_quit_ended_it() {
+        assert_eq!(outcome(true, false), Some(IDLE));
+        assert_eq!(outcome(false, false), Some(FAILED));
+        assert_eq!(outcome(false, true), None);
     }
 
     #[test]

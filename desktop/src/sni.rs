@@ -6,7 +6,7 @@ use std::sync::mpsc::{Sender, channel};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 
-use crate::daemon::{Daemon, IDLE};
+use crate::daemon::{Daemon, IDLE, show_log};
 use crate::icon;
 
 enum Event {
@@ -59,6 +59,12 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: "Open llmman".into(),
                 activate: Box::new(|tray: &mut Tray| tray.daemon.start(true)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Show log".into(),
+                activate: Box::new(|_| show_log()),
                 ..Default::default()
             }
             .into(),
@@ -125,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_open_above_quit() {
+    fn menu_offers_open_log_and_quit() {
         let tray = Tray {
             daemon: Daemon::new(|_| {}),
             events: channel().0,
@@ -138,6 +144,6 @@ mod tests {
                 _ => panic!("not a standard item"),
             })
             .collect();
-        assert_eq!(labels, ["Open llmman", "Quit"]);
+        assert_eq!(labels, ["Open llmman", "Show log", "Quit"]);
     }
 }
