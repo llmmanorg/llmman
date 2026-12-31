@@ -72,7 +72,13 @@ support that no numbered release has yet, the pin is a daily `b<N>` build,
 which names both the image and the binaries, and Renovate still proposes the
 next numbered release.
 
-If that fetch fails, the daemon still starts: the failure is a warning,
+An image that cannot be pulled, offline for example, but is already on the
+machine is used as it is, and the pull is not retried.
+The default image is pinned by digest, which `podman load` and, without the
+containerd image store, `docker load` do not keep. For an image loaded that
+way, name its release: `--llama-cpp-version <tag>`.
+
+If a fetch fails otherwise, the daemon still starts: the failure is a warning,
 and the first model load that needs llama.cpp retries it and, failing
 again, reports that to the request. Nothing remembers the failure. A
 safetensors model under `bin` or `path` needs no llama.cpp and loads
