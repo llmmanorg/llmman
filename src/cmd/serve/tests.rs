@@ -3982,6 +3982,65 @@ fn the_busy_error_names_every_busy_model_in_alphabetical_order() {
     );
 }
 
+#[test]
+fn the_ready_line_shows_the_slots_and_context_that_are_known() {
+    let line = |slots, context| ready_line("m", 40123, slots, context);
+    assert_eq!(
+        line(Some(4), Some(65536)),
+        "m ready on port 40123 (4 slots, context 65536)"
+    );
+    assert_eq!(line(Some(1), None), "m ready on port 40123 (1 slot)");
+    assert_eq!(
+        line(None, Some(4096)),
+        "m ready on port 40123 (context 4096)"
+    );
+    assert_eq!(line(None, None), "m ready on port 40123");
+}
+
+/// Each backend says a different window than the 2048 configured here.
+#[tokio::test]
+async fn the_ready_line_context_is_the_one_the_backend_reports() {
+    let cases = [
+        (
+            Engine::LlamaServer,
+            serde_json::json!({"meta": {"n_ctx": 4096, "n_ctx_train": 32768}}),
+            Some(4096),
+        ),
+        (
+            Engine::Vllm,
+            serde_json::json!({"max_model_len": 8192}),
+            Some(8192),
+        ),
+        (
+            Engine::Sglang,
+            serde_json::json!({"max_model_len": 8192}),
+            Some(8192),
+        ),
+        (
+            Engine::Ds4,
+            serde_json::json!({"context_length": 16384}),
+            Some(16384),
+        ),
+        (Engine::LlamaServer, serde_json::json!({}), None),
+        (Engine::Vllm, serde_json::json!({}), None),
+        (Engine::Ds4, serde_json::json!({}), None),
+    ];
+    for (engine, entry, expected) in cases {
+        let case = format!("{engine:?} {entry}");
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || async move { Json(serde_json::json!({"data": [entry]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_, facts) =
+            resolve_model_facts(&reqwest::Client::new(), engine, false, port, Some(2048)).await;
+        assert_eq!(reported_context(&facts), expected, "{case}");
+    }
+}
+
 /// Regression test: a second concurrent load of a *different* model
 /// must not also pass the `max_loaded` check while a first load is
 /// still pending (not yet in `running`) — see
