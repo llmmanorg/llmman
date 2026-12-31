@@ -141,14 +141,18 @@ const NVX_MAX_ARGUMENTS: usize = 64;
 const NVX_MAX_ARGUMENT_BYTES: usize = 4096;
 
 /// Docker Sandboxes' agent images: the agent on `PATH`, `tini` entrypoint.
-const TEMPLATES: &str = "docker.io/docker/sandbox-templates";
-
 const DEFAULT_IMAGES: &[(&str, &str)] = &[
-    ("claude", "claude-code"),
-    ("codex", "codex"),
-    ("opencode", "opencode"),
-    ("gemini", "gemini"),
-    ("docker-agent", "docker-agent"),
+    ("agy", "docker.io/sbx/antigravity-image:latest"),
+    ("aider", "docker.io/sbx/aider-image:latest"),
+    ("claude", "docker.io/sbx/claude-image:latest"),
+    ("codex", "docker.io/sbx/codex-image:latest"),
+    ("copilot", "docker.io/sbx/copilot-image:latest"),
+    ("docker-agent", "docker.io/sbx/docker-agent-image:latest"),
+    ("droid", "docker.io/sbx/droid-image:latest"),
+    ("gemini", "docker.io/sbx/gemini-image:latest"),
+    ("opencode", "docker.io/sbx/opencode-image:latest"),
+    ("pi", "docker.io/sbx/pi-image:latest"),
+    ("vibe", "docker.io/sbx/vibe-image:latest"),
 ];
 
 const SBX_AGENTS: &[(&str, &str)] = &[
@@ -553,7 +557,7 @@ fn check_openshell_status(json: &str, daemon_local: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// [`IMAGE_ENV`], else the template for `integration`.
+/// [`IMAGE_ENV`], else the default image for `integration`.
 fn image(integration: &str, configured: Option<&str>) -> anyhow::Result<String> {
     if let Some(image) = configured.map(str::trim).filter(|i| !i.is_empty()) {
         return Ok(image.to_string());
@@ -561,7 +565,7 @@ fn image(integration: &str, configured: Option<&str>) -> anyhow::Result<String> 
     DEFAULT_IMAGES
         .iter()
         .find(|(id, _)| *id == integration)
-        .map(|(_, tag)| format!("{TEMPLATES}:{tag}"))
+        .map(|(_, image)| image.to_string())
         .with_context(|| {
             format!(
                 "there is no default sandbox image for {integration}; set {IMAGE_ENV} to an \
@@ -2167,13 +2171,17 @@ mod tests {
     }
 
     #[test]
-    fn images_default_to_the_sandbox_templates_and_can_be_overridden() {
+    fn images_default_to_the_sbx_images_and_can_be_overridden() {
         assert_eq!(
             image("claude", None).unwrap(),
-            "docker.io/docker/sandbox-templates:claude-code"
+            "docker.io/sbx/claude-image:latest"
+        );
+        assert_eq!(
+            image("agy", None).unwrap(),
+            "docker.io/sbx/antigravity-image:latest"
         );
         assert_eq!(image("aider", Some(" my/aider:1 ")).unwrap(), "my/aider:1");
-        let err = image("aider", Some("")).unwrap_err().to_string();
+        let err = image("qwen", Some("")).unwrap_err().to_string();
         assert!(err.contains(IMAGE_ENV), "{err}");
     }
 
@@ -2917,7 +2925,7 @@ mod tests {
 
     fn sample_plan() -> Plan {
         Plan {
-            image: "docker.io/docker/sandbox-templates:codex".into(),
+            image: "docker.io/sbx/codex-image:latest".into(),
             mounts: [
                 ("/data/sandbox/codex", "/home/me", false),
                 ("/home/me/src/app", "/home/me/src/app", false),
@@ -2978,7 +2986,7 @@ mod tests {
                 "HOME",
                 "-e",
                 "OPENAI_API_KEY",
-                "docker.io/docker/sandbox-templates:codex",
+                "docker.io/sbx/codex-image:latest",
                 "codex",
                 "--profile",
                 "llmman"
@@ -3023,7 +3031,7 @@ mod tests {
         );
         assert_eq!(&apple[..4], &strings(&["run", "--rm", "-i", "-t"])[..]);
         assert!(apple.ends_with(&strings(&[
-            "docker.io/docker/sandbox-templates:codex",
+            "docker.io/sbx/codex-image:latest",
             "codex",
             "--profile",
             "llmman"
@@ -3039,7 +3047,7 @@ mod tests {
         assert_eq!(&msb[..3], &strings(&["run", "--net", "public,host"])[..]);
         assert!(!msb.contains(&"--rm".to_string()));
         assert!(msb.ends_with(&strings(&[
-            "docker.io/docker/sandbox-templates:codex",
+            "docker.io/sbx/codex-image:latest",
             "--",
             "codex",
             "--profile",

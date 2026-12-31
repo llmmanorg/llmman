@@ -94,15 +94,12 @@ as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
 docker, podman, apple-container, microsandbox and openshell run the
 integration from an image, so the integration does not need to be
 installed on your machine. By default this is Docker Sandboxes' image for
-the agent, `docker.io/docker/sandbox-templates:<tag>`:
+the agent, `docker.io/sbx/<name>-image:latest`:
 
-| Integration | Tag |
+| Integration | Name |
 |---|---|
-| `claude` | `claude-code` |
-| `codex` | `codex` |
-| `opencode` | `opencode` |
-| `gemini` | `gemini` |
-| `docker-agent` | `docker-agent` |
+| `claude`, `codex`, `opencode`, `docker-agent`, `copilot`, `droid`, `pi`, `aider`, `vibe`, `gemini` | the same |
+| `agy` | `antigravity` |
 
 Any other integration needs `LLMMAN_SANDBOX_IMAGE`, an image with it
 installed on `PATH`. The variable also overrides the default image for the

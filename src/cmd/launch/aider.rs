@@ -2,11 +2,12 @@
 
 use super::models::{self, ModelEntry, ModelList};
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::Context;
 
 use super::common;
-use super::{exec_with_env, server};
+use super::{exec_with_owned_env, sandbox, server};
 
 /// How many models aider is told of: it parses its model file with a pure-Python JSON5 parser at
 /// every start, 1.3 ms a model on aider 0.86.2 (12.6 s for the 10,000-model catalog). `/model
@@ -59,6 +60,30 @@ fn aider_args(
     args
 }
 
+/// The Git identity for an aider in an image, as Git's environment settings. Without one, aider
+/// writes it to `.git/config`, which is read-only there. `host` reads this machine's setting.
+fn git_identity(host: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let name = host("user.name").unwrap_or_else(|| "Your Name".to_string());
+    let email = host("user.email").unwrap_or_else(|| "you@example.com".to_string());
+    vec![
+        ("GIT_CONFIG_COUNT", "2".to_string()),
+        ("GIT_CONFIG_KEY_0", "user.name".to_string()),
+        ("GIT_CONFIG_VALUE_0", name),
+        ("GIT_CONFIG_KEY_1", "user.email".to_string()),
+        ("GIT_CONFIG_VALUE_1", email),
+    ]
+}
+
+/// This machine's Git setting `key`, for the current directory.
+fn git_config(key: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["config", "--get", key])
+        .output()
+        .ok()?;
+    let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
 /// aider: set OPENAI_API_KEY and OPENAI_BASE_URL, and give it every model in a metadata file so
 /// `/models` and `/model` know their windows and image support.
 pub(super) fn launch_aider(
@@ -92,14 +117,14 @@ pub(super) fn launch_aider(
     let bin =
         common::find_on_path_or_local_bin("aider").ok_or_else(|| super::not_installed("aider"))?;
 
-    exec_with_env(
-        &bin,
-        &args,
-        &[
-            ("OPENAI_API_KEY", api_key),
-            ("OPENAI_BASE_URL", base_url.as_str()),
-        ],
-    )
+    let mut env = vec![
+        ("OPENAI_API_KEY", api_key.to_string()),
+        ("OPENAI_BASE_URL", base_url),
+    ];
+    if sandbox::runs_from_image() {
+        env.extend(git_identity(git_config));
+    }
+    exec_with_owned_env(&bin, &args, &env)
 }
 
 #[cfg(test)]
@@ -144,6 +169,23 @@ mod tests {
             file["openai/llmman.provider/beta/unknown"],
             serde_json::json!({ "litellm_provider": "openai", "mode": "chat" })
         );
+    }
+
+    #[test]
+    fn an_image_gets_the_git_identity_of_this_machine() {
+        let values = |host: fn(&str) -> Option<String>| {
+            let env = git_identity(host);
+            assert_eq!(env[0], ("GIT_CONFIG_COUNT", "2".to_string()));
+            assert_eq!(env[1], ("GIT_CONFIG_KEY_0", "user.name".to_string()));
+            assert_eq!(env[3], ("GIT_CONFIG_KEY_1", "user.email".to_string()));
+            [env[2].1.clone(), env[4].1.clone()]
+        };
+        assert_eq!(
+            values(|key| Some(format!("my {key}"))),
+            ["my user.name", "my user.email"]
+        );
+        // aider's own defaults.
+        assert_eq!(values(|_| None), ["Your Name", "you@example.com"]);
     }
 
     #[test]
