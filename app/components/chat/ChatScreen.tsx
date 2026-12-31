@@ -1,6 +1,7 @@
 // A conversation; the home screen shows a fresh one, and Task mode turns the text into a new task.
 
 import * as Haptics from "expo-haptics";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { router, Stack } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -147,6 +148,17 @@ export function ChatScreen({
   }, [id]);
 
   const busy = phase !== "idle";
+  // The phone stays awake while a reply is on its way and this chat is in front. The tag is
+  // this chat's own, so releasing it does not switch off the Live screen's.
+  const awake = Platform.OS !== "web" && busy && focused;
+  useEffect(() => {
+    if (!awake) return;
+    const tag = `chat-${id}`;
+    activateKeepAwakeAsync(tag).catch(() => {});
+    return () => {
+      deactivateKeepAwake(tag).catch(() => {});
+    };
+  }, [awake, id]);
   // Keeps the greeting current; paused while the chat is hidden.
   const [hour, setHour] = useState(() => new Date().getHours());
   useEffect(() => {
