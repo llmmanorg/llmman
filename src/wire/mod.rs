@@ -1510,17 +1510,24 @@ mod tests {
                 }
             }
             for (top_logprobs, listed) in [(0, false), (1, true), (20, true)] {
-                let reply = translate(top_logprobs, true).unwrap().reply;
-                let mut transcoder = Transcoder::new(Dialect::Ollama, Wire::OpenAi, &reply, true);
+                let translated = translate(top_logprobs, true).unwrap();
+                // The engine is asked for at least one, and sends as many.
+                let asked = top_logprobs.max(1);
+                assert_eq!(translated.body["top_logprobs"], asked);
+                let alternatives: Vec<Value> = (0..asked)
+                    .map(|i| json!({ "token": format!("t{i}"), "logprob": -0.5 - i as f64 }))
+                    .collect();
+                let mut transcoder =
+                    Transcoder::new(Dialect::Ollama, Wire::OpenAi, &translated.reply, true);
                 let piece = json!({ "choices": [{ "delta": { "content": "Hi" }, "logprobs": { "content": [{
-                    "token": "Hi", "logprob": -0.5,
-                    "top_logprobs": [{ "token": "Hi", "logprob": -0.5 }]
+                    "token": "Hi", "logprob": -0.5, "top_logprobs": alternatives
                 }] } }] });
                 let line = transcoder.feed(format!("data: {piece}\n\n").as_bytes());
                 let line: Value = serde_json::from_slice(&line).unwrap();
                 let token = &line["logprobs"][0];
                 assert_eq!(token["logprob"], -0.5, "{line}");
-                assert_eq!(token.get("top_logprobs").is_some(), listed, "{line}");
+                let expected = listed.then(|| json!(alternatives));
+                assert_eq!(token.get("top_logprobs"), expected.as_ref(), "{line}");
             }
         }
     }
