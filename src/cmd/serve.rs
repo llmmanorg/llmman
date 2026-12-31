@@ -147,7 +147,7 @@ Environment Variables:
       LLMMAN_MAX_REPLICAS            Maximum number of aggregation nodes a busy model is loaded on (default 0: no cap; 1: never a second copy)
       LLMMAN_MAX_TRANSFER_STREAMS    Maximum parallel files/blobs in a pull, push or transfer (default 4; 0: one at a time)
       LLMMAN_RANGE_STREAMS           Connections used to download one large file over plain HTTP (default 4, at most 16; 0 or 1: one)
-      LLMMAN_MAX_QUEUE               Maximum number of queued requests (default 512)
+      LLMMAN_MAX_QUEUE               Maximum number of requests waiting for a model to load (default 512)
       LLMMAN_METRICS                 Serve a Prometheus scrape endpoint at /metrics: 1 or 0 (default: on a loopback bind or with API keys)
       LLMMAN_MODELS                  The path to the models directory
       LLMMAN_MODEL_DIRS              Comma-separated NAME=/absolute/directory models to serve where they are, without importing them
