@@ -22,7 +22,9 @@ import {
   localOf,
   localRepos,
   ownerOf,
+  formatTimeLeft,
   pullPercent,
+  pullSpeed,
   readmeMarkdown,
   referenceOpensCard,
   registryOf,
@@ -532,9 +534,83 @@ describe("pull progress", () => {
           return [];
         }
       })
-      .reduce(applyPullEvent, startPull("r"));
+      .reduce((state, ev) => applyPullEvent(state, ev), startPull("r"));
     expect(pullPercent(state)).toBe(100);
     expect(state.status).not.toBe("success");
+  });
+
+  it("measures steady progress over the recent 10-second window", () => {
+    const MB = 1024 * 1024;
+    const total = 1000 * MB;
+    let state = applyPullEvent(startPull("r"), { status: "pulling", total, completed: 0 }, 0);
+    // First 2 seconds are fast (100 MB/s); later progress settles at 40 MB/s.
+    state = applyPullEvent(state, { status: "pulling", total, completed: 200 * MB }, 2000);
+    for (let t = 4000; t <= 14000; t += 2000) {
+      const completed = 200 * MB + ((t - 2000) / 1000) * 40 * MB;
+      state = applyPullEvent(state, { status: "pulling", total, completed }, t);
+    }
+    expect(pullSpeed(state, 14000)).toBeCloseTo(40 * MB, 0);
+    expect(state.samples[0]?.at).toBe(4000);
+  });
+
+  it("counts only bytes seen while watching on a resumed download", () => {
+    const MB = 1024 * 1024;
+    const total = 4700 * MB;
+    let state = applyPullEvent(startPull("r"), { status: "pulling", total, completed: 2000 * MB }, 0);
+    expect(pullSpeed(state, 0)).toBeNull();
+    state = applyPullEvent(state, { status: "pulling", total, completed: 2038 * MB }, 1000);
+    expect(pullSpeed(state, 1000)).toBeNull();
+    state = applyPullEvent(state, { status: "pulling", total, completed: 2076 * MB }, 2000);
+    expect(pullSpeed(state, 2000)).toBeCloseTo(38 * MB, 0);
+  });
+
+  it("does not count the jump from 0 to the bytes already on disk", () => {
+    const MB = 1024 * 1024;
+    const total = 4700 * MB;
+    let state = startPull("r");
+    for (const [at, mb] of [
+      [0, 0],
+      [500, 2000],
+      [1500, 2010],
+      [2500, 2020],
+    ] as const) {
+      state = applyPullEvent(state, { status: "pulling", total, completed: mb * MB }, at);
+    }
+    expect(pullSpeed(state, 2500)).toBeCloseTo(10 * MB, 0);
+  });
+
+  it("returns null with too few samples, on a stall, or when complete", () => {
+    const MB = 1024 * 1024;
+    const total = 500 * MB;
+    let state = applyPullEvent(startPull("r"), { status: "pulling", total, completed: 10 * MB }, 0);
+    expect(pullSpeed(state, 0)).toBeNull();
+    state = applyPullEvent(state, { status: "pulling", total, completed: 50 * MB }, 1999);
+    expect(pullSpeed(state, 1999)).toBeNull();
+    state = applyPullEvent(state, { status: "pulling", total, completed: 90 * MB }, 2000);
+    expect(pullSpeed(state, 2000)).toBeCloseTo(40 * MB, 0);
+    // Stall with no new events.
+    expect(pullSpeed(state, 7001)).toBeNull();
+    // Stall with repeated unchanged byte counts.
+    state = applyPullEvent(state, { status: "pulling", total, completed: 90 * MB }, 8000);
+    expect(pullSpeed(state, 8000)).toBeNull();
+    // Resuming after a stall waits for two seconds of fresh progress.
+    state = applyPullEvent(state, { status: "pulling", total, completed: 110 * MB }, 9000);
+    expect(pullSpeed(state, 9000)).toBeNull();
+    state = applyPullEvent(state, { status: "pulling", total, completed: 130 * MB }, 10000);
+    expect(pullSpeed(state, 10000)).toBeCloseTo(20 * MB, 0);
+    // Complete download shows no speed.
+    state = applyPullEvent(state, { status: "pulling", total, completed: total }, 11000);
+    expect(pullSpeed(state, 11000)).toBeNull();
+  });
+
+  it("rounds remaining time", () => {
+    expect(formatTimeLeft(45, 1)).toBe("less than a minute left");
+    expect(formatTimeLeft(60, 1)).toBe("about 1 min left");
+    expect(formatTimeLeft(5 * 60, 1)).toBe("about 5 min left");
+    expect(formatTimeLeft(59 * 60 + 40, 1)).toBe("about 1 h left");
+    expect(formatTimeLeft(80 * 60, 1)).toBe("about 1 h 20 min left");
+    expect(formatTimeLeft(0, 100)).toBe("");
+    expect(formatTimeLeft(100, 0)).toBe("");
   });
 });
 

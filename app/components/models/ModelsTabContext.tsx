@@ -147,7 +147,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
               await client.pull(
                 ref,
                 (ev) => {
-                  progress = applyPullEvent(progress, ev);
+                  progress = applyPullEvent(progress, ev, Date.now());
                   const now = progress;
                   setPull((p) => p && { ...p, ...now });
                 },

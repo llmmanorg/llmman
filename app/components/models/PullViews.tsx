@@ -3,6 +3,7 @@
 // the daemon has no way to cancel a pull, and other clients may be
 // watching the same one.
 
+import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { hfDenied } from "@/api/errors";
@@ -10,7 +11,15 @@ import { Button } from "@/components/ui";
 import { ErrorBox } from "./ErrorBox";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 import { HfTokenField, useHfToken } from "./HfTokenField";
-import { formatBytes, pullPercent, shortName, tagOf } from "./logic";
+import {
+  formatBytes,
+  formatTimeLeft,
+  PULL_STALL_MS,
+  pullPercent,
+  pullSpeed,
+  shortName,
+  tagOf,
+} from "./logic";
 import type { Pull } from "./ModelsTabContext";
 
 export function ProgressBar({ percent }: { percent: number | null }) {
@@ -46,6 +55,16 @@ export function PullPanel({
   const c = useTheme();
   const hf = useHfToken();
   const percent = pullPercent(pull);
+  const lastAt = pull.samples[pull.samples.length - 1]?.at;
+  const [now, setNow] = useState(0);
+  const speed = pull.error || pull.done ? null : pullSpeed(pull, Math.max(now, lastAt ?? 0));
+  const eta = speed != null ? formatTimeLeft(pull.total - pull.completed, speed) : "";
+  useEffect(() => {
+    if (pull.error || pull.done || speed == null || lastAt == null) return;
+    const wait = Math.max(0, lastAt + PULL_STALL_MS - Date.now() + 50);
+    const id = setTimeout(() => setNow(Date.now()), wait);
+    return () => clearTimeout(id);
+  }, [pull.error, pull.done, speed, lastAt]);
   if (pull.error) {
     const gated = hfDenied(pull.error);
     return (
@@ -75,6 +94,8 @@ export function PullPanel({
         <Text style={[styles.detail, { color: c.textMuted }]}>
           {formatBytes(pull.completed)} of {formatBytes(pull.total)}
           {percent != null ? ` · ${percent}%` : ""}
+          {speed != null ? ` · ${formatBytes(speed)}/s` : ""}
+          {eta ? ` · ${eta}` : ""}
         </Text>
       ) : null}
       {pull.notices.map((n, i) => (

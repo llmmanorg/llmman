@@ -388,18 +388,32 @@ function reduceHtml(s: string, page: string): string {
 
 // ---- Pull progress ------------------------------------------------------
 
+/** Window of recent progress samples used to smooth pull speed. */
+const SPEED_WINDOW_MS = 10_000;
+/** Minimum elapsed span before reporting a speed estimate. */
+const MIN_SPEED_SPAN_MS = 2_000;
+/** Hide speed and ETA after this long without new bytes arriving. */
+export const PULL_STALL_MS = 5_000;
+
+export type PullSample = {
+  at: number;
+  completed: number;
+};
+
 export type PullState = {
   ref: string;
   status: string;
   /** Bytes for the whole model; 0 until the daemon knows. */
   total: number;
   completed: number;
+  /** Recent `{ at, completed }` observations from the last ~10 seconds. */
+  samples: PullSample[];
   /** The daemon's `{notice}` lines (verification), in order. */
   notices: string[];
 };
 
 export function startPull(ref: string): PullState {
-  return { ref, status: "", total: 0, completed: 0, notices: [] };
+  return { ref, status: "", total: 0, completed: 0, samples: [], notices: [] };
 }
 
 /**
@@ -407,12 +421,22 @@ export function startPull(ref: string): PullState {
  * the whole model (no per-layer `digest`), so the latest counts replace the
  * last. `{error}` is the api layer's to throw.
  */
-export function applyPullEvent(state: PullState, ev: PullProgress): PullState {
+export function applyPullEvent(state: PullState, ev: PullProgress, at = Date.now()): PullState {
   const next = { ...state };
   if (ev.status) next.status = ev.status;
   if (ev.total) {
+    const completed = Math.min(ev.completed ?? 0, ev.total);
     next.total = ev.total;
-    next.completed = Math.min(ev.completed ?? 0, ev.total);
+    next.completed = completed;
+    const last = state.samples[state.samples.length - 1];
+    // A resumed download can report 0 first, then jump to what is on disk:
+    // the first count above 0 is the baseline.
+    if (!last?.completed || completed < last.completed || at < last.at || at - last.at > PULL_STALL_MS) {
+      next.samples = [{ at, completed }];
+    } else if (completed > last.completed) {
+      const cutoff = at - SPEED_WINDOW_MS;
+      next.samples = [...state.samples, { at, completed }].filter((s) => s.at >= cutoff);
+    }
   }
   if (ev.notice) next.notices = [...state.notices, ev.notice];
   return next;
@@ -421,6 +445,44 @@ export function applyPullEvent(state: PullState, ev: PullProgress): PullState {
 /** Whole percent done, or null while the size is unknown. */
 export function pullPercent(state: PullState): number | null {
   return state.total ? Math.floor((100 * state.completed) / state.total) : null;
+}
+
+/**
+ * Bytes per second from the oldest and newest recent samples, or null when
+ * the pull is complete, stalled, or has fewer than two seconds of samples.
+ */
+export function pullSpeed(state: PullState, now: number): number | null {
+  if (!state.total || state.completed >= state.total || state.status === "success") return null;
+  if (state.samples.length < 2) return null;
+  const oldest = state.samples[0];
+  const newest = state.samples[state.samples.length - 1];
+  if (!oldest || !newest || now - newest.at > PULL_STALL_MS) return null;
+  const span = newest.at - oldest.at;
+  if (span < MIN_SPEED_SPAN_MS) return null;
+  const bytes = newest.completed - oldest.completed;
+  return bytes > 0 ? (bytes * 1000) / span : null;
+}
+
+/**
+ * Rounded remaining time for a pull: `less than a minute left`,
+ * `about 5 min left`, `about 1 h 20 min left`.
+ */
+export function formatTimeLeft(remainingBytes: number, bytesPerSec: number): string {
+  if (
+    !Number.isFinite(remainingBytes) ||
+    !Number.isFinite(bytesPerSec) ||
+    remainingBytes <= 0 ||
+    bytesPerSec <= 0
+  ) {
+    return "";
+  }
+  const seconds = remainingBytes / bytesPerSec;
+  if (seconds < 60) return "less than a minute left";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `about ${minutes} min left`;
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  return mins === 0 ? `about ${hours} h left` : `about ${hours} h ${mins} min left`;
 }
 
 // ---- Formatting -----------------------------------------------------------
