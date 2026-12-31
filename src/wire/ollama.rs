@@ -416,7 +416,7 @@ pub fn options_to_oai(options: &Option<serde_json::Value>) -> OAIChatRequest {
         // `-1` and `-2` (no limit, fill the context) mean no cap.
         max_tokens: opt_u32(options, "num_predict"),
         repeat_penalty: opt_f64(options, "repeat_penalty"),
-        seed: options.as_ref().and_then(|o| o.get("seed")?.as_u64()),
+        seed: opt_u64(options, "seed"),
         stop: opt_stop(options),
         presence_penalty: opt_f64(options, "presence_penalty"),
         frequency_penalty: opt_f64(options, "frequency_penalty"),
@@ -443,8 +443,28 @@ fn opt_f64(opts: &Option<serde_json::Value>, key: &str) -> Option<f32> {
     opts.as_ref()?.get(key)?.as_f64().map(|f| f as f32)
 }
 
+/// An unsigned integer option. Floats are truncated toward zero, so
+/// `10.5` reads as `10` and `-1.9` as `-1`. Negative, non-numeric and
+/// out-of-range values are dropped.
+pub(crate) fn opt_u64(opts: &Option<serde_json::Value>, key: &str) -> Option<u64> {
+    let v = opts.as_ref()?.get(key)?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if !v.is_f64() {
+        return None;
+    }
+    let f = v.as_f64()?.trunc();
+    // 2^64 is exactly representable as f64, and is the first value past u64.
+    if (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
 fn opt_u32(opts: &Option<serde_json::Value>, key: &str) -> Option<u32> {
-    u32::try_from(opts.as_ref()?.get(key)?.as_u64()?).ok()
+    u32::try_from(opt_u64(opts, key)?).ok()
 }
 
 /// Ollama's 400 for a `think` that is neither a boolean nor a string.
@@ -456,6 +476,46 @@ pub fn check_think(think: &Option<serde_json::Value>) -> anyhow::Result<()> {
         ) => Ok(()),
         Some(_) => anyhow::bail!("think must be a boolean or string"),
     }
+}
+
+/// Ollama options that are read as numbers. A value sent as text, such as
+/// "0.2", would otherwise be dropped without a word. Integer options accept
+/// floats too, which their readers truncate toward zero.
+const NUMBER_OPTIONS: [&str; 11] = [
+    "temperature",
+    "top_p",
+    "num_predict",
+    "repeat_penalty",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_k",
+    "min_p",
+    "num_ctx",
+    "num_thread",
+];
+
+/// The 400 for an option llmman reads whose type it would otherwise ignore.
+/// Only the options that are read are checked, unknown ones stay ignored,
+/// null counts as not set, and negative numbers stay valid (num_predict: -1
+/// means no limit, and seed: -1 is common).
+pub fn check_options(options: &Option<serde_json::Value>) -> anyhow::Result<()> {
+    let Some(opts) = options.as_ref().and_then(|o| o.as_object()) else {
+        return Ok(());
+    };
+    for key in NUMBER_OPTIONS {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) if v.is_number() => {}
+            Some(_) => anyhow::bail!("option \"{key}\" must be a number"),
+        }
+    }
+    match opts.get("stop") {
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => {}
+        Some(serde_json::Value::Array(items)) if items.iter().all(|v| v.is_string()) => {}
+        Some(_) => anyhow::bail!("option \"stop\" must be a string or a list of strings"),
+    }
+    Ok(())
 }
 
 /// The 400 for a `format` that [`format_to_response_format`] would drop. An
@@ -1242,5 +1302,112 @@ mod tests {
         ] {
             assert_eq!(unsupported_generate_field(&req(extra)), Some(field));
         }
+    }
+
+    #[test]
+    fn check_options_names_an_option_sent_with_the_wrong_type() {
+        let check = |options: serde_json::Value| check_options(&Some(options));
+        for good in [
+            serde_json::json!({}),
+            serde_json::json!({"temperature": 0.2, "num_predict": 100, "stop": "END"}),
+            serde_json::json!({"unknown_option": "text", "mirostat": "x"}),
+            serde_json::json!({"temperature": null, "stop": null, "num_ctx": null}),
+            serde_json::json!({"num_predict": -1, "seed": -1, "temperature": 0}),
+            serde_json::json!({"stop": ["a", "b"], "num_ctx": 4096, "num_thread": 4}),
+            serde_json::json!({"num_predict": 10.5, "top_k": 2.5, "seed": 7.9}),
+            serde_json::json!({"num_ctx": 4096.5, "num_thread": 4.5, "seed": -1.9}),
+        ] {
+            assert!(check(good.clone()).is_ok(), "{good}");
+        }
+        for (bad, message) in [
+            (
+                serde_json::json!({"temperature": "0.2"}),
+                "option \"temperature\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_predict": "100"}),
+                "option \"num_predict\" must be a number",
+            ),
+            (
+                serde_json::json!({"seed": true}),
+                "option \"seed\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_ctx": "4096"}),
+                "option \"num_ctx\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_thread": [4]}),
+                "option \"num_thread\" must be a number",
+            ),
+            (
+                serde_json::json!({"stop": 3}),
+                "option \"stop\" must be a string or a list of strings",
+            ),
+            (
+                serde_json::json!({"stop": ["a", 1]}),
+                "option \"stop\" must be a string or a list of strings",
+            ),
+            (
+                serde_json::json!({"num_predict": true}),
+                "option \"num_predict\" must be a number",
+            ),
+            (
+                serde_json::json!({"top_k": [2]}),
+                "option \"top_k\" must be a number",
+            ),
+            (
+                serde_json::json!({"seed": "7"}),
+                "option \"seed\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_ctx": true}),
+                "option \"num_ctx\" must be a number",
+            ),
+        ] {
+            let err = check(bad.clone()).unwrap_err().to_string();
+            assert_eq!(err, message, "{bad}");
+        }
+        assert!(check_options(&None).is_ok());
+        assert!(check_options(&Some(serde_json::json!("not an object"))).is_ok());
+    }
+
+    #[test]
+    fn integer_option_readers_truncate_floats_toward_zero() {
+        let opts = Some(serde_json::json!({
+            "num_predict": 10.5, "top_k": 2.9, "seed": 42.7
+        }));
+        assert_eq!(opt_u32(&opts, "num_predict"), Some(10));
+        assert_eq!(opt_u32(&opts, "top_k"), Some(2));
+        assert_eq!(opt_u64(&opts, "seed"), Some(42));
+        let oai = options_to_oai(&opts);
+        assert_eq!(oai.max_tokens, Some(10));
+        assert_eq!(oai.top_k, Some(2));
+        assert_eq!(oai.seed, Some(42));
+
+        // Negative values are truncated toward zero and, like negative
+        // integers, leave the unsigned readers unset.
+        let negative = Some(serde_json::json!({
+            "num_predict": -1.9, "top_k": -1.9, "seed": -1.9
+        }));
+        assert!(check_options(&negative).is_ok());
+        let oai = options_to_oai(&negative);
+        assert_eq!(oai.max_tokens, None);
+        assert_eq!(oai.top_k, None);
+        assert_eq!(oai.seed, None);
+
+        let read = |v: serde_json::Value| opt_u64(&Some(serde_json::json!({ "n": v })), "n");
+        assert_eq!(read(serde_json::json!(-0.5)), Some(0));
+        assert_eq!(read(serde_json::json!(0.9)), Some(0));
+        assert_eq!(read(serde_json::json!(10.0)), Some(10));
+        assert_eq!(read(serde_json::json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(read(serde_json::json!(1.8446744073709552e19)), None);
+        assert_eq!(read(serde_json::json!(1e300)), None);
+        assert_eq!(read(serde_json::json!("10.5")), None);
+        assert_eq!(read(serde_json::Value::Null), None);
+
+        let bound = |v: serde_json::Value| opt_u32(&Some(serde_json::json!({ "n": v })), "n");
+        assert_eq!(bound(serde_json::json!(4_294_967_295.9)), Some(u32::MAX));
+        assert_eq!(bound(serde_json::json!(4_294_967_296.0)), None);
     }
 }

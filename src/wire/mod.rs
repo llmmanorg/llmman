@@ -535,6 +535,7 @@ fn ollama_to_chat(
         let req: OllamaChatRequest = serde_json::from_value(body.clone())?;
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
+        ollama::check_options(&req.options)?;
         ollama::check_top_logprobs(req.top_logprobs)?;
         reply.top_logprobs = req.top_logprobs;
         let chat = ollama::chat_request(&req, target.model.clone(), &req.think);
@@ -546,6 +547,7 @@ fn ollama_to_chat(
         }
         ollama::check_think(&req.think)?;
         ollama::check_format(&req.format)?;
+        ollama::check_options(&req.options)?;
         ollama::check_top_logprobs(req.top_logprobs)?;
         reply.top_logprobs = req.top_logprobs;
         let chat = ollama::generate_request(&req, target.model.clone(), &req.think);

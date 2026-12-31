@@ -1659,6 +1659,12 @@ fn check_think(think: &Option<serde_json::Value>) -> Result<(), AppError> {
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
 }
 
+/// 400 for an option llmman reads that is sent with the wrong type.
+fn check_options(options: &Option<serde_json::Value>) -> Result<(), AppError> {
+    wire_ollama::check_options(options)
+        .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
+}
+
 /// 400 for a `format` that is neither `"json"` nor a schema object.
 fn check_format(format: &Option<serde_json::Value>) -> Result<(), AppError> {
     wire_ollama::check_format(format)
@@ -1683,6 +1689,7 @@ pub(super) async fn handle_ollama_chat(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_options(&req.options)?;
     check_top_logprobs(req.top_logprobs)?;
     if req.messages.is_empty() {
         inference::note_no_inference();
@@ -1833,6 +1840,7 @@ pub(super) async fn handle_ollama_generate(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_options(&req.options)?;
     check_top_logprobs(req.top_logprobs)?;
     if req.prompt.is_empty() {
         inference::note_no_inference();
@@ -2480,9 +2488,10 @@ pub(super) async fn handle_embeddings(
 /// `num_thread` from the Ollama options blob: the per-request
 /// `--threads <n>` for a fresh local llama-server load (see
 /// `ensure_model`'s `request_threads` parameter for the full precedence
-/// chain and the reuse/container caveats). Zero, negative, fractional,
-/// or above-u32 numbers are dropped, falling back down that chain, the
-/// same way `parse_num_parallel` rejects zero for `--parallel`.
+/// chain and the reuse/container caveats). Fractions are truncated toward
+/// zero. Zero, negative, or above-u32 numbers are dropped, falling back
+/// down that chain, the same way `parse_num_parallel` rejects zero for
+/// `--parallel`.
 fn opt_num_thread(opts: &Option<serde_json::Value>) -> Option<u32> {
     opt_positive_u32(opts, "num_thread")
 }
@@ -2504,7 +2513,7 @@ fn opt_load_options(opts: &Option<serde_json::Value>) -> LoadOptions {
 /// A positive integer option. Not built on [`opt_u32`], whose `as u32`
 /// would turn 2^32+1 into 1.
 fn opt_positive_u32(opts: &Option<serde_json::Value>, key: &str) -> Option<u32> {
-    let n = opts.as_ref()?.get(key)?.as_u64()?;
+    let n = wire_ollama::opt_u64(opts, key)?;
     u32::try_from(n).ok().filter(|&n| n != 0)
 }
 
@@ -2920,7 +2929,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_num_thread_rejects_zero_negative_and_non_integer_values() {
+    fn opt_num_thread_rejects_zero_negative_and_non_numeric_values() {
         // (num_thread value in the options blob, why it must be dropped)
         let cases = [
             (
@@ -2928,7 +2937,12 @@ mod tests {
                 "zero: llama-server rejects --threads 0",
             ),
             (serde_json::json!(-1), "negative"),
-            (serde_json::json!(2.5), "fractional"),
+            (
+                serde_json::json!(0.5),
+                "fractional below one, truncated to zero",
+            ),
+            (serde_json::json!(-1.9), "negative fractional"),
+            (serde_json::json!(4_294_967_296.5), "above u32 fractional"),
             (serde_json::json!("4"), "string, not a JSON number"),
             (
                 serde_json::json!(u64::from(u32::MAX) + 1),
@@ -2942,6 +2956,19 @@ mod tests {
         // Missing key, and no options blob at all.
         assert_eq!(opt_num_thread(&Some(serde_json::json!({}))), None);
         assert_eq!(opt_num_thread(&None), None);
+    }
+
+    #[test]
+    fn opt_load_options_truncate_fractional_integers() {
+        let load = opt_load_options(&Some(
+            serde_json::json!({"num_thread": 10.5, "num_ctx": 4096.9}),
+        ));
+        assert_eq!(load.threads, Some(10));
+        assert_eq!(load.ctx, Some(4096));
+        let negative = opt_load_options(&Some(
+            serde_json::json!({"num_thread": -1.9, "num_ctx": -1.9}),
+        ));
+        assert_eq!(negative, LoadOptions::default());
     }
 
     /// `num_ctx` and `num_thread` are read apart; the parser they share is

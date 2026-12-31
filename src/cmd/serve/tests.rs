@@ -10588,6 +10588,62 @@ async fn ollama_format_neither_json_nor_a_schema_is_a_400() {
     }
 }
 
+/// An option llmman reads but cannot use, such as a number sent as text, is
+/// refused with a 400 that names it, on both Ollama routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ollama_option_with_the_wrong_type_is_a_400() {
+    let standin = RoleStandin::new(None);
+    let base = serve_over("qwen3:0.6b", standin.router.clone()).await;
+    for route in ["/api/chat", "/api/generate"] {
+        let status = |options: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "model": "qwen3:0.6b", "stream": false, "options": options
+            });
+            if route == "/api/chat" {
+                body["messages"] = serde_json::json!([{ "role": "user", "content": "hi" }]);
+            } else {
+                body["prompt"] = serde_json::json!("hi");
+            }
+            let request = stand_in_client().post(format!("{base}{route}")).json(&body);
+            async move {
+                let resp = request.send().await.unwrap();
+                (resp.status(), resp.text().await.unwrap())
+            }
+        };
+
+        let before = standin.requests().len();
+        for bad in [
+            serde_json::json!({"temperature": "0.2"}),
+            serde_json::json!({"stop": [1]}),
+        ] {
+            let (code, text) = status(bad).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{route}: {text}");
+            assert!(text.contains("must be a"), "{route}: {text}");
+        }
+        assert_eq!(standin.requests().len(), before, "{route}");
+
+        for ok in [
+            serde_json::json!({"temperature": 0.2, "num_predict": -1, "seed": -1}),
+            serde_json::json!({"temperature": null, "stop": ["a"]}),
+            serde_json::json!({"num_predict": -1.9, "seed": -1.9}),
+        ] {
+            let (code, text) = status(ok).await;
+            assert_eq!(code, StatusCode::OK, "{route}: {text}");
+        }
+
+        let (code, text) =
+            status(serde_json::json!({"num_predict": 10.5, "top_k": 2.9, "seed": 42.7})).await;
+        assert_eq!(code, StatusCode::OK, "{route}: {text}");
+        let sent = standin.seen.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            sent["max_tokens"] == 10 || sent["max_completion_tokens"] == 10,
+            "{route}: {sent}"
+        );
+        assert_eq!(sent["top_k"], 2, "{route}: {sent}");
+        assert_eq!(sent["seed"], 42, "{route}: {sent}");
+    }
+}
+
 const ALTERNATION_REFUSAL: &str = "Unable to generate parser for this template. Automatic parser \
      generation failed: Conversation roles must alternate user/assistant/user/assistant/...";
 
