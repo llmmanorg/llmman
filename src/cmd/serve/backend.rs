@@ -522,6 +522,7 @@ pub(super) async fn spawn_llama_server(
         split_mode,
         num_parallel,
         embeddings,
+        reranking,
         batch_size,
         threads,
         // A local child shares the daemon's cgroup already, and
@@ -592,9 +593,9 @@ pub(super) async fn spawn_llama_server(
     if let Some(n) = threads {
         cmd.args(["--threads", &n.to_string()]);
     }
-    // See LlamaOptions::embeddings and ::batch_size.
-    if embeddings {
-        cmd.arg("--embeddings");
+    // See LlamaOptions::embeddings, ::reranking and ::batch_size.
+    if let Some(flag) = crate::container::pooling_flag(embeddings, reranking) {
+        cmd.arg(flag);
     }
     if let Some(n) = batch_size {
         let n = n.to_string();

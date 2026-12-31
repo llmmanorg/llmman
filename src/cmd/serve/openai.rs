@@ -600,7 +600,7 @@ async fn asks_for_usage(state: &AppState, target: &Target) -> bool {
 }
 
 /// OpenAI-passthrough for the routes that don't generate anything a
-/// repeat penalty could apply to — embeddings, and the Responses
+/// repeat penalty could apply to — embeddings, reranking, and the Responses
 /// token-counting endpoint. Same model-loading/canonicalization as
 /// `proxy_openai_generation` (see `resolve_openai_request`), minus the
 /// `repeat_penalty` default. Neither route has a `stream` concept of
@@ -758,6 +758,18 @@ pub(super) async fn forward_openai_request(
             .await
         }
     }?;
+    // llama-server's 501 says to start it with `--reranking`. Every reranker
+    // is (see `LlamaOptions::reranking`), so this model is not one.
+    if llama_path == RERANK_ROUTE
+        && matches!(target, Target::Local(_))
+        && resp.status() == StatusCode::NOT_IMPLEMENTED
+    {
+        let model = req["model"].as_str().unwrap_or_default();
+        let message = format!(
+            "{model} is not a reranker; use one such as ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF"
+        );
+        return Err(AppError::status(StatusCode::BAD_REQUEST, message));
+    }
     let resp = if embeddings && !target.is_remote() {
         if matches!(target, Target::Local(_)) && resp.status() == StatusCode::NOT_IMPLEMENTED {
             let model = req["model"].as_str().unwrap_or_default();
@@ -976,6 +988,18 @@ pub(super) async fn handle_openai_embeddings(
     Checked(body): Checked<Bytes>,
 ) -> Result<Response, AppError> {
     proxy_openai_passthrough(&state, &headers, body, "/v1/embeddings").await
+}
+
+/// llama-server's own route, for a reranker: `query`, `documents` and
+/// `top_n` in, a `relevance_score` for each document out.
+const RERANK_ROUTE: &str = "/v1/rerank";
+
+pub(super) async fn handle_openai_rerank(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Checked(body): Checked<Bytes>,
+) -> Result<Response, AppError> {
+    proxy_openai_passthrough(&state, &headers, body, RERANK_ROUTE).await
 }
 
 // -- Decision models (/v1/systemone) -------------------------------------------

@@ -8388,6 +8388,38 @@ async fn the_usage_ledger_records_each_reply_and_leaves_the_stream_as_asked() {
     }
 }
 
+/// A rerank reply reports the prompt tokens it read, as an embeddings one does.
+#[tokio::test]
+async fn the_usage_ledger_records_a_rerank_reply() {
+    let node = node(8 << 30, &["docker.io/ai/m:latest"], &[]);
+    let reply = serde_json::json!({
+        "results": [{ "index": 0, "relevance_score": 0.9 }],
+        "usage": { "prompt_tokens": 20, "total_tokens": 20 },
+    });
+    let app = Router::new()
+        .route("/llmman/node", get(move || async move { Json(node) }))
+        .route("/v1/rerank", post(move || async move { Json(reply) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let usage_log = temp_log("usage-rerank");
+    let mut inner = inner_with_peers(vec![origin], 0);
+    inner.usage_log = Some(usage_log.clone());
+    let base = serve_router(AppState(Arc::new(inner))).await;
+
+    let ask = serde_json::json!({ "model": "docker.io/ai/m", "query": "q", "documents": ["d"] });
+    let resp = post_with(&base, "/v1/rerank", ask, serde_json::json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.bytes().await.unwrap();
+
+    let entries = ledger_of(&usage_log, 1).await;
+    let _ = std::fs::remove_file(&usage_log);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].route, "/v1/rerank");
+    assert_eq!(entries[0].model, "docker.io/ai/m:latest");
+    assert_eq!(entries[0].tokens, crate::usage::Tokens::new(20, 0, 0, 0));
+}
+
 /// A provider's reply is priced and keeps its `Content-Length`, even under
 /// a (client-settable) hop header; a provider stream is asked for usage,
 /// which the client then doesn't see. No target, a failure, or a local
@@ -9749,6 +9781,34 @@ async fn a_load_short_of_memory_drops_the_full_window_before_the_draft() {
             assert_eq!(shifts, !had(line, "--swa-full"), "{name}: {line}");
         }
         assert!(loaded.is_ok(), "{name}");
+    }
+}
+
+/// A reranker's header starts llama-server with `--reranking`, another
+/// pooling model's with `--embeddings`, and a chat model's with neither.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reranker_is_started_with_reranking_in_place_of_embeddings() {
+    let fake = FakeLlamaServer::new("reranking");
+    for (name, pooling, want) in [
+        ("reranker", &[("llama.pooling_type", 4)][..], "--reranking"),
+        ("embedder", &[("llama.pooling_type", 1)], "--embeddings"),
+        ("chat", &[], ""),
+    ] {
+        let state = fake.state_with(name, pooling, &[], |_| {});
+        let model = format!("docker.io/ai/{name}");
+        let opts = LoadOptions::default();
+        let (_, _, guard) = ensure_model_for(&state, &model, None, opts, Task::Other)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {:#}", e.0));
+        drop(guard);
+        let log = std::fs::read_to_string(&fake.log).unwrap();
+        let start = log.lines().last().unwrap();
+        let given: Vec<&str> = start
+            .split_whitespace()
+            .filter(|arg| matches!(*arg, "--reranking" | "--embeddings"))
+            .collect();
+        assert_eq!(given.join(" "), want, "{name}: {start}");
     }
 }
 
@@ -11367,6 +11427,97 @@ async fn only_a_local_embeddings_501_names_the_model_without_retrying() {
         .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body_bytes(resp).await, "start with --embeddings");
+    }
+}
+
+/// `/v1/rerank` reaches the engine, and its answer the client. A local 501 is
+/// about the model: every reranker is started with `--reranking`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rerank_reaches_the_engine_and_only_a_local_501_names_the_model() {
+    use serde_json::{json, Value};
+
+    let model = "docker.io/ai/qwen3-reranker:0.6b";
+    let ranked = json!({
+        "model": model,
+        "object": "list",
+        "usage": { "prompt_tokens": 20, "total_tokens": 20 },
+        "results": [
+            { "index": 1, "relevance_score": 0.98 },
+            { "index": 0, "relevance_score": 0.01 },
+        ],
+    });
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (recorded, reply) = (asked.clone(), ranked.clone());
+    let reranker = Router::new().route(
+        "/v1/rerank",
+        post(move |Json(body): Json<Value>| {
+            recorded.lock().unwrap().push(body);
+            async move { Json(reply) }
+        }),
+    );
+    let base = serve_over(model, reranker).await;
+    let client = stand_in_client();
+    let ask = |model: &str| {
+        json!({
+            "model": model,
+            "query": "What is the capital of France?",
+            "documents": ["Berlin is in Germany.", "Paris is the capital of France."],
+            "top_n": 2,
+        })
+    };
+    let resp = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&ask(model))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.json::<Value>().await.unwrap(), ranked);
+    assert_eq!(*asked.lock().unwrap(), [ask(model)]);
+
+    // What llama-server says without `--reranking`.
+    let chat = "docker.io/ai/qwen3.5:2b";
+    let refusal = "This server does not support reranking. Start it with `--reranking`";
+    let not_reranker =
+        Router::new().fallback(move || async move { (StatusCode::NOT_IMPLEMENTED, refusal) });
+    let (base, state) = serve_over_state(chat, not_reranker, false).await;
+    let resp = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&ask(chat))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(reply["error"]["type"], "invalid_request_error");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("{chat} is not a reranker")),
+        "{message}"
+    );
+
+    // A peer or a provider answers for itself.
+    let port = state.0.manager.lock().await.running[&running_key(&state, chat)].port;
+    let origin = format!("http://127.0.0.1:{port}");
+    let provider = remote_target(&format!("{origin}/v1"));
+    let peer = Target::Peer(Arc::new(PeerTarget {
+        origin,
+        api_key: None,
+    }));
+    for target in [peer, provider] {
+        let resp = forward_openai_request(
+            &state,
+            &HeaderMap::new(),
+            ask(chat),
+            target,
+            ActivityGuard::new(&state, chat),
+            None,
+            "/v1/rerank",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body_bytes(resp).await, refusal);
     }
 }
 

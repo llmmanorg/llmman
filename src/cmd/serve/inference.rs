@@ -386,9 +386,9 @@ impl Drop for Meter {
         };
         // The nearest to the engine knows best.
         let (tokens, generation) = self.provider.or(notes.engine).unwrap_or(self.reply);
-        let embeds = matches!(
+        let generates_nothing = matches!(
             self.route.as_str(),
-            "/api/embed" | "/api/embeddings" | "/v1/embeddings"
+            "/api/embed" | "/api/embeddings" | "/v1/embeddings" | "/v1/rerank"
         );
         let tokens = tokens.or_else(|| notes.prompt.map(|n| Tokens::new(n, 0, 0, 0)));
         let ok = outcome == Outcome::Ok;
@@ -420,8 +420,8 @@ impl Drop for Meter {
             outcome,
             tokens,
             without_usage: (tokens.is_none() || notes.uncounted) && (ok || first.is_some()),
-            first_token: first_token.filter(|_| !embeds),
-            per_token: per_token.filter(|_| !embeds),
+            first_token: first_token.filter(|_| !generates_nothing),
+            per_token: per_token.filter(|_| !generates_nothing),
         });
     }
 }

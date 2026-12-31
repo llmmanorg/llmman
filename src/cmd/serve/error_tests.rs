@@ -97,6 +97,7 @@ const JSON_ROUTES: &[(&str, &str, Shape)] = &[
     ("POST", "/v1/chat/completions", OpenAi),
     ("POST", "/v1/completions", OpenAi),
     ("POST", "/v1/embeddings", OpenAi),
+    ("POST", "/v1/rerank", OpenAi),
     ("POST", "/v1/responses", OpenAi),
     ("POST", "/v1/responses/input_tokens", OpenAi),
     ("POST", "/v1/images/generations", OpenAi),

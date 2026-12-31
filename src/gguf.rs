@@ -62,6 +62,10 @@ const MAX_DEPTH: u32 = 8;
 const MAX_STRING_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARRAY_LEN: u64 = 10_000_000;
 
+/// llama.cpp's `LLAMA_POOLING_TYPE_RANK`, the `{architecture}.pooling_type`
+/// of a reranker.
+const POOLING_TYPE_RANK: u64 = 4;
+
 fn check_depth(depth: u32) -> anyhow::Result<()> {
     if depth > MAX_DEPTH {
         bail!("GGUF value nesting too deep (> {MAX_DEPTH} levels)");
@@ -168,11 +172,23 @@ impl Info {
         self.u64(&format!("{arch}.embedding_length"))
     }
 
+    /// `{architecture}.pooling_type`, if both are present.
+    fn pooling_type(&self) -> Option<u64> {
+        let arch = self.architecture()?;
+        self.u64(&format!("{arch}.pooling_type"))
+    }
+
     /// Whether this is an embedding model: it has `{architecture}.pooling_type`,
     /// ollama's own test.
     pub fn is_embedding(&self) -> bool {
-        self.architecture()
-            .is_some_and(|arch| self.u64(&format!("{arch}.pooling_type")).is_some())
+        self.pooling_type().is_some()
+    }
+
+    /// Whether this is a reranker: its pooling type is llama.cpp's
+    /// `LLAMA_POOLING_TYPE_RANK`. It scores documents against a query through
+    /// `/v1/rerank`, and is an embedding model by [`Self::is_embedding`] too.
+    pub fn is_reranker(&self) -> bool {
+        self.pooling_type() == Some(POOLING_TYPE_RANK)
     }
 
     /// Whether this is a decision model (`{architecture}.decision.type`, as
@@ -981,6 +997,29 @@ mod tests {
         assert!(!info(&[("llama.decision.type", "")]).is_decision());
         // Another architecture's key says nothing about this one.
         assert!(!info(&[("clef.decision.type", "clef")]).is_decision());
+    }
+
+    #[test]
+    fn is_reranker_needs_the_rank_pooling_type_under_the_architecture() {
+        let info = |u32s: &[(&str, u32)], strings: &[(&str, &str)]| {
+            let path = write_test_gguf_with_strings(u32s, strings);
+            let info = read_info(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            info
+        };
+        let reranker = info(&[("llama.pooling_type", 4)], &[]);
+        assert!(reranker.is_reranker() && reranker.is_embedding());
+        // Every other pooling type is an embedding model and nothing more.
+        for pooling in [0, 1, 2, 3, 5] {
+            let embedder = info(&[("llama.pooling_type", pooling)], &[]);
+            assert!(embedder.is_embedding(), "{pooling}");
+            assert!(!embedder.is_reranker(), "{pooling}");
+        }
+        // The header decides, never the name.
+        let named = info(&[], &[("general.name", "Qwen3 Reranker 0.6B")]);
+        assert!(!named.is_reranker() && !named.is_embedding());
+        // Another architecture's key says nothing about this one.
+        assert!(!info(&[("bert.pooling_type", 4)], &[]).is_reranker());
     }
 
     fn asr_info(arch: &str, head: &str, cache: Option<bool>) -> Info {
