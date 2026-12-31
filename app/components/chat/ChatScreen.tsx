@@ -3,7 +3,7 @@
 import * as Haptics from "expo-haptics";
 import { router, Stack } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FlatList,
   Platform,
@@ -11,6 +11,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type NativeScrollEvent,
   type NativeSyntheticEvent,
   type TextInputInstance,
   type TextInputKeyPressEvent,
@@ -115,6 +116,24 @@ export function ChatScreen({
   // Not kept: a new chat starts in Chat (the home screen remounts this per chat).
   const [picked, setPicked] = useState<PromptMode>("chat");
   const composer = useRef<TextInputInstance>(null);
+  const list = useRef<FlatList<NonNullable<typeof conv>["messages"][number]>>(null);
+  const [showJump, setShowJump] = useState(false);
+  const wasAway = useRef(false);
+
+  const attachList = useCallback((instance: typeof list.current) => {
+    list.current = instance;
+    if (instance && wasAway.current) {
+      wasAway.current = false;
+      setShowJump(false);
+    }
+  }, []);
+
+  function onScroll(e: NativeSyntheticEvent<NativeScrollEvent>) {
+    const away = e.nativeEvent.contentOffset.y > JUMP_THRESHOLD;
+    if (away === wasAway.current) return;
+    wasAway.current = away;
+    setShowJump(away);
+  }
   const wide = useWide();
 
   useEffect(() => {
@@ -189,6 +208,7 @@ export function ChatScreen({
     if (withImages.length && !canAttach) return;
     clearDraft(id);
     if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    list.current?.scrollToOffset({ offset: 0, animated: true });
     void send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
       models.markLoaded(model),
     );
@@ -369,63 +389,90 @@ export function ChatScreen({
             />
           </View>
         ) : (
-          <FlatList
-            inverted
-            data={reversed}
-            keyExtractor={(_, i) => String(messages.length - 1 - i)}
-            contentContainerStyle={[
-              styles.list,
-              listSides,
-              { maxWidth: 720, width: "100%", alignSelf: "center" },
-            ]}
-            keyboardDismissMode="interactive"
-            keyboardShouldPersistTaps="handled"
-            renderItem={({ item, index }) => {
-              const k = messages.length - 1 - index;
-              const isLast = k === lastIndex;
-              const key = `${id}:${k}`;
-              const reply = item.role === "assistant" && !!item.content;
-              return (
-                <MessageView
-                  message={item}
-                  live={busy && isLast && item.role === "assistant"}
-                  last={isLast}
-                  phase={phase}
-                  generation={isLast ? generation : undefined}
-                  modelName={item.model ? models.displayName(item.model) : undefined}
-                  onRetry={
-                    !busy && item.role === "assistant" && client
-                      ? () => void retry(client, conv!.id, turn(), k)
-                      : undefined
-                  }
-                  onEdit={!busy && item.role === "user" ? () => void edit(k) : undefined}
-                  onFixKey={
-                    active
-                      ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
-                      : undefined
-                  }
-                  reading={readAloud.reading === key}
-                  onRead={reply ? () => readAloud.toggle(key, item.content) : undefined}
-                  onShare={
-                    reply
-                      ? () =>
-                          void shareText(item.content, exportName(conv?.title || "reply")).catch((e) =>
-                            alert("Could not share", errorText(e)),
-                          )
-                      : undefined
-                  }
-                  onModify={
-                    reply && isLast && !busy && client && !generating
-                      ? (m: Modification) =>
-                          void send(client, conv!.id, m.instruction, turn()).then(() =>
-                            models.markLoaded(model),
-                          )
-                      : undefined
-                  }
-                />
-              );
-            }}
-          />
+          <View style={styles.messages}>
+            <FlatList
+              ref={attachList}
+              testID="message-list"
+              inverted
+              data={reversed}
+              onScroll={onScroll}
+              scrollEventThrottle={100}
+              keyExtractor={(_, i) => String(messages.length - 1 - i)}
+              contentContainerStyle={[
+                styles.list,
+                listSides,
+                { maxWidth: 720, width: "100%", alignSelf: "center" },
+              ]}
+              keyboardDismissMode="interactive"
+              keyboardShouldPersistTaps="handled"
+              renderItem={({ item, index }) => {
+                const k = messages.length - 1 - index;
+                const isLast = k === lastIndex;
+                const key = `${id}:${k}`;
+                const reply = item.role === "assistant" && !!item.content;
+                return (
+                  <MessageView
+                    message={item}
+                    live={busy && isLast && item.role === "assistant"}
+                    last={isLast}
+                    phase={phase}
+                    generation={isLast ? generation : undefined}
+                    modelName={item.model ? models.displayName(item.model) : undefined}
+                    onRetry={
+                      !busy && item.role === "assistant" && client
+                        ? () => void retry(client, conv!.id, turn(), k)
+                        : undefined
+                    }
+                    onEdit={!busy && item.role === "user" ? () => void edit(k) : undefined}
+                    onFixKey={
+                      active
+                        ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
+                        : undefined
+                    }
+                    reading={readAloud.reading === key}
+                    onRead={reply ? () => readAloud.toggle(key, item.content) : undefined}
+                    onShare={
+                      reply
+                        ? () =>
+                            void shareText(item.content, exportName(conv?.title || "reply")).catch((e) =>
+                              alert("Could not share", errorText(e)),
+                            )
+                        : undefined
+                    }
+                    onModify={
+                      reply && isLast && !busy && client && !generating
+                        ? (m: Modification) =>
+                            void send(client, conv!.id, m.instruction, turn()).then(() =>
+                              models.markLoaded(model),
+                            )
+                        : undefined
+                    }
+                  />
+                );
+              }}
+            />
+            {showJump ? (
+              <View pointerEvents="box-none" style={styles.jumpWrap}>
+                <Pressable
+                  onPress={() => list.current?.scrollToOffset({ offset: 0, animated: true })}
+                  accessibilityRole="button"
+                  accessibilityLabel="Jump to the latest message"
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.jump,
+                    {
+                      backgroundColor: c.surface,
+                      borderColor: c.border,
+                      shadowColor: "#000",
+                      opacity: pressed ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name={{ ios: "arrow.down", android: "arrow_downward" }} color={c.text} size={18} />
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
         )}
 
         {elsewhere && !known ? (
@@ -537,6 +584,8 @@ export function ChatScreen({
   );
 }
 
+const JUMP_THRESHOLD = 300;
+
 const styles = StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
   temporary: {
@@ -564,4 +613,24 @@ const styles = StyleSheet.create({
   // No vertical padding (emptySides at the sides): in landscape with the keyboard up it must shrink to nothing.
   empty: { flex: 1, overflow: "hidden" },
   plus: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center" },
+  messages: { flex: 1 },
+  jumpWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: spacing.md,
+    alignItems: "center",
+  },
+  jump: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    shadowOpacity: 0.08,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 1,
+  },
 });

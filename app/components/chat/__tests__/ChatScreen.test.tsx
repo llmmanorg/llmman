@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
-import { Platform } from "react-native";
+import { FlatList, Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
 import { pickImages } from "@/lib/attachments";
@@ -564,5 +564,96 @@ describe("Chat / Task toggle", () => {
     mockActive = null;
     await rerender(<ChatScreen id="a" />);
     expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+  });
+});
+
+describe("jump to the latest message", () => {
+  const scrollEvent = (y: number) => ({
+    nativeEvent: {
+      contentOffset: { x: 0, y },
+      contentSize: { width: 360, height: 1600 },
+      layoutMeasurement: { width: 360, height: 500 },
+    },
+  });
+
+  const scrollTo = (list: ReturnType<typeof screen.getByTestId>, y: number) =>
+    fireEvent.scroll(list, scrollEvent(y));
+
+  const spyScroll = (list: ReturnType<typeof screen.getByTestId>) => {
+    let currentOffset = 0;
+    const scrollToOffset = jest
+      .spyOn(FlatList.prototype, "scrollToOffset")
+      .mockImplementation(({ offset }: { offset: number }) => {
+        currentOffset = offset;
+        (list.props.onScroll as ((e: unknown) => void) | undefined)?.(scrollEvent(offset));
+      });
+    return { scrollToOffset, getOffset: () => currentOffset };
+  };
+
+  const jump = () => screen.queryByRole("button", { name: "Jump to the latest message" });
+
+  it("stays hidden at 300, shows at 1000, hides at 0, and jumps to 0 on press", async () => {
+    mockConv = { ...mockConv, messages: [{ role: "user", content: "hello" }] };
+    await render(<ChatScreen id="a" />);
+    expect(jump()).toBeNull();
+
+    const list = screen.getByTestId("message-list");
+    const { scrollToOffset, getOffset } = spyScroll(list);
+    try {
+      await scrollTo(list, 300);
+      expect(jump()).toBeNull();
+
+      await scrollTo(list, 1000);
+      expect(jump()).toBeTruthy();
+
+      await scrollTo(list, 0);
+      expect(jump()).toBeNull();
+
+      await scrollTo(list, 1000);
+      expect(jump()).toBeTruthy();
+
+      await fireEvent.press(jump()!);
+      expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: true });
+      expect(getOffset()).toBe(0);
+      expect(jump()).toBeNull();
+    } finally {
+      scrollToOffset.mockRestore();
+    }
+  });
+
+  it("resets when the list remounts after emptying and refilling messages", async () => {
+    mockConv = { ...mockConv, messages: [{ role: "user", content: "hello" }] };
+    const { rerender } = await render(<ChatScreen id="a" />);
+
+    await scrollTo(screen.getByTestId("message-list"), 1000);
+    expect(jump()).toBeTruthy();
+
+    mockConv = { ...mockConv, messages: [] };
+    await rerender(<ChatScreen id="a" />);
+    expect(jump()).toBeNull();
+
+    mockConv = { ...mockConv, messages: [{ role: "user", content: "hello again" }] };
+    await rerender(<ChatScreen id="a" />);
+    expect(jump()).toBeNull();
+  });
+
+  it("scrolls to 0 and hides the button when sending a message while scrolled away", async () => {
+    mockConv = { ...mockConv, messages: [{ role: "user", content: "hello" }] };
+    await render(<ChatScreen id="a" />);
+
+    const list = screen.getByTestId("message-list");
+    const { scrollToOffset, getOffset } = spyScroll(list);
+    try {
+      await scrollTo(list, 1000);
+      expect(jump()).toBeTruthy();
+
+      await fireEvent.changeText(screen.getByPlaceholderText("Ask llmman"), "follow-up");
+      await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+      expect(scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: true });
+      expect(getOffset()).toBe(0);
+      expect(jump()).toBeNull();
+    } finally {
+      scrollToOffset.mockRestore();
+    }
   });
 });
