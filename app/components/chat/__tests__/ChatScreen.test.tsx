@@ -8,6 +8,7 @@ import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
 import { readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILE_CHARS, MAX_TOTAL_CHARS } from "@/lib/files";
 import { CONTINUE_INSTRUCTION } from "@/lib/modify";
+import { SMALL_MODEL } from "@/lib/firstRun";
 import { idleDictation } from "@/test/dictation";
 import type { Dictation } from "@/lib/voice/useDictation";
 
@@ -168,6 +169,22 @@ describe("empty chat", () => {
     mockConv.model = "";
     await render(<ChatScreen id="a" />);
     title("Choose a model to start");
+  });
+
+  it("offers Add a provider and Download a model when there is no model, and neither once one is chosen", async () => {
+    mockConv.model = "";
+    const { rerender } = await render(<ChatScreen id="a" />);
+    const addProvider = screen.getByRole("button", { name: "Add a provider" });
+    const downloadModel = screen.getByRole("button", { name: "Download a model" });
+    await fireEvent.press(addProvider);
+    expect(mockRouter.push).toHaveBeenCalledWith("/setup");
+    await fireEvent.press(downloadModel);
+    expect(mockRouter.navigate).toHaveBeenCalledWith({ pathname: "/models", params: { q: SMALL_MODEL } });
+
+    mockConv = { ...mockConv, model: "llama3" };
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByRole("button", { name: "Add a provider" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Download a model" })).toBeNull();
   });
 
   describe("greeting timer", () => {

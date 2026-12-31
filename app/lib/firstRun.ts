@@ -8,6 +8,9 @@ import type { ApiClient, Provider } from "@/api/client";
 /** How long the daemon has to answer before the app opens at home. */
 const PROBE_MS = 8000;
 
+/** A small model for a first run on the device. */
+export const SMALL_MODEL = "smollm2";
+
 export type FirstScreen = "connect" | "setup" | "home";
 
 /** What a daemon has to chat with. */

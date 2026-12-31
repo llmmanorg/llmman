@@ -8,7 +8,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Icon } from "@/components/Icon";
 import { openSignIn, ProviderList } from "@/components/providers/ProviderList";
 import { Button } from "@/components/ui";
-import { finishSetup } from "@/lib/firstRun";
+import { finishSetup, SMALL_MODEL } from "@/lib/firstRun";
 import { PINNED_PROVIDERS, PROVIDER_HINTS } from "@/lib/providerLinks";
 import { useServers } from "@/lib/ServersContext";
 import { font, radius, readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
@@ -19,9 +19,6 @@ const BLURBS: Record<(typeof PINNED_PROVIDERS)[number], string> = {
   openai: "GPT models. Paste an API key, or sign in another way.",
   google: "Paste a key from Google AI Studio to use Google's models.",
 };
-
-/** A small model for a first run on the device. */
-export const SMALL_MODEL = "smollm2";
 
 export default function Setup() {
   const c = useTheme();
