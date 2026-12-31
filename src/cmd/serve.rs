@@ -95,7 +95,7 @@ use config::{
     MetricsAccess, MAX_CTX_SHRINK_ATTEMPTS,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
-use gemini::{handle_pinned_gemini, routed_model};
+use gemini::{handle_gemini, handle_pinned_gemini, routed_model};
 use hybrid::resolve_hybrid_side;
 use ollama::{
     handle_blob_head, handle_blob_upload, handle_copy, handle_create, handle_delete, handle_embed,
@@ -5197,6 +5197,16 @@ async fn record_prompt(State(state): State<AppState>, req: Request, next: Next) 
             return next.run(Request::from_parts(parts, body)).await;
         };
         Some(model)
+    } else if route == "/v1beta/models/*path" {
+        let path = UrlPath::<String>::from_request_parts(&mut parts, &()).await;
+        let model = path.ok().and_then(|UrlPath(path)| {
+            let (model, method) = gemini_method(&path)?;
+            method.generates().then(|| model.to_string())
+        });
+        let Some(model) = model else {
+            return next.run(Request::from_parts(parts, body)).await;
+        };
+        Some(model)
     } else {
         None
     };
@@ -5964,6 +5974,7 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         // Native Gemini compatibility. The public route accepts a model in
         // Gemini's normal API path; the AGY route pins AGY's auxiliary calls
         // to the model chosen by `llmman launch agy`.
+        .route("/v1beta/models/*path", post(handle_gemini))
         .route("/gemini/:model/*gemini_path", post(handle_pinned_gemini))
         .merge(
             Router::new()

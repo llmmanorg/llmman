@@ -348,7 +348,7 @@ impl Dialect {
             }
             "/v1/messages" => Some(Self::Anthropic),
             "/v1/responses" => Some(Self::Responses),
-            "/gemini/:model/*gemini_path" => Some(Self::Gemini),
+            "/v1beta/models/*path" | "/gemini/:model/*gemini_path" => Some(Self::Gemini),
             _ => None,
         }
     }
