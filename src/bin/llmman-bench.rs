@@ -389,9 +389,9 @@ async fn loaded_slots(model: &str) -> Option<usize> {
 }
 
 /// What to say before the first of `levels` that has more sessions than
-/// `slots`, if one does.
+/// `slots`, if one does. Zero slots means unknown, as in `llmman serve`.
 fn slots_warning(model: &str, slots: Option<usize>, levels: &[usize]) -> Option<String> {
-    let slots = slots?;
+    let slots = slots.filter(|n| *n > 0)?;
     let most = *levels.iter().max()?;
     (most > slots).then(|| {
         let (s, sessions) = if slots == 1 {
@@ -1084,7 +1084,12 @@ mod tests {
         assert!(unsorted.starts_with("m has 1 slot; levels above 1 session will wait"));
         assert!(unsorted.contains("LLMMAN_NUM_PARALLEL=8 "));
 
-        for (slots, levels) in [(Some(4), &[1, 2][..]), (Some(4), &[4]), (None, &[1, 32])] {
+        for (slots, levels) in [
+            (Some(4), &[1, 2][..]),
+            (Some(4), &[4]),
+            (Some(0), &[1]),
+            (None, &[1, 32]),
+        ] {
             assert_eq!(
                 slots_warning("m", slots, levels),
                 None,
