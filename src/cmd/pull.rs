@@ -1,4 +1,10 @@
+use std::io::IsTerminal;
+
 use clap::Args;
+
+use crate::daemon::ShowResponse;
+use crate::modelpack::{CAPABILITY_COMPLETION, CAPABILITY_TOOLS};
+use crate::sources::torrent::reference::redact;
 
 #[derive(Args, Debug)]
 pub struct PullArgs {
@@ -42,9 +48,71 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     crate::shortnames::validate_reference(&args.reference)?;
     crate::daemon::ensure_data_server()?;
     args.hf_token.pull(&args.reference)?;
-    println!(
-        "Pulled {}",
-        crate::sources::torrent::reference::redact(&args.reference)
-    );
+    println!("Pulled {}", redact(&args.reference));
+    if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        // The pull itself was fine, so a failed lookup only skips the hint.
+        if let Ok(Some(details)) = crate::daemon::show(&args.reference) {
+            if let Some(hint) = next_steps(&args.reference, &details) {
+                eprintln!("{hint}");
+            }
+        }
+    }
     Ok(())
+}
+
+/// The commands that use the model `name` just pulled. `None` when there are
+/// none to show, or when [`redact`] changes the name: it may not work then.
+fn next_steps(name: &str, details: &ShowResponse) -> Option<String> {
+    if redact(name) != name {
+        return None;
+    }
+    let can = |capability| details.capabilities.iter().any(|c| c == capability);
+    if can(CAPABILITY_COMPLETION) {
+        let mut hint = format!("Chat with it:        llmman run {name}");
+        if can(CAPABILITY_TOOLS) {
+            hint += &format!("\nUse it in an agent:  llmman launch opencode --model {name}");
+        }
+        return Some(hint);
+    }
+    (details.image() || details.decision()).then(|| format!("Try it:  llmman run {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint(name: &str, capabilities: &[&str]) -> Option<String> {
+        let details = serde_json::json!({ "capabilities": capabilities });
+        next_steps(name, &serde_json::from_value(details).unwrap())
+    }
+
+    #[test]
+    fn next_steps_fit_what_the_model_can_do() {
+        assert_eq!(
+            hint("qwen3.8", &["completion", "tools"]).unwrap(),
+            "Chat with it:        llmman run qwen3.8\n\
+             Use it in an agent:  llmman launch opencode --model qwen3.8"
+        );
+        assert_eq!(
+            hint("gemma4", &["completion"]).unwrap(),
+            "Chat with it:        llmman run gemma4"
+        );
+        for generates_or_decides in ["image", "decision"] {
+            assert_eq!(
+                hint("m", &[generates_or_decides]).unwrap(),
+                "Try it:  llmman run m"
+            );
+        }
+        assert_eq!(hint("m", &["embedding"]), None);
+        assert_eq!(hint("m", &[]), None);
+    }
+
+    #[test]
+    fn next_steps_skip_a_redacted_name() {
+        let capabilities = &["completion", "tools"];
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(hint(magnet, capabilities), None);
+        assert_eq!(hint("https://h/a.torrent?key=s", capabilities), None);
+        assert!(hint("https://h/a.torrent", capabilities).is_some());
+    }
 }
