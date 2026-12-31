@@ -33,6 +33,10 @@ Use `llmman <command> --help` for details on a specific command.
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
 
+Registry-to-registry transfers show progress bars on terminal stderr. When
+stderr is redirected, they print per-blob byte counts and percentages at 10%
+steps or after 30 seconds of updates. Zero-byte blobs use the final summary.
+
 ## Exit codes
 
 | Code | Usual meaning |

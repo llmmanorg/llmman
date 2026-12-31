@@ -631,6 +631,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 	prog := mpb.New(mpb.WithOutput(os.Stderr), mpb.WithRefreshRate(copyProgressRefresh))
 	ch := make(chan types.ProgressProperties)
 	bars := make(map[string]*mpb.Bar)
+	plain := make(map[string]*transferProgress)
 	progDone := make(chan struct{})
 
 	var mu sync.Mutex
@@ -689,6 +690,9 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 					bar.SetTotal(0, true)
 				}
 				bars[key] = bar
+				if progressKey == "" {
+					plain[key] = newTransferProgress(present+" "+short, total)
+				}
 			case types.ProgressEventRead:
 				mu.Lock()
 				if _, ok := openArtifacts[key]; ok {
@@ -697,6 +701,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				mu.Unlock()
 
 				addCompleted(int64(p.OffsetUpdate))
+				plain[key].update(int64(p.Offset), now)
 				if bar, ok := bars[key]; ok {
 					bar.IncrInt64(int64(p.OffsetUpdate))
 				}
@@ -723,6 +728,8 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				addCompleted(int64(p.OffsetUpdate))
 
 				tally.add(p.Artifact.Size, false)
+				plain[key].update(int64(p.Offset), now)
+				delete(plain, key)
 				if bar, ok := bars[key]; ok {
 					// SetTotal with triggerComplete forces current=total regardless of
 					// timing, then fires done() — the OnComplete decorators take over.
@@ -730,6 +737,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 					delete(bars, key)
 				}
 			case types.ProgressEventSkipped:
+				delete(plain, key)
 				mu.Lock()
 				delete(openArtifacts, key)
 				mu.Unlock()
