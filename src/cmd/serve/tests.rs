@@ -2996,11 +2996,14 @@ async fn ollama_routes_refuse_a_top_logprobs_out_of_range() {
 }
 
 #[test]
-fn ollama_message_to_oai_sends_wav_as_input_audio() {
+fn ollama_message_to_oai_sends_audio_as_input_audio() {
     use base64::Engine as _;
-    let mut wav = b"RIFF\x58\x02\x00\x00WAVEfmt ".to_vec();
-    wav.resize(64, 0);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    let encode = |head: &[u8]| {
+        let mut file = head.to_vec();
+        file.resize(64, 0);
+        base64::engine::general_purpose::STANDARD.encode(file)
+    };
+    let b64 = encode(b"RIFF\x58\x02\x00\x00WAVEfmt ");
     let m = OllamaMessage {
         role: "user".into(),
         content: "transcribe".into(),
@@ -3015,8 +3018,18 @@ fn ollama_message_to_oai_sends_wav_as_input_audio() {
             { "type": "input_audio", "input_audio": { "data": b64, "format": "wav" } }
         ])
     );
-    assert!(!is_wav_base64("Zm9v"));
-    assert!(!is_wav_base64("data:image/png;base64,Zm9v"));
+    for (head, format) in [
+        (&b"ID3\x04"[..], Some("mp3")),
+        (b"\xFF\xFB\x90\x64", Some("mp3")),
+        (b"fLaC", Some("flac")),
+        (b"\xFF\xD8\xFF\xE0", None),
+        (b"\x89PNG\r\n\x1A\n", None),
+        (b"RIFF\x58\x02\x00\x00WEBP", None),
+    ] {
+        assert_eq!(audio_format_base64(&encode(head)), format, "{head:?}");
+    }
+    assert_eq!(audio_format_base64("Zm9v"), None);
+    assert_eq!(audio_format_base64("data:image/png;base64,Zm9v"), None);
 }
 
 // -- Streaming tool-call accumulation (/api/chat) -------------------------

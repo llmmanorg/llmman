@@ -250,10 +250,10 @@ pub fn ollama_message_to_oai(m: &OllamaMessage) -> OAIMessage {
             }
             for image in images {
                 // Ollama's `images` also carries audio.
-                if is_wav_base64(image) {
+                if let Some(format) = audio_format_base64(image) {
                     parts.push(serde_json::json!({
                         "type": "input_audio",
-                        "input_audio": { "data": image, "format": "wav" }
+                        "input_audio": { "data": image, "format": format }
                     }));
                 } else {
                     parts.push(serde_json::json!({
@@ -302,16 +302,19 @@ pub fn image_data_uri(base64_bytes: &str) -> String {
     }
 }
 
-/// True if bare base64 decodes to a RIFF/WAVE header (16 chars = 12 bytes).
-pub fn is_wav_base64(base64_bytes: &str) -> bool {
+/// The audio format of bare base64, from its first 12 bytes (16 chars), by
+/// llama.cpp's own rules. `None` is an image.
+pub fn audio_format_base64(base64_bytes: &str) -> Option<&'static str> {
     use base64::Engine as _;
-    let Some(head) = base64_bytes.get(..16) else {
-        return false;
-    };
-    base64::engine::general_purpose::STANDARD
-        .decode(head)
-        .map(|b| b.starts_with(b"RIFF") && b[8..].starts_with(b"WAVE"))
-        .unwrap_or(false)
+    let head = base64::engine::general_purpose::STANDARD
+        .decode(base64_bytes.get(..16)?)
+        .ok()?;
+    match head.as_slice() {
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E'] => Some("wav"),
+        [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..] => Some("mp3"),
+        [b'f', b'L', b'a', b'C', ..] => Some("flac"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize, Default)]

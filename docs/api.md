@@ -216,8 +216,8 @@ unload fails with 503 and the model stays listed.
 
 `/api/chat` supports Ollama's `tools` (function calling, streamed back as
 `message.tool_calls` with their `id`, and matched to `tool_call_id` on
-the way back in), `images` (vision, base64, same as Ollama's own wire
-format), `think`, and `format` (`"json"` or a JSON Schema object, for
+the way back in), `images` (vision, or WAV, MP3 or FLAC audio, base64, same as
+Ollama's own wire format), `think`, and `format` (`"json"` or a JSON Schema object, for
 constrained structured output). Any other `format` is refused with a 400;
 `null` and `""` count as none. With `"json"`, a hosted model whose messages
 never mention JSON is also told to respond in it, since OpenAI refuses the
