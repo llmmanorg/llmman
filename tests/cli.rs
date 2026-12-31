@@ -432,6 +432,21 @@ fn launch_claude_refuses_a_variant_with_a_forwarded_model() {
     );
 }
 
+#[test]
+fn launch_sbx_requires_a_model_for_a_variant() {
+    for [flag, value] in [["--provider", "openai"], ["--model", "  "]] {
+        let (ok, stderr) = launch_with_empty_path(
+            "sbx-variant",
+            &["codex", "--sandbox", "--variant", "high", flag, value],
+        );
+        assert!(!ok, "stderr: {stderr}");
+        assert!(
+            stderr.contains("--variant needs --model"),
+            "stderr: {stderr}"
+        );
+    }
+}
+
 /// Pool is not installed here, so the refusal must come before the install
 /// check, which comes before the daemon starts.
 #[test]

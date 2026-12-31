@@ -149,9 +149,11 @@ Mac restarts. Run the command again after a restart.
 
 ## Per-sandbox notes
 
-- **sbx** takes over the whole launch: `llmman launch <integration>
-  --sandbox sbx [--model ...] [--provider ...] -- <args>` runs `sbx run
-  <agent>` with the same flags and arguments, in the current directory.
+- **sbx** takes over the whole launch. `llmman launch <integration>
+  --sandbox sbx [--model ...] [--provider ...] [--variant ...] -- <args>`
+  runs `sbx run <agent>` with the same flags and arguments in the current
+  directory. `--variant` requires `--model` and sbx 0.48.0 or later,
+  even when the variant comes from `llmman.conf`.
   sbx serves the model with its own llmman, so this machine's daemon is
   not started. Supported integrations: claude, codex, copilot,
   docker-agent, opencode.
