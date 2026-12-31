@@ -1,10 +1,11 @@
 //! `llmman launch aider`.
 
 use super::models::{self, ModelEntry, ModelList};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context;
 
+use super::common;
 use super::{exec_with_env, server};
 
 /// How many models aider is told of: it parses its model file with a pure-Python JSON5 parser at
@@ -88,8 +89,11 @@ pub(super) fn launch_aider(
     };
     let args = aider_args(model, &base_url, metadata.as_deref(), extra_args);
 
+    let bin =
+        common::find_on_path_or_local_bin("aider").ok_or_else(|| super::not_installed("aider"))?;
+
     exec_with_env(
-        &PathBuf::from("aider"),
+        &bin,
         &args,
         &[
             ("OPENAI_API_KEY", api_key),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 
 use super::common;
-use super::{exec_with_env, find_on_path, server};
+use super::{exec_with_env, server};
 
 /// hermes: writes its own `~/.hermes/config.yaml` provider entry
 /// pointing at our /v1 endpoint, skipping the messaging-gateway/
@@ -20,7 +20,8 @@ pub(super) fn launch_hermes(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("hermes").ok_or_else(|| super::not_installed("hermes"))?;
+    let bin = common::find_on_path_or_local_bin("hermes")
+        .ok_or_else(|| super::not_installed("hermes"))?;
     let models = &models.for_slow_start("hermes");
     write_hermes_config(
         if model.is_empty() { "default" } else { model },
