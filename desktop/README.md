@@ -10,6 +10,8 @@ StatusNotifier tray) showing llmman's manatee. No window, no settings:
   `127.0.0.1:17434`, else starts the `llmman` next to the app (or on `PATH`).
   **Quit** stops only a daemon it started. A click while the daemon starts
   (the first run fetches llama.cpp) opens the browser once it answers.
+- If a daemon it started exits, it starts it again, after 1 second at first and
+  up to 30 seconds when that fails.
 - If the daemon cannot start, the tooltip says so. **Show log** opens
   `llmman-desktop-<user>-serve.log` in the temp directory; the next click retries.
 - Only one instance runs.
