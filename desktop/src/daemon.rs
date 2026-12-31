@@ -1,7 +1,7 @@
 //! The `llmman serve` behind the icon: one already answering, or our child.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,6 +14,10 @@ const STARTING: &str = "llmman (starting...)";
 const FAILED: &str = "llmman (could not start, see Show log)";
 
 const LOG: &str = "-serve.log";
+
+/// The wait before a restart doubles from the first to the last.
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LAST_WAIT: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]
 const LLMMAN: &str = "llmman.exe";
@@ -42,6 +46,13 @@ pub fn temp_file(suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("llmman-desktop-{user}{suffix}"))
 }
 
+/// The daemon that answers.
+#[derive(Debug, PartialEq)]
+enum Server {
+    Ours,
+    Other,
+}
+
 pub struct Daemon {
     child: Mutex<Option<Child>>,
     /// Set under the `child` lock, so no start spawns after Quit.
@@ -50,6 +61,10 @@ pub struct Daemon {
     busy: AtomicBool,
     /// A click is waiting for the daemon to answer.
     open: AtomicBool,
+    /// A child was spawned before: the next one keeps its log.
+    spawned: AtomicBool,
+    /// A thread is in `watch`.
+    watching: AtomicBool,
     /// Gets the tooltip to show.
     report: Box<dyn Fn(&'static str) + Send + Sync>,
 }
@@ -61,12 +76,15 @@ impl Daemon {
             stopped: AtomicBool::default(),
             busy: AtomicBool::default(),
             open: AtomicBool::default(),
+            spawned: AtomicBool::default(),
+            watching: AtomicBool::default(),
             report: Box::new(report),
         })
     }
 
     /// Makes sure a daemon answers, on its own thread, and opens the web UI
     /// once it does if `open`. A failed start is logged; the next click retries.
+    /// A child of ours that answered is started again when it exits.
     pub fn start(self: &Arc<Self>, open: bool) {
         if open {
             self.open.store(true, Ordering::SeqCst);
@@ -77,34 +95,92 @@ impl Daemon {
         let this = self.clone();
         std::thread::spawn(move || {
             let host = host();
-            let up = this.ensure(&host);
-            if let Some(tooltip) = outcome(up, this.stopped.load(Ordering::SeqCst)) {
+            let server = this.ensure(&host);
+            if let Some(tooltip) = outcome(server.is_some(), this.stopped.load(Ordering::SeqCst)) {
                 (this.report)(tooltip);
             }
             this.busy.store(false, Ordering::SeqCst);
             // After `busy` clears, and only on success: a click that raced a
             // failed start keeps its flag for the retry it spawned.
-            if up
-                && this.open.swap(false, Ordering::SeqCst)
-                && let Err(e) = open::that_detached(format!("http://{host}/"))
-            {
-                eprintln!("llmman-desktop: could not open the browser: {e}");
+            if server.is_some() {
+                this.open_if_clicked(&host);
+            }
+            if server == Some(Server::Ours) {
+                this.watch(&host);
             }
         });
     }
 
-    /// Blocks until a daemon answers (`true`) or our child exits or is
-    /// stopped (`false`). No timeout: a first run fetches llama.cpp before
+    /// Opens the web UI if a click waits for it.
+    fn open_if_clicked(&self, host: &str) {
+        if self.open.swap(false, Ordering::SeqCst)
+            && let Err(e) = open::that_detached(format!("http://{host}/"))
+        {
+            eprintln!("llmman-desktop: could not open the browser: {e}");
+        }
+    }
+
+    /// Keeps our child running. One thread at a time does this, and it looks
+    /// again before it ends, for a child that another thread left to it.
+    fn watch(&self, host: &str) {
+        while !self.watching.swap(true, Ordering::SeqCst) {
+            self.keep_running(host);
+            self.watching.store(false, Ordering::SeqCst);
+            if !self.running() {
+                return;
+            }
+        }
+    }
+
+    /// Starts our child again whenever it exits, until Quit or until a daemon
+    /// that is not ours answers.
+    fn keep_running(&self, host: &str) {
+        let mut wait = FIRST_WAIT;
+        loop {
+            while self.running() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            std::thread::sleep(wait);
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let server = self.ensure(host);
+            if let Some(tooltip) = outcome(server.is_some(), self.stopped.load(Ordering::SeqCst)) {
+                (self.report)(tooltip);
+            }
+            if server.is_some() {
+                self.open_if_clicked(host);
+            }
+            if server == Some(Server::Other) {
+                return;
+            }
+            wait = next_wait(wait, server.is_some());
+        }
+    }
+
+    /// Whether our child runs. Forgets one that exited: its pid can be reused.
+    fn running(&self) -> bool {
+        let mut child = self.child.lock().unwrap();
+        child.take_if(|c| !matches!(c.try_wait(), Ok(None)));
+        child.is_some()
+    }
+
+    /// Blocks until a daemon answers, or our child exits or is stopped
+    /// (`None`). No timeout: a first run fetches llama.cpp before
     /// `serve` binds, which takes minutes.
-    fn ensure(&self, host: &str) -> bool {
+    fn ensure(&self, host: &str) -> Option<Server> {
         if alive(host) {
-            return true;
+            return Some(if self.running() {
+                Server::Ours
+            } else {
+                Server::Other
+            });
         }
         (self.report)(STARTING);
         {
             let mut child = self.child.lock().unwrap();
             if self.stopped.load(Ordering::SeqCst) {
-                return false;
+                return None;
             }
             // A child that runs but does not answer is still starting.
             if !child
@@ -112,11 +188,11 @@ impl Daemon {
                 .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
             {
                 *child = None;
-                match spawn(host) {
+                match spawn(host, !self.spawned.swap(true, Ordering::SeqCst)) {
                     Ok(c) => *child = Some(c),
                     Err(e) => {
                         eprintln!("llmman-desktop: {e}");
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -124,15 +200,10 @@ impl Daemon {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if alive(host) {
-                return true;
+                return Some(Server::Ours);
             }
-            let mut child = self.child.lock().unwrap();
-            match child.as_mut().map(Child::try_wait) {
-                Some(Ok(None)) => {}
-                _ => {
-                    *child = None;
-                    return false;
-                }
+            if !self.running() {
+                return None;
             }
         }
     }
@@ -172,6 +243,15 @@ impl Daemon {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// The wait before the restart after this one.
+fn next_wait(wait: Duration, up: bool) -> Duration {
+    if up {
+        FIRST_WAIT
+    } else {
+        (wait * 2).min(LAST_WAIT)
     }
 }
 
@@ -249,9 +329,11 @@ fn find_llmman(dirs: &[&Path]) -> PathBuf {
 }
 
 /// `llmman serve` with its output in the log, where a failure to start
-/// goes too: there are no dialogs.
-fn spawn(host: &str) -> std::io::Result<Child> {
-    let log = private_file(&temp_file(LOG), true)?;
+/// goes too: there are no dialogs. Only the `first` empties the log, so the
+/// reason for an exit survives the restart.
+fn spawn(host: &str, first: bool) -> std::io::Result<Child> {
+    let mut log = private_file(&temp_file(LOG), first)?;
+    log.seek(SeekFrom::End(0))?;
     let exe = llmman();
     let mut cmd = Command::new(&exe);
     cmd.arg("serve")
@@ -398,7 +480,10 @@ mod tests {
     fn an_answering_daemon_is_reused() {
         // `report` runs before `spawn`, so a start fails here, not in a real llmman.
         let daemon = Daemon::new(|_| panic!("started a daemon that was already up"));
-        assert!(daemon.ensure(&serve_once("200 OK", LLMMAN_BODY)));
+        assert_eq!(
+            daemon.ensure(&serve_once("200 OK", LLMMAN_BODY)),
+            Some(Server::Other)
+        );
         assert!(daemon.child.lock().unwrap().is_none());
     }
 
@@ -416,8 +501,29 @@ mod tests {
         drop(listener);
         let daemon = Daemon::new(|_| {});
         daemon.stop();
-        assert!(!daemon.ensure(&host));
+        assert_eq!(daemon.ensure(&host), None);
         assert!(daemon.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_wait_doubles_to_its_limit_and_starts_over() {
+        let mut waits = vec![FIRST_WAIT];
+        for _ in 0..6 {
+            waits.push(next_wait(waits[waits.len() - 1], false));
+        }
+        assert_eq!(
+            waits.iter().map(Duration::as_secs).collect::<Vec<_>>(),
+            [1, 2, 4, 8, 16, 30, 30]
+        );
+        assert_eq!(next_wait(LAST_WAIT, true), FIRST_WAIT);
+    }
+
+    #[test]
+    fn no_restart_after_stop() {
+        // `report` runs before `spawn`, so a restart fails here.
+        let daemon = Daemon::new(|_| panic!("restarted after Quit"));
+        daemon.stop();
+        daemon.keep_running("127.0.0.1:1");
     }
 
     #[cfg(unix)]
