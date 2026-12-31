@@ -1473,6 +1473,23 @@ fn llama_cpp_assets_is_listed_in_the_help() {
     );
 }
 
+#[test]
+fn completion_prints_a_script_for_each_shell() {
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        let out = llmman()
+            .args(["completion", shell])
+            .output()
+            .expect("spawn llmman");
+        assert!(out.status.success(), "{shell}: {}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("llmman") && stdout.contains("pull"),
+            "{shell}: {stdout}"
+        );
+        assert!(!stdout.contains("store-serve"), "{shell}: hidden command");
+    }
+}
+
 /// Repo and pin errors come before any network access.
 #[test]
 fn llama_cpp_assets_rejects_a_bad_repo_and_latest_from_a_mirror() {

@@ -32,6 +32,50 @@ Use `llmman <command> --help` for details on a specific command.
 | `logout`  | Log out from a container registry, HuggingFace, or (`--provider`, `--search`) a hosted provider or web search service |
 | `llama-cpp-assets` | List the llama.cpp release assets any supported host would download, to [mirror them](backends.md#mirroring-the-llamacpp-release) |
 | `config`  | Read and write `llmman.conf` settings (aliases, API keys, trust policy, aggregation peers) |
+| `completion` | Print a script that completes commands and flags in bash, zsh, fish, PowerShell or Elvish (see [Shell completion](#shell-completion)) |
+
+## Shell completion
+
+For bash (with its `bash-completion` package) and fish, save the script where the shell looks for it:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+llmman completion bash > ~/.local/share/bash-completion/completions/llmman
+
+mkdir -p ~/.config/fish/completions
+llmman completion fish > ~/.config/fish/completions/llmman.fish
+```
+
+For zsh, save the script in a directory of your own:
+
+```sh
+mkdir -p ~/.zfunc
+llmman completion zsh > ~/.zfunc/_llmman
+```
+
+Then add these lines to `~/.zshrc`. If it already runs `compinit`, only add the first one, above it:
+
+```sh
+fpath=(~/.zfunc $fpath)
+autoload -Uz compinit && compinit
+```
+
+After an update of llmman, save the script again to complete new commands and flags.
+
+For PowerShell, add this line to `$PROFILE`:
+
+```powershell
+llmman completion powershell | Out-String | Invoke-Expression
+```
+
+For Elvish, add this line to `~/.config/elvish/rc.elv`:
+
+```elvish
+eval (llmman completion elvish | slurp)
+```
+
+In PowerShell and Elvish, flags are completed only before the first argument: `llmman pull --`, not
+`llmman pull gemma4 --`.
 
 ## Exit codes
 
