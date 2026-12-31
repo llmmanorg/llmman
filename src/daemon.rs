@@ -1622,17 +1622,43 @@ pub fn stream_progress_with(
         );
     }
 
-    let mut progress = PullProgress::new(
+    let progress = PullProgress::new(
         &shown,
         ProgressDrawTarget::stderr,
         std::io::stderr().is_terminal(),
     );
-    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    for line in std::io::BufReader::new(resp).lines() {
-        let line = line.context("read response stream")?;
-        progress.line(&line, &mut out, &mut err)?;
+    progress.follow(
+        std::io::BufReader::new(resp),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// The error for a pull/push stream that ended before its "success" line.
+/// `log` is the log a server that llmman started here writes to.
+fn stream_cut(reference: &str, log: Option<&Path>) -> anyhow::Error {
+    let log = log
+        .map(|log| {
+            format!(
+                ". If llmman started it in the background, its log is {}",
+                log.display()
+            )
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "the connection to the llmman server ended before {reference} was finished; \
+         the server may have stopped. Run the same command again{log}"
+    )
+}
+
+/// The log of a server on this machine that llmman started in the background.
+fn local_serve_log() -> Option<PathBuf> {
+    if !host_is_local() {
+        return None;
     }
-    progress.finish(&mut out)
+    let (log, in_temp) =
+        serve_log_path(crate::default_store().ok().as_deref(), std::env::temp_dir());
+    (!in_temp).then_some(log)
 }
 
 /// The client for a pull/push stream. A request carrying a credential must not
@@ -1879,6 +1905,20 @@ impl<'a> PullProgress<'a> {
         Ok(())
     }
 
+    /// Reads the stream to its end, where a server that stops breaks it off:
+    /// the manifest digest it reported, if it did.
+    fn follow(
+        mut self,
+        stream: impl BufRead,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Option<String>> {
+        for line in stream.lines().map_while(Result::ok) {
+            self.line(&line, out, err)?;
+        }
+        self.finish(out)
+    }
+
     /// The end of the stream: the manifest digest it reported, if it did.
     fn finish(mut self, out: &mut dyn std::io::Write) -> anyhow::Result<Option<String>> {
         self.announce_instant(out);
@@ -1886,7 +1926,7 @@ impl<'a> PullProgress<'a> {
             b.finish_and_clear();
         }
         if !self.saw_success {
-            anyhow::bail!("{}: stream ended without a success status", self.reference);
+            return Err(stream_cut(self.reference, local_serve_log().as_deref()));
         }
         Ok(self.pushed_digest)
     }
@@ -4142,10 +4182,40 @@ mod tests {
         let pulled = pull_stream("m:1", &[r#"{"status":"pulling manifest"}"#]);
         assert_eq!(
             pulled.result.unwrap_err().to_string(),
-            "m:1: stream ended without a success status"
+            stream_cut("m:1", local_serve_log().as_deref()).to_string()
         );
         let pulled = pull_stream("m:1", &[]);
         assert!(pulled.result.is_err());
+    }
+
+    #[test]
+    fn a_stream_that_breaks_off_is_reported_as_cut() {
+        struct Cut;
+        impl std::io::Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection reset"))
+            }
+        }
+        let sent = b"{\"status\":\"pulling\",\"total\":100,\"completed\":1}\n";
+        let stream = std::io::BufReader::new(std::io::Read::chain(&sent[..], Cut));
+        let error = PullProgress::new("m:1", ProgressDrawTarget::hidden, true)
+            .follow(stream, &mut Vec::new(), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            stream_cut("m:1", local_serve_log().as_deref()).to_string()
+        );
+    }
+
+    #[test]
+    fn a_cut_stream_names_the_log_only_of_a_local_server() {
+        let cut = "the connection to the llmman server ended before m:1 was finished; the server \
+                   may have stopped. Run the same command again";
+        assert_eq!(stream_cut("m:1", None).to_string(), cut);
+        assert_eq!(
+            stream_cut("m:1", Some(Path::new("/d/serve.log"))).to_string(),
+            format!("{cut}. If llmman started it in the background, its log is /d/serve.log")
+        );
     }
 
     /// A relayed rate limit reaches stderr without ending the pull.
