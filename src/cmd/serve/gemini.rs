@@ -2,7 +2,7 @@
 //! one that pins AGY's model. The translation itself is [`crate::wire::gemini`].
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -22,18 +22,40 @@ use crate::wire::gemini::{
     fold_gemini_stream, gemini_method, gemini_oai_request as translate_gemini_request,
     GeminiMethod, GeminiRequest, StreamConverter,
 };
+use crate::wire::sse::data_payload;
 
 // -- Gemini /v1beta/models/<model>:<method> --------------------------------
+
+/// The query of a Gemini call.
+#[derive(serde::Deserialize)]
+pub(super) struct GeminiQuery {
+    /// `sse` asks for `streamGenerateContent` as server-sent events.
+    alt: Option<String>,
+}
+
+/// How `streamGenerateContent` sends its events.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// Server-sent events.
+    Sse,
+    /// One JSON array, an element at a time: Gemini's own default.
+    Array,
+}
 
 /// The path a Gemini client calls. The model in it may hold `/` and `:`.
 pub(super) async fn handle_gemini(
     State(state): State<AppState>,
     Checked(UrlPath(path)): Checked<UrlPath<String>>,
+    Checked(Query(query)): Checked<Query<GeminiQuery>>,
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Response, AppError> {
     let (model, method) = served_method(&path)?;
-    answer_gemini(&state, model, method, &headers, body).await
+    let framing = match query.alt.as_deref() {
+        Some("sse") => Framing::Sse,
+        _ => Framing::Array,
+    };
+    answer_gemini(&state, model, method, framing, &headers, body).await
 }
 
 /// The model and method of `path`, or a 404 for a method that is not served.
@@ -77,13 +99,23 @@ pub(super) async fn handle_pinned_gemini(
 
     let (path_model, method) = served_method(&gemini_path)?;
     let selected_model = routed_model(selected_model, path_model);
-    answer_gemini(&state, &selected_model, method, &headers, body).await
+    // AGY reads events, whatever its query says.
+    answer_gemini(
+        &state,
+        &selected_model,
+        method,
+        Framing::Sse,
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn answer_gemini(
     state: &AppState,
     model: &str,
     method: GeminiMethod,
+    framing: Framing,
     headers: &HeaderMap,
     mut body: serde_json::Value,
 ) -> Result<Response, AppError> {
@@ -108,7 +140,9 @@ async fn answer_gemini(
         Some(headers),
         opts,
         Reply::asked(req.generation_config.as_ref(), &["maxOutputTokens"]),
-        |model, target, guard| gemini_request_to(state, &req, model, target, guard, method),
+        |model, target, guard| {
+            gemini_request_to(state, &req, model, target, guard, method, framing)
+        },
     )
     .await
 }
@@ -125,6 +159,7 @@ async fn gemini_request_to(
     target: Target,
     guard: ActivityGuard,
     method: GeminiMethod,
+    framing: Framing,
 ) -> Result<Response, AppError> {
     let activity = begin_activity(guard, None).await;
     let wire_model = backend_wire_model(state, &target, &canonical_model).await;
@@ -139,12 +174,26 @@ async fn gemini_request_to(
     match method {
         GeminiMethod::Stream => {
             let mut converter = StreamConverter::new();
-            let stream = bytes_to_lines(resp).map(move |line| {
+            let mut array = JsonArray::default();
+            let end = futures::stream::once(async { None });
+            let stream = bytes_to_lines(resp).map(Some).chain(end).map(move |line| {
                 let _activity = &activity;
-                Ok::<_, std::convert::Infallible>(Bytes::from(converter.line(&line)))
+                let event = line.as_deref().map(|line| converter.line(line));
+                let text = match framing {
+                    Framing::Sse => event.unwrap_or_default(),
+                    Framing::Array => match event {
+                        Some(event) => array.push(&event),
+                        None => array.finish(),
+                    },
+                };
+                Ok::<_, std::convert::Infallible>(Bytes::from(text))
             });
+            let content_type = match framing {
+                Framing::Sse => "text/event-stream",
+                Framing::Array => "application/json",
+            };
             Ok(Response::builder()
-                .header("content-type", "text/event-stream")
+                .header("content-type", content_type)
                 .header("cache-control", "no-cache")
                 .body(Body::from_stream(stream))
                 .unwrap())
@@ -171,6 +220,32 @@ async fn gemini_request_to(
                 })?;
             Ok(Json(serde_json::json!({"totalTokens": total})).into_response())
         }
+    }
+}
+
+/// Server-sent events as the elements of one JSON array.
+#[derive(Default)]
+struct JsonArray {
+    opened: bool,
+}
+
+impl JsonArray {
+    /// The line that adds `event`, or nothing for an empty one.
+    fn push(&mut self, event: &str) -> String {
+        let Some(payload) = data_payload(event.trim_end()) else {
+            return String::new();
+        };
+        let before = if std::mem::replace(&mut self.opened, true) {
+            ","
+        } else {
+            "["
+        };
+        format!("{before}{payload}\n")
+    }
+
+    /// The text that closes the array.
+    fn finish(&self) -> String {
+        if self.opened { "]" } else { "[]" }.to_string()
     }
 }
 
@@ -253,7 +328,15 @@ mod tests {
                 resolve,
                 |_, _| async { true },
                 |model, target, guard| {
-                    gemini_request_to(&state, &req, model, target, guard, GeminiMethod::Stream)
+                    gemini_request_to(
+                        &state,
+                        &req,
+                        model,
+                        target,
+                        guard,
+                        GeminiMethod::Stream,
+                        Framing::Sse,
+                    )
                 },
             )
             .await;
@@ -362,6 +445,7 @@ mod tests {
             Target::Local(port),
             guard,
             GeminiMethod::Generate,
+            Framing::Sse,
         )
         .await
         .unwrap();
@@ -395,6 +479,7 @@ mod tests {
             Target::Local(port),
             guard,
             GeminiMethod::CountTokens,
+            Framing::Sse,
         )
         .await
         .unwrap();
@@ -468,10 +553,22 @@ mod tests {
         let reply = ask("streamGenerateContent?alt=sse").await.unwrap();
         assert_eq!(reply.headers()["content-type"], "text/event-stream");
         assert!(reply.text().await.unwrap().contains(r#""text":"ng""#));
+        for query in ["", "?alt=json"] {
+            let reply = ask(&format!("streamGenerateContent{query}")).await.unwrap();
+            assert_eq!(reply.headers()["content-type"], "application/json");
+            let reply: serde_json::Value = reply.json().await.unwrap();
+            let events = reply.as_array().unwrap();
+            assert_eq!(events.len(), 3, "{reply}");
+            for (event, text) in events.iter().zip(["po", "ng"]) {
+                assert_eq!(event["candidates"][0]["content"]["parts"][0]["text"], text);
+            }
+            assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+            assert_eq!(events[2]["usageMetadata"]["totalTokenCount"], 11);
+        }
         let reply = ask("countTokens").await.unwrap();
         let reply: serde_json::Value = reply.json().await.unwrap();
         assert_eq!(reply, serde_json::json!({"totalTokens": 42}));
-        assert_eq!(seen.lock().await.len(), 3);
+        assert_eq!(seen.lock().await.len(), 5);
 
         let reply = ask("embedContent").await.unwrap();
         assert_eq!(reply.status(), StatusCode::NOT_FOUND);
@@ -480,6 +577,23 @@ mod tests {
         let message = reply["error"]["message"].as_str().unwrap();
         for method in ["streamGenerateContent", "generateContent", "countTokens"] {
             assert!(message.contains(method), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_json_array_is_whole_with_any_number_of_events() {
+        for (events, want) in [
+            (vec![], "[]"),
+            (vec!["", "data: {\"a\":1}\n\n"], "[{\"a\":1}\n]"),
+            (
+                vec!["data: {\"a\":1}\n\n", "", "data: {\"b\":2}\n\n"],
+                "[{\"a\":1}\n,{\"b\":2}\n]",
+            ),
+        ] {
+            let mut array = JsonArray::default();
+            let mut out: String = events.into_iter().map(|e| array.push(e)).collect();
+            out += &array.finish();
+            assert_eq!(out, want);
         }
     }
 
