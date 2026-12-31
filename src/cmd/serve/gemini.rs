@@ -261,7 +261,8 @@ mod tests {
     use super::super::hybrid::with_hybrid_fallback;
     use super::super::running_key;
     use super::super::test_support::{
-        headers_with, remote_target, running_model_fixture, serve_router, test_state, HOSTED, PAIR,
+        headers_with, ledger_of, remote_target, running_model_fixture, serve_router, test_inner,
+        test_state, HOSTED, PAIR,
     };
     use super::super::ContextOverflow;
     use super::*;
@@ -578,6 +579,59 @@ mod tests {
         for method in ["streamGenerateContent", "generateContent", "countTokens"] {
             assert!(message.contains(method), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_array_the_client_leaves_still_counts_its_usage() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let sent = futures::stream::once(async {
+                    Ok::<_, std::convert::Infallible>(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"po\"}}],\
+                         \"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1,\"total_tokens\":10}}\n\n",
+                    )
+                });
+                let body = Body::from_stream(sent.chain(futures::stream::pending()));
+                ([("content-type", "text/event-stream")], body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+        loaded.port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let usage_log = std::env::temp_dir().join(format!(
+            "llmman-usage-gemini-array-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&usage_log);
+        let mut inner = test_inner(std::env::temp_dir());
+        inner.usage_log = Some(usage_log.clone());
+        let state = AppState(Arc::new(inner));
+        let model = "docker.io/ai/gemma4:e2b";
+        let key = running_key(&state, model);
+        state.0.manager.lock().await.running.insert(key, loaded);
+        let base = serve_router(state).await;
+
+        let mut reply = reqwest::Client::new()
+            .post(format!(
+                "{base}/v1beta/models/{model}:streamGenerateContent"
+            ))
+            .json(&serde_json::json!({
+                "contents": [{"role": "user", "parts": [{"text": "ping"}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.headers()["content-type"], "application/json");
+        assert!(reply.chunk().await.unwrap().is_some());
+        drop(reply);
+
+        let entries = ledger_of(&usage_log, 1).await;
+        let _ = std::fs::remove_file(&usage_log);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tokens, crate::usage::Tokens::new(9, 0, 0, 1));
     }
 
     #[test]
