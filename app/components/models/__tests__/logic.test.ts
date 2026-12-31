@@ -117,6 +117,7 @@ describe("names", () => {
       "hf.co/unsloth/Qwen3-GGUF",
       "docker.io/ai/qwen3",
       "ms://Qwen/Qwen3",
+      "ngc://nim/meta/muse-glimmer:NVFP4-1.2",
       "registry.lan:5000/m",
       "torrent://0123456789abcdef0123456789abcdef01234567/Qwen3",
       "https://models.example/qwen3.torrent",

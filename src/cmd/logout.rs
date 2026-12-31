@@ -1,11 +1,12 @@
 use clap::Args;
 
+use crate::sources::ngc;
 use crate::{ffi, hf, logins};
 
 #[derive(Args, Debug)]
 pub struct LogoutArgs {
-    /// Server to log out of: an OCI registry host, or a HuggingFace host
-    /// (hf.co, huggingface.co). Defaults to docker.io when omitted.
+    /// Server to log out of: an OCI registry host, a HuggingFace host (hf.co,
+    /// huggingface.co) or ngc.nvidia.com. Defaults to docker.io when omitted.
     #[arg(value_name = "SERVER")]
     pub server: Option<String>,
 
@@ -36,6 +37,14 @@ pub fn run(args: &LogoutArgs) -> anyhow::Result<()> {
     if hf::is_hf_host(&server) {
         hf::logout()?;
         println!("Logged out of {server}");
+        return Ok(());
+    }
+
+    if ngc::is_login_host(&server) {
+        match ngc::logout()? {
+            true => println!("Logged out of {server}"),
+            false => println!("Not logged in to {server}"),
+        }
         return Ok(());
     }
 

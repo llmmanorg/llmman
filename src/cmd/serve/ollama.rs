@@ -191,7 +191,13 @@ impl ModelFacts {
             Some(info) => info.str("tokenizer.chat_template").map(str::to_string),
             None => crate::modelpack::dir_chat_template(dir),
         };
-        let mut base = vec![crate::modelpack::CAPABILITY_COMPLETION.to_string()];
+        let kind = match &path {
+            crate::modelpack::ModelPath::SafeTensors(d) if crate::modelpack::dir_is_decision(d) => {
+                crate::modelpack::CAPABILITY_DECISION
+            }
+            _ => crate::modelpack::CAPABILITY_COMPLETION,
+        };
+        let mut base = vec![kind.to_string()];
         if path.mmproj().is_some() {
             base.push(crate::modelpack::CAPABILITY_VISION.to_string());
         }

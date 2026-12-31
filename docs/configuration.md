@@ -717,7 +717,7 @@ Non-OCI sources other than Hugging Face take credentials from environment variab
 | Source | Variables | Notes |
 |---|---|---|
 | `ms://owner/repo[:revision]` | `MODELSCOPE_API_TOKEN`, `MODELSCOPE_ENDPOINT` | Token is optional and sent only to an `https://` endpoint; `modelscope://` is an alias, and revision defaults to `master` |
-| `ngc://org[/team]/model[:version]` | `NGC_API_KEY` | Required; version defaults to `latest` |
+| `ngc://org[/team]/model[:version]` | `NGC_CLI_API_KEY`, then `NGC_API_KEY`, then `llmman login ngc.nvidia.com` | Only gated models need a key; version defaults to the newest ([details](#nvidia-ngc-models)) |
 | `s3://bucket/prefix` | Standard AWS credential chain (`AWS_*`, `~/.aws`, SSO, roles), `AWS_ENDPOINT_URL`, `AWS_S3_USE_PATH_STYLE=true` | The last two are for MinIO and other S3-compatible stores |
 | `gs://bucket/prefix` | `GOOGLE_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` | Without either, access is anonymous |
 
@@ -732,6 +732,35 @@ For `gs://`, `GOOGLE_ACCESS_TOKEN` is used directly when set. If only
 requests a token from the Google Cloud metadata server
 (`metadata.google.internal`) and falls back to anonymous access if none
 answers. Set `GOOGLE_ACCESS_TOKEN` for authenticated `gs://` pulls off GCP.
+
+### NVIDIA NGC models
+
+A model in the [NGC catalog](https://catalog.ngc.nvidia.com/models) that comes
+as safetensors or GGUF is pulled and served like any other:
+
+```bash
+llmman run ngc://nim/meta/muse-glimmer:NVFP4-1.2 "Why is the sky blue?"
+```
+
+Without a version (or with `:latest`, where NGC has no version of that name)
+llmman uses the newest one NGC names, and says which. If that one has no
+weights, the pull stops and lists the newest versions large enough to have them.
+A whole version is pulled; `?file=` is refused.
+
+A gated model needs an [API key](https://org.ngc.nvidia.com/setup/api-keys) of
+an account that has access to it:
+
+```bash
+llmman login ngc.nvidia.com     # prompts; or: --token nvapi-...
+llmman pull ngc://nim/deepseek-ai/deepseek-v4-flash
+llmman logout ngc.nvidia.com
+```
+
+The login checks the key and keeps it in [`credentials.json`](#stored-logins).
+Log in as the user the daemon runs as, on its host. Every pull reads the key, so
+the daemon needs no restart. A key in the daemon's environment wins. The key is sent only to NGC's API, not to the host its files
+are downloaded from. `llmman login nvcr.io` is a separate login, for NVIDIA's
+container registry.
 
 ## Environment variables
 
@@ -779,7 +808,7 @@ warning and uses the default instead.
 | `LLMMAN_MODEL_DIRS` | Model directories `llmman serve` serves where they are, as comma-separated `NAME=/absolute/directory` (`qwen3.8:27b-nvfp4=/models/qwen`; `C:\models\qwen` on Windows), for a directory something else filled, such as a read-only [`llmman-csi`](kubernetes.md#serving-a-mounted-model-with-llmman-serve) volume. Nothing is imported or copied, and the directory is only read. The name is listed on `/api/tags` and `/v1/models`, loads and unloads like a stored model, and matches in any spelling the store accepts; it wins over a stored model of the same name. A root `config.json` (or [Mistral's native layout](backends.md#mistrals-native-layout): `params.json` and consolidated weights) is served as safetensors by the engine `LLMMAN_SAFETENSORS_ENGINE` picks, a root `.gguf` file as GGUF. A Diffusers pipeline or a speech model is refused: those run from the store. Not pulled, pushed, copied or removed, not shown by `llmman list`, and not checked against `verify`. Under a container runtime, a symlink out of the directory is refused (the container sees only the directory). Every directory must exist at start, and a malformed value stops `llmman serve`. |
 | `LLMMAN_NUM_PARALLEL` | Number of parallel request slots (`--parallel`) for GGUF models (llama-server only). It does nothing for a safetensors model, and the server log says so: for vLLM use `LLMMAN_VLLM_ARGS='--max-num-seqs 8'`, for SGLang `LLMMAN_SGLANG_ARGS='--max-running-requests 8'`; llmman has no setting for MLX. `--ctx-size` is scaled up by this value first, so each slot still gets the full configured/default context rather than an even split of it; ignored (with a warning) for a load with no explicit context size to scale. Unset leaves llama-server's own default (`auto`: four slots sharing one KV cache; a model with a sliding attention window then gets `--swa-full` instead of `--context-shift` if that fits in free memory, so that requests with the same system prompt that arrive together share it, and `LLMMAN_LLAMA_ARGS=--context-shift` keeps the smaller cache), except for an embedding model, which gets one slot because four cost it several times the memory (llmmanorg/llmman#686); set this to opt back in. When every slot is busy, further requests wait for a free one and are not refused; `llmman_requests_queued` in [metrics.md](metrics.md#metric-families) estimates how many are waiting. |
 | `LLMMAN_SAFETENSORS_ENGINE` | Which engine serves safetensors models: `vllm` or `sglang` (case-insensitive). Unset (or empty) leaves the choice to llmman: `mlx_lm.server` on macOS (llmman's own copy, installed when the daemon starts; see [backends.md](backends.md#mlx-macos)), `vllm` otherwise; `vllm` forces vLLM even there. With a container runtime, `sglang` selects the `lmsysorg/sglang` image (pinned by `--sglang-version`). Any other value is reported once and ignored. `sglang` refuses a model in [Mistral's native layout](backends.md#mistrals-native-layout), which only `vllm` loads. See [backends.md](backends.md#sglang). |
-| `LLMMAN_VLLM_IMAGE` | Container image for `vllm serve` with `--runtime docker`/`podman`, in place of the host's `vllm/vllm-openai`, `rocm/vllm` or `vllm/vllm-openai-cpu` (e.g. `dhi.io/vllm-openai:0.32`). Used as written; same as `--vllm-image`; conflicts with `--vllm-version`. Not used for Diffusers models. See [backends](backends.md#in-a-container). |
+| `LLMMAN_VLLM_IMAGE` | Container image for `vllm serve` with `--runtime docker`/`podman`, in place of the host's `vllm/vllm-openai`, `vllm/vllm-openai-rocm` or `vllm/vllm-openai-cpu` (e.g. `dhi.io/vllm-openai:0.32`). Used as written; same as `--vllm-image`; conflicts with `--vllm-version`. Not used for Diffusers models. See [backends](backends.md#in-a-container). |
 | `LLMMAN_VLLM_ARGS` | Extra arguments appended to every `vllm serve` llmman starts (plain and `--omni`, local or in a container), split on whitespace. An argument that starts with `'` or `"` runs to the matching quote, so it can hold a space (`--chat-template 'a b'`, not `--chat-template='a b'`), and loses the quotes; any other quote or backslash passes as-is. An unclosed quote stops `llmman serve` at startup. For the engine's own knobs llmman has no flag for: `--dtype bfloat16 --enforce-eager`, `--tp 2`, `--quantization awq`. They come after llmman's own `--served-model-name`/`--max-model-len`, so on vLLM's argparse a repeated flag here wins, except `--port` and `--host`: llmman's own always come last (`--host` is `127.0.0.1` locally, `0.0.0.0` inside a container). |
 | `LLMMAN_MLX_LM_VERSION` | Exact [`mlx-lm`](https://pypi.org/project/mlx-lm/) release llmman installs into its own environment on macOS (`0.31.3`), overriding the repo-root `MLX_LM_RELEASE` pin. |
 | `LLMMAN_SGLANG_ARGS` | The same for every `sglang serve` / `sglang.launch_server` llmman starts: `--disable-cuda-graph`, `--tp 2`, `--quantization mlx_q4`, ... |

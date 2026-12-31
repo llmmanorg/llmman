@@ -68,7 +68,7 @@ spec:
               value: deny
             - name: LLMMAN_METRICS
               value: "1"
-          image: "docker.io/vllm/vllm-openai:v0.34.0"
+          image: "docker.io/vllm/vllm-openai:v0.36.0"
           ports:
             - name: api
               containerPort: 17434

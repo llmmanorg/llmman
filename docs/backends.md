@@ -8,7 +8,7 @@ already exists for the model format it finds, and runs it unmodified.
 | GGUF | `llama-server` in a container | `--runtime docker` / `podman` (Linux only; what `auto` tries first): the `ghcr.io/ggml-org/llama.cpp:server-<backend>` image for your GPU |
 | GGUF | [`llama-server`](https://github.com/ggml-org/llama.cpp) | `--runtime bin`: a prebuilt upstream release matching your OS/arch/GPU, downloaded and cached; `--runtime path`: the one on your `PATH` |
 | GGUF (ds4's own) | [`ds4-server`](https://github.com/antirez/ds4) | Your `PATH`: DeepSeek V4.1 GGUFs when it is there, every GGUF with `LLMMAN_GGUF_ENGINE=ds4` |
-| safetensors | `vllm` in a container | `--runtime docker` / `podman` (Linux only): the `vllm/vllm-openai`, `rocm/vllm` or `vllm/vllm-openai-cpu` image for your GPU and architecture |
+| safetensors | `vllm` in a container | `--runtime docker` / `podman` (Linux only): the `vllm/vllm-openai`, `vllm/vllm-openai-rocm` or `vllm/vllm-openai-cpu` image for your GPU and architecture |
 | safetensors | [`vllm`](https://github.com/vllm-project/vllm) | Your `PATH` (every non-container runtime) |
 | safetensors in Mistral's native layout | `vllm` only | As above; see [below](#mistrals-native-layout) |
 | safetensors | `sglang` in a container | `--runtime docker` / `podman` (Linux only) with `LLMMAN_SAFETENSORS_ENGINE=sglang`: the `lmsysorg/sglang` image for your GPU |
@@ -63,8 +63,9 @@ one shape on disk: `~/.local/share/llmman/<tool>/<version>/`, a
 rebuilt), one installer at a time across processes (`<tool>/.lock`), and
 earlier versions deleted once a new one completes. The pins are the
 repo-root `LLAMA_CPP_RELEASE`, `UV_RELEASE`, `MLX_LM_RELEASE` and
-`PYTHON_RELEASE` files, which CI tests against. Renovate bumps
-`LLAMA_CPP_RELEASE` for each new llama.cpp major release (v1.1.0, v2.0.0, ...)
+`PYTHON_RELEASE` files, which CI tests against, and `VLLM_RELEASE` for the
+[vLLM images](#in-a-container). Renovate bumps `VLLM_RELEASE` for each stable
+vLLM release, and `LLAMA_CPP_RELEASE` for each new llama.cpp major release (v1.1.0, v2.0.0, ...)
 to its `server` image tag, from which `packaging/llama-build.sh` finds the
 `b<N>` build with the binaries; the others are by hand. When a model needs
 support that no numbered release has yet, the pin is a daily `b<N>` build,
@@ -355,6 +356,8 @@ Plain `vllm` is CPU-only on macOS unless
 `LLMMAN_VLLM_ARGS` appends anything else (`--dtype bfloat16 --tp 2`) to
 the `vllm serve` command line, local or in a container; llmman's own
 `--port` and `--host` come last.
+A model whose `config.json` has `"is_causal": false` gets
+`--no-enable-chunked-prefill`: it reads its prompt in one step.
 
 ### In a container
 
@@ -364,13 +367,16 @@ host architecture:
 
 | Host GPU | x86_64 | aarch64 |
 |----------|--------|---------|
-| NVIDIA (CUDA 13) | `vllm/vllm-openai:latest-x86_64` | `vllm/vllm-openai:latest-aarch64` |
+| NVIDIA (CUDA 13) | `vllm/vllm-openai:<release>-x86_64` | `vllm/vllm-openai:<release>-aarch64` |
 | NVIDIA (CUDA 12) | `vllm/vllm-openai:latest-x86_64-cu129` | `vllm/vllm-openai:latest-aarch64-cu129` |
-| AMD (ROCm) | `rocm/vllm:latest` | not published upstream (`LLMMAN_LLM_LIBRARY=cpu` for the CPU image) |
-| Vulkan-only or none | `vllm/vllm-openai-cpu:latest-x86_64` | `vllm/vllm-openai-cpu:latest-arm64` |
+| AMD (ROCm) | `vllm/vllm-openai-rocm:<release>` | not published upstream (`LLMMAN_LLM_LIBRARY=cpu` for the CPU image) |
+| Vulkan-only or none | `vllm/vllm-openai-cpu:<release>-x86_64` | `vllm/vllm-openai-cpu:<release>-arm64` |
 
-`--vllm-version <tag>` pins the release (the arch suffix is added for the
-`vllm/` images; for `rocm/vllm` it is the whole tag).
+`<release>` is the repo-root `VLLM_RELEASE` pin, so a new llmman brings its
+vLLM. There is no CUDA 12 image after v0.32.0, so that one keeps `latest`.
+`--vllm-version <tag>` runs another release (`v0.35.0`, or `latest`); the arch
+suffix is added. A `rocm/vllm` image goes through `--vllm-image` with its whole
+tag. The ROCm image needs Docker 23 or newer to pull.
 `--vllm-image <ref>` (or `LLMMAN_VLLM_IMAGE`) runs a different image for
 plain safetensors models, such as `dhi.io/vllm-openai:0.32`. It is used as
 written, so it must suit your CUDA driver and architecture, and the

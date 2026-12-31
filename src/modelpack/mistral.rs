@@ -193,6 +193,7 @@ pub(crate) mod testing {
                     layout_dir: layout.path(),
                     progress_key: "",
                     store_as: None,
+                    replaces: None,
                 },
             )
             .unwrap();

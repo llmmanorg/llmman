@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | `ms://owner/repo[:revision]` | ModelScope Hub | `MODELSCOPE_API_TOKEN` |
 //! | `modelscope://…` | alias for `ms://` | |
-//! | `ngc://org[/team]/model[:version]` | NVIDIA NGC | `NGC_API_KEY` |
+//! | `ngc://org[/team]/model[:version]` | NVIDIA NGC | none, `llmman login ngc.nvidia.com` or `NGC_CLI_API_KEY` |
 //! | `s3://bucket/prefix` | AWS S3 / S3-compatible | the AWS credential chain |
 //! | `gs://bucket/prefix` | Google Cloud Storage | `GOOGLE_ACCESS_TOKEN` / ADC |
 //! | `/absolute/path` | a local directory | none |
@@ -68,7 +68,15 @@ pub fn handles(reference: &str) -> bool {
 /// original ref the daemon's `/api/pull` handler was given, so
 /// [`crate::hf::progress::poll`] can report byte counts against it —
 /// pass `""` when nothing is polling (see that module's doc comment).
-pub async fn pull(reference: &str, layout_dir: &Path, progress_key: &str) -> Result<()> {
+///
+/// With `replaces`, the digest `reference` is stored with, what the source has
+/// now is pulled and takes its place. Only a source [`moved`] can ask gets one.
+pub async fn pull(
+    reference: &str,
+    layout_dir: &Path,
+    progress_key: &str,
+    replaces: Option<&str>,
+) -> Result<()> {
     let _guard = progress::DoneGuard(progress_key);
     pull_into(
         reference,
@@ -76,9 +84,22 @@ pub async fn pull(reference: &str, layout_dir: &Path, progress_key: &str) -> Res
             layout_dir,
             progress_key,
             store_as: None,
+            replaces,
         },
     )
     .await
+}
+
+/// Whether `reference`'s source has something other than its stored manifest,
+/// `stored`. An error says why that cannot be told.
+pub async fn moved(reference: &str, layout_dir: &Path, stored: &str) -> Result<bool> {
+    match reference.strip_prefix("ngc://") {
+        Some(rest) => ngc::moved(rest, layout_dir, stored).await,
+        None => anyhow::bail!(
+            "llmman cannot tell whether a model from this source changed; \
+             to fetch it again, remove it with `llmman rm` first"
+        ),
+    }
 }
 
 /// Transfers `reference` straight to an OCI registry `destination`:
@@ -108,6 +129,7 @@ pub async fn transfer(
             layout_dir: &tmp,
             progress_key: "",
             store_as: Some(destination),
+            replaces: None,
         },
     )
     .await
@@ -135,6 +157,8 @@ pub(crate) struct Target<'a> {
     /// Overrides the manifest ref the pulled model is recorded under.
     /// Set only by [`transfer`] — see its own doc comment.
     pub store_as: Option<&'a str>,
+    /// The digest of the stored version this pull updates: see [`pull`].
+    pub replaces: Option<&'a str>,
 }
 
 impl Target<'_> {
@@ -146,9 +170,10 @@ impl Target<'_> {
 
     /// True once `canonical` is fully present in this layout and passes split
     /// GGUF validation, meaning the caller must skip all network I/O. Always
-    /// false for a transfer's staging directory, which starts empty.
+    /// false for an update, and for a transfer's staging directory, which starts
+    /// empty.
     fn report_cached(&self, canonical: &str, label: &str) -> Result<bool> {
-        if self.store_as.is_some() {
+        if self.store_as.is_some() || self.replaces.is_some() {
             return Ok(false);
         }
         oci::check_cached(self.layout_dir, canonical, Some(label))
@@ -184,8 +209,8 @@ async fn pull_into(reference: &str, target: &Target<'_>) -> Result<()> {
 }
 
 /// Fails before anything is fetched when files of `sizes` won't fit on
-/// the disk `target` writes to. A source names no content digests up
-/// front, so every file counts, even one already stored.
+/// the disk `target` writes to. Without content digests up front every file
+/// counts, even one already stored.
 fn ensure_room(
     reference: &str,
     target: &Target<'_>,
@@ -723,12 +748,7 @@ impl<'a> HttpDownload<'a> {
         };
         let status = resp.status();
         if !status.is_success() {
-            return Err(client::HttpStatusError::new(
-                self.label.clone(),
-                status.as_u16(),
-                resp.headers(),
-            )
-            .into());
+            return Err(client::HttpStatusError::answered(self.label.clone(), &resp).into());
         }
         let (start, end, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let content_range = resp
@@ -782,6 +802,118 @@ fn validator_of(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A file as a source lists it.
+pub(crate) struct Listed {
+    pub(crate) path: String,
+    pub(crate) size: i64,
+    /// Lowercase hex, if the source gives one.
+    pub(crate) sha256: Option<String>,
+}
+
+impl Listed {
+    /// A `sha256` that is not one is dropped.
+    pub(crate) fn new(path: String, size: i64, sha256: Option<&str>) -> Self {
+        Self {
+            path,
+            size,
+            sha256: sha256
+                .map(str::to_ascii_lowercase)
+                .filter(|hex| oci::is_sha256_hex(hex)),
+        }
+    }
+
+    /// The sha256 under which the blob store already holds this file.
+    fn stored(&self, target: &Target<'_>) -> Option<&str> {
+        self.sha256
+            .as_deref()
+            .filter(|hex| oci::touch_stored_blob(target.layout_dir, hex, self.size))
+    }
+}
+
+/// Keeps the files worth packing (see [`packable_paths`]).
+pub(crate) fn packable(files: Vec<Listed>) -> Vec<Listed> {
+    let keep: Vec<bool> = {
+        let paths = packable_paths(files.iter().map(|f| f.path.as_str()));
+        files
+            .iter()
+            .map(|f| paths.contains(f.path.as_str()))
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    files
+        .into_iter()
+        .filter(|_| keep.next().unwrap_or(false))
+        .collect()
+}
+
+/// Fetches `files`, in their order, `request` making the `GET` of one. A file whose
+/// listed sha256 is stored is not fetched; every other one is checked against it and
+/// stored at once, so that a pull that broke off goes on from there.
+pub(crate) async fn fetch_listed(
+    reference: &str,
+    target: &Target<'_>,
+    tmp_prefix: &str,
+    kind: &str,
+    files: &[Listed],
+    request: impl Fn(&Listed) -> reqwest::RequestBuilder + Send + Sync,
+) -> Result<Vec<PackFile>> {
+    let missing = files.iter().filter(|f| f.stored(target).is_none());
+    ensure_room(reference, target, missing.map(|f| f.size))?;
+    let request = &request;
+    // Bounded by LLMMAN_MAX_TRANSFER_STREAMS.
+    download_all(files, |f| fetch_one(target, tmp_prefix, kind, f, request)).await
+}
+
+async fn fetch_one(
+    target: &Target<'_>,
+    tmp_prefix: &str,
+    kind: &str,
+    file: &Listed,
+    request: &(impl Fn(&Listed) -> reqwest::RequestBuilder + Send + Sync),
+) -> Result<PackFile> {
+    let (path, size) = (file.path.as_str(), file.size);
+    if let Some(hex) = file.stored(target) {
+        eprintln!("Cached   {}", path.rsplit('/').next().unwrap_or(path));
+        progress::add_total(target.progress_key, size);
+        progress::add_completed(target.progress_key, size);
+        return Ok(PackFile::already_stored(path, hex, size));
+    }
+    let request = || request(file);
+    let sha256 = file.sha256.as_deref();
+    // A large file with a listed sha256 is read over several connections.
+    let ranged =
+        download_ranged_to_pack_file(target, tmp_prefix, kind, path, size, sha256, request).await;
+    let mut pack = match ranged {
+        Some(pack) => pack,
+        None => {
+            let download = HttpDownload::new(format!("{kind} download {path}"), request);
+            let open = |offset| download.open(offset);
+            download_to_pack_file(target, tmp_prefix, kind, path, size, open).await?
+        }
+    };
+    let Some(want) = sha256 else {
+        return Ok(pack);
+    };
+    if pack.hashed.is_none() {
+        let staged = pack.local_path.clone();
+        let got = tokio::task::spawn_blocking(move || crate::fsutil::sha256_of_file(&staged));
+        pack.hashed = Some(got.await??);
+    }
+    let got = pack.hashed.as_deref().unwrap_or_default();
+    anyhow::ensure!(
+        got == want,
+        "{kind} download {path}: its sha256 is {got}, but {kind} lists {want}; pull it again"
+    );
+    let stored = oci::adopt_hashed_file(
+        target.layout_dir,
+        classify_file(path),
+        &pack.local_path,
+        want,
+    )
+    .with_context(|| format!("store {path}"))?;
+    Ok(PackFile::already_stored(path, want, stored.size))
+}
+
 /// Runs `fetch` for every item, at most [`crate::hf::max_transfer_streams`] at a time, and
 /// returns the staged files in the order of `items`. The first failure drops the rest.
 pub(crate) async fn download_all<I, F, Fut>(items: I, fetch: F) -> Result<Vec<PackFile>>
@@ -822,6 +954,18 @@ pub(crate) fn pack_as_model_pack(
     files: Vec<PackFile>,
     no_files_err: String,
 ) -> Result<()> {
+    pack_revision(target, canonical_ref, model_repo, "", files, no_files_err)
+}
+
+/// [`pack_as_model_pack`] recording `revision`, the source's name for what was pulled.
+pub(crate) fn pack_revision(
+    target: &Target<'_>,
+    canonical_ref: &str,
+    model_repo: &str,
+    revision: &str,
+    files: Vec<PackFile>,
+    no_files_err: String,
+) -> Result<()> {
     if files.is_empty() {
         anyhow::bail!(no_files_err);
     }
@@ -829,12 +973,22 @@ pub(crate) fn pack_as_model_pack(
     let mut layers = Vec::with_capacity(files.len());
     for f in &files {
         let mut desc = match &f.stored {
-            Some((digest, size)) => oci::Descriptor {
-                media_type: classify_file(&f.relative_path).to_string(),
-                digest: digest.clone(),
-                size: *size,
-                ..Default::default()
-            },
+            Some((digest, size)) => {
+                // No manifest names it yet, so a sweep during a long pull can
+                // have deleted it.
+                let hex = digest.trim_start_matches("sha256:");
+                anyhow::ensure!(
+                    oci::touch_stored_blob(target.layout_dir, hex, *size),
+                    "{} was removed from the store during the pull; pull it again",
+                    f.relative_path
+                );
+                oci::Descriptor {
+                    media_type: classify_file(&f.relative_path).to_string(),
+                    digest: digest.clone(),
+                    size: *size,
+                    ..Default::default()
+                }
+            }
             None => match (&f.hashed, f.owned) {
                 (Some(hex), true) => oci::adopt_hashed_file(
                     target.layout_dir,
@@ -868,12 +1022,16 @@ pub(crate) fn pack_as_model_pack(
         ..Default::default()
     };
     let manifest_desc =
-        oci::build_cncf_manifest(target.layout_dir, &meta, model_repo, "", "", layers)?;
-    oci::write_manifest_ref(
-        target.layout_dir,
-        target.store_ref(canonical_ref),
-        manifest_desc,
-    )
+        oci::build_cncf_manifest(target.layout_dir, &meta, model_repo, "", revision, layers)?;
+    let store_ref = target.store_ref(canonical_ref);
+    match target.replaces {
+        Some(replaces) => crate::storage::OciStore::open(target.layout_dir)?.tag_update(
+            manifest_desc.try_into()?,
+            store_ref,
+            replaces,
+        ),
+        None => oci::write_manifest_ref(target.layout_dir, store_ref, manifest_desc),
+    }
 }
 
 /// The CNCF `config.format` for a packed set of files, or `None` when no
@@ -1180,6 +1338,7 @@ mod tests {
             layout_dir: dir,
             progress_key: key,
             store_as: None,
+            replaces: None,
         }
     }
 
@@ -1878,6 +2037,30 @@ mod tests {
             names,
             ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"]
         );
+    }
+
+    #[test]
+    fn a_stored_file_that_is_gone_when_the_pull_ends_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        oci::ensure_layout(dir.path()).unwrap();
+        let blob = oci::write_blob(dir.path(), "x", b"weights").unwrap();
+        let hex = blob.digest.trim_start_matches("sha256:");
+        let pack = || {
+            let files = vec![PackFile::already_stored("model.safetensors", hex, 7)];
+            pack_as_model_pack(
+                &target(dir.path(), ""),
+                "ngc://o/m",
+                "o/m",
+                files,
+                "".into(),
+            )
+        };
+        std::fs::remove_file(dir.path().join("blobs/sha256").join(hex)).unwrap();
+        let err = pack().unwrap_err().to_string();
+        assert!(err.contains("model.safetensors was removed"), "{err}");
+        assert!(oci::read_manifest_ref(dir.path(), "ngc://o/m").is_err());
+        oci::write_blob(dir.path(), "x", b"weights").unwrap();
+        pack().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
