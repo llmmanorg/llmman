@@ -211,7 +211,7 @@ fn command_exit_code(command: &Commands, error: &anyhow::Error) -> i32 {
     let remote = |reference: &str| matches!(cmd::sshxfer::remote_of(reference), Ok(Some(_)));
     let over_ssh = match command {
         Commands::Push(a) => remote(&a.reference),
-        Commands::Pull(a) => remote(&a.reference),
+        Commands::Pull(a) => a.references.iter().any(|r| remote(r)),
         Commands::List(a) => a.reference.as_deref().is_some_and(remote),
         Commands::StoreServe(_) => true,
         _ => false,
@@ -384,7 +384,7 @@ mod tests {
             "{shown}"
         );
         // Other commands are left as clap says; a stray flag to launch gets the hint too.
-        let pull = args(&["llmman", "pull", "a", "b"]);
+        let pull = args(&["llmman", "pull", "a", "--bogus"]);
         let mut err = Cli::try_parse_from(&pull).unwrap_err();
         add_launch_hint(&mut err, &pull);
         assert!(!err.to_string().contains("after `--`"));

@@ -14,8 +14,8 @@ pub struct PullArgs {
     /// (user@host:gemma4 or ssh://user@host:2222/gemma4); or a BitTorrent
     /// source (a magnet link, an https .torrent URL or the absolute path of a
     /// .torrent file): peers and trackers see your IP address
-    #[arg(value_name = "REFERENCE")]
-    pub reference: String,
+    #[arg(value_name = "REFERENCE", required = true, num_args = 1..)]
+    pub references: Vec<String>,
 
     /// From an ssh remote: store the model under this name locally
     #[arg(long = "as", value_name = "NAME", help_heading = "SSH remotes")]
@@ -40,15 +40,32 @@ pub struct PullArgs {
 /// No store override of its own: set `LLMMAN_MODELS` before starting
 /// `llmman serve` to change the daemon's store for every client.
 pub fn run(args: &PullArgs) -> anyhow::Result<()> {
-    if let Some(remote) = super::sshxfer::remote_of(&args.reference)? {
+    anyhow::ensure!(
+        args.as_name.is_none() || args.references.len() == 1,
+        "--as names one model: pull the references one at a time"
+    );
+    // One failure does not stop the rest, as `rm` does; the exit code says one failed.
+    let mut any_err = false;
+    for reference in &args.references {
+        if let Err(e) = pull_one(args, reference) {
+            eprintln!("Error pulling {reference}: {e}");
+            any_err = true;
+        }
+    }
+    anyhow::ensure!(!any_err, "one or more pulls failed");
+    Ok(())
+}
+
+fn pull_one(args: &PullArgs, reference: &str) -> anyhow::Result<()> {
+    if let Some(remote) = super::sshxfer::remote_of(reference)? {
         return super::sshxfer::pull(&remote, args.as_name.as_deref(), &args.ssh, &args.xfer);
     }
     args.ssh
         .refuse_for_registry(&args.xfer, args.as_name.as_ref(), false)?;
-    crate::shortnames::validate_reference(&args.reference)?;
+    crate::shortnames::validate_reference(reference)?;
     crate::daemon::ensure_data_server()?;
-    let end = args.hf_token.pull(&args.reference)?;
-    let shown = redact(&args.reference);
+    let end = args.hf_token.pull(reference)?;
+    let shown = redact(reference);
     match end {
         None | Some(PullEnd::Unknown) => println!("Pulled {shown}"),
         Some(PullEnd::Updated) => println!("Updated {shown}"),
@@ -57,8 +74,8 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     }
     if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
         // The pull itself was fine, so a failed lookup only skips the hint.
-        if let Ok(Some(details)) = crate::daemon::show(&args.reference) {
-            if let Some(hint) = next_steps(&args.reference, &details) {
+        if let Ok(Some(details)) = crate::daemon::show(reference) {
+            if let Some(hint) = next_steps(reference, &details) {
                 eprintln!("{hint}");
             }
         }
