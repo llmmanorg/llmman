@@ -327,6 +327,37 @@ fn launch_with_empty_path(tag: &str, args: &[&str]) -> (bool, String) {
     )
 }
 
+#[cfg(unix)]
+#[test]
+fn launch_finds_fresh_installs_outside_path() {
+    for (prefix, name) in [
+        (".local", "claude"),
+        (".kimi-code", "kimi"),
+        ("custom", "kimi"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(prefix).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(name), b"stub").unwrap();
+        let mut cmd = llmman();
+        cmd.arg("launch")
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env_remove("KIMI_INSTALL_DIR");
+        if prefix == "custom" {
+            cmd.env("KIMI_INSTALL_DIR", home.path().join(prefix));
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(name))
+            .unwrap();
+        assert!(!line.contains("not installed"), "{line}");
+    }
+}
+
 /// A launch whose agent is not installed fails on that, before it starts
 /// a daemon or pulls the model.
 #[test]

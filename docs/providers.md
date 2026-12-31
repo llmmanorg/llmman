@@ -20,6 +20,10 @@ Requests still go through `llmman serve`; `--provider` changes where the
 daemon forwards them, not who the client talks to, so local and hosted
 models share one endpoint and one integration config.
 
+`llmman launch` checks `PATH` first. For claude, codex, agy, aider, vibe,
+hermes, copilot, droid and muse it also checks `~/.local/bin`. For Kimi Code
+it checks `$KIMI_INSTALL_DIR/bin` or, by default, `~/.kimi-code/bin`.
+
 ## Every model inside the agent
 
 `llmman launch` gives the agent every pulled model and every chat model of
