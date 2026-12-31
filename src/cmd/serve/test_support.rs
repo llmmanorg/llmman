@@ -66,6 +66,9 @@ pub(super) fn test_state_with_budget(hybrid_local_bytes: u64) -> AppState {
 
 /// `test_state_at`'s `Inner`, for tests that set one field differently.
 pub(super) fn test_inner(store_path: PathBuf) -> Inner {
+    // The test harness skips `main()`; windows-msvc needs this before any
+    // Go call or the call hangs.
+    crate::ffi::ensure_runtime_init();
     Inner {
         manager: Mutex::new(ModelManager {
             running: HashMap::new(),
