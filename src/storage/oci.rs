@@ -571,6 +571,24 @@ impl OciStore {
         self.sync_ref(reference)
     }
 
+    /// [`OciStore::tag`] for an update of the version `replaces` names: refused
+    /// if `reference` was changed or removed since.
+    pub fn tag_update(
+        &self,
+        desc: Descriptor,
+        reference: &str,
+        replaces: &str,
+    ) -> anyhow::Result<()> {
+        self.tag_checked(desc, reference, |_| {
+            // Not the exact pointer given: an old store's is found elsewhere.
+            anyhow::ensure!(
+                self.find(reference).is_ok_and(|d| d.digest == replaces),
+                "{reference} was changed or removed here while it was pulled; pull it again"
+            );
+            Ok(())
+        })
+    }
+
     /// Flushes the pointer file of `reference` and, on Unix, its directory.
     fn sync_ref(&self, reference: &str) -> anyhow::Result<()> {
         let path = self.ref_path(reference);

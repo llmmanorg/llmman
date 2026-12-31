@@ -835,9 +835,9 @@ func llmman_pull(cRef, cLayoutDir *C.char) *C.char {
 	return okResp("")
 }
 
-// pullToLayout is llmman_pull's implementation, factored out so
-// llmman_transfer's staging-directory fallback can reuse it.
-func pullToLayout(ctx context.Context, ref, layoutDir string) error {
+// fetchToLayout stores the manifest of ref and every blob it names in layoutDir,
+// then hands the normalized ref and its descriptor to done. No ref is written.
+func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string, ocispec.Descriptor) error) error {
 	// progressKey is the exact ref llmman_pull was originally called with
 	// (and the exact string the Rust daemon polls llmman_progress with —
 	// see progress_state.go) — captured before classifyPullRef below
@@ -899,7 +899,7 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		// A valid image index unmarshals above without error (unknown
 		// fields are ignored), just with a zero-value Config — store the
 		// descriptor as-is rather than fetching a zero-digest "config".
-		return writeManifestRef(layoutDir, ref, manifestDesc)
+		return done(ref, manifestDesc)
 	}
 
 	// Config is fetched alongside the layers; a failure elsewhere cancels it
@@ -1042,7 +1042,7 @@ func pullToLayout(ctx context.Context, ref, layoutDir string) error {
 		return err
 	}
 
-	return writeManifestRef(layoutDir, ref, manifestDesc)
+	return done(ref, manifestDesc)
 }
 
 // resolveManifestDigest returns the manifest digest the registry

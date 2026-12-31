@@ -61,7 +61,7 @@ fn error_text(shape: Shape, status: u16, body: &[u8], label: &str) -> String {
 }
 
 /// The reply of `state`'s own router, without a socket in between.
-async fn call(
+pub(super) async fn call(
     state: &AppState,
     method: &str,
     path: &str,
@@ -456,7 +456,13 @@ async fn a_pull_or_push_that_is_not_streamed_is_one_object_with_its_status() {
         assert_eq!(got, status, "{label}: {text}");
         assert_eq!(headers["content-type"], "application/json", "{label}");
         if status == 200 {
-            let reply: Value = serde_json::from_slice(&reply).unwrap();
+            let mut reply: Value = serde_json::from_slice(&reply).unwrap();
+            if route == "/api/pull" {
+                // Made here, and the registry has none of that name.
+                assert_eq!(reply["result"], "kept", "{label}");
+                assert_eq!(reply["notices"].as_array().unwrap().len(), 1, "{label}");
+                reply = json!({ "status": reply["status"] });
+            }
             assert_eq!(reply, json!({ "status": "success" }), "{label}");
         } else {
             let told = error_text(Text, status, &reply, &label);

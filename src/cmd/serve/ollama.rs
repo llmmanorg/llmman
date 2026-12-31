@@ -21,14 +21,15 @@ use super::backend::*;
 use super::hybrid::send_with_hybrid_fallback;
 use super::mounted::{MountedModel, MountedModels};
 use super::openai::{effort_budget_for, thinking_for};
+use super::refresh::{pull_explicit, settle, PullOutcome};
 use super::refusal::wire_refusal;
 use super::sched::*;
 use super::stream::*;
 use super::types::*;
 use super::{
     aggregation, backend_wire_model, ensure_model_for, forward_ollama, inference, model_lock,
-    now_rfc3339, pull_failure, pull_serialized, release_model_lock, remote_status,
-    unload_everywhere, AppError, AppState, LoadOptions, Target, Task,
+    now_rfc3339, pull_failure, release_model_lock, remote_status, unload_everywhere, AppError,
+    AppState, LoadOptions, Target, Task,
 };
 use crate::fsutil::HashingWriter;
 use crate::hybrid::Reply;
@@ -940,24 +941,26 @@ pub(super) async fn handle_pull(
     eprintln!("[llmman] /api/pull model={model:?}");
     let store_path = state.0.store_path.clone();
 
-    // Everything, present or not, goes through pull_serialized. It
+    // Everything, present or not, goes through pull_explicit. It
     // re-checks presence under the per-model lock (this request's own
-    // check would have raced a concurrent pull anyway), and — the reason
-    // there is no fast-path return here — it applies the signature
-    // policy to a model that is *already* in the store. Being on disk is
-    // not being trusted: it may have been pulled before a policy
-    // existed, or under `warn`. With no policy configured this is an
-    // in-memory lookup and a store hit, as before.
+    // check would have raced a concurrent pull anyway), asks the source of
+    // a stored model whether it moved, and applies the signature policy to
+    // a model that is *already* in the store. Being on disk is not being
+    // trusted: it may have been pulled before a policy existed, or under
+    // `warn`.
     let model_for_task = model.clone();
     let fetch = crate::sources::torrent::reference::Fetch::of(model_ref);
     let hf_token = req.hf_token;
-    let pull_task = tokio::task::spawn_blocking(move || {
-        pull_serialized(
-            &store_path,
-            &model_for_task,
-            hf_token.as_ref().map(|t| t.as_str()),
-            fetch,
-        )
+    let pull_task = tokio::spawn(async move {
+        let (mut outcome, model) = tokio::task::spawn_blocking(move || {
+            let token = hf_token.as_ref().map(|t| t.as_str());
+            pull_explicit(&store_path, &model_for_task, token, fetch).map(|o| (o, model_for_task))
+        })
+        .await??;
+        if let Some(replaced) = outcome.replaced.take() {
+            settle(state, model, replaced).await;
+        }
+        Ok(outcome)
     });
 
     if req.stream == Some(false) {
@@ -1080,15 +1083,24 @@ trait StreamedOutcome {
     fn into_reply(self) -> serde_json::Value;
 }
 
-impl StreamedOutcome for Vec<String> {
+/// Neither says a `result` for a model that was not stored before.
+impl StreamedOutcome for PullOutcome {
     fn into_lines(self) -> Vec<serde_json::Value> {
-        self.into_iter().map(notice_line).collect()
+        let result = self
+            .result
+            .describe()
+            .map(|(result, status)| serde_json::json!({"status": status, "result": result}));
+        let notices = self.notices.into_iter().map(notice_line);
+        notices.chain(result).collect()
     }
 
     fn into_reply(self) -> serde_json::Value {
         let mut reply = serde_json::json!({"status": "success"});
-        if !self.is_empty() {
-            reply["notices"] = self.into();
+        if let Some((result, _)) = self.result.describe() {
+            reply["result"] = result.into();
+        }
+        if !self.notices.is_empty() {
+            reply["notices"] = self.notices.into();
         }
         reply
     }
@@ -2545,6 +2557,7 @@ fn opt_positive_u32(opts: &Option<serde_json::Value>, key: &str) -> Option<u32> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::refresh::PullResult;
     use super::super::test_support::{remote_target, running_model_fixture, test_state};
     use super::*;
 
@@ -2701,6 +2714,15 @@ mod tests {
         );
     }
 
+    /// The outcome of a pull of a model that was not stored.
+    fn pulled(notices: Vec<String>) -> PullOutcome {
+        PullOutcome {
+            result: PullResult::Pulled,
+            notices,
+            replaced: None,
+        }
+    }
+
     #[tokio::test]
     async fn a_pull_that_is_not_streamed_keeps_its_verification_notices() {
         for (notices, expected) in [
@@ -2710,7 +2732,7 @@ mod tests {
                 serde_json::json!({"status": "success", "notices": ["unsigned"]}),
             ),
         ] {
-            let task = tokio::spawn(async move { anyhow::Ok(notices) });
+            let task = tokio::spawn(async move { anyhow::Ok(pulled(notices)) });
             let reply = transfer_outcome("m", "pull", task, AppError::from).await;
             let body = reply
                 .unwrap_or_else(IntoResponse::into_response)
@@ -2754,11 +2776,16 @@ mod tests {
     /// both verbs.
     #[test]
     fn pull_notices_go_out_as_notice_lines() {
-        let lines = vec!["warning: unsigned".to_string()].into_lines();
+        let mut outcome = pulled(vec!["warning: unsigned".to_string()]);
+        let notice = serde_json::json!({"notice": "warning: unsigned"});
         assert_eq!(
-            lines,
-            vec![serde_json::json!({"notice": "warning: unsigned"})]
+            pulled(outcome.notices.clone()).into_lines(),
+            vec![notice.clone()]
         );
+        // Then what became of a stored model.
+        outcome.result = PullResult::Kept;
+        let kept = serde_json::json!({"status": "kept the stored copy", "result": "kept"});
+        assert_eq!(outcome.into_lines(), [notice, kept]);
     }
 
     #[test]
@@ -2792,7 +2819,7 @@ mod tests {
                     crate::hf::progress::done(&key);
                     match fails {
                         true => Err(anyhow::anyhow!("boom")),
-                        false => Ok(Vec::<String>::new()),
+                        false => Ok(pulled(Vec::new())),
                     }
                 }
             });

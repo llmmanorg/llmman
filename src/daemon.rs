@@ -1515,10 +1515,33 @@ struct ProgressLine {
     /// With a `total`, the layer an Ollama pull line is about instead.
     #[serde(default)]
     digest: Option<String>,
+    /// How a pull of a stored model ended; see [`PullEnd`].
+    #[serde(default)]
+    result: Option<PullEnd>,
     #[serde(default)]
     total: Option<u64>,
     #[serde(default)]
     completed: Option<u64>,
+}
+
+/// What a pull did about a model that was stored already.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PullEnd {
+    Updated,
+    UpToDate,
+    /// Its source could not be asked, as a notice explains.
+    Kept,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a pull/push stream reported besides its progress.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StreamEnd {
+    /// The manifest digest `/api/push` landed on, for `--sign-key`.
+    pub digest: Option<String>,
+    pub pull: Option<PullEnd>,
 }
 
 /// The indicatif template shared by `llmman pull`/`llmman push`'s
@@ -1586,17 +1609,7 @@ pub fn stream_progress(
     path: &str,
     reference: &str,
     hf_token: Option<&crate::hf::RequestToken>,
-) -> anyhow::Result<()> {
-    stream_progress_with(path, reference, hf_token).map(|_| ())
-}
-
-/// [`stream_progress`], returning the manifest digest the stream
-/// reported, when it reported one. `/api/push` does, for `--sign-key`.
-pub fn stream_progress_with(
-    path: &str,
-    reference: &str,
-    hf_token: Option<&crate::hf::RequestToken>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<StreamEnd> {
     let mut body = serde_json::json!({"model": reference});
     if let Some(token) = hf_token {
         body["hf_token"] = token.as_str().into();
@@ -1675,7 +1688,7 @@ fn progress_client(carries_token: bool) -> anyhow::Result<reqwest::blocking::Cli
 const PLAIN_PROGRESS_STEP_PCT: u64 = 10;
 const PLAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The state [`stream_progress_with`] keeps across a pull/push stream's
+/// The state [`stream_progress`] keeps across a pull/push stream's
 /// lines, apart from the HTTP so it can be fed fake streams.
 struct PullProgress<'a> {
     reference: &'a str,
@@ -1685,7 +1698,7 @@ struct PullProgress<'a> {
     last_plain_total: Option<u64>,
     last_plain_at: Option<std::time::Instant>,
     saw_success: bool,
-    pushed_digest: Option<String>,
+    end: StreamEnd,
     last_status: String,
     bar: Option<ProgressBar>,
     // Set once we've printed the "already have it" shortcut line (see
@@ -1717,7 +1730,7 @@ impl<'a> PullProgress<'a> {
             last_plain_total: None,
             last_plain_at: None,
             saw_success: false,
-            pushed_digest: None,
+            end: StreamEnd::default(),
             last_status: String::new(),
             bar: None,
             printed_instant_complete: false,
@@ -1801,7 +1814,12 @@ impl<'a> PullProgress<'a> {
         // A digest alone is a push's result; with a total it is one layer
         // of an Ollama pull.
         if let (Some(d), None) = (&digest, total) {
-            self.pushed_digest = Some(d.clone());
+            self.end.digest = Some(d.clone());
+            return Ok(());
+        }
+        // Left for the caller's last line to say.
+        if msg.result.is_some() {
+            self.end.pull = msg.result;
             return Ok(());
         }
         if let Some(notice) = msg.notice.filter(|n| !n.is_empty()) {
@@ -1906,21 +1924,21 @@ impl<'a> PullProgress<'a> {
     }
 
     /// Reads the stream to its end, where a server that stops breaks it off:
-    /// the manifest digest it reported, if it did.
+    /// what it reported.
     fn follow(
         mut self,
         stream: impl BufRead,
         out: &mut dyn std::io::Write,
         err: &mut dyn std::io::Write,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<StreamEnd> {
         for line in stream.lines().map_while(Result::ok) {
             self.line(&line, out, err)?;
         }
         self.finish(out)
     }
 
-    /// The end of the stream: the manifest digest it reported, if it did.
-    fn finish(mut self, out: &mut dyn std::io::Write) -> anyhow::Result<Option<String>> {
+    /// The end of the stream: what it reported.
+    fn finish(mut self, out: &mut dyn std::io::Write) -> anyhow::Result<StreamEnd> {
         self.announce_instant(out);
         if let Some(b) = self.bar.take() {
             b.finish_and_clear();
@@ -1928,7 +1946,7 @@ impl<'a> PullProgress<'a> {
         if !self.saw_success {
             return Err(stream_cut(self.reference, local_serve_log().as_deref()));
         }
-        Ok(self.pushed_digest)
+        Ok(self.end)
     }
 }
 
@@ -2044,7 +2062,7 @@ pub fn ensure_model_pulled(
 /// `cmd::serve::ollama`'s `push_impl` for why a caller-supplied key path
 /// is not something an unauthenticated loopback endpoint may accept.
 pub fn push(reference: &str) -> anyhow::Result<Option<String>> {
-    stream_progress_with("/api/push", reference, None)
+    stream_progress("/api/push", reference, None).map(|end| end.digest)
 }
 
 /// POSTs the Ollama unload sentinel (`{"model": reference, "keep_alive":
@@ -4014,7 +4032,7 @@ mod tests {
         out: String,
         err: String,
         bars: Vec<Option<(u64, u64)>>,
-        result: anyhow::Result<Option<String>>,
+        result: anyhow::Result<StreamEnd>,
     }
 
     fn pull_stream(reference: &str, lines: &[&str]) -> Pulled {
@@ -4080,7 +4098,7 @@ mod tests {
                 None,
             ]
         );
-        assert_eq!(pulled.result.unwrap(), None);
+        assert_eq!(pulled.result.unwrap(), StreamEnd::default());
     }
 
     #[test]
@@ -4148,7 +4166,7 @@ mod tests {
         );
         assert_eq!(pulled.out, "pushing manifest\nsuccess\n");
         assert_eq!(pulled.bars[2], Some((100, 500)));
-        assert_eq!(pulled.result.unwrap().as_deref(), Some("sha256:abc"));
+        assert_eq!(pulled.result.unwrap().digest.as_deref(), Some("sha256:abc"));
         // A zero total is no progress either.
         let pulled = pull_stream(
             "m:1",
@@ -4158,7 +4176,7 @@ mod tests {
             ],
         );
         assert!(pulled.bars.iter().all(Option::is_none));
-        assert_eq!(pulled.result.unwrap().as_deref(), Some("sha256:abc"));
+        assert_eq!(pulled.result.unwrap().digest.as_deref(), Some("sha256:abc"));
     }
 
     #[test]
@@ -4188,6 +4206,23 @@ mod tests {
         );
         let pulled = pull_stream("m:1", &[]);
         assert!(pulled.result.is_err());
+    }
+
+    /// How a pull of a stored model ended is for the command to say, once.
+    #[test]
+    fn the_result_of_a_pull_is_returned_and_not_printed() {
+        for (result, end) in [
+            ("updated", PullEnd::Updated),
+            ("up_to_date", PullEnd::UpToDate),
+            ("kept", PullEnd::Kept),
+            ("of a newer daemon", PullEnd::Unknown),
+        ] {
+            let line = format!(r#"{{"status":"how it ended","result":"{result}"}}"#);
+            let pulled = pull_stream("m:1", &[&line, r#"{"status":"success"}"#]);
+            assert_eq!(pulled.result.unwrap().pull, Some(end));
+            let shown = pulled.out + &pulled.err;
+            assert!(!shown.contains("how it ended"), "{shown}");
+        }
     }
 
     #[test]
@@ -4278,7 +4313,7 @@ mod tests {
                 None,
             ]
         );
-        assert_eq!(pulled.result.unwrap(), None);
+        assert_eq!(pulled.result.unwrap(), StreamEnd::default());
     }
 
     #[test]

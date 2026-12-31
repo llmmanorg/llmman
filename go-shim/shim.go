@@ -10,12 +10,14 @@ import "C"
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"strings"
 	"unsafe"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sirupsen/logrus"
 )
 
@@ -119,6 +121,33 @@ func failure(err error) response {
 func errMsg(msg string) *C.char {
 	b, _ := json.Marshal(response{OK: false, Error: msg})
 	return C.CString(string(b))
+}
+
+// pullToLayout fetches ref into layoutDir and points the stored ref at it.
+func pullToLayout(ctx context.Context, ref, layoutDir string) error {
+	return fetchToLayout(ctx, ref, layoutDir, func(ref string, desc ocispec.Descriptor) error {
+		return writeManifestRef(layoutDir, ref, desc)
+	})
+}
+
+// llmman_fetch is llmman_pull without the ref: it returns the manifest's
+// descriptor as JSON, for the caller to check before it tags anything.
+//
+//export llmman_fetch
+func llmman_fetch(cRef, cLayoutDir *C.char) *C.char {
+	ref := C.GoString(cRef)
+	progressReset(ref, "pulling manifest")
+	defer progressDone(ref)
+	var data []byte
+	err := fetchToLayout(context.Background(), ref, C.GoString(cLayoutDir), func(_ string, desc ocispec.Descriptor) error {
+		var err error
+		data, err = json.Marshal(ocispec.Descriptor{MediaType: desc.MediaType, Digest: desc.Digest, Size: desc.Size})
+		return err
+	})
+	if err != nil {
+		return errResp(err)
+	}
+	return okResp(string(data))
 }
 
 // llmman_free releases a C string previously returned by this library.

@@ -66,7 +66,7 @@ pub fn run(args: &RmArgs) -> anyhow::Result<()> {
     if let (true, Some(before)) = (any_removed, before) {
         match before {
             Ok(before) => {
-                let stats = gc::reclaim_removed(&store, &crate::default_cache()?, &before)?;
+                let stats = gc::reclaim_removed(&store, &crate::default_cache()?, &before, &[])?;
                 if let Some((size, counts)) = gc::freed(&stats) {
                     println!("Freed {size} {counts}");
                 }

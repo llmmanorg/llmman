@@ -28,6 +28,33 @@ func TestPullKeepsLayerAndManifestDigests(t *testing.T) {
 	}
 }
 
+// The caller of a fetch tags it once checked, so the ref keeps what it had.
+func TestFetchLeavesTheStoredRef(t *testing.T) {
+	host := startRegistry(t)
+	config := `{"architecture":"amd64","os":"linux"}`
+	ref := host + "/org/moving:v1"
+	old, _ := seedImage(t, host, "org/moving", "v1", config, "a")
+	dst := t.TempDir()
+	if err := pullToLayout(context.Background(), ref, dst); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	moved, layers := seedImage(t, host, "org/moving", "v1", config, "a", "b")
+	var fetched ocispec.Descriptor
+	err := fetchToLayout(context.Background(), ref, dst, func(_ string, desc ocispec.Descriptor) error {
+		fetched = desc
+		return nil
+	})
+	if err != nil || fetched.Digest != moved.Digest {
+		t.Fatalf("fetched %v, %v, want %v", fetched.Digest, err, moved.Digest)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "blobs", "sha256", layers[1].Digest.Encoded())); err != nil {
+		t.Errorf("the new layer was not stored: %v", err)
+	}
+	if stored, err := readManifestRef(dst, ref); err != nil || stored.Digest != old.Digest {
+		t.Errorf("the ref points at %v, %v, want %v", stored.Digest, err, old.Digest)
+	}
+}
+
 const (
 	dockerSchema2Manifest = "application/vnd.docker.distribution.manifest.v2+json"
 	dockerSchema2Config   = "application/vnd.docker.container.image.v1+json"

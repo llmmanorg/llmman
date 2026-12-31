@@ -55,6 +55,7 @@ mod ollama;
 mod openai;
 mod pair;
 mod realtime;
+mod refresh;
 mod refusal;
 mod relay;
 mod responses;
@@ -973,12 +974,9 @@ fn ffi_pull_ref<'a>(progress_key: &'a str, classified: &str) -> &'a str {
     progress_key
 }
 
-/// Pulls `model` into `layout_dir` if (still, after acquiring model's own
-/// lock) missing from the local store — shared by `ensure_model`'s
-/// fallback and `handle_pull` so both funnel through the same
-/// single-flight check instead of each deciding "not present" from a
-/// snapshot taken before waiting on the lock, then redundantly re-pulling
-/// once it's their turn.
+/// Pulls `model` into the store if it is missing there, without asking the
+/// source about a stored one: `ensure_model`'s fallback. An explicit pull
+/// takes [`refresh::pull_explicit`].
 ///
 /// Must be called from a blocking context (`spawn_blocking`): blocks the
 /// current thread on model's lock, not just this async task.
@@ -1002,16 +1000,29 @@ fn pull_serialized(
     hf_token: Option<&str>,
     fetch: Option<Fetch>,
 ) -> anyhow::Result<Vec<String>> {
+    // Ahead of the lock, which an update of this model holds for as long as
+    // it downloads.
+    if let Some((store, desc)) = stored(store_path, model) {
+        return check_usable(store_path, model, &store, &desc)
+            .map_err(|e| crate::shortnames::explain_missing(model, e));
+    }
+    with_model_lock(model, fetch, pull_checked(store_path, model, hf_token))
+}
+
+/// Runs `pull` under `model`'s lock, so that concurrent pulls of it take
+/// turns and the later one finds what the first stored.
+fn with_model_lock<T>(
+    model: &str,
+    fetch: Option<Fetch>,
+    pull: impl std::future::Future<Output = T>,
+) -> T {
     let lock = model_lock(model);
     let result = {
         let _guard = lock.blocking_lock();
         // Safe from a spawn_blocking'd OS thread: this reuses the
         // current (already-running) tokio runtime rather than trying to
         // start a second, nested one.
-        tokio::runtime::Handle::current().block_on(Fetch::scope(
-            fetch,
-            pull_checked(store_path, model, hf_token),
-        ))
+        tokio::runtime::Handle::current().block_on(Fetch::scope(fetch, pull))
     };
     drop(lock);
     release_model_lock(model);
@@ -1036,31 +1047,54 @@ async fn pull_unexplained(
     model: &str,
     hf_token: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
-    let existing = OciStore::open(store_path)
-        .and_then(|s| s.find(model).map(|desc| (s, desc)))
-        .ok()
-        // a stale Hugging Face model (skipped GGUF as primary) is pulled again, not served
-        .filter(|(_, desc)| {
-            !crate::hf::pull::is_stale_stored_model(store_path, model, &desc.digest)
-        });
-    // In the store is not the same as trusted or valid: it may predate the
-    // policy, have come in under `warn`, or have been stored before
-    // import-time split GGUF validation existed. Classification first, then
-    // an in-memory policy lookup, which returns immediately when nothing is
-    // configured.
-    if let Some((store, desc)) = existing {
-        let notices = check_stored(store_path, model, &desc.digest)?;
-        // Unlike the fresh-pull path below (which rolls back what it just
-        // wrote), a cached validation failure never removes the existing
-        // reference: it may be a locally built/imported copy or fail on a
-        // transient I/O error (matching `verify_layers_found`).
-        validate_pulled_gguf_splits(&store, store_path, &desc)?;
-        return Ok(notices);
+    if let Some((store, desc)) = stored(store_path, model) {
+        return check_usable(store_path, model, &store, &desc);
     }
-    let layout_dir = store_path
-        .to_str()
-        .ok_or_else(|| anyhow!("store path is not valid UTF-8"))?;
-    match crate::hf::classify(model).await {
+    let source = crate::hf::classify(model).await;
+    fetch_model(store_path, model, &source, hf_token, None).await
+}
+
+/// `model` as the store holds it, unless it has to be pulled again: a stale
+/// Hugging Face model (skipped GGUF as primary) is not served.
+fn stored(
+    store_path: &std::path::Path,
+    model: &str,
+) -> Option<(OciStore, crate::storage::oci::Descriptor)> {
+    let store = OciStore::open(store_path).ok()?;
+    let desc = store.find(model).ok()?;
+    let stale = crate::hf::pull::is_stale_stored_model(store_path, model, &desc.digest);
+    (!stale).then_some((store, desc))
+}
+
+/// Checks a model already in the store, which is not the same as trusted or
+/// valid: it may predate the policy, have come in under `warn`, or have been
+/// stored before import-time split GGUF validation existed. An in-memory
+/// policy lookup when nothing is configured.
+fn check_usable(
+    store_path: &std::path::Path,
+    model: &str,
+    store: &OciStore,
+    desc: &crate::storage::oci::Descriptor,
+) -> anyhow::Result<Vec<String>> {
+    let notices = check_stored(store_path, model, &desc.digest)?;
+    // A failure here never removes the reference: it may be a locally
+    // built/imported copy or fail on a transient I/O error (matching
+    // `verify_layers_found`).
+    validate_pulled_gguf_splits(store, store_path, desc)?;
+    Ok(notices)
+}
+
+/// Pulls `model` from `source`, its [`crate::hf::classify`]. `replaces` is the
+/// digest of the stored version this is an update of. The reference is written
+/// last, so a pull that fails or is refused leaves it as it was.
+async fn fetch_model(
+    store_path: &std::path::Path,
+    model: &str,
+    source: &crate::hf::ClassifiedRef,
+    hf_token: Option<&str>,
+    replaces: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    match source {
         crate::hf::ClassifiedRef::Hf(reference) => {
             // classify routes by a live /v2/ probe, which fails
             // *open* into this branch — and this branch applies
@@ -1078,37 +1112,45 @@ async fn pull_unexplained(
             }
             checked_source_pull(
                 model,
-                crate::hf::pull::pull(&reference, store_path, model, hf_token),
+                crate::hf::pull::pull(reference, store_path, model, hf_token, replaces),
             )
             .await
         }
         crate::hf::ClassifiedRef::Source(reference) => {
-            checked_source_pull(model, crate::sources::pull(&reference, store_path, model)).await
+            checked_source_pull(model, crate::sources::pull(reference, store_path, model)).await
         }
         crate::hf::ClassifiedRef::Other(normalized) => {
-            // Checked before a single layer is fetched, so a
-            // model the policy will reject costs one manifest
-            // lookup instead of a multi-gigabyte download...
-            let guard = crate::verify::PullGuard::check(&normalized)?;
-            crate::ffi::pull(ffi_pull_ref(model, &normalized), layout_dir)?;
-            // ...and confirmed afterwards against what actually
-            // landed, so a tag repointed mid-pull can't slip
-            // past the check that just passed.
-            let store = OciStore::open(store_path)?;
-            let stored = store.find(&normalized)?;
-            let notices = match guard.confirm(&stored.digest) {
-                // Relayed to the client rather than logged here:
-                // this runs in the daemon, whose stderr is a log
-                // file nobody is watching. See verify::Verdict.
-                Ok(notices) => notices,
-                Err(e) => return Err(reject_stored(store_path, &normalized, &stored.digest, e)),
-            };
-            if let Err(e) = validate_pulled_gguf_splits(&store, store_path, &stored) {
-                return Err(reject_stored(store_path, &normalized, &stored.digest, e));
-            }
-            Ok(notices)
+            pull_registry(store_path, model, normalized, replaces)
         }
     }
+}
+
+/// [`fetch_model`] of a registry's `normalized` reference.
+fn pull_registry(
+    store_path: &std::path::Path,
+    model: &str,
+    normalized: &str,
+    replaces: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let layout_dir = store_path
+        .to_str()
+        .ok_or_else(|| anyhow!("store path is not valid UTF-8"))?;
+    // Checked before a single layer is fetched, so a model the policy will
+    // reject costs one manifest lookup instead of a multi-gigabyte download...
+    let guard = crate::verify::PullGuard::check(normalized)?;
+    let fetched = crate::ffi::fetch(ffi_pull_ref(model, normalized), layout_dir)?;
+    // ...and confirmed afterwards against what actually landed, so a tag
+    // repointed mid-pull can't slip past the check that just passed. The
+    // notices are relayed to the client rather than logged here: this runs in
+    // the daemon, whose stderr is a log file nobody is watching.
+    let notices = guard.confirm(&fetched.digest)?;
+    let store = OciStore::open(store_path)?;
+    validate_pulled_gguf_splits(&store, store_path, &fetched)?;
+    match replaces {
+        Some(replaces) => store.tag_update(fetched, normalized, replaces)?,
+        None => store.tag(fetched, normalized)?,
+    }
+    Ok(notices)
 }
 
 /// Runs `pull` of a source with no signature once `[verify] sources` has
@@ -1582,10 +1624,22 @@ async fn check_running_by_digest(
     ctx: Option<u32>,
     waiting: &mut Option<hybrid::Waiting>,
 ) -> Option<(String, u16, ActivityGuard)> {
-    let mut mgr = state.0.manager.lock().await;
-    let key = running_by_digest(&mgr.running, model_ref, digest)?
-        .0
-        .clone();
+    let (mut mgr, key) = loop {
+        let mgr = state.0.manager.lock().await;
+        let (key, m) = running_by_digest(&mgr.running, model_ref, digest)?;
+        let key = key.clone();
+        // Its own tag has moved on, and requests for that one wait until this
+        // runner is idle and gone (`refresh::retire_replaced`): so does this.
+        let replaced = m.retiring.load(std::sync::atomic::Ordering::SeqCst)
+            && OciStore::open(&state.0.store_path)
+                .and_then(|s| s.find(&key))
+                .is_ok_and(|d| !d.digest.eq_ignore_ascii_case(digest));
+        if !replaced {
+            break (mgr, key);
+        }
+        drop(mgr);
+        sleep(Duration::from_millis(100)).await;
+    };
     let m = mgr.running.get_mut(&key)?;
     if !m.process.is_alive() {
         if m.process.cleanup_unconfirmed() {
@@ -1598,7 +1652,7 @@ async fn check_running_by_digest(
         mgr.running.remove(&key);
         return None;
     }
-    // Joins a retiring model too: this name does not hold the retirer's
+    // Joins any other retiring model: this name does not hold the retirer's
     // lock, and declining would load a second copy beside it.
     if m.needs_context(ctx) {
         return None;
@@ -6916,6 +6970,8 @@ mod hybrid_tests;
 
 #[cfg(test)]
 mod inference_tests;
+#[cfg(test)]
+mod refresh_tests;
 #[cfg(test)]
 mod test_support;
 

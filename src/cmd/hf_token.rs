@@ -94,9 +94,9 @@ impl HfTokenArgs {
     }
 
     /// `llmman pull`: always pulls, with this command's token.
-    pub fn pull(&self, reference: &str) -> anyhow::Result<()> {
+    pub fn pull(&self, reference: &str) -> anyhow::Result<Option<crate::daemon::PullEnd>> {
         let token = self.for_daemon()?;
-        crate::daemon::stream_progress("/api/pull", reference, token.as_ref())
+        crate::daemon::stream_progress("/api/pull", reference, token.as_ref()).map(|end| end.pull)
     }
 
     /// `run` and `launch`: pulls `reference` only when it is not stored.

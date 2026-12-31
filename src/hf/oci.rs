@@ -219,6 +219,8 @@ fn inspect_gguf_layer(
     Some((std::ffi::OsString::from(display), info, is_mmproj))
 }
 
+/// Manifest annotation for the `owner/repo` a model was pulled from.
+pub const ANNOTATION_REPO: &str = "ai.model.repo";
 /// Manifest annotation carrying the same source revision as the config's
 /// `descriptor.revision`, so `llmman show` surfaces it without reading
 /// the config blob.
@@ -301,7 +303,7 @@ pub fn cncf_manifest_parts(
     let cfg_data = serde_json::to_vec(&model).context("marshal CNCF model config")?;
 
     let mut annotations = BTreeMap::new();
-    annotations.insert("ai.model.repo".to_string(), model_repo.to_string());
+    annotations.insert(ANNOTATION_REPO.to_string(), model_repo.to_string());
     if !filepath_annotation.is_empty() {
         annotations.insert(
             ANNOTATION_FILEPATH.to_string(),

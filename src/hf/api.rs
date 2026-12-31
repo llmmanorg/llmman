@@ -285,7 +285,7 @@ async fn model_info_from(
 }
 
 /// A full commit sha: 40 hex digits (SHA-1) or 64 (SHA-256).
-fn is_full_commit(revision: &str) -> bool {
+pub(crate) fn is_full_commit(revision: &str) -> bool {
     matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
