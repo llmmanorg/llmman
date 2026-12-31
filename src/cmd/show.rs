@@ -11,9 +11,11 @@
 //! `tokenizer_config.json` (safetensors; `params.json` for Mistral's native
 //! checkpoint layout, see `crate::modelpack::mistral`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use clap::Args;
+use serde::Serialize;
 
 use crate::modelpack::{resolve_model, ModelPath};
 use crate::storage::OciStore;
@@ -39,6 +41,62 @@ pub struct ShowArgs {
     /// Show every parsed GGUF metadata key/value pair
     #[arg(short, long)]
     pub verbose: bool,
+
+    /// Print the summary as JSON
+    #[arg(long, conflicts_with_all = ["license", "template", "parameters", "verbose"])]
+    pub json: bool,
+}
+
+/// `--json`: the summary with exact numbers. A field is `null` when the model
+/// does not say.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShowJson<'a> {
+    name: &'a str,
+    digest: &'a str,
+    size: u64,
+    format: &'a str,
+    #[serde(flatten)]
+    parameters: Parameters,
+    labels: BTreeMap<&'a str, &'a str>,
+}
+
+/// The model's own metadata in [`ShowJson`].
+#[derive(Serialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Parameters {
+    architecture: Option<String>,
+    parameters: Option<u64>,
+    context_length: Option<u64>,
+    quantization: Option<String>,
+}
+
+impl Parameters {
+    /// From the sources [`print_parameters_block`] prints.
+    fn new(gguf_info: Option<&crate::gguf::Info>, config: Option<&SafetensorsConfig>) -> Self {
+        use crate::modelpack::mistral;
+        match (gguf_info, config) {
+            (Some(info), _) => Self {
+                architecture: info.architecture().map(str::to_string),
+                parameters: info.reported_parameter_count(),
+                context_length: info.context_length(),
+                quantization: info.quantization.clone(),
+            },
+            (None, Some(SafetensorsConfig::MistralParams(params))) => Self {
+                architecture: params["model_type"].as_str().map(str::to_string),
+                parameters: None,
+                context_length: mistral::context_length(params),
+                quantization: mistral::quantization(params),
+            },
+            (None, Some(SafetensorsConfig::Transformers(cfg))) => Self {
+                architecture: transformers_architecture(cfg).map(str::to_string),
+                parameters: None,
+                context_length: cfg["max_position_embeddings"].as_u64(),
+                quantization: cfg["torch_dtype"].as_str().map(str::to_string),
+            },
+            (None, None) => Self::default(),
+        }
+    }
 }
 
 pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
@@ -125,6 +183,20 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
         } else {
             anyhow::bail!("{reference} has no metadata");
         }
+        return Ok(());
+    }
+
+    if args.json {
+        let labels = manifest.annotations.iter().flatten();
+        let summary = ShowJson {
+            name: &reference,
+            digest: &desc.digest,
+            size: store.total_size(&desc),
+            format: resolved.format(),
+            parameters: Parameters::new(gguf_info.as_ref(), safetensors_config.as_ref()),
+            labels: labels.map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
 
@@ -216,11 +288,7 @@ fn print_parameters_block(
             println!("{line}");
         }
     } else if let Some(SafetensorsConfig::Transformers(cfg)) = safetensors_config {
-        if let Some(arch) = cfg
-            .get("model_type")
-            .or_else(|| cfg.get("architectures").and_then(|a| a.get(0)))
-            .and_then(|v| v.as_str())
-        {
+        if let Some(arch) = transformers_architecture(cfg) {
             println!("    architecture         {arch}");
         }
         for (label, key) in [
@@ -238,6 +306,13 @@ fn print_parameters_block(
             println!("    quantization         {dtype}");
         }
     }
+}
+
+/// The architecture a `config.json` names.
+fn transformers_architecture(cfg: &serde_json::Value) -> Option<&str> {
+    cfg.get("model_type")
+        .or_else(|| cfg.get("architectures").and_then(|a| a.get(0)))
+        .and_then(|v| v.as_str())
 }
 
 /// The `config.json` of a resolved safetensors model, or `params.json` for
@@ -429,6 +504,33 @@ mod tests {
         // neither file: nothing to show
         let bare = Imported::new(&[("model.safetensors", b"w".to_vec())]);
         assert!(safetensors_config(&bare.resolve()).is_none());
+    }
+
+    #[test]
+    fn json_reads_a_safetensors_config_and_leaves_the_rest_null() {
+        let config = SafetensorsConfig::Transformers(serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "max_position_embeddings": 131072, "torch_dtype": "bfloat16",
+        }));
+        assert_eq!(
+            serde_json::to_value(Parameters::new(None, Some(&config))).unwrap(),
+            serde_json::json!({
+                "architecture": "LlamaForCausalLM", "parameters": null,
+                "contextLength": 131072, "quantization": "bfloat16",
+            })
+        );
+        let params = SafetensorsConfig::MistralParams(serde_json::json!({
+            "max_seq_len": 262144, "quantization": {"qformat_weight": "fp8_e4m3"},
+        }));
+        assert_eq!(
+            Parameters::new(None, Some(&params)),
+            Parameters {
+                context_length: Some(262144),
+                quantization: Some("fp8_e4m3".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(Parameters::new(None, None), Parameters::default());
     }
 
     #[test]
