@@ -556,6 +556,8 @@ struct PsEntry {
     /// See `RunningModel::context_window` — the window this load was
     /// given, for a backend that reports none of its own.
     context_window: Option<u32>,
+    in_flight: u32,
+    slots: Option<u32>,
 }
 
 pub(super) async fn handle_ps(
@@ -580,6 +582,8 @@ pub(super) async fn handle_ps(
                     .and_then(|d| chrono::Duration::from_std(d).ok())
                     .map(|d| m.last_active_wall + d),
                 context_window: m.context_window,
+                in_flight: m.in_flight,
+                slots: m.parallel_slots,
             })
             .collect()
     };
@@ -611,6 +615,8 @@ pub(super) async fn handle_ps(
                 .expires_at
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             node: None,
+            in_flight: Some(entry.in_flight),
+            slots: entry.slots,
         });
     }
     // Loaded on a peer is loaded for this node's callers too.
