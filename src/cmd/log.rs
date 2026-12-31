@@ -123,6 +123,7 @@ pub fn run(args: &LogArgs) -> anyhow::Result<()> {
         &select(&entries, args.skip, args.max_count, args.reverse),
         args,
         color,
+        crate::fmt::terminal_cols(1),
         &mut false,
     )?;
     crate::pager::emit("log", &out, !args.no_pager && !args.json)
@@ -132,6 +133,7 @@ fn render(
     entries: &[&Entry],
     args: &LogArgs,
     color: bool,
+    width: Option<u16>,
     has_output: &mut bool,
 ) -> anyhow::Result<String> {
     let mut out = String::new();
@@ -140,7 +142,7 @@ fn render(
             out.push_str(&serde_json::to_string(entry)?);
             out.push('\n');
         } else if args.oneline {
-            oneline(entry, color, &mut out);
+            oneline(entry, color, width, &mut out);
         } else {
             if *has_output {
                 out.push('\n');
@@ -163,6 +165,7 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
             &select(&entries, args.skip, args.max_count, args.reverse),
             args,
             color,
+            crate::fmt::terminal_cols(1),
             &mut has_output,
         )?;
         if !write_follow(&out)? {
@@ -179,7 +182,13 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     let entries = tail.read(path)?;
                     let shown: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
-                    let out = render(&shown, args, color, &mut has_output)?;
+                    let out = render(
+                        &shown,
+                        args,
+                        color,
+                        crate::fmt::terminal_cols(1),
+                        &mut has_output,
+                    )?;
                     if !write_follow(&out)? {
                         return Ok(());
                     }
@@ -397,11 +406,53 @@ fn full(e: &Entry, color: bool, out: &mut String) {
     }
 }
 
-fn oneline(e: &Entry, color: bool, out: &mut String) {
-    out.push_str(&paint(&crate::fmt::short_id(&e.id), color));
+fn oneline(e: &Entry, color: bool, width: Option<u16>, out: &mut String) {
+    let id = crate::fmt::short_id(&e.id);
+    let mut text = clean(e.prompt.lines().next().unwrap_or_default());
+    if let Some(cols) = width {
+        let cols = usize::from(cols);
+        // The id is hex: one column a character.
+        let prefix = id.chars().count() + 1;
+        if cols < prefix {
+            // Not even the id and its separator fit: show what fits of the id
+            // rather than wrapping the row.
+            out.push_str(&paint(&id.chars().take(cols).collect::<String>(), color));
+            out.push('\n');
+            return;
+        }
+        text = text.replace('\t', " ");
+        text = cut_to_cols(&text, cols - prefix);
+    }
+    out.push_str(&paint(&id, color));
     out.push(' ');
-    out.push_str(&clean(e.prompt.lines().next().unwrap_or_default()));
+    out.push_str(&text);
     out.push('\n');
+}
+
+/// `s` cut to at most `cols` terminal columns, ending in `…` when cut. A wide
+/// glyph takes the two columns it shows in a terminal and a combining mark
+/// none, so the row stays one row on screen, not merely in characters.
+fn cut_to_cols(s: &str, cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let col = |c: char| c.width().unwrap_or(1);
+    if s.chars().map(&col).sum::<usize>() <= cols {
+        return s.to_string();
+    }
+    if cols == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = col(c);
+        if used + w > cols - 1 {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
 }
 
 /// git's date format, local time: `Sun Sep 6 12:34:56 2026 +0100`.
@@ -576,8 +627,89 @@ mod tests {
     #[test]
     fn oneline_is_the_short_id_and_first_line() {
         let mut out = String::new();
-        oneline(&entry(), false, &mut out);
+        oneline(&entry(), false, None, &mut out);
         assert_eq!(out, "0123456789ab fix the failing test\n");
+
+        let long = Entry {
+            prompt:
+                "Review this change and tell me whether the error handling in the new code is right"
+                    .into(),
+            ..entry()
+        };
+        let mut out = String::new();
+        oneline(&long, false, None, &mut out);
+        assert_eq!(
+            out,
+            "0123456789ab Review this change and tell me whether the error handling in the new code is right\n"
+        );
+        let mut out = String::new();
+        oneline(&long, false, Some(40), &mut out);
+        assert_eq!(out, "0123456789ab Review this change and tel…\n");
+        let mut out = String::new();
+        oneline(&long, true, Some(40), &mut out);
+        assert_eq!(
+            out,
+            "\x1b[33m0123456789ab\x1b[0m Review this change and tel…\n"
+        );
+
+        let mut out = String::new();
+        oneline(
+            &Entry {
+                prompt: "a\tb".into(),
+                ..entry()
+            },
+            false,
+            Some(40),
+            &mut out,
+        );
+        assert_eq!(out, "0123456789ab a b\n");
+
+        // A wide glyph takes two columns, so half as many of them fit.
+        let mut out = String::new();
+        oneline(
+            &Entry {
+                prompt: "この変更をレビューして、エラー処理が正しいか教えてください".into(),
+                ..entry()
+            },
+            false,
+            Some(40),
+            &mut out,
+        );
+        assert_eq!(out, "0123456789ab この変更をレビューして、エ…\n");
+
+        // An emoji is wide too.
+        let mut out = String::new();
+        oneline(
+            &Entry {
+                prompt: "🚀".repeat(20),
+                ..entry()
+            },
+            false,
+            Some(40),
+            &mut out,
+        );
+        assert_eq!(out, format!("0123456789ab {}…\n", "🚀".repeat(13)));
+
+        // A combining mark takes no column, so all of it can fit.
+        let mut out = String::new();
+        oneline(
+            &Entry {
+                prompt: "e\u{301}".repeat(30),
+                ..entry()
+            },
+            false,
+            Some(40),
+            &mut out,
+        );
+        assert_eq!(out, format!("0123456789ab {}…\n", "e\u{301}".repeat(26)));
+
+        // Narrower than the id: the id itself is cut, and the row stays one.
+        let mut out = String::new();
+        oneline(&entry(), false, Some(5), &mut out);
+        assert_eq!(out, "01234\n");
+        let mut out = String::new();
+        oneline(&entry(), false, Some(13), &mut out);
+        assert_eq!(out, "0123456789ab \n");
     }
 
     #[test]
@@ -603,7 +735,7 @@ mod tests {
         assert!(out.contains("Client: c0m\n"));
         assert!(out.contains("    ]0;titleline one\n    \tindented\n"));
         let mut one = String::new();
-        oneline(&hostile, false, &mut one);
+        oneline(&hostile, false, None, &mut one);
         assert_eq!(one, "0123456789ab ]0;titleline one\n");
     }
 
@@ -746,7 +878,7 @@ mod tests {
             client: None,
             ..entry()
         };
-        let out = render(&[&first, &second], &json_args(), true, &mut false).unwrap();
+        let out = render(&[&first, &second], &json_args(), true, None, &mut false).unwrap();
         assert!(!out.contains('\x1b'));
         assert!(out.ends_with('\n'));
         let lines: Vec<&str> = out.lines().collect();

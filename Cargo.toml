@@ -114,6 +114,9 @@ hex        = { version = "0.4", optional = true }
 # Ids and image sniffing in the wire translators, so part of the light layer.
 base64     = "0.23"
 getrandom  = "0.4"
+# `log --oneline` cuts to terminal columns: a wide glyph counts as the two it
+# shows in and a combining mark as none (cmd::log).
+unicode-width = { version = "0.2", optional = true }
 # `llmman run`'s image-path detection is a verbatim port of ollama's
 # extractFileNames regex (cmd/interactive.go) — see cmd::run.
 regex      = { version = "1", optional = true }
@@ -271,6 +274,7 @@ daemon = [
 	"dep:futures",
 	"dep:indicatif",
 	"dep:console",
+	"dep:unicode-width",
 	"dep:flate2",
 	"dep:zstd",
 	"dep:zip",
