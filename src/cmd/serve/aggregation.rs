@@ -1675,4 +1675,40 @@ mod tests {
         let down: Vec<_> = (0..peers.len()).map(|i| state.0.pool.down(i)).collect();
         assert_eq!(down, [true, false, false, false, false, false, true]);
     }
+
+    /// A short refresh, as for a busy model, still remembers a peer that
+    /// failed at once without timing out.
+    #[tokio::test]
+    async fn a_short_refresh_remembers_a_prompt_failure() {
+        // Hangs up in the middle of its answer.
+        let cut = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cut_at = cut.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut conn, _)) = cut.accept().await {
+                let _ = conn.read(&mut [0; 4096]).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{";
+                let _ = conn.write_all(head.as_bytes()).await;
+            }
+        });
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let mut inner = test_inner(std::env::temp_dir());
+        inner.peers = vec![format!("http://{cut_at}"), format!("http://{closed}")];
+        let state = AppState(Arc::new(inner));
+        let mut peers = state.0.pool.peers(&state).await;
+        refresh(&state, &mut peers, BUSY_TIMEOUT, |_, _| true).await;
+        assert!(peers[0].failure.is_some());
+        assert!(state.0.pool.down(0), "cut off");
+        // Windows takes seconds to refuse, longer than BUSY_TIMEOUT.
+        if !cfg!(windows) {
+            assert_eq!(
+                peers[1].failure,
+                Some(Failure::Other("connection refused".into()))
+            );
+            assert!(state.0.pool.down(1), "refused");
+        }
+    }
 }
