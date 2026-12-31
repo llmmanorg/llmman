@@ -1659,6 +1659,12 @@ fn check_think(think: &Option<serde_json::Value>) -> Result<(), AppError> {
 }
 
 /// 400 for a `format` that is neither `"json"` nor a schema object.
+/// 400 for an option llmman reads that is sent with the wrong type.
+fn check_options(options: &Option<serde_json::Value>) -> Result<(), AppError> {
+    wire_ollama::check_options(options)
+        .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
+}
+
 fn check_format(format: &Option<serde_json::Value>) -> Result<(), AppError> {
     wire_ollama::check_format(format)
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))
@@ -1676,6 +1682,7 @@ pub(super) async fn handle_ollama_chat(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_options(&req.options)?;
     if req.messages.is_empty() {
         inference::note_no_inference();
     }
@@ -1823,6 +1830,7 @@ pub(super) async fn handle_ollama_generate(
     );
     check_think(&req.think)?;
     check_format(&req.format)?;
+    check_options(&req.options)?;
     if req.prompt.is_empty() {
         inference::note_no_inference();
     }

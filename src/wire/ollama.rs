@@ -408,6 +408,47 @@ pub fn check_think(think: &Option<serde_json::Value>) -> anyhow::Result<()> {
     }
 }
 
+/// Ollama options that are read as numbers. A value sent as text, such as
+/// "0.2", would otherwise be dropped without a word.
+const NUMBER_OPTIONS: [&str; 9] = [
+    "temperature",
+    "top_p",
+    "num_predict",
+    "repeat_penalty",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_k",
+    "min_p",
+];
+
+/// The 400 for an option llmman reads whose type it would otherwise ignore.
+/// Only the options that are read are checked, unknown ones stay ignored,
+/// null counts as not set, and negative numbers stay valid (num_predict: -1
+/// means no limit, and seed: -1 is common).
+pub fn check_options(options: &Option<serde_json::Value>) -> anyhow::Result<()> {
+    let Some(opts) = options.as_ref().and_then(|o| o.as_object()) else {
+        return Ok(());
+    };
+    for key in NUMBER_OPTIONS
+        .iter()
+        .copied()
+        .chain(["num_ctx", "num_thread"])
+    {
+        match opts.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) if v.is_number() => {}
+            Some(_) => anyhow::bail!("option \"{key}\" must be a number"),
+        }
+    }
+    match opts.get("stop") {
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => {}
+        Some(serde_json::Value::Array(items)) if items.iter().all(|v| v.is_string()) => {}
+        Some(_) => anyhow::bail!("option \"stop\" must be a string or a list of strings"),
+    }
+    Ok(())
+}
+
 /// The 400 for a `format` that [`format_to_response_format`] would drop. An
 /// empty string is accepted as absent, since some clients always send the field.
 pub fn check_format(format: &Option<serde_json::Value>) -> anyhow::Result<()> {
@@ -1026,5 +1067,55 @@ mod tests {
         ] {
             assert_eq!(unsupported_generate_field(&req(extra)), Some(field));
         }
+    }
+
+    #[test]
+    fn check_options_names_an_option_sent_with_the_wrong_type() {
+        let check = |options: serde_json::Value| check_options(&Some(options));
+        for good in [
+            serde_json::json!({}),
+            serde_json::json!({"temperature": 0.2, "num_predict": 100, "stop": "END"}),
+            serde_json::json!({"unknown_option": "text", "mirostat": "x"}),
+            serde_json::json!({"temperature": null, "stop": null, "num_ctx": null}),
+            serde_json::json!({"num_predict": -1, "seed": -1, "temperature": 0}),
+            serde_json::json!({"stop": ["a", "b"], "num_ctx": 4096, "num_thread": 4}),
+        ] {
+            assert!(check(good.clone()).is_ok(), "{good}");
+        }
+        for (bad, message) in [
+            (
+                serde_json::json!({"temperature": "0.2"}),
+                "option \"temperature\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_predict": "100"}),
+                "option \"num_predict\" must be a number",
+            ),
+            (
+                serde_json::json!({"seed": true}),
+                "option \"seed\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_ctx": "4096"}),
+                "option \"num_ctx\" must be a number",
+            ),
+            (
+                serde_json::json!({"num_thread": [4]}),
+                "option \"num_thread\" must be a number",
+            ),
+            (
+                serde_json::json!({"stop": 3}),
+                "option \"stop\" must be a string or a list of strings",
+            ),
+            (
+                serde_json::json!({"stop": ["a", 1]}),
+                "option \"stop\" must be a string or a list of strings",
+            ),
+        ] {
+            let err = check(bad.clone()).unwrap_err().to_string();
+            assert_eq!(err, message, "{bad}");
+        }
+        assert!(check_options(&None).is_ok());
+        assert!(check_options(&Some(serde_json::json!("not an object"))).is_ok());
     }
 }
