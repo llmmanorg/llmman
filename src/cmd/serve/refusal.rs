@@ -38,7 +38,7 @@ pub(super) fn wire_refusal(target: &Target, route: &str) -> Option<String> {
     }
     Some(format!(
         "provider {} speaks the Anthropic Messages API, which has no equivalent of {route}; \
-         only chat completions, /v1/responses and /v1/messages reach it",
+         only chat completions, /v1/responses, /v1/messages and its token count reach it",
         remote.provider
     ))
 }

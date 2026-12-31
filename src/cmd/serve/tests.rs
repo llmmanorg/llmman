@@ -1,4 +1,4 @@
-use super::anthropic::relay_anthropic_messages;
+use super::anthropic::{count_tokens_on, counted_ref, relay_anthropic_messages};
 use super::backend::would_use_mlx;
 use super::hybrid::{request_pin, with_hybrid_fallback};
 use super::openai::{
@@ -1302,6 +1302,192 @@ async fn a_thinking_level_reaches_each_claude_in_its_own_form() {
     );
 }
 
+/// Answers every request with `reply`, recording its path and body.
+async fn mock_count(
+    reply: serde_json::Value,
+) -> (u16, Arc<StdMutex<Vec<(String, serde_json::Value)>>>) {
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let record = seen.clone();
+    let app = Router::new().fallback(
+        move |uri: axum::http::Uri, Json(body): Json<serde_json::Value>| async move {
+            record.lock().unwrap().push((uri.path().to_string(), body));
+            Json(reply)
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, seen)
+}
+
+/// Counts a request with a system prompt and a tool on `target`.
+async fn count_on(target: Target) -> Result<serde_json::Value, AppError> {
+    let state = test_state();
+    let raw = serde_json::json!({
+        "model": "asked",
+        "system": "be brief",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{ "name": "read_file", "input_schema": { "type": "object" } }]
+    });
+    let guard = ActivityGuard::new(&state, "m");
+    let resp = count_tokens_on(&state, &HeaderMap::new(), &raw, "m".into(), target, guard).await?;
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Ok(serde_json::from_slice(&body).unwrap())
+}
+
+/// An engine without a count route of its own is asked for one token.
+#[tokio::test]
+async fn a_messages_token_count_is_the_engines_prompt_tokens() {
+    let usage = serde_json::json!({ "usage": { "prompt_tokens": 42, "completion_tokens": 1 } });
+    let (port, seen) = mock_count(usage).await;
+    let reply = count_on(Target::Local(port)).await;
+    let reply = reply.unwrap_or_else(|e| panic!("{:#}", e.0));
+    assert_eq!(reply, serde_json::json!({ "input_tokens": 42 }));
+
+    let calls = seen.lock().unwrap().clone();
+    let [(path, sent)] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(path, CHAT_COMPLETIONS_ROUTE);
+    assert_eq!(sent["messages"][0]["role"], "system");
+    assert_eq!(sent["messages"][0]["content"], "be brief");
+    assert_eq!(sent["tools"][0]["function"]["name"], "read_file");
+    assert_eq!(sent["max_tokens"], 1);
+    assert_eq!(sent["stream"], false);
+    assert!(sent.get("stream_options").is_none(), "{sent}");
+
+    // No number is an error, never a zero.
+    let (port, _) = mock_count(serde_json::json!({ "choices": [] })).await;
+    let error = count_on(Target::Local(port)).await.unwrap_err();
+    assert_eq!(error.1, StatusCode::BAD_GATEWAY);
+}
+
+/// A provider that speaks Messages counts for itself; another is not made
+/// to generate, which could cost money.
+#[tokio::test]
+async fn a_messages_token_count_never_generates_on_a_provider() {
+    let (port, seen) = mock_count(serde_json::json!({ "input_tokens": 7 })).await;
+    let base = format!("http://127.0.0.1:{port}/v1");
+
+    let reply = count_on(remote_target_on(&base, Wire::Anthropic)).await;
+    let reply = reply.unwrap_or_else(|e| panic!("{:#}", e.0));
+    assert_eq!(reply, serde_json::json!({ "input_tokens": 7 }));
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls[0].0, "/v1/messages/count_tokens");
+    assert_eq!(calls[0].1["model"], "mock-model");
+    assert!(calls[0].1.get("max_tokens").is_none());
+
+    let error = count_on(remote_target(&base)).await.unwrap_err();
+    assert_eq!(error.1, StatusCode::NOT_IMPLEMENTED);
+    assert!(error.0.to_string().contains("mockprov"), "{}", error.0);
+    assert_eq!(seen.lock().unwrap().len(), 1, "the provider was asked");
+}
+
+/// A count route that is missing, and only that, is made up for with one
+/// token: on llama-server and on a peer, which is asked for its own first.
+#[tokio::test]
+async fn a_messages_token_count_falls_back_only_from_a_missing_route() {
+    const COUNT: &str = "/v1/messages/count_tokens";
+    let raw = serde_json::json!({
+        "model": "gemma3:1b", "max_tokens": 4096, "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    for (status, answer, asked) in [
+        (StatusCode::NOT_FOUND, StatusCode::OK, 2),
+        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST, 1),
+    ] {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let record = seen.clone();
+        // `Json` refuses a body not sent as JSON.
+        let backend = Router::new().fallback(
+            move |uri: axum::http::Uri, Json(body): Json<serde_json::Value>| async move {
+                let chat = uri.path() == CHAT_COMPLETIONS_ROUTE;
+                record.lock().unwrap().push((uri.path().to_string(), body));
+                let usage = serde_json::json!({ "usage": { "prompt_tokens": 23 } });
+                (if chat { StatusCode::OK } else { status }, Json(usage))
+            },
+        );
+
+        // As curl sends it without a `-H`.
+        let base = serve_over("gemma3:1b", backend.clone()).await;
+        let form = "application/x-www-form-urlencoded";
+        let request = stand_in_client().post(format!("{base}{COUNT}"));
+        let request = request.header("content-type", form).body(raw.to_string());
+        assert_eq!(request.send().await.unwrap().status(), answer);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+        let state = test_state();
+        let peer = aggregation::target(&state, origin);
+        let guard = ActivityGuard::new(&state, "m");
+        let got = count_tokens_on(&state, &HeaderMap::new(), &raw, "m".into(), peer, guard).await;
+        assert_eq!(got.map_or_else(|e| e.1, |r| r.status()), answer);
+
+        let calls = seen.lock().unwrap();
+        let paths: Vec<_> = calls.iter().map(|(path, _)| path.as_str()).collect();
+        let (local, peer) = paths.split_at(asked);
+        assert_eq!(
+            local,
+            &[CHAT_INPUT_TOKENS_ROUTE, CHAT_COMPLETIONS_ROUTE][..asked]
+        );
+        assert_eq!(peer, &[COUNT, CHAT_COMPLETIONS_ROUTE][..asked]);
+        let sent = serde_json::json!({ "model": "m", "messages": raw["messages"] });
+        assert_eq!(calls[asked].1, sent);
+    }
+}
+
+/// A pair is counted here, however long the prompt, unless pinned away.
+#[tokio::test]
+async fn a_hybrid_pairs_token_count_stays_on_the_local_half() {
+    let backend = RoleStandin::new(None);
+    let mut inner = test_inner(std::env::temp_dir());
+    inner.hybrid_local_bytes = Some(1);
+    inner.hybrid_local_bytes_explicit = true;
+    let state = AppState(Arc::new(inner));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut loaded = running_model_fixture(None, Duration::ZERO, 0);
+    loaded.port = listener.local_addr().unwrap().port();
+    let router = backend.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let key = running_key(&state, "gemma3:1b");
+    state.0.manager.lock().await.running.insert(key, loaded);
+    let base = serve_router(state).await;
+    let body = serde_json::json!({
+        "model": "llmman.hybrid/gemma3:1b,no-such-provider/m",
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let route = "/v1/messages/count_tokens";
+    let reply = post_with(&base, route, body, serde_json::json!({})).await;
+    let reply: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(reply, serde_json::json!({ "input_tokens": 3 }));
+
+    let headers = |side| headers_with(&[(crate::hybrid::ROUTE_HEADER, side)]);
+    let pinned = |side| counted_ref(PAIR, &headers(side));
+    assert_eq!(pinned("local").map_err(|e| e.1), Ok("gemma4"));
+    assert_eq!(pinned("cloud").map_err(|e| e.1), Ok(PAIR));
+    // A model that is no pair has no use for the header, as in a message.
+    let plain = counted_ref("gemma4", &headers("elsewhere"));
+    assert_eq!(plain.map_err(|e| e.1), Ok("gemma4"));
+}
+
+/// A reply cut short is no count, though what came of it reads as one.
+#[tokio::test]
+async fn a_token_count_cut_short_is_an_error() {
+    let whole = Bytes::from_static(br#"{"input_tokens": 3}"#);
+    let target = Target::Local(1);
+    let body = futures::stream::iter([Ok(whole.clone())]).boxed();
+    let read = token_count(&target, body, "/input_tokens").await;
+    assert_eq!(read.map_err(|e| e.1), Ok(3));
+
+    let broken = Client::new().get("http://[").build().unwrap_err();
+    let body = futures::stream::iter([Ok(whole), Err(broken)]).boxed();
+    let read = token_count(&target, body, "/input_tokens").await;
+    assert_eq!(read.map_err(|e| e.1), Err(StatusCode::BAD_GATEWAY));
+}
+
 /// `/v1/messages` is relayed whole, `model` rewritten, the client's
 /// `anthropic-beta` forwarded and its credential not.
 #[tokio::test]
@@ -1329,6 +1515,7 @@ async fn an_inbound_messages_request_is_relayed_to_an_anthropic_provider_intact(
     let resp = relay_anthropic_messages(
         &Client::new(),
         &target,
+        crate::wire::anthropic::MESSAGES_ROUTE,
         &headers,
         &raw,
         "mock-model",
@@ -7586,10 +7773,11 @@ async fn record_prompt_logs_generation_requests_and_hands_the_body_on() {
 }
 
 /// Every route that takes a generation body.
-const GENERATION_ROUTES: [&str; 9] = [
+const GENERATION_ROUTES: [&str; 10] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
+    "/v1/messages/count_tokens",
     "/v1/responses",
     "/v1/responses/input_tokens",
     "/api/chat",
@@ -10780,6 +10968,28 @@ async fn a_template_that_needs_alternation_is_sent_merged_turns() {
     .unwrap();
     assert_eq!(reply["input_tokens"], 3);
     assert_eq!(last(&standin), turns(&[("user", "r\n\ns")]));
+
+    // And a Messages token count, which llama-server's own route answers.
+    let reply: serde_json::Value = post_with(
+        &base,
+        "/v1/messages/count_tokens",
+        serde_json::json!({
+            "model": "gemma3:1b",
+            "messages": [
+                { "role": "user", "content": "t" },
+                { "role": "user", "content": "u" },
+            ],
+        }),
+        serde_json::json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(reply, serde_json::json!({ "input_tokens": 3 }));
+    assert_eq!(last(&standin), turns(&[("user", "t\n\nu")]));
+    let sent = standin.seen.lock().unwrap().last().unwrap().clone();
+    assert_ne!(sent["max_tokens"], 1, "asked for a token: {sent}");
 }
 
 /// Merging follows a refusal: a lenient template gets the turns as written,

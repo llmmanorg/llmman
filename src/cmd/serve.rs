@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Router};
 use clap::Args;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -4027,6 +4027,25 @@ async fn collect_body(mut body: ChatBody) -> Vec<u8> {
     out
 }
 
+/// The token count at `pointer` in the one JSON object `target` answered.
+async fn token_count(target: &Target, body: ChatBody, pointer: &str) -> Result<u64, AppError> {
+    let chunks: Vec<Bytes> = body.try_collect().await.map_err(|e| {
+        AppError(
+            anyhow::Error::new(e).context(format!("read the count of {}", target.describe())),
+            StatusCode::BAD_GATEWAY,
+        )
+    })?;
+    serde_json::from_slice::<serde_json::Value>(&chunks.concat())
+        .ok()
+        .and_then(|reply| reply.pointer(pointer)?.as_u64())
+        .ok_or_else(|| {
+            AppError::status(
+                StatusCode::BAD_GATEWAY,
+                format!("{} reported no prompt token usage", target.describe()),
+            )
+        })
+}
+
 /// POSTs one OpenAI chat-completion request to `target` in the wire it
 /// speaks and returns the answer OpenAI-shaped.
 ///
@@ -6047,6 +6066,10 @@ fn build_router(app_state: AppState, metrics: impl Into<MetricsAccess>) -> Route
         .route("/v1/completions", post(handle_openai_completions))
         .route("/infill", post(handle_infill))
         .route("/v1/messages", post(anthropic::handle_anthropic_messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::handle_anthropic_count_tokens),
+        )
         .route("/v1/responses", post(responses::handle_openai_responses))
         .route(
             "/v1/responses/input_tokens",

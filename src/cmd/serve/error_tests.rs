@@ -105,6 +105,7 @@ const JSON_ROUTES: &[(&str, &str, Shape)] = &[
     ("POST", "/v1/audio/speech", OpenAi),
     ("POST", "/v1/systemone", OpenAi),
     ("POST", "/v1/messages", Anthropic),
+    ("POST", "/v1/messages/count_tokens", Anthropic),
     ("POST", GEMINI, Gemini),
 ];
 

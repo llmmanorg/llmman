@@ -14,7 +14,7 @@ use super::sched::{begin_activity, ActivityGuard};
 use super::stream::bytes_to_lines;
 use super::types::OAIChatRequest;
 use super::{
-    aggregation, backend_wire_model, collect_body, post_chat, AppError, AppState, LoadOptions,
+    aggregation, backend_wire_model, post_chat, token_count, AppError, AppState, LoadOptions,
     Target,
 };
 use crate::hybrid::Reply;
@@ -207,17 +207,8 @@ async fn gemini_request_to(
             })
         }
         GeminiMethod::CountTokens => {
-            let body = collect_body(resp).await;
+            let total = token_count(&target, resp, "/usage/prompt_tokens").await?;
             drop(activity);
-            let total = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|completion| completion["usage"]["prompt_tokens"].as_u64())
-                .ok_or_else(|| {
-                    AppError::status(
-                        StatusCode::BAD_GATEWAY,
-                        format!("{} reported no prompt token usage", target.describe()),
-                    )
-                })?;
             Ok(Json(serde_json::json!({"totalTokens": total})).into_response())
         }
     }

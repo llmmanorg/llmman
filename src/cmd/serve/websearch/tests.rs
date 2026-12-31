@@ -7,7 +7,7 @@ use axum::extract::Request;
 use axum::Router;
 
 use super::super::aggregation;
-use super::super::anthropic::anthropic_messages_to;
+use super::super::anthropic::{anthropic_messages_to, count_tokens_on};
 use super::super::inference_tests::{finished, value};
 use super::super::openai::{forward_openai_request, proxy_openai_generation_to};
 use super::super::responses::{remote_responses, RESPONSES_INPUT_TOKENS_ROUTE, RESPONSES_ROUTE};
@@ -455,6 +455,18 @@ async fn a_token_count_includes_the_offered_function() {
         let last = asked.lock().unwrap().len() - 1;
         let body = sent(&asked, last);
         assert_eq!(body.pointer(name), Some(&json!("web_search")), "{body}");
+    }
+    // Nor does a peer add a search that only it has.
+    for (state, offered) in [(state, vec![true; 2]), (plain(), vec![true])] {
+        let peer = aggregation::target(&state, format!("http://127.0.0.1:{port}"));
+        let guard = ActivityGuard::new(&state, MODEL);
+        let (headers, req) = (HeaderMap::new(), ask_messages(json!({})));
+        let _ = count_tokens_on(&state, &headers, &req, MODEL.into(), peer, guard).await;
+        let last = asked.lock().unwrap().len() - 1;
+        let body = sent(&asked, last);
+        let tools = body["tools"].as_array().unwrap().iter();
+        let ours: Vec<_> = tools.map(|t| t.get("input_schema").is_some()).collect();
+        assert_eq!(ours, offered, "{body}");
     }
 }
 

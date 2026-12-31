@@ -841,6 +841,7 @@ the surface it arrived on:
 | Arrived on | Sent as |
 |------------|---------|
 | `/v1/messages` (Claude Code) | The same request, relayed intact: cache breakpoints, thinking, tools and `anthropic-beta` headers included. Only `model` is rewritten. |
+| `/v1/messages/count_tokens` | The same request to the provider's own `/v1/messages/count_tokens`, without `max_tokens` and `stream`. |
 | `/v1/chat/completions` (OpenCode, Aider, Qwen Code, Hermes), `/api/chat`, `/api/generate` | A Messages request, and the reply back as chat-completion chunks: system turns to `system`, tool calls to `tool_use`/`tool_result`, `reasoning_effort` to thinking (see below), thinking back as `reasoning_content`. |
 | `/v1/responses` (Codex) | The Responses bridge above, then the same translation. The provider is not probed for `/v1/responses`. |
 
