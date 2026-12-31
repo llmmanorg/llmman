@@ -67,6 +67,9 @@ const MEDIA_GREETING: Record<MediaKind, string> = {
   audio: "What should it sound like?",
 };
 
+// The box an edit's text is typed in, apart from the chat's own draft.
+const editBoxOf = (chat: string) => `${chat}:edit`;
+
 export function ChatScreen({
   id,
   initialDraft,
@@ -107,9 +110,12 @@ export function ChatScreen({
     if (known && focused && conv) void activate(conv.server);
   }, [known, focused, conv, activate]);
   const autoSent = useRef(false);
-  const { text: draft, images, files, attaching } = useDraft(id);
+  // The message being edited. Its text is in a box of its own, so the chat's draft is left as it was.
+  const [editing, setEditing] = useState<{ index: number } | null>(null);
+  const draftId = editing ? editBoxOf(id) : id;
+  const { text: draft, images, files, attaching } = useDraft(draftId);
   const setText = (text: string | ((previous: string) => string)) =>
-    setDraft(id, { text: typeof text === "function" ? text(getDraft(id)?.text ?? "") : text });
+    setDraft(draftId, { text: typeof text === "function" ? text(getDraft(draftId)?.text ?? "") : text });
   useEffect(() => {
     if (initialDraft !== undefined && !autoSent.current) setDraft(id, { text: initialDraft });
   }, [id, initialDraft]);
@@ -177,8 +183,8 @@ export function ChatScreen({
   const canAttach = !generating && models.acceptsImages(model);
   const hasMessage = !!draft.trim() || images.length > 0 || files.length > 0;
 
-  // Tasks use the chat's model on the active server; media generation and other-server chats have none.
-  const taskable = !!active && !!model && !generating && !elsewhere;
+  // Tasks use the chat's model on the active server; media generation, other-server chats and an edit have none.
+  const taskable = !!active && !!model && !generating && !elsewhere && !editing;
   const mode: PromptMode = taskable ? picked : "chat";
   const task = mode === "task";
   const canSend = task
@@ -219,12 +225,25 @@ export function ChatScreen({
     if (!client || !model || (!text.trim() && !withImages.length && !withFiles.length) || busy || !conv)
       return;
     if (withImages.length && !canAttach) return;
-    clearDraft(id);
     if (Platform.OS === "ios") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     list.current?.scrollToOffset({ offset: 0, animated: true });
-    void send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
-      models.markLoaded(model),
-    );
+    const sendNow = () =>
+      send(client, conv.id, text, turn(), withImages, { files: withFiles }).then(() =>
+        models.markLoaded(model),
+      );
+    if (!editing) {
+      clearDraft(id);
+      void sendNow();
+      return;
+    }
+    // An edit cuts the chat at its message, then sends the new text in its place. If the chat
+    // cannot be cut (a reply is running), nothing changes: the text and the edit stay in the box.
+    void editFrom(conv.id, editing.index).then((cut) => {
+      if (!cut) return;
+      clearDraft(draftId);
+      setEditing(null);
+      return sendNow();
+    });
   };
 
   // A link's prompt (llmman://new?prompt=…&send=1) is sent once the chat can take it.
@@ -236,10 +255,27 @@ export function ChatScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSend, client, model, conv]);
 
-  const edit = async (index: number) => {
-    if (!conv) return;
-    if (await editFrom(conv.id, index)) composer.current?.focus();
+  // Editing copies a message into its own box; the chat is cut only when the edit is sent.
+  const edit = (index: number) => {
+    const msg = conv?.messages[index];
+    if (!msg || msg.role !== "user") return;
+    clearDraft(editBoxOf(id));
+    setDraft(editBoxOf(id), { text: msg.content, images: msg.images ?? [], files: msg.files ?? [] });
+    setEditing({ index });
+    composer.current?.focus();
   };
+  const cancelEdit = () => {
+    clearDraft(editBoxOf(id));
+    setEditing(null);
+  };
+  // Leaving the chat, or switching it, ends an edit: its box goes, and the chat's draft is as it was.
+  useEffect(
+    () => () => {
+      clearDraft(editBoxOf(id));
+      setEditing(null);
+    },
+    [id],
+  );
 
   // A chat whose model the server no longer offers says so, as the web UI does.
   const gone =
@@ -252,14 +288,14 @@ export function ChatScreen({
     !isAvailable(model, models.local, models.providers);
 
   const addImages = (load: () => Promise<string[]>) =>
-    attachToDraft(id, load, (current, added) => {
-      if (added.length) setDraft(id, { images: [...current.images, ...added].slice(0, MAX_IMAGES) });
+    attachToDraft(draftId, load, (current, added) => {
+      if (added.length) setDraft(draftId, { images: [...current.images, ...added].slice(0, MAX_IMAGES) });
     }).catch((e) => alert("Could not attach the image", errorText(e)));
 
   const addFiles = (load: () => Promise<PickedFiles>) =>
-    attachToDraft(id, load, (current, picked) => {
+    attachToDraft(draftId, load, (current, picked) => {
       const { files: added, problems } = fitTextFiles(picked, current.files);
-      if (added.length) setDraft(id, { files: [...current.files, ...added] });
+      if (added.length) setDraft(draftId, { files: [...current.files, ...added] });
       if (problems.length) alert("Some files were not attached", problems.join("\n"));
     }).catch((e) => alert("Could not attach the file", errorText(e)));
 
@@ -309,9 +345,9 @@ export function ChatScreen({
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("drop", onDrop);
     };
-    // The handlers only need to change with the chat or its attachment capabilities.
+    // The handlers only need to change with the chat, its box or its attachment capabilities.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, focused, canAttach, generating]);
+  }, [id, draftId, focused, canAttach, generating]);
 
   // On the web, Enter sends (Shift+Enter is a newline), or Cmd/Ctrl+Enter
   // does when Settings says so, as in the web UI.
@@ -446,7 +482,7 @@ export function ChatScreen({
                         ? () => void retry(client, conv!.id, turn(), k)
                         : undefined
                     }
-                    onEdit={!busy && item.role === "user" ? () => void edit(k) : undefined}
+                    onEdit={!busy && item.role === "user" ? () => edit(k) : undefined}
                     onFixKey={
                       active
                         ? () => router.push({ pathname: "/server/[id]", params: { id: active.id } })
@@ -521,6 +557,19 @@ export function ChatScreen({
             paddingBottom: keyboardShown ? spacing.sm : Math.max(insets.bottom, spacing.md),
           }}
         >
+          {editing ? (
+            <View style={styles.gone} accessibilityLiveRegion="polite">
+              <Text style={{ color: c.textMuted, fontSize: font.small + 1 }}>Editing your message</Text>
+              <Pressable
+                onPress={cancelEdit}
+                accessibilityRole="button"
+                hitSlop={8}
+                style={[styles.goneButton, { borderColor: c.border }]}
+              >
+                <Text style={{ color: c.text, fontSize: font.small, fontWeight: "600" }}>Cancel</Text>
+              </Pressable>
+            </View>
+          ) : null}
           <Composer
             draft={draft}
             setDraft={setText}
@@ -541,9 +590,9 @@ export function ChatScreen({
                     : "Ask llmman"
             }
             images={images}
-            onRemoveImage={(i) => setDraft(id, { images: images.filter((_, k) => k !== i) })}
+            onRemoveImage={(i) => setDraft(draftId, { images: images.filter((_, k) => k !== i) })}
             files={files}
-            onRemoveFile={(i) => setDraft(id, { files: files.filter((_, k) => k !== i) })}
+            onRemoveFile={(i) => setDraft(draftId, { files: files.filter((_, k) => k !== i) })}
             onPlus={() => setSheet(true)}
             plusDisabled={!model || task}
             attaching={attaching}

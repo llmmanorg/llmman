@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { FlatList, Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
+import { editFrom } from "@/lib/chatStore";
 import { pickImages } from "@/lib/attachments";
 import type { Phase } from "@/lib/chatStore";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
@@ -97,7 +98,11 @@ jest.mock("@/components/shell/Header", () => ({
   usePageSides: () => ({ paddingLeft: 0, paddingRight: 0 }),
   useWide: () => false,
 }));
-const mockMessageView = jest.fn((_props: Record<string, unknown>) => null);
+let mockOnEdit: (() => void) | undefined;
+const mockMessageView = jest.fn((props: Record<string, unknown>) => {
+  if (props.onEdit) mockOnEdit = props.onEdit as () => void;
+  return null;
+});
 jest.mock("@/components/chat/MessageView", () => ({
   MessageView: (props: Record<string, unknown>) => mockMessageView(props),
 }));
@@ -660,6 +665,73 @@ describe("Chat / Task toggle", () => {
     mockActive = null;
     await rerender(<ChatScreen id="a" />);
     expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+  });
+
+  it("Edit copies the message into the box and keeps the chat; Cancel puts the draft back", async () => {
+    mockConv = {
+      ...mockConv,
+      messages: [
+        { role: "user", content: "first question" },
+        { role: "assistant", content: "an answer" },
+      ],
+    };
+    await render(<ChatScreen id="a" />);
+    await fireEvent.changeText(field(), "half-typed");
+    await act(async () => mockOnEdit?.());
+    expect(editFrom).not.toHaveBeenCalled();
+    expect(field().props.value).toBe("first question");
+    await fireEvent.press(screen.getByRole("button", { name: "Cancel" }));
+    expect(field().props.value).toBe("half-typed");
+    expect(editFrom).not.toHaveBeenCalled();
+  });
+
+  describe("while editing", () => {
+    const withMessages = () => {
+      mockConv = {
+        ...mockConv,
+        messages: [
+          { role: "user", content: "first question" },
+          { role: "assistant", content: "an answer" },
+        ],
+      };
+    };
+
+    it("the chat's own draft keeps the text typed before Edit, and Task mode is off", async () => {
+      withMessages();
+      await render(<ChatScreen id="a" />);
+      await fireEvent.changeText(field(), "half-typed");
+      expect(screen.getByRole("radio", { name: "Task" })).toBeTruthy();
+      await act(async () => mockOnEdit?.());
+      expect(getDraft("a")?.text).toBe("half-typed");
+      expect(screen.queryByRole("radio", { name: "Task" })).toBeNull();
+    });
+
+    it("Send cuts the chat at the message, then sends the edited text", async () => {
+      withMessages();
+      await render(<ChatScreen id="a" />);
+      await act(async () => mockOnEdit?.());
+      (editFrom as jest.Mock).mockResolvedValueOnce({ text: "first question", images: [] });
+      await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() =>
+        expect(mockSend).toHaveBeenCalledWith({}, "a", "first question", expect.anything(), [], {
+          files: [],
+        }),
+      );
+      expect(editFrom).toHaveBeenCalledWith("a", 0);
+      expect(screen.queryByText("Editing your message")).toBeNull();
+    });
+
+    it("Send keeps the text and the edit when the chat cannot be cut", async () => {
+      withMessages();
+      await render(<ChatScreen id="a" />);
+      await act(async () => mockOnEdit?.());
+      (editFrom as jest.Mock).mockResolvedValueOnce(null);
+      await fireEvent.press(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(editFrom).toHaveBeenCalledWith("a", 0));
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(field().props.value).toBe("first question");
+      expect(screen.getByText("Editing your message")).toBeTruthy();
+    });
   });
 });
 
