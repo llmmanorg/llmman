@@ -6,6 +6,7 @@
 // a paired device cannot pair others.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import * as Clipboard from "expo-clipboard";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { ApiError, type ConnectInfo, type PairedDevice } from "@/api/client";
@@ -14,7 +15,9 @@ import { isLoopbackUrl, pairUri } from "@/api/pairing";
 import { QrCode } from "@/components/QrCode";
 import { Button, Notice } from "@/components/ui";
 import { alert } from "@/lib/alert";
+import { newId } from "@/lib/id";
 import { deviceSeen } from "@/lib/relativeTime";
+import { serveCommand } from "@/lib/serveCommand";
 import { useServers } from "@/lib/ServersContext";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 
@@ -23,7 +26,7 @@ type Load =
   /** Hidden: a daemon without pairing, or a phone that cannot pair others. */
   | { state: "hidden" }
   | { state: "unsupported"; why: string }
-  | { state: "ready"; info: ConnectInfo; devices: PairedDevice[] };
+  | { state: "ready"; info: ConnectInfo; devices: PairedDevice[]; exe?: string };
 
 interface Pairing {
   code: string;
@@ -41,6 +44,10 @@ export function ConnectAPhone() {
   const [left, setLeft] = useState(0);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The command last copied: the button reads "Copied" only while it still matches.
+  const [copied, setCopied] = useState<string | null>(null);
+  // The API key the restart command carries: random, and the same for the whole visit.
+  const [restartKey] = useState(newId);
   const pairingRef = useRef<Pairing | null>(null);
   useEffect(() => {
     pairingRef.current = pairing;
@@ -63,7 +70,14 @@ export function ConnectAPhone() {
     }
     try {
       const devices = await client.listDevices();
-      setLoad({ state: "ready", info, devices });
+      // The server's executable picks the restart command (only needed when it is not reachable).
+      const exe = info.reachable
+        ? undefined
+        : await client.version().then(
+            (v) => v.exe,
+            () => undefined,
+          );
+      setLoad({ state: "ready", info, devices, exe });
       // The address a phone can reach: this one when it came over the
       // network, else the first LAN address the daemon reports.
       setAddress((a) => a || addressChoices(info, active.url)[0] || "");
@@ -117,6 +131,16 @@ export function ConnectAPhone() {
     return () => clearInterval(timer);
   }, [pairing, client]);
 
+  const copy = async (text: string) => {
+    try {
+      await Clipboard.setStringAsync(text);
+      setCopied(text);
+    } catch {
+      setCopied(null);
+      setNote("Couldn't copy the command. Select it and copy it by hand.");
+    }
+  };
+
   const pair = async () => {
     if (!client || !active || load.state !== "ready") return;
     setBusy(true);
@@ -156,6 +180,8 @@ export function ConnectAPhone() {
 
   if (load.state === "loading" || load.state === "hidden") return null;
 
+  const restart = serveCommand(load.state === "ready" ? load.exe : undefined, restartKey);
+
   return (
     <View style={styles.section}>
       <Text style={[styles.title, { color: c.textMuted }]} accessibilityRole="header">
@@ -167,14 +193,20 @@ export function ConnectAPhone() {
         <>
           <Text style={[styles.text, { color: c.textMuted }]}>
             This llmman serve only listens on this computer. For the llmman app on a phone on the same
-            network, restart it listening on the network with an API key (it won&apos;t start on the network
-            without one):
+            network, stop the running server, then restart it listening on the network with an API key (it
+            won&apos;t start on the network without one). In the desktop app, choose Quit in the tray menu:
           </Text>
           <View style={[styles.cmd, { backgroundColor: c.codeBackground, borderColor: c.border }]}>
             <Text selectable style={[styles.code, { color: c.text }]}>
-              LLMMAN_HOST=0.0.0.0 LLMMAN_API_KEYS=&lt;key&gt; llmman serve
+              {restart.command}
             </Text>
           </View>
+          {restart.note ? <Text style={[styles.text, { color: c.textMuted }]}>{restart.note}</Text> : null}
+          <Button
+            title={copied === restart.command ? "Copied" : "Copy"}
+            kind="secondary"
+            onPress={() => void copy(restart.command)}
+          />
         </>
       ) : (
         <>
