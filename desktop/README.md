@@ -4,7 +4,7 @@ A tray icon (Windows notification area, macOS menu bar, Linux
 StatusNotifier tray) showing llmman's manatee. No window, no settings:
 
 - **Left click** opens the web UI, <http://127.0.0.1:17434/>, in your browser.
-- **Right click** shows **Quit**.
+- **Right click** shows **Open llmman**, the same as a left click, and **Quit**.
 - It keeps `llmman serve` running: it uses a daemon already answering on
   `127.0.0.1:17434`, else starts the `llmman` next to the app (or on `PATH`).
   **Quit** stops only a daemon it started. A click while the daemon starts
