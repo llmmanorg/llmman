@@ -165,13 +165,17 @@ export function onConversationsChanged(fn: () => void): () => void {
 // An index that can't be read fails the write: writing over it would leave
 // only the chat being saved.
 let indexQueue: Promise<unknown> = Promise.resolve();
+function queueIndexWrite(write: () => Promise<void>): Promise<void> {
+  const next = indexQueue.then(write);
+  indexQueue = next.catch(() => {});
+  return next;
+}
+
 function updateIndex(fn: (index: ConversationSummary[]) => ConversationSummary[]): Promise<void> {
-  const next = indexQueue.then(async () => {
+  return queueIndexWrite(async () => {
     await storage.setIndex(fn(await readIndexStrict()));
     conversationsChanged();
   });
-  indexQueue = next.catch(() => {});
-  return next;
 }
 
 /** A server's conversations, newest first. */
@@ -201,6 +205,23 @@ export async function saveConversation(conv: Conversation): Promise<void> {
   } catch (cause) {
     throw new ChatIndexError(errorText(cause ?? "") || "Storage unavailable.", { cause });
   }
+}
+
+/** Another tab may have changed or deleted the chat since its list update failed. */
+export function retryConversationIndex(id: string): Promise<void> {
+  return queueIndexWrite(async () => {
+    if (storage.reindexChat) {
+      if (!(await storage.reindexChat(id))) return;
+    } else {
+      // A failed read must keep the warning. Only a missing record means deletion.
+      const stored = await storage.getChat(id);
+      const index = await readIndexStrict();
+      const rest = index.filter((s) => s.id !== id);
+      if (!stored && rest.length === index.length) return;
+      await storage.setIndex(stored ? [summarize(stored), ...rest] : rest);
+    }
+    conversationsChanged();
+  });
 }
 
 export async function deleteConversation(id: string): Promise<void> {

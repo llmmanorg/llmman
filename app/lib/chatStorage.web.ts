@@ -158,6 +158,26 @@ export function createWebStorage(idb: IDBFactory, legacy: Storage | null): WebCh
       tx.objectStore(META).put(index, "index");
       await finished(tx);
     },
+    async reindexChat(id) {
+      const db = await open();
+      // Keep other tabs from deleting or changing the chat between the read and the list write.
+      const tx = db.transaction([CHATS, META], "readwrite");
+      const chat = tx.objectStore(CHATS).get(id);
+      const meta = tx.objectStore(META);
+      const index = meta.get("index");
+      let changed = false;
+      // IndexedDB runs requests in order, so the chat is available here.
+      index.onsuccess = () => {
+        const rows: ConversationSummary[] = Array.isArray(index.result) ? index.result : [];
+        // A delete can remove the chat but fail to remove its summary.
+        if (!chat.result && !rows.some((s) => s?.id === id)) return;
+        const rest = rows.filter((s) => typeof s?.id === "string" && s.id !== id);
+        meta.put(chat.result ? [summaryOf(chat.result), ...rest] : rest, "index");
+        changed = true;
+      };
+      await finished(tx);
+      return changed;
+    },
     async getChat(id) {
       const db = await open();
       return ((await done(db.transaction(CHATS).objectStore(CHATS).get(id))) as Conversation) ?? null;

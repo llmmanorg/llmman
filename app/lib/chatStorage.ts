@@ -12,6 +12,8 @@ export interface ChatStorage {
   /** The summaries, as stored (the caller checks their shape). */
   getIndex(): Promise<unknown>;
   setIndex(index: ConversationSummary[]): Promise<void>;
+  /** On the web, update or remove the summary atomically. True if the list was written. */
+  reindexChat?(id: string): Promise<boolean>;
   getChat(id: string): Promise<Conversation | null>;
   setChat(conv: Conversation): Promise<void>;
   removeChats(ids: string[]): Promise<void>;

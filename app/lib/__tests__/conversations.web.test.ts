@@ -5,6 +5,8 @@
 
 import "fake-indexeddb/auto";
 
+import { storage } from "../chatStorage";
+import { getConversationState, openConversation, retrySave, setPinned } from "../chatStore";
 import {
   allConversations,
   deleteAllConversations,
@@ -52,6 +54,44 @@ it("saves, lists, loads and deletes as on a phone", async () => {
   expect(await importJson(json, SERVER)).toEqual({ added: 2, skipped: 0 });
   expect(await allConversations()).toEqual([b, a]);
   await deleteAllConversations();
+});
+
+const changes = ["deleted", "partially deleted", "renamed"];
+it.each(changes)("retries the list after another tab has %s the chat", async (change) => {
+  const chat = newConversation(SERVER, "m");
+  chat.messages.push({ role: "user", content: "keep this", at: 1 });
+  await saveConversation(chat);
+  await openConversation(chat.id);
+  const index = jest.spyOn(storage, "setIndex").mockRejectedValueOnce(new Error("Index busy"));
+  await expect(setPinned(chat.id, true)).rejects.toThrow("Index busy");
+  index.mockRestore();
+  expect(getConversationState(chat.id).indexError).toBe("Index busy");
+
+  // Another tab changes storage while this tab still has the pinned chat open.
+  if (change === "deleted") await deleteConversation(chat.id);
+  else if (change === "partially deleted") {
+    const write = jest.spyOn(storage, "setIndex").mockRejectedValueOnce(new Error("Index busy"));
+    await expect(deleteConversation(chat.id)).rejects.toThrow("Index busy");
+    write.mockRestore();
+    expect(await listConversations(SERVER)).toMatchObject([{ id: chat.id }]);
+  } else await storage.setChat({ ...chat, title: "Renamed elsewhere" });
+
+  const changed = jest.fn();
+  const unsubscribe = onConversationsChanged(changed);
+  await retrySave(chat.id);
+  unsubscribe();
+
+  const listed = await listConversations(SERVER);
+  expect(getConversationState(chat.id).indexError).toBeUndefined();
+  expect(getConversationState(chat.id).saveError).toBeUndefined();
+  if (change !== "renamed") {
+    expect(await loadConversation(chat.id)).toBeNull();
+    expect(listed).toEqual([]);
+  } else {
+    expect(listed).toMatchObject([{ id: chat.id, title: "Renamed elsewhere" }]);
+    await deleteConversation(chat.id);
+  }
+  expect(changed).toHaveBeenCalledTimes(change === "deleted" ? 0 : 1);
 });
 
 it("imports the web UI's chats through the list, telling the drawer", async () => {
