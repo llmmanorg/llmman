@@ -407,19 +407,20 @@ pub(crate) fn env_dir_from(
 }
 
 /// Whether `host` is a loopback address: `localhost` (case-insensitive) or a
-/// loopback IP literal (`127.0.0.0/8`, `::1`), accepting either bare or
-/// bracketed IPv6 spellings (such as `url::Url::host_str` returns).
+/// loopback IP literal (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`), accepting
+/// either bare or bracketed IPv6 spellings (such as `url::Url::host_str`
+/// returns). No other IPv4-mapped address counts: `NO_PROXY` does not list
+/// them, so a proxy could see what is sent there (`daemon::LOOPBACK_NO_PROXY`).
 #[cfg(feature = "daemon")]
 pub(crate) fn is_loopback_host(host: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let v6_loopback = |ip: Ipv6Addr| ip.is_loopback() || ip == Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return v6
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
+        return v6.parse().is_ok_and(v6_loopback);
     }
     host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || host.parse().is_ok_and(|ip: Ipv4Addr| ip.is_loopback())
+        || host.parse().is_ok_and(v6_loopback)
 }
 
 /// The first `name` (`name.exe` on Windows) that is a file in a `PATH`
@@ -692,6 +693,9 @@ mod tests {
             "[::1]",
             "0:0:0:0:0:0:0:1",
             "[0:0:0:0:0:0:0:1]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
         ] {
             assert!(is_loopback_host(local), "{local:?} should be loopback");
         }
@@ -709,6 +713,10 @@ mod tests {
             "192.168.1.1",
             "example.com",
             "[2001:db8::1]",
+            "::ffff:127.0.0.2",
+            "[::ffff:127.0.0.2]",
+            "[::ffff:192.168.1.1]",
+            "[::127.0.0.1]",
         ] {
             assert!(!is_loopback_host(remote), "{remote:?} must not be loopback");
         }

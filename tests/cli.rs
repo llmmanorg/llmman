@@ -1055,21 +1055,30 @@ fn pull_reuses_an_ollama_at_llmman_host() {
 /// reach this machine's loopback.
 #[test]
 fn http_proxy_is_not_used_for_a_loopback_server() {
-    assert_http_proxy_is_not_used_at("127.0.0.1");
+    assert_http_proxy_is_not_used_at("127.0.0.1", "127.0.0.1");
 }
 
 /// macOS gives its loopback interface 127.0.0.1 alone.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn http_proxy_is_not_used_for_another_loopback_address() {
-    assert_http_proxy_is_not_used_at("127.0.0.2");
+    assert_http_proxy_is_not_used_at("127.0.0.2", "127.0.0.2");
 }
 
-fn assert_http_proxy_is_not_used_at(ip: &str) {
+/// Windows connects an IPv6 socket to no IPv4 address by default.
+#[cfg(not(windows))]
+#[test]
+fn http_proxy_is_not_used_for_an_ipv4_mapped_loopback_address() {
+    assert_http_proxy_is_not_used_at("127.0.0.1", "[::ffff:127.0.0.1]");
+}
+
+/// The server listens on `ip`; `LLMMAN_HOST` names it as `host`.
+fn assert_http_proxy_is_not_used_at(ip: &str, host: &str) {
     let home = tempfile::tempdir().unwrap();
     let (addr, seen) = fake_server_with(ip, r#"{"version":"0.40.17"}"#.to_string(), false);
     let (proxy, proxied) = fake_ollama();
-    let mut cmd = llmman_at(&addr, home.path());
+    let port = addr.rsplit_once(':').unwrap().1;
+    let mut cmd = llmman_at(&format!("{host}:{port}"), home.path());
     for name in ["NO_PROXY", "no_proxy", "http_proxy"] {
         cmd.env_remove(name);
     }

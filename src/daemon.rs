@@ -1435,8 +1435,15 @@ pub fn disable_std_handle_inheritance() {
 }
 
 /// The loopback entries for `NO_PROXY`. `127.0.0.1` stands beside its range
-/// because some clients, such as Python's `urllib`, read no ranges.
-const LOOPBACK_NO_PROXY: [&str; 4] = ["127.0.0.1", "127.0.0.0/8", "localhost", "::1"];
+/// because some clients, such as Python's `urllib`, read no ranges. The
+/// IPv4-mapped form has no range at all: Python's `httpx` fails on an IPv6 one.
+const LOOPBACK_NO_PROXY: [&str; 5] = [
+    "127.0.0.1",
+    "127.0.0.0/8",
+    "localhost",
+    "::1",
+    "::ffff:127.0.0.1",
+];
 
 /// Keeps requests to this machine away from a proxy, which cannot reach it:
 /// adds [`LOOPBACK_NO_PROXY`] to `NO_PROXY` and `no_proxy`, for this process and
@@ -2779,10 +2786,10 @@ mod tests {
 
     #[test]
     fn no_proxy_gains_the_missing_hosts_and_keeps_the_rest() {
-        let all = "127.0.0.1,127.0.0.0/8,localhost,::1";
-        let after_a = "a.test,127.0.0.1,127.0.0.0/8,localhost,::1";
-        let after_b = "b.test,127.0.0.1,127.0.0.0/8,localhost,::1";
-        let merged = "LOCALHOST, a.test,127.0.0.1,127.0.0.0/8,::1";
+        let all = "127.0.0.1,127.0.0.0/8,localhost,::1,::ffff:127.0.0.1";
+        let after_a = "a.test,127.0.0.1,127.0.0.0/8,localhost,::1,::ffff:127.0.0.1";
+        let after_b = "b.test,127.0.0.1,127.0.0.0/8,localhost,::1,::ffff:127.0.0.1";
+        let merged = "LOCALHOST, a.test,127.0.0.1,127.0.0.0/8,::1,::ffff:127.0.0.1";
         for (upper, lower, want_upper, want_lower) in [
             (None, None, all, all),
             (Some(""), Some(" "), all, all),
