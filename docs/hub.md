@@ -159,7 +159,7 @@ a 404 or 400 that says so.
 | `POST /v2/<name>/blobs/uploads/`: session, `?digest=` monolithic, `?mount=&from=` cross-repo mount | yes |
 | `PATCH` chunked and streamed (no length) uploads, `Content-Range` offset check (416), `Range` and `Location` per spec | yes |
 | `GET` upload status and resume, `PUT ?digest=` completion, `DELETE` upload | yes |
-| `DELETE /v2/<name>/blobs/<digest>` (removes the repository's link; the blob goes with GC) | yes |
+| `DELETE /v2/<name>/blobs/<digest>` (removes the repository's link; unreferenced blobs are reclaimed by the background GC sweep) | yes |
 | `GET`/`HEAD`/`PUT`/`DELETE /v2/<name>/manifests/<tag or digest>`: image manifest, image index, `artifactType`, `subject` (`OCI-Subject`) | yes |
 | `GET /v2/<name>/tags/list` with `n` and `last`, `Link` | yes |
 | `GET /v2/_catalog` with `n` and `last` | yes |
@@ -769,7 +769,14 @@ llmman hub push REF / pull REF
   is deleted. It fails closed (any reference it cannot read, nothing is
   deleted). Stale upload sessions and pending chunks are removed too.
   `--dry-run` lists; `--prune-untagged` also forgets untagged manifests nothing
-  refers to. Deleting a tag or a repository frees nothing until a GC.
+  refers to. A successful delete through the hub's API (repository, manifest,
+  tag or blob link) requests the same grace-gated sweep in the background, so
+  unreferenced blobs are reclaimed without a manual `hub gc`, shared blobs stay,
+  and rapid deletes coalesce into one runner; `LLMMAN_NOPRUNE` turns that
+  automatic sweep off. The running hub retries after 30 seconds if a transfer
+  or pending scan prevented collection. It also sweeps again one hour after
+  the last delete so recently uploaded blobs can age out. Each pass checks
+  current references. Timers are in memory and stop when the hub exits.
 * **`hub fsck`** re-hashes every blob, checks every manifest's config, layers and
   children (existence and size), checks every recipe against its blob (size,
   checksum, and with `--deep` every chunk id), and exits non-zero on a problem.
@@ -854,7 +861,9 @@ own GC ignore.
   turn keep what the hub holds untagged (`hub/repos/*/manifests/`). `hub gc
   --prune-untagged` forgets only those hub-held manifests, never a tag. A blob
   deleted by `llmman rm` under a running hub is answered as a missing chunk
-  and uploaded again, not as corruption.
+  and uploaded again, not as corruption. Deletes through the hub trigger the
+  same grace-gated sweep, in the background, so recently uploaded blobs are
+  still protected.
 * **What shows up in `llmman list`.** Everything the hub publishes is a tag in the
   store, so `llmman list` shows it, including one `sha256-<hex>.sig` tag per
   signed manifest when signing is on. `llmman rm` of a model leaves its signature

@@ -546,8 +546,15 @@ async fn repo_delete(state: &Arc<AppState>, headers: &HeaderMap, body: Body) -> 
     }
     let h = state.hub.clone();
     match tokio::task::spawn_blocking(move || h.delete_repo(&repo)).await {
-        Ok(Ok(())) => empty(200),
-        Ok(Err(e)) => oci_to_hf(&e),
+        Ok(Ok(())) => {
+            state.hub.schedule_gc();
+            empty(200)
+        }
+        Ok(Err(e)) => {
+            // A partial delete may still have removed references.
+            state.hub.schedule_gc();
+            oci_to_hf(&e)
+        }
         Err(e) => hf_error(500, None, &e.to_string()),
     }
 }
@@ -717,6 +724,7 @@ async fn model(
                 if !branch_name_ok(&tag) {
                     return hf_error(400, None, "invalid tag name");
                 }
+                let _publishing = h.publication.read().unwrap_or_else(|e| e.into_inner());
                 let Some(r) = h.hf_revision(&repo, &rev) else {
                     return rev_not_found(&rev);
                 };
@@ -741,6 +749,7 @@ async fn model(
         }
         Api::TagDelete(tag) => {
             let res = tokio::task::spawn_blocking(move || {
+                let _publishing = h.publication.read().unwrap_or_else(|e| e.into_inner());
                 let mut meta = h.hf.meta(&repo).unwrap_or_else(|| default_meta(&repo));
                 if !meta.tags.contains(&tag) {
                     return hf_error(404, Some("RevisionNotFound"), "tag not found");
@@ -750,6 +759,8 @@ async fn model(
                 if let Err(e) = h.store.oci.remove_exact(&h.tag_ref(&repo, &tag)) {
                     return hf_error(500, None, &e.to_string());
                 }
+                // The reference is gone even if saving the sidecar meta fails.
+                h.schedule_gc();
                 let saved = h.hf.save_meta(&repo, &meta);
                 h.reload_repo(&repo);
                 match saved {
@@ -894,7 +905,10 @@ async fn branch(
                 return hf_error(400, None, "invalid branch name");
             }
             match h.remove_tag(&repo, &name) {
-                Ok(true) => empty(200),
+                Ok(true) => {
+                    h.schedule_gc();
+                    empty(200)
+                }
                 Ok(false) => hf_error(404, Some("RevisionNotFound"), "branch not found"),
                 Err(e) => hf_error(500, None, &e.message),
             }

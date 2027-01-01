@@ -613,6 +613,9 @@ pub struct Hub {
     pub xet: tokio::sync::OnceCell<Arc<super::xet::XetCas>>,
     /// `tag_digests` of a repository, valid while its tag directory keeps the modification time it had.
     tag_cache: Mutex<HashMap<String, TagCacheEntry>>,
+    /// A publisher may reuse old layers before its tag or marker exists.
+    pub(crate) publication: RwLock<()>,
+    pub(crate) gc_requests: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
 }
 
 /// Manifests that may wait for a scan at once; a push beyond it is told to retry.
@@ -728,6 +731,8 @@ impl Hub {
             spellings: RwLock::new(HashMap::new()),
             xet: tokio::sync::OnceCell::new(),
             tag_cache: Mutex::new(HashMap::new()),
+            publication: RwLock::new(()),
+            gc_requests: Mutex::new(None),
         };
         hub.reload_all()?;
         Ok(Arc::new(hub))
@@ -1192,6 +1197,7 @@ impl Hub {
     /// already passed its ownership check cannot publish after the removal. Whether `tag` existed
     /// or was waiting.
     pub fn remove_tag(&self, repo: &str, tag: &str) -> Result<bool, OciError> {
+        let _publishing = self.publication.read().unwrap_or_else(|e| e.into_inner());
         let lock = self.ref_lock(repo, tag);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let was_pending = self.cancel_pending(repo, &format!("tag-{tag}"));
@@ -1264,6 +1270,7 @@ impl Hub {
         content_type: Option<&str>,
         ctx: &PublishCtx<'_>,
     ) -> Result<Published, OciError> {
+        let _publishing = self.publication.read().unwrap_or_else(|e| e.into_inner());
         if !names::valid_repo(repo) {
             return Err(OciError::name_invalid(repo));
         }
@@ -1583,8 +1590,10 @@ impl Hub {
         Ok(())
     }
 
-    /// Forgets `repo`: its tags, markers and links. Blobs go with the next `hub gc`.
+    /// Forgets `repo`: its tags, markers and links. Unreferenced blobs are reclaimed by a
+    /// grace-gated background GC sweep.
     pub fn delete_repo(&self, repo: &str) -> Result<(), OciError> {
+        let _publishing = self.publication.read().unwrap_or_else(|e| e.into_inner());
         self.cancel_pending_repo(repo);
         for (tag, _) in self.tag_digests(repo) {
             self.store
@@ -1607,6 +1616,7 @@ impl Hub {
 
     /// Renames `from` to `to`: every tag is re-pointed, markers and links move.
     pub fn rename_repo(&self, from: &str, to: &str) -> Result<(), OciError> {
+        let _publishing = self.publication.read().unwrap_or_else(|e| e.into_inner());
         if self.repos.exists(to) {
             return Err(OciError::new(409, "NAME_INVALID", format!("{to} exists")));
         }
@@ -1744,6 +1754,17 @@ impl Hub {
     }
 
     pub fn delete_manifest(&self, repo: &str, reference: &Reference<'_>) -> Result<(), OciError> {
+        // remove_tag takes the publication guard itself. Keep this call out
+        // of this method's guard so a waiting sweep cannot block a nested read.
+        if let Reference::Tag(t) = reference {
+            // Deleting a tag removes the tag only; the digest stays addressable if it has other names.
+            return if self.remove_tag(repo, t)? {
+                Ok(())
+            } else {
+                Err(OciError::manifest_unknown(t))
+            };
+        }
+        let _publishing = self.publication.read().unwrap_or_else(|e| e.into_inner());
         let digest = match reference {
             Reference::Digest(d) => {
                 let was_pending = self.cancel_pending(repo, d);
@@ -1756,14 +1777,7 @@ impl Hub {
                 }
                 (*d).to_string()
             }
-            Reference::Tag(t) => {
-                // Deleting a tag removes the tag only; the digest stays addressable if it has other names.
-                return if self.remove_tag(repo, t)? {
-                    Ok(())
-                } else {
-                    Err(OciError::manifest_unknown(t))
-                };
-            }
+            Reference::Tag(_) => unreachable!("tag deletes return before taking the guard"),
         };
         for (tag, d) in self.tag_digests(repo) {
             if d.digest == digest {
@@ -2185,6 +2199,29 @@ mod tests {
         assert!(got[0].staged.lock().unwrap().is_none());
         assert!(!kept.exists());
         assert!(fresh.get(&id, "o/r").is_err());
+    }
+
+    #[test]
+    fn gc_defers_while_a_manifest_is_waiting_to_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_hub(dir.path(), ScanMode::Async);
+        let slot = hub.scan_slots.acquire();
+        let manifest = put(&hub, "o/r", "pending", 42).unwrap();
+        assert!(manifest.quarantined);
+        let layer = sha256_digest(&[42; 40]);
+        let hex = digest_hex(&layer).unwrap();
+        let sweep =
+            || crate::hub::maint::gc(&hub, std::time::Duration::ZERO, false, false).unwrap();
+        assert!(sweep().transfer_in_flight);
+        assert!(hub.store.has_blob(hex));
+        drop(slot);
+        wait_for("manifest published", || hub.scans_running() == 0);
+        assert_eq!(
+            hub.resolve_tag("o/r", "pending").unwrap().digest,
+            manifest.digest
+        );
+        assert!(!sweep().transfer_in_flight);
+        assert!(hub.store.has_blob(hex));
     }
 
     #[test]

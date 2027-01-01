@@ -187,7 +187,7 @@ fn registry_moved(reference: &str, stored: &str) -> anyhow::Result<bool> {
 }
 
 /// How long a pull's reply waits for [`retire_replaced`], which goes on after.
-const RETIRE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const RETIRE_WAIT: Duration = Duration::from_secs(5);
 
 /// Runs [`retire_replaced`], so that an idle old version is gone when the
 /// pull reports success, without making it wait for a busy one.

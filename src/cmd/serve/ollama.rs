@@ -1048,6 +1048,7 @@ async fn push_impl(state: AppState, model_ref: &str, stream: bool) -> Result<Res
         let lock = model_lock(&model_for_task);
         let result = (|| {
             let _guard = lock.blocking_lock();
+            let _transfer = super::TRANSFERS.blocking_read();
             let layout_dir = store_path
                 .to_str()
                 .ok_or_else(|| anyhow!("store path is not valid UTF-8"))?;
@@ -1282,11 +1283,40 @@ pub(super) async fn handle_delete(
     let load_id =
         super::load_identity(&state.0.store_path, &model_ref).map_err(AppError::bad_request)?;
     let _guard = super::acquire_load_lock(&load_id).await;
-    let store = OciStore::open(&state.0.store_path)?;
-    match store.remove(&model_ref) {
-        Ok(removed) => {
+    let store_path = state.0.store_path.clone();
+    let model_ref_owned = model_ref.clone();
+    let result = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(String, Option<HashMap<String, crate::storage::gc::Held>>)> {
+            let store = OciStore::open(&store_path)?;
+            // A reference scan problem must not stop the requested untag; `llmman rm`
+            // logs it and leaves reclamation to a later sweep.
+            let before = if crate::storage::gc::noprune_from_env() {
+                None
+            } else {
+                match crate::storage::gc::held_by_manifests(&store) {
+                    Ok(held) => Some(held),
+                    Err(e) => {
+                        eprintln!("[llmman] not freeing disk space after delete: {e:#}");
+                        None
+                    }
+                }
+            };
+            let removed = store.remove(&model_ref_owned)?;
+            Ok((removed, before))
+        },
+    )
+    .await
+    .context("delete task panicked")?;
+    match result {
+        Ok((removed, before)) => {
             // By the name that went: for a digest, that is its tag.
+            // Stop the running model before reclaiming files its requests may still use.
             evict_running(&state, &removed, |_| true).await;
+            if let Some(before) = before {
+                // Goes on after the reply if a transfer holds it up.
+                let freed = tokio::spawn(free_deleted(state.clone(), removed, before));
+                let _ = tokio::time::timeout(super::refresh::RETIRE_WAIT, freed).await;
+            }
             Ok(StatusCode::OK)
         }
         Err(e) if e.is::<crate::storage::oci::NotFound>() => Err(AppError::status(
@@ -1331,6 +1361,46 @@ pub(super) async fn handle_copy(
     Ok(StatusCode::OK)
 }
 
+/// Frees what only the deleted `model` held, as `rm` does, once no transfer
+/// runs: one may be reusing a layer its tag does not name yet. Polls, since a
+/// queued writer would hold up every new transfer until the running ones end.
+async fn free_deleted(
+    state: AppState,
+    model: String,
+    before: HashMap<String, crate::storage::gc::Held>,
+) {
+    let (in_use, exclusive) = loop {
+        // A runner that would not stop still reads its files.
+        let in_use: Vec<String> = {
+            let mgr = state.0.manager.lock().await;
+            mgr.running.values().map(|m| m.digest.clone()).collect()
+        };
+        if let Ok(exclusive) = super::TRANSFERS.try_write() {
+            break (in_use, exclusive);
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
+    let freed = tokio::task::spawn_blocking(move || {
+        let _exclusive = exclusive;
+        if crate::storage::repair::transfer_in_flight(&state.0.store_path)? {
+            anyhow::bail!("another process is transferring model data");
+        }
+        let store = OciStore::open(&state.0.store_path)?;
+        crate::storage::gc::reclaim_removed(&store, &state.0.cache_path, &before, &in_use)
+    })
+    .await
+    .context("reclaim task panicked")
+    .and_then(|r| r);
+    match freed {
+        Ok(stats) => {
+            if let Some((size, counts)) = crate::storage::gc::freed(&stats) {
+                eprintln!("[llmman] freed {size} {counts} deleting {model}");
+            }
+        }
+        Err(e) => eprintln!("[llmman] not freeing disk space after deleting {model}: {e:#}"),
+    }
+}
+
 /// [`crate::cmd::cp::copy`] off the request workers: replacing a tag sweeps
 /// the store.
 async fn copy_blocking(
@@ -1340,6 +1410,7 @@ async fn copy_blocking(
 ) -> Result<String, AppError> {
     let (store_path, cache_path) = (state.0.store_path.clone(), state.0.cache_path.clone());
     tokio::task::spawn_blocking(move || {
+        let _transfer = super::TRANSFERS.blocking_read();
         let store = OciStore::open(store_path)?;
         crate::cmd::cp::copy(&store, &cache_path, &source, &destination)
     })
@@ -1560,6 +1631,7 @@ pub(super) async fn handle_create(
             let staging = blob_staging_dir(&state);
             let model_owned = model.to_string();
             let (digest, statuses) = tokio::task::spawn_blocking(move || {
+                let _transfer = super::TRANSFERS.blocking_read();
                 create_from_staged_blobs(&store_path, &cache_path, &staging, &model_owned, &staged)
             })
             .await

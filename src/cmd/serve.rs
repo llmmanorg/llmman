@@ -890,6 +890,10 @@ fn now_rfc3339() -> String {
 static MODEL_LOCKS: LazyLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+// Different models can reuse the same layer. Let their transfers overlap,
+// but never scan and remove a deleted model's layers midway through a pull.
+static TRANSFERS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Separate from `MODEL_LOCKS`: `ensure_model` holds a load lock across a
 /// call that itself takes a `MODEL_LOCKS` lock (`pull_serialized`), so
 /// sharing one map would re-enter the same non-reentrant mutex and deadlock.
@@ -1026,6 +1030,7 @@ fn with_model_lock<T>(
     let lock = model_lock(model);
     let result = {
         let _guard = lock.blocking_lock();
+        let _transfer = TRANSFERS.blocking_read();
         // Safe from a spawn_blocking'd OS thread: this reuses the
         // current (already-running) tokio runtime rather than trying to
         // start a second, nested one.
