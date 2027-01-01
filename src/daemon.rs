@@ -2558,10 +2558,10 @@ impl ProviderDetail {
 
     /// Warns when this provider does not list `model` — a warning, since
     /// models.dev is a snapshot and a provider can serve a model before it
-    /// lists one. Silent for a configured provider whose `/models` said
-    /// nothing: there is no list to be absent from.
+    /// lists one. Silent for a provider whose own `/models` said nothing:
+    /// there is no list to be absent from.
     pub fn warn_unlisted(&self, model: &str) {
-        if self.key_optional && self.models.is_empty() {
+        if self.models.is_empty() {
             return;
         }
         if !self.models.iter().any(|m| m.id == model) {

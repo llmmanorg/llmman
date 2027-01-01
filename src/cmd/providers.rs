@@ -144,11 +144,11 @@ fn key_env(provider: &ProviderSummary) -> &str {
     provider.key_env.as_deref().unwrap_or("-")
 }
 
-/// The models column: `-` for a configured provider, whose endpoint is
+/// The models column: `-` for a provider whose endpoint has the list and is
 /// only asked by `llmman list --provider <id>`; `0` would read as
 /// "serves nothing".
 fn model_count(provider: &ProviderSummary) -> String {
-    if provider.key_optional && provider.models == 0 {
+    if provider.models == 0 {
         "-".to_string()
     } else {
         provider.models.to_string()
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!(key_status(&p), "none needed");
         assert_eq!(key_env(&p), "-");
         assert_eq!(model_count(&p), "-");
-        assert_eq!(model_count(&summary("openai", "OpenAI")), "0");
+        assert_eq!(model_count(&summary("docker", "Docker AI Models")), "-");
         p.key_set = true;
         p.key_usable = true;
         assert_eq!(key_status(&p), "set");

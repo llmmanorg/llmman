@@ -50,9 +50,9 @@
 //! out is deliberately *absent* rather than half-supported: a provider
 //! llmman offers is one it can actually reach.
 //!
-//! `github-copilot` and the two subscription providers (`openai-chatgpt`,
-//! `xai-supergrok`) need a login rather than a variable, and are offered
-//! where `llmman serve` can use one ([`Sources::logins`]); see
+//! `github-copilot`, the two subscription providers (`openai-chatgpt`,
+//! `xai-supergrok`) and `docker` need a login rather than a variable, and are
+//! offered where `llmman serve` can use one ([`Sources::logins`]); see
 //! `crate::logins`.
 //!
 //! The one way past the filter is `llmman.conf`: a `[providers.<id>]`
@@ -415,8 +415,8 @@ pub struct Provider {
     pub key_optional: bool,
     /// Models this provider serves, sorted by id. Used to validate
     /// `--model`, to suggest values, and to answer `llmman list
-    /// --provider`; the id is never sent upstream verbatim. Empty for a
-    /// configured provider, whose endpoint is asked instead.
+    /// --provider`; the id is never sent upstream verbatim. Empty where the
+    /// endpoint is asked instead ([`Provider::lists_models_itself`]).
     pub models: Vec<Model>,
     /// How a credential travels to it, and the extra headers and query
     /// parameters it wants; the default is the wire's own scheme and
@@ -466,6 +466,18 @@ impl Model {
             released: None,
             id,
         }
+    }
+}
+
+impl From<listing::Listed> for Model {
+    fn from(listed: listing::Listed) -> Self {
+        let mut model = Self::new(listed.id);
+        model.caps.vision = listed
+            .input
+            .is_some_and(|input| input.contains(&listing::Modality::Image));
+        model.max_context = listed.context_length;
+        model.max_output = listed.max_output.and_then(|n| u32::try_from(n).ok());
+        model
     }
 }
 
@@ -706,6 +718,12 @@ impl Provider {
         self.models.iter().find(|m| m.id == id)
     }
 
+    /// Whether its models are asked of its endpoint, the catalog having none:
+    /// a provider `llmman.conf` defines, and Docker's.
+    pub fn lists_models_itself(&self) -> bool {
+        self.models.is_empty() && (self.key_optional || self.id == DOCKER)
+    }
+
     /// The model id upstream is sent: the catalog's, except where the
     /// provider spells it differently (Vertex's OpenAI-compatible endpoint
     /// wants Google's models as `google/<id>`; see
@@ -894,11 +912,11 @@ impl Catalog {
     }
 
     /// Whether `provider` is a models.dev entry that does not list `model`,
-    /// the one case a newer catalog might fix. A configured provider has no
-    /// list here (its endpoint is asked), and an unknown id is another error.
+    /// the one case a newer catalog might fix. A provider whose endpoint is
+    /// asked has no list here, and an unknown id is another error.
     pub fn lacks_model(&self, provider: &str, model: &str) -> bool {
         self.get(provider)
-            .is_some_and(|p| !p.key_optional && !p.models.iter().any(|m| m.id == model))
+            .is_some_and(|p| !p.lists_models_itself() && p.model(model).is_none())
     }
 
     /// Every routable provider, ordered by id.
@@ -1057,6 +1075,8 @@ impl Catalog {
             providers.insert(chatgpt.id.clone(), chatgpt);
             let grok = xai_subscription(providers.get("xai"));
             providers.insert(grok.id.clone(), grok);
+            let docker = docker_ai_models();
+            providers.insert(docker.id.clone(), docker);
             for provider in cloud_providers(cloud, sources) {
                 providers.entry(provider.id.clone()).or_insert(provider);
             }
@@ -1763,6 +1783,20 @@ fn xai_subscription(xai: Option<&Provider>) -> Provider {
             })
             .unwrap_or_default(),
         auth: crate::authscheme::Auth::default(),
+    }
+}
+
+/// The id of [`docker_ai_models`], and of its login.
+const DOCKER: &str = "docker";
+
+/// Docker AI Models, which models.dev does not list: an OpenAI-compatible
+/// gateway that takes a Docker account's login and no API key. Its models are
+/// asked of it ([`Provider::lists_models_itself`]).
+fn docker_ai_models() -> Provider {
+    Provider {
+        name: "Docker AI Models".into(),
+        key_optional: false,
+        ..Provider::new(DOCKER, "https://inference.docker.com/v1", Wire::OpenAi)
     }
 }
 
@@ -3466,6 +3500,16 @@ mod tests {
             .expect("the SuperGrok subscription");
         assert_eq!(grok.base_url, "https://cli-chat-proxy.grok.com/v1");
         assert!(grok.models.iter().all(|m| m.cost.is_none()));
+
+        // Docker's gateway takes the login alone, and lists its own models.
+        let docker = with.get("docker").expect("Docker AI Models");
+        assert_eq!(docker.base_url, "https://inference.docker.com/v1");
+        assert_eq!(
+            (docker.key_env.as_deref(), docker.key_optional),
+            (None, false)
+        );
+        assert!(docker.lists_models_itself() && !chatgpt.lists_models_itself());
+        assert!(!with.lacks_model("docker", "zai-org/glm-5.3"));
 
         // Copilot reads the variable its own CLI does, and sends its headers.
         let copilot = with.get("github-copilot").expect("copilot with a login");

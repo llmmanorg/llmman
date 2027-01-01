@@ -148,6 +148,10 @@ struct LimitsModel {
     context_length: Option<u64>,
     #[serde(default, deserialize_with = "optional_u64")]
     max_output_tokens: Option<u64>,
+    #[serde(default)]
+    architecture: Value,
+    #[serde(default)]
+    top_provider: Value,
 }
 
 /// `value` trimmed and cut to [`MAX_LABEL_CHARS`]; `None` when empty or
@@ -189,18 +193,26 @@ pub fn openai_entry(value: Value) -> Option<Listed> {
 
 /// An OpenAI model entry that also states `input_modalities`,
 /// `output_modalities`, `context_length` and `max_output_tokens`, as Baseten's
-/// does. A zero limit is no limit.
+/// does, or puts them where OpenRouter does, as Docker's does: the modalities
+/// under `architecture`, the output limit in `top_provider` as
+/// `max_completion_tokens`. A zero limit is no limit.
 pub fn limits_entry(value: Value) -> Option<Listed> {
     let model = serde_json::from_value::<LimitsModel>(value).ok()?;
     let mut listed = common(model.common)?;
+    let nested = |key: &str| optional_string_array(model.architecture.get(key)?).ok()?;
     listed.input = model
         .input_modalities
+        .or_else(|| nested("input_modalities"))
         .map(|values| modalities(&values, false));
     listed.output = model
         .output_modalities
+        .or_else(|| nested("output_modalities"))
         .map(|values| modalities(&values, false));
     listed.context_length = model.context_length.filter(|value| *value > 0);
-    listed.max_output = model.max_output_tokens.filter(|value| *value > 0);
+    listed.max_output = model
+        .max_output_tokens
+        .or_else(|| model.top_provider.get("max_completion_tokens")?.as_u64())
+        .filter(|value| *value > 0);
     Some(listed)
 }
 
@@ -448,6 +460,13 @@ mod tests {
         assert_eq!(
             (model.context_length, model.max_output),
             (Some(131_072), Some(8192))
+        );
+        let nested = br#"{"data":[{"id":"zai-org/glm-5.3","architecture":{"input_modalities":["text","image"]},"context_length":1048576,"top_provider":{"max_completion_tokens":262144}}]}"#;
+        let model = &decode(nested, limits_entry).unwrap().models[0];
+        assert_eq!(model.input, Some([Modality::Text, Modality::Image].into()));
+        assert_eq!(
+            (model.context_length, model.max_output),
+            (Some(1_048_576), Some(262_144))
         );
         let zero = br#"{"data":[{"id":"m","context_length":0,"max_output_tokens":0}]}"#;
         let model = &decode(zero, limits_entry).unwrap().models[0];

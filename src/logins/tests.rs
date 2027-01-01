@@ -821,6 +821,55 @@ fn xai_login_handles_every_device_flow_outcome() {
 }
 
 // ---------------------------------------------------------------------------
+// Docker
+// ---------------------------------------------------------------------------
+
+#[test]
+fn docker_login_keeps_the_oauth_token_and_renews_it() {
+    let rig = Rig::new();
+    rig.fake().on(
+        "/oauth/device/code",
+        vec![(
+            200,
+            json!({"device_code": "ddc", "user_code": "ABCD-EFGH",
+                   "verification_uri_complete": format!("{}/activate", rig.server.origin),
+                   "expires_in": 900, "interval": 5}),
+        )],
+    );
+    rig.fake().on(
+        "/oauth/token",
+        vec![
+            (403, json!({"error": "authorization_pending"})),
+            (
+                200,
+                json!({"access_token": "da", "refresh_token": "dr", "expires_in": 900}),
+            ),
+            (
+                200,
+                json!({"access_token": "da2", "refresh_token": "dr2", "expires_in": 900}),
+            ),
+        ],
+    );
+    rig.login("docker", &Options::default(), &no_input).unwrap();
+    let o = oauth_in(&rig, "docker");
+    assert_eq!(
+        (o.access.as_str(), o.refresh.as_str(), o.flow.as_str()),
+        ("da", "dr", FLOW_DOCKER)
+    );
+    let ask = rig.fake().hits("/oauth/device/code")[0].form();
+    assert_eq!(ask["audience"], "https://hub.docker.com");
+    assert_eq!(ask["scope"], "openid profile offline_access");
+
+    rig.store
+        .resolve("docker", &rig.live(), o.expires_ms + 1)
+        .unwrap();
+    assert_eq!(oauth_in(&rig, "docker").refresh, "dr2");
+    let form = rig.fake().hits("/oauth/token")[2].form();
+    assert_eq!(form["refresh_token"], "dr");
+    assert_eq!(form["client_id"], ask["client_id"]);
+}
+
+// ---------------------------------------------------------------------------
 // OpenRouter
 // ---------------------------------------------------------------------------
 
@@ -1235,6 +1284,11 @@ fn a_login_is_confined_to_its_own_https_host() {
         "https://cli-chat-proxy.grok.com/v1"
     ));
     assert!(!destination_allowed(FLOW_XAI, "https://api.x.ai/v1"));
+    assert!(destination_allowed(
+        FLOW_DOCKER,
+        "https://inference.docker.com/v1"
+    ));
+    assert!(!destination_allowed(FLOW_DOCKER, "https://hub.docker.com"));
     assert!(destination_allowed(
         FLOW_SETUP_TOKEN,
         "https://api.anthropic.com"

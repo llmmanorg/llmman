@@ -3420,7 +3420,9 @@ async fn a_configured_providers_models_are_asked_of_its_endpoint() {
             captured.lock().await.push(headers);
             Json(serde_json::json!({ "object": "list", "data": [
                 { "id": "qwen3-coder", "object": "model" },
-                { "id": "gemma4", "object": "model" },
+                { "id": "gemma4", "object": "model", "context_length": 131072,
+                  "architecture": { "input_modalities": ["text", "image"] },
+                  "top_provider": { "max_completion_tokens": 8192 } },
                 { "id": "gemma4", "object": "model" }
             ]}))
         }),
@@ -3443,9 +3445,14 @@ async fn a_configured_providers_models_are_asked_of_its_endpoint() {
     let state = test_state();
     let models = configured_provider_models(&state, &provider).await;
     assert_eq!(
-        models,
-        vec!["gemma4".to_string(), "qwen3-coder".to_string()]
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["gemma4", "qwen3-coder"]
     );
+    assert_eq!(
+        (models[0].max_context, models[0].max_output),
+        (Some(131_072), Some(8192))
+    );
+    assert!(models[0].caps.vision && !models[1].caps.vision);
     let calls = seen.lock().await;
     assert!(
         calls[0].get("authorization").is_none(),
@@ -3468,6 +3475,26 @@ async fn a_configured_providers_models_are_asked_of_its_endpoint() {
     assert_eq!(seen.lock().await.len(), 1, "no second request was made");
 }
 
+/// A model list past the size read is no list, rather than memory spent.
+#[tokio::test]
+async fn an_oversized_model_list_is_not_read() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            let padding = " ".repeat(CONFIGURED_MODELS_MAX_BYTES);
+            format!(r#"{{"data":[{{"id":"gemma4"}}]{padding}}}"#)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let provider = crate::providers::Provider::new("box", &base, Wire::OpenAi);
+    assert!(configured_provider_models(&test_state(), &provider)
+        .await
+        .is_empty());
+}
+
 /// A configured provider's `/v1/models` names every kind of model it
 /// serves; only what can chat is offered, and an embedding or speech id is
 /// never a provider's default start.
@@ -3481,10 +3508,10 @@ fn a_configured_providers_non_chat_ids_are_not_chat_models() {
         "gpt-image-1",
         "dall-e-3",
     ] {
-        assert!(!ProviderModelResponse::bare(id.into()).chat, "{id}");
+        assert!(!crate::providers::Model::new(id).caps.chat, "{id}");
     }
     for id in ["qwen3-coder", "gemma4", "gpt-4o-audio-preview"] {
-        assert!(ProviderModelResponse::bare(id.into()).chat, "{id}");
+        assert!(crate::providers::Model::new(id).caps.chat, "{id}");
     }
 }
 
@@ -3512,11 +3539,12 @@ async fn the_model_list_is_answered_without_a_provider_catalog() {
 fn an_older_configured_models_fetch_does_not_replace_a_newer_one() {
     let (older, newer) = (Instant::now(), Instant::now() + Duration::from_secs(1));
     let id = "remember-test";
-    remember_configured_models(id, newer, &["new".to_string()]);
-    remember_configured_models(id, older, &["old".to_string()]);
-    assert_eq!(CONFIGURED_MODELS.lock().unwrap()[id].1, ["new"]);
-    remember_configured_models(id, newer + Duration::from_secs(1), &["newest".to_string()]);
-    assert_eq!(CONFIGURED_MODELS.lock().unwrap()[id].1, ["newest"]);
+    let model = |id: &str| [crate::providers::Model::new(id)];
+    remember_configured_models(id, newer, &model("new"));
+    remember_configured_models(id, older, &model("old"));
+    assert_eq!(CONFIGURED_MODELS.lock().unwrap()[id].1, model("new"));
+    remember_configured_models(id, newer + Duration::from_secs(1), &model("newest"));
+    assert_eq!(CONFIGURED_MODELS.lock().unwrap()[id].1, model("newest"));
 }
 
 // -- Idle-timeout auto-unload reaper --------------------------------------

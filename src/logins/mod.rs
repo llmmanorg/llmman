@@ -2,7 +2,7 @@
 //! and the refreshing the daemon does on the way to a request.
 //!
 //! Every URL, client id and header is taken from the OpenClaw, opencode and
-//! litellm sources and cited where it is used. ChatGPT, Copilot, xAI,
+//! litellm sources and cited where it is used. ChatGPT, Copilot, xAI, Docker,
 //! OpenRouter and Anthropic are here; the other browser and device logins
 //! are in [`browser`], the cloud chains in [`cloud`]. The generic methods
 //! (`key`, `command`, `token-file`) work for every provider; [`ADVANCED`]
@@ -38,6 +38,7 @@ use device::{Clock, Poll};
 pub const FLOW_CHATGPT: &str = "openai-chatgpt";
 pub const FLOW_COPILOT: &str = "github-copilot";
 pub const FLOW_XAI: &str = "xai-supergrok";
+pub const FLOW_DOCKER: &str = "docker";
 pub const FLOW_OPENROUTER: &str = "openrouter-oauth";
 pub const FLOW_SETUP_TOKEN: &str = "anthropic-setup-token";
 pub const FLOW_CLAUDE: &str = "anthropic-claude";
@@ -62,6 +63,8 @@ const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 /// `XAI_OAUTH_CLIENT_ID`/`XAI_OAUTH_SCOPE`; opencode `xai.ts`.
 const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const XAI_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
+/// What Docker's own sign-ins ask for: docker-auth `dockerhub/auth.go`.
+const DOCKER_SCOPE: &str = "openid profile offline_access";
 /// Claude Code's OAuth client, for renewing a login copied from it.
 /// OpenClaw `llm/utils/oauth/anthropic.ts` `CLIENT_ID`.
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -168,6 +171,13 @@ const PROFILES: &[Profile] = &[
         methods: &[Method {
             name: "device",
             summary: "sign in with a SuperGrok subscription (device code)",
+        }],
+    },
+    Profile {
+        provider: "docker",
+        methods: &[Method {
+            name: "device",
+            summary: "sign in with a Docker account (device code)",
         }],
     },
     Profile {
@@ -414,6 +424,7 @@ pub fn destination_allowed_with(
     match flow {
         FLOW_CHATGPT => host == "chatgpt.com",
         FLOW_XAI => host == "cli-chat-proxy.grok.com",
+        FLOW_DOCKER => host == "inference.docker.com",
         // OpenClaw `runtime-auth.ts` `isTrustedCopilotApiHost`.
         FLOW_COPILOT => {
             host == "copilot-proxy.githubusercontent.com" || host.ends_with(".githubcopilot.com")
@@ -487,7 +498,8 @@ pub fn shape(resolved: &mut Resolved) {
                 .push(("originator".into(), "llmman".into()));
         }
         Some(
-            FLOW_COPILOT | FLOW_XAI | FLOW_CHUTES | FLOW_GITLAB | FLOW_SNOWFLAKE | FLOW_MINIMAX,
+            FLOW_COPILOT | FLOW_XAI | FLOW_DOCKER | FLOW_CHUTES | FLOW_GITLAB | FLOW_SNOWFLAKE
+            | FLOW_MINIMAX,
         ) => resolved.style = Style::Bearer,
         Some(FLOW_CLAUDE | FLOW_SETUP_TOKEN) => anthropic_oauth(resolved),
         _ if !matches!(resolved.kind, "env" | "config" | "request")
@@ -515,6 +527,8 @@ pub struct Endpoints {
     pub github_api: String,
     /// auth.x.ai
     pub xai_auth: String,
+    /// login.docker.com
+    pub docker_auth: String,
     /// platform.claude.com
     pub claude_auth: String,
     /// openrouter.ai
@@ -545,6 +559,7 @@ impl Endpoints {
             github: "https://github.com".into(),
             github_api: "https://api.github.com".into(),
             xai_auth: "https://auth.x.ai".into(),
+            docker_auth: "https://login.docker.com".into(),
             claude_auth: "https://platform.claude.com".into(),
             openrouter: "https://openrouter.ai".into(),
             poe_auth: "https://poe.com".into(),
@@ -566,6 +581,7 @@ impl Endpoints {
             github: at(),
             github_api: at(),
             xai_auth: at(),
+            docker_auth: at(),
             claude_auth: at(),
             openrouter: at(),
             poe_auth: at(),
@@ -922,6 +938,16 @@ impl Refresher for Live {
                 ],
                 &[],
             ),
+            // docker-auth `dockerhub/auth.go`; the refresh token rotates.
+            FLOW_DOCKER => self.http.post_form(
+                &format!("{}/oauth/token", self.ep.docker_auth),
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &old.refresh),
+                    ("client_id", crate::oauth::CLIENT_ID),
+                ],
+                &[],
+            ),
             // OpenClaw `llm/utils/oauth/anthropic.ts` `refreshAnthropicToken`:
             // JSON.
             FLOW_CLAUDE => self.http.post_json(
@@ -1151,6 +1177,7 @@ pub fn login_with(ctx: &Ctx<'_>, provider: &str, opts: &Options) -> anyhow::Resu
         "device" if provider == FLOW_CHATGPT => (chatgpt_device(ctx)?, "ChatGPT account"),
         "device" if provider == FLOW_COPILOT => (copilot_device(ctx)?, "GitHub Copilot account"),
         "device" if provider == FLOW_XAI => (xai_device(ctx)?, "SuperGrok account"),
+        "device" if provider == FLOW_DOCKER => (docker_device(ctx)?, "Docker account"),
         "oauth" if provider == "openrouter" => (openrouter_oauth(ctx)?, "OpenRouter account"),
         "oauth" if provider == "snowflake-cortex" => {
             (browser::snowflake(ctx, opts)?, "Snowflake login")
@@ -1644,17 +1671,70 @@ fn copilot_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
     }))
 }
 
+/// One server's RFC 8628 device login that ends in a refreshable token.
+struct DeviceGrant<'a> {
+    /// Who the user signs in to, for messages.
+    vendor: &'a str,
+    flow: &'a str,
+    client_id: &'a str,
+    /// Sent with the code request, besides the client id.
+    ask: &'a [(&'a str, &'a str)],
+    code_url: String,
+    token_url: String,
+    /// The approval page must be on this domain or under it.
+    domain: &'a str,
+}
+
 /// xAI: opencode `xai.ts` `device`/`poll`; the same values as OpenClaw's
 /// `xai-oauth.ts`, which finds them through discovery.
 fn xai_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
     let base = format!("{}/oauth2", ctx.ep.xai_auth);
-    let started = ctx.http.post_form(
-        &format!("{base}/device/code"),
-        &[("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE)],
-        &[],
-    )?;
+    device_grant(
+        ctx,
+        &DeviceGrant {
+            vendor: "xAI",
+            flow: FLOW_XAI,
+            client_id: XAI_CLIENT_ID,
+            ask: &[("scope", XAI_SCOPE)],
+            code_url: format!("{base}/device/code"),
+            token_url: format!("{base}/token"),
+            domain: "x.ai",
+        },
+    )
+}
+
+/// Docker: `docker login`'s device flow ([`crate::oauth`]), keeping the
+/// OAuth token instead of trading it for a PAT, which the inference gateway
+/// refuses.
+fn docker_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
+    let base = format!("{}/oauth", ctx.ep.docker_auth);
+    device_grant(
+        ctx,
+        &DeviceGrant {
+            vendor: "Docker",
+            flow: FLOW_DOCKER,
+            client_id: crate::oauth::CLIENT_ID,
+            ask: &[
+                ("audience", crate::oauth::AUDIENCE),
+                ("scope", DOCKER_SCOPE),
+            ],
+            code_url: format!("{base}/device/code"),
+            token_url: format!("{base}/token"),
+            domain: "docker.com",
+        },
+    )
+}
+
+fn device_grant(ctx: &Ctx<'_>, grant: &DeviceGrant<'_>) -> anyhow::Result<Credential> {
+    let vendor = grant.vendor;
+    let mut form = vec![("client_id", grant.client_id)];
+    form.extend_from_slice(grant.ask);
+    let started = ctx.http.post_form(&grant.code_url, &form, &[])?;
     if !started.ok() {
-        return Err(failed("requesting an xAI device code", &started));
+        return Err(failed(
+            &format!("requesting a device code from {vendor}"),
+            &started,
+        ));
     }
     let body = started.json();
     let text = |k: &str| {
@@ -1663,29 +1743,30 @@ fn xai_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
             .filter(|s| !s.is_empty())
     };
     let (Some(device_code), Some(user_code)) = (text("device_code"), text("user_code")) else {
-        bail!("xAI's device code reply was missing a field");
+        bail!("{vendor}'s device code reply was missing a field");
     };
     let url = text("verification_uri_complete")
         .or_else(|| text("verification_uri"))
-        .ok_or_else(|| anyhow!("xAI's device code reply had no verification URL"))?;
+        .ok_or_else(|| anyhow!("{vendor}'s device code reply had no verification URL"))?;
     let trusted = reqwest::Url::parse(url).ok().is_some_and(|u| {
         let host = u.host_str().unwrap_or("");
         let local = ctx.http.allow_http && u.scheme() == "http";
-        (u.scheme() == "https" || local)
-            && (host == "x.ai" || host.ends_with(".x.ai") || local)
-            && u.username().is_empty()
+        let on_domain = host
+            .strip_suffix(grant.domain)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
+        (u.scheme() == "https" || local) && (on_domain || local) && u.username().is_empty()
     });
-    anyhow::ensure!(trusted, "xAI returned an unexpected verification URL");
+    anyhow::ensure!(trusted, "{vendor} returned an unexpected verification URL");
     let interval = secs(body.get("interval"), DEFAULT_INTERVAL);
     let expires_in = secs(body.get("expires_in"), Duration::from_secs(300));
     show_code(ctx, url, user_code, expires_in);
 
     let tokens = poll_device(ctx, interval, expires_in, || {
         match ctx.http.post_form(
-            &format!("{base}/token"),
+            &grant.token_url,
             &[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", XAI_CLIENT_ID),
+                ("client_id", grant.client_id),
                 ("device_code", device_code),
             ],
             &[],
@@ -1699,9 +1780,9 @@ fn xai_device(ctx: &Ctx<'_>) -> anyhow::Result<Credential> {
     let refresh = tokens
         .refresh
         .clone()
-        .ok_or_else(|| anyhow!("xAI's reply had no refresh token; sign in again"))?;
+        .ok_or_else(|| anyhow!("{vendor}'s reply had no refresh token; sign in again"))?;
     Ok(Credential::OAuth(OAuth {
-        flow: FLOW_XAI.into(),
+        flow: grant.flow.into(),
         expires_ms: tokens.expires_ms(now_ms()),
         access: tokens.access,
         refresh,
