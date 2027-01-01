@@ -17,6 +17,7 @@ import {
 } from "react-native";
 
 import { columnWidths, isSafeUrl, parseInline, parseMarkdown, type Block, type Inline } from "@/lib/markdown";
+import { highlight, type CodeKind, type Piece } from "@/lib/highlight";
 import { font, radius, spacing, useTheme, type Palette } from "@/lib/theme";
 import { alert } from "@/lib/alert";
 
@@ -206,12 +207,35 @@ function Inlines({ nodes, c }: { nodes: Inline[]; c: Palette }) {
   );
 }
 
+/** Blocks longer than this stay one colour: colouring is linear, but the reply is still streaming. */
+const MAX_HIGHLIGHT = 20_000;
+
+function codeColor(c: Palette, kind: CodeKind): string | undefined {
+  switch (kind) {
+    case "comment":
+      return c.codeComment;
+    case "string":
+      return c.codeString;
+    case "number":
+      return c.codeNumber;
+    case "keyword":
+      return c.codeKeyword;
+    default:
+      return undefined;
+  }
+}
+
 function CodeBlock({ lang, text, c }: { lang: string; text: string; c: Palette }) {
   const [copied, setCopied] = useState(false);
   // Widths and offset, for the fade that says more code is out of view.
   const [box, setBox] = useState(0);
   const [inner, setInner] = useState(0);
   const [x, setX] = useState(0);
+  // The block is drawn again as a reply streams in; only re-scan when its text or language changes.
+  const pieces = useMemo<Piece[]>(
+    () => (text.length > MAX_HIGHLIGHT ? [{ text, kind: "plain" }] : highlight(text, lang)),
+    [text, lang],
+  );
   const copy = async () => {
     await Clipboard.setStringAsync(text);
     setCopied(true);
@@ -245,7 +269,14 @@ function CodeBlock({ lang, text, c }: { lang: string; text: string; c: Palette }
               padding: spacing.md,
             }}
           >
-            {text}
+            {pieces.map((piece, i) => {
+              const color = codeColor(c, piece.kind);
+              return (
+                <Text key={i} style={color ? { color } : undefined}>
+                  {piece.text}
+                </Text>
+              );
+            })}
           </Text>
         </ScrollView>
         {/* A fade at an edge with more code past it: the block scrolls sideways. */}
