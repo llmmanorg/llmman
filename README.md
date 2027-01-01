@@ -116,6 +116,8 @@ cargo install llmman    # build from source; needs Go 1.27.3+ (and LLVM on Windo
 **Upgrading:** an upgrade leaves a running daemon alone; it keeps its build
 until it is restarted, on reboot or by you, and the CLI works with any version.
 
+[Uninstall llmman](docs/uninstall.md) to remove the program and optionally its models.
+
 **Android** (the web UI over an on-device daemon, see [docs/android.md](docs/android.md)):
 `llmman-aarch64-linux-android.apk` from the [latest release](https://github.com/llmmanorg/llmman/releases/latest).
 
