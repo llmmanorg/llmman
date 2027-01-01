@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react-native";
+import { fireEvent, render, screen, act } from "@testing-library/react-native";
 import { Platform } from "react-native";
 
 import { MessageView } from "../MessageView";
@@ -97,4 +97,77 @@ it("keeps a stopped note visible without hover or focus", async () => {
     />,
   );
   expect(screen.getByText("Stopped")).toBeTruthy();
+});
+
+it("opens an attached image full size and closes it again", async () => {
+  await render(
+    <MessageView
+      message={{ role: "user", content: "look", at: 1, images: ["one", "two"] }}
+      live={false}
+      last={false}
+      phase="idle"
+    />,
+  );
+  expect(screen.queryByTestId("image-viewer")).toBeNull();
+  await fireEvent.press(screen.getByLabelText("Open your image 2"));
+  const viewer = screen.getByTestId("image-viewer");
+  expect((viewer.props as { source: { uri: string } }).source.uri).toBe("two");
+  await fireEvent.press(screen.getByLabelText("Close"));
+  expect(screen.queryByTestId("image-viewer")).toBeNull();
+});
+
+it("closes the viewer on backdrop press and web Escape", async () => {
+  type KeyEvt = { key: string; preventDefault: () => void; stopImmediatePropagation: () => void };
+  const listeners = new Set<(e: KeyEvt) => void>();
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      addEventListener: (type: string, fn: (e: KeyEvt) => void) => {
+        if (type === "keydown") listeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: (e: KeyEvt) => void) => {
+        if (type === "keydown") listeners.delete(fn);
+      },
+    },
+  });
+  try {
+    await render(
+      <MessageView
+        message={{ role: "user", content: "look", at: 1, images: ["one"] }}
+        live={false}
+        last={false}
+        phase="idle"
+      />,
+    );
+    await fireEvent.press(screen.getByLabelText("Open your image 1"));
+    expect(screen.getByTestId("image-viewer")).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText("Close the image"));
+    expect(screen.queryByTestId("image-viewer")).toBeNull();
+
+    await fireEvent.press(screen.getByLabelText("Open your image 1"));
+    expect(screen.getByTestId("image-viewer")).toBeTruthy();
+    let prevented = false;
+    let stopped = false;
+    await act(async () => {
+      for (const fn of listeners) {
+        fn({
+          key: "Escape",
+          preventDefault: () => {
+            prevented = true;
+          },
+          stopImmediatePropagation: () => {
+            stopped = true;
+          },
+        });
+      }
+    });
+    expect(prevented).toBe(true);
+    expect(stopped).toBe(true);
+    expect(screen.queryByTestId("image-viewer")).toBeNull();
+    expect(listeners.size).toBe(0);
+  } finally {
+    if (prev) Object.defineProperty(globalThis, "document", prev);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
 });
