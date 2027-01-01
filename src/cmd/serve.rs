@@ -78,12 +78,12 @@ use apierror::{Checked, Json};
 pub(crate) use backend::find_free_port;
 use backend::{
     backend_json, ds4_context_length, failed_for_memory, gguf_arm, gguf_engine_from_env,
-    gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
-    sglang_served_model_name, spawn_ds4_server, spawn_llama_server, spawn_mlx_server,
-    spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server, tail_child_output,
-    tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir, vllm_family_args,
-    vllm_max_model_len, vllm_omni_serve_args_from_env, vllm_serve_args_from_env, wait_for_ready,
-    GgufArm, GgufEngine, OutputTail, SafetensorsEngine, POLL_INTERVAL,
+    gguf_goes_to_ds4, llama_total_slots, ran_out_of_memory, safetensors_engine_from_env,
+    sglang_serve_args_from_env, sglang_served_model_name, spawn_ds4_server, spawn_llama_server,
+    spawn_mlx_server, spawn_sglang_server, spawn_vllm_omni_server, spawn_vllm_server,
+    tail_child_output, tail_llama_output, use_mlx_for_safetensors, use_mlx_for_safetensors_dir,
+    vllm_family_args, vllm_max_model_len, vllm_omni_serve_args_from_env, vllm_serve_args_from_env,
+    wait_for_ready, GgufArm, GgufEngine, OutputTail, SafetensorsEngine, POLL_INTERVAL,
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
@@ -660,6 +660,37 @@ impl Engine {
             Engine::Mlx | Engine::Ds4 | Engine::Speech => &[],
         }
     }
+}
+
+/// Which fallback, if any, an out-of-memory load tries next. Pure, so the
+/// order is testable without a GPU (issue #1180). `next_ctx` is already
+/// gated on the shrink budget, and `fallbacks` is false for engines whose
+/// llama-server-only fallbacks (split mode, smaller context) do not apply.
+#[derive(Debug, PartialEq, Eq)]
+enum OomStep {
+    EvictOthers,
+    RelaxSplitMode,
+    ShrinkCtx(u32),
+    GiveUp,
+}
+
+fn next_oom_step(
+    evicted_others: bool,
+    fallbacks: bool,
+    split_relaxed: bool,
+    split_mode: Option<&str>,
+    next_ctx: Option<u32>,
+) -> OomStep {
+    if !evicted_others {
+        return OomStep::EvictOthers;
+    }
+    if !fallbacks {
+        return OomStep::GiveUp;
+    }
+    if !split_relaxed && split_mode == Some("none") {
+        return OomStep::RelaxSplitMode;
+    }
+    next_ctx.map_or(OomStep::GiveUp, OomStep::ShrinkCtx)
 }
 
 /// A running inference backend: either a local `llama-server`/`vllm`/
@@ -3265,8 +3296,8 @@ async fn resolve_target(
     let mut split_mode_relaxed = false;
     let mut process;
     // Every piped child gets an output tail, for crash reasons and for
-    // what it says of its memory; only llama-server ones join the OOM
-    // retry loop below, whose fallbacks are llama-server flags.
+    // what it says of its memory; the arms that set `oom_retryable` also
+    // join the OOM retry loop below (see [`next_oom_step`]).
     let mut stderr_tail: Option<OutputTail>;
     let mut port = find_free_port()?;
     let user_llama_args = backend::llama_extra_args_from_env();
@@ -3511,6 +3542,10 @@ async fn resolve_target(
                     },
                 )?;
                 stderr_tail = Some(tail_child_output(&mut child));
+                // A containerised vLLM or SGLang that runs out of memory is
+                // retryable like llama-server: evict the idle models and
+                // try once more (issue #1180).
+                oom_retryable = true;
                 ModelProcess::Container(ociman, engine, child)
             }
             // Diffusers-layout models go to vLLM-Omni (`vllm serve --omni`),
@@ -3547,6 +3582,7 @@ async fn resolve_target(
                 let (child, tail) =
                     spawn_sglang_server(dir, port, model_ref, max_model_len, tuned_args).await?;
                 stderr_tail = Some(tail);
+                oom_retryable = true;
                 let pid = child.id();
                 ModelProcess::Local(Engine::Sglang, child, pid)
             }
@@ -3560,6 +3596,7 @@ async fn resolve_target(
                 let (child, tail) =
                     spawn_vllm_server(dir, port, model_ref, max_model_len, &family).await?;
                 stderr_tail = Some(tail);
+                oom_retryable = true;
                 let pid = child.id();
                 ModelProcess::Local(Engine::Vllm, child, pid)
             }
@@ -3569,6 +3606,10 @@ async fn resolve_target(
         };
 
         let tail = stderr_tail.as_ref();
+        // Split-mode and context-shrink are llama-server flags, so the retry
+        // below offers them only to that engine (and the mediagen workers
+        // that report as it), never to vLLM or SGLang (issue #1180).
+        let engine = process.engine();
         let default_draft = tuned.as_ref().is_some_and(|t| t.is_draft_by_default());
         let ready = tokio::select! {
             biased;
@@ -3617,7 +3658,7 @@ async fn resolve_target(
                 return Err(e.into());
             }
             Err(e) => {
-                let looks_oom = oom_retryable && failed_for_memory(&e);
+                let looks_oom = oom_retryable && ran_out_of_memory(&e, tail);
                 if !looks_oom {
                     // A container that only fails hardened (a store
                     // written with umask 077 behind `--cap-drop all`)
@@ -3659,59 +3700,74 @@ async fn resolve_target(
                 // anything about how this model itself gets loaded, by
                 // evicting every other idle-but-loaded model (mirrors
                 // Ollama's own "evict all other models and retry once").
-                if !evicted_others {
-                    evicted_others = true;
-                    if evict_other_models(state, model_ref).await {
-                        metrics::record_oom_retry(model_ref, metrics::OomRetry::EvictOthers);
-                        eprintln!(
-                            "[llmman] {model_ref} failed to load on port {port}, which looks like an out-of-memory error — evicted other loaded models and retrying: {:#}",
-                            e
-                        );
-                        port = find_free_port()?;
-                        continue;
-                    }
-                }
-
-                // A hard LLMMAN_SCHED_SPREAD=0 (--split-mode none)
-                // restriction can itself be why this looks OOM — the
-                // model simply doesn't fit on one GPU at all, which no
-                // amount of ctx-size shrinking below would fix. Lift it
-                // before falling back to shrinking.
-                if !split_mode_relaxed && split_mode == Some("none") {
-                    split_mode_relaxed = true;
-                    split_mode = Some("layer");
-                    metrics::record_oom_retry(model_ref, metrics::OomRetry::SplitMode);
-                    eprintln!(
-                        "[llmman] {model_ref} failed to load on port {port} with --split-mode none, which looks like an out-of-memory error — retrying with --split-mode layer (spread across every GPU) instead of failing outright: {:#}",
-                        e
-                    );
-                    port = find_free_port()?;
-                    continue;
-                }
-
                 // Only auto-shrink a ctx-size this daemon picked itself —
                 // silently overriding an explicit LLMMAN_CONTEXT_LENGTH
                 // would ignore the user's own stated choice (mirrors
                 // Ollama's own numCtxAuto gate on
-                // reduceAutoNumCtxForLoadOOM).
+                // reduceAutoNumCtxForLoadOOM). Which fallback comes next
+                // lives in [`next_oom_step`], so the order is testable
+                // without a GPU (issue #1180).
                 let can_shrink = !ctx_explicit && shrink_attempts < MAX_CTX_SHRINK_ATTEMPTS;
-                let Some(next) = can_shrink
-                    .then(|| ctx_size.and_then(next_ctx_size_after_oom))
-                    .flatten()
-                else {
-                    return Err(e.into());
-                };
-                eprintln!(
-                    "[llmman] {model_ref} failed to load on port {port}, which looks like an out-of-memory error — retrying with --ctx-size {next} (was {}): {:#}",
-                    ctx_size
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "model default".to_string()),
-                    e
-                );
-                ctx_size = Some(next);
-                shrink_attempts += 1;
-                metrics::record_oom_retry(model_ref, metrics::OomRetry::CtxShrink);
-                port = find_free_port()?;
+                loop {
+                    let next = can_shrink
+                        .then(|| ctx_size.and_then(next_ctx_size_after_oom))
+                        .flatten();
+                    match next_oom_step(
+                        evicted_others,
+                        engine == Engine::LlamaServer,
+                        split_mode_relaxed,
+                        split_mode,
+                        next,
+                    ) {
+                        OomStep::GiveUp => return Err(e.into()),
+                        OomStep::EvictOthers => {
+                            evicted_others = true;
+                            if evict_other_models(state, model_ref).await {
+                                metrics::record_oom_retry(
+                                    model_ref,
+                                    metrics::OomRetry::EvictOthers,
+                                );
+                                eprintln!(
+                                    "[llmman] {model_ref} failed to load on port {port}, which looks like an out-of-memory error — evicted other loaded models and retrying: {:#}",
+                                    e
+                                );
+                                port = find_free_port()?;
+                                break;
+                            }
+                        }
+                        // A hard LLMMAN_SCHED_SPREAD=0 (--split-mode none)
+                        // restriction can itself be why this looks OOM —
+                        // the model simply doesn't fit on one GPU at all,
+                        // which no amount of ctx-size shrinking would fix.
+                        // Lift it before falling back to shrinking.
+                        OomStep::RelaxSplitMode => {
+                            split_mode_relaxed = true;
+                            split_mode = Some("layer");
+                            metrics::record_oom_retry(model_ref, metrics::OomRetry::SplitMode);
+                            eprintln!(
+                                "[llmman] {model_ref} failed to load on port {port} with --split-mode none, which looks like an out-of-memory error — retrying with --split-mode layer (spread across every GPU) instead of failing outright: {:#}",
+                                e
+                            );
+                            port = find_free_port()?;
+                            break;
+                        }
+                        OomStep::ShrinkCtx(next) => {
+                            eprintln!(
+                                "[llmman] {model_ref} failed to load on port {port}, which looks like an out-of-memory error — retrying with --ctx-size {next} (was {}): {:#}",
+                                ctx_size
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "model default".to_string()),
+                                e
+                            );
+                            ctx_size = Some(next);
+                            shrink_attempts += 1;
+                            metrics::record_oom_retry(model_ref, metrics::OomRetry::CtxShrink);
+                            port = find_free_port()?;
+                            break;
+                        }
+                    }
+                }
+                continue;
             }
         }
     }

@@ -144,7 +144,8 @@ See [Hugging Face token](configuration.md#hugging-face-token).
 ValueError: Free memory on device cuda:0 (111.64/121.89 GiB) on startup is less than desired GPU memory utilization (0.92, 112.14 GiB)
 ```
 
-vLLM reserves a share of the GPU's memory, and other programs already use part of it. Close them,
+vLLM reserves a share of the GPU's memory, and other programs already use part of it. (llmman has
+already unloaded its own idle models and tried once more.) Close them,
 or [restart the server](#restart-the-server-with-a-setting) with a smaller share:
 
 ```sh

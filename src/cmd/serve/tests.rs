@@ -14904,3 +14904,33 @@ fn port_in_use_message_names_running_llmman_other_program_or_unclear_listener() 
         "{unclear_tls}"
     );
 }
+
+#[test]
+fn the_oom_fallback_order_is_evict_then_split_then_shrink() {
+    use super::{next_oom_step, OomStep};
+    // First: free the other models, whatever else is set.
+    assert_eq!(
+        next_oom_step(false, true, false, None, Some(4096)),
+        OomStep::EvictOthers
+    );
+    // Engines without the llama-server fallbacks stop after evicting.
+    assert_eq!(
+        next_oom_step(true, false, false, Some("none"), Some(4096)),
+        OomStep::GiveUp
+    );
+    // A hard --split-mode none is lifted before shrinking.
+    assert_eq!(
+        next_oom_step(true, true, false, Some("none"), Some(4096)),
+        OomStep::RelaxSplitMode
+    );
+    // Once split mode is relaxed (or was never "none"), shrink.
+    assert_eq!(
+        next_oom_step(true, true, true, Some("layer"), Some(4096)),
+        OomStep::ShrinkCtx(4096)
+    );
+    // Nothing left to change: surface the error.
+    assert_eq!(
+        next_oom_step(true, true, true, Some("layer"), None),
+        OomStep::GiveUp
+    );
+}
