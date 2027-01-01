@@ -29,6 +29,33 @@ Windows is not supported except through `sbx`.
 machine's `llmman`, which a sandbox does not have. See
 [optimizers.md](optimizers.md).
 
+## First time with sbx
+
+Without a name, `llmman launch <integration> --sandbox` uses `sbx` (Docker
+Sandboxes). On a machine that has never used it, the first launch stops at
+"sbx is not installed". This section goes from zero to a sandboxed launch;
+Docker's own page has the full detail:
+<https://docs.docker.com/sandboxes-cli/install/>
+
+1. Install `sbx`:
+   - macOS: `brew trust docker/tap`, then `brew install docker/tap/sbx`.
+   - Windows 11: `winget install -h Docker.sbx`.
+   - Linux: follow the steps on Docker's page; it needs KVM.
+2. Sign in once: `sbx login`.
+3. Turn on model choice. It is still experimental, and off by default:
+
+   ```sh
+   sbx settings set platform.allowExperimentalFeatures true
+   sbx settings set feature.model true
+   ```
+
+4. Launch with a model: `llmman launch claude --model qwen3.8 --sandbox`.
+
+Docker lists model choice for Claude Code, Codex and OpenCode only. And
+because `sbx` serves the model itself (see [Per-sandbox
+notes](#per-sandbox-notes) below), a model you have already pulled with
+llmman may be downloaded again inside the sandbox.
+
 ## What the integration can reach
 
 The **workspace** is the Git work tree containing the current directory,
