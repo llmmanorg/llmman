@@ -4,8 +4,8 @@
     python3 desktop/generate-assets.py [OUT_DIR]      # default ./assets-out
 
 The PNGs are not kept in git. Upload them to the docs-assets release, then copy
-the printed sha256s into the pins in desktop/build.rs (tray-*),
-packaging/desktop-dmg.sh (icon-512) and packaging/desktop-msix.ps1 (logos).
+the printed sha256s into the pins in packaging/desktop-dmg.sh (icon-512) and
+packaging/desktop-msix.ps1 (logos). The tray icon is drawn from the mark itself.
 """
 
 import hashlib
@@ -20,8 +20,6 @@ URL = "https://github.com/llmmanorg/llmman/releases/download/docs-assets/llmman-
 SHA256 = "c6036711a349dc8f8b2b4405be90b342b477dbcf4a7d95eb7d05b42702a241d5"
 
 OUTPUTS = {
-    "llmman-desktop-tray-32.png": 32,  # in the binary
-    "llmman-desktop-tray-64.png": 64,  # in the binary
     "llmman-desktop-icon-512.png": 512,  # the .icns source
     "llmman-desktop-Square44x44Logo.png": 44,  # MSIX logos
     "llmman-desktop-Square150x150Logo.png": 150,

@@ -1,10 +1,11 @@
 //! llmman's tray icon: a left click opens the web UI, the menu has Open
-//! llmman, Show log and Quit, and `llmman serve` is kept running behind it.
+//! and Quit, and `llmman serve` is kept running behind it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod daemon;
 mod icon;
+mod motion;
 #[cfg(target_os = "linux")]
 mod sni;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

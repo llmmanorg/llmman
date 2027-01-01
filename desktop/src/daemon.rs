@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const IDLE: &str = "llmman";
-const STARTING: &str = "llmman (starting...)";
-const FAILED: &str = "llmman (could not start, see Show log)";
+pub const STARTING: &str = "llmman (starting...)";
+const FAILED: &str = "llmman (could not start, click to try again)";
 
 const LOG: &str = "-serve.log";
 
@@ -261,16 +261,6 @@ fn outcome(up: bool, stopped: bool) -> Option<&'static str> {
         (true, _) => Some(IDLE),
         (false, true) => None,
         (false, false) => Some(FAILED),
-    }
-}
-
-/// Opens the log of our last `llmman serve`, if there is one.
-pub fn show_log() {
-    let log = temp_file(LOG);
-    if log.exists()
-        && let Err(e) = open::that_detached(log)
-    {
-        eprintln!("llmman-desktop: could not open the log: {e}");
     }
 }
 
