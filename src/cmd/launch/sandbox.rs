@@ -1546,14 +1546,16 @@ fn nvx_warn_unwritable(user: &str, dir: &Path) {
 }
 
 /// SQLite in WAL mode hangs on `nvx`'s `virtio-fs` mounts, so opencode's
-/// database goes to the guest's own `/tmp` (session history ends with the VM).
-/// Preserves an `OPENCODE_DB` already placed in the guest environment map
-/// (`OPENCODE_DB` is not in `PASSTHROUGH_ENV`).
-fn nvx_redirect_opencode_db(bin: &Path, env: &mut BTreeMap<String, String>) {
-    if bin.file_name() == Some(std::ffi::OsStr::new("opencode")) {
-        env.entry("OPENCODE_DB".to_string())
-            .or_insert_with(|| "/tmp/opencode.db".to_string());
-    }
+/// and Kilo's databases go to the guest's own `/tmp` (session history ends with
+/// the VM). Preserves a variable already placed in the guest environment map
+/// (neither is in `PASSTHROUGH_ENV`).
+fn nvx_redirect_db(bin: &Path, env: &mut BTreeMap<String, String>) {
+    let (var, db) = match bin.file_name().and_then(|name| name.to_str()) {
+        Some("opencode") => ("OPENCODE_DB", "/tmp/opencode.db"),
+        Some("kilo") => ("KILO_DB", "/tmp/kilo.db"),
+        _ => return,
+    };
+    env.entry(var.to_string()).or_insert_with(|| db.to_string());
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -2011,7 +2013,7 @@ fn run_nvx_with(
     }
     // Under HOME too: a custom location is not the agent's default.
     nvx_apply_state_env(&active.integration, &mounts.mounted_state, &mut env_map);
-    nvx_redirect_opencode_db(bin, &mut env_map);
+    nvx_redirect_db(bin, &mut env_map);
     let json = nvx_env_json(&env_map)?;
     let env_file = super::models::write_in_private_dir("nvx-env", "json", &json)?;
     let workdir = workdir
@@ -3302,16 +3304,19 @@ mod tests {
     }
 
     #[test]
-    fn nvx_redirects_only_opencode_db_and_keeps_an_override() {
+    fn nvx_redirects_only_opencode_and_kilo_dbs_and_keeps_an_override() {
         let mut env = BTreeMap::new();
-        nvx_redirect_opencode_db(Path::new("/usr/bin/claude"), &mut env);
-        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode.sh"), &mut env);
+        nvx_redirect_db(Path::new("/usr/bin/claude"), &mut env);
+        nvx_redirect_db(Path::new("/usr/bin/opencode.sh"), &mut env);
         assert!(env.is_empty());
-        nvx_redirect_opencode_db(Path::new("/usr/bin/opencode"), &mut env);
+        nvx_redirect_db(Path::new("/usr/bin/opencode"), &mut env);
         assert_eq!(env["OPENCODE_DB"], "/tmp/opencode.db");
         env.insert("OPENCODE_DB".to_string(), "/x.db".to_string());
-        nvx_redirect_opencode_db(Path::new("opencode"), &mut env);
+        nvx_redirect_db(Path::new("opencode"), &mut env);
         assert_eq!(env["OPENCODE_DB"], "/x.db");
+        assert!(!env.contains_key("KILO_DB"));
+        nvx_redirect_db(Path::new("/usr/bin/kilo"), &mut env);
+        assert_eq!(env["KILO_DB"], "/tmp/kilo.db");
     }
 
     #[test]

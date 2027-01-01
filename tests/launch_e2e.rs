@@ -5,7 +5,7 @@
 //! from the bare short name the same way `llmman launch`/`pull` always
 //! resolve one, see `shortnames::resolve`), a real
 //! `llama-server` backing it, and the real third-party CLI under test
-//! (`claude`, `agy`, `opencode`, `pi`, `omp`, `codex`, `copilot`, `droid`, `cline`,
+//! (`claude`, `agy`, `opencode`, `kilo`, `pi`, `omp`, `codex`, `copilot`, `droid`, `cline`,
 //! `grok`, `qwen`, `hermes`,
 //! `openclaw`, `dsh`, `goose`, `vibe`, `muse`) — not mocks. The one exception is
 //! [`launch_goose_desktop_env`]: Goose Desktop is a GUI with no headless
@@ -1583,6 +1583,24 @@ fn launch_opencode_with_model() {
         "opencode",
         &["run", PROMPT, "--print-logs", "--log-level", "DEBUG"],
     );
+}
+
+#[test]
+fn launch_kilo_with_model() {
+    eprintln!("[test] launch_kilo_with_model: acquiring SERIAL");
+    let _guard = lock_serial();
+    eprintln!("[test] launch_kilo_with_model: acquired SERIAL");
+    if !on_path("llama-server") {
+        eprintln!("skipping: llama-server not on PATH (required to serve any model)");
+        return;
+    }
+    if !on_path("kilo") {
+        eprintln!("skipping: kilo not on PATH — npm install -g @kilocode/cli");
+        return;
+    }
+
+    // `run <message>`: Kilo's non-interactive one-shot mode, as opencode's.
+    launch_and_assert_strict("kilo", &["run", PROMPT]);
 }
 
 #[test]
