@@ -37,6 +37,7 @@ use crate::metrics::{self, UnloadReason};
 use crate::reasoning::{resolve_think, upstream_params, Facts, Request, Target as ReasoningTarget};
 use crate::storage::OciStore;
 use crate::wire::ollama as wire_ollama;
+use crate::wire::Dialect;
 
 /// Ollama's GET /api/version, extended with this daemon's own identity —
 /// executable path (canonicalized at startup) and pid — so a client can
@@ -1816,7 +1817,13 @@ pub(super) async fn handle_ollama_chat(
     let started = Instant::now();
     let opening = req.messages.iter().find(|m| m.role != "system");
     let opts = LoadOptions {
-        session: aggregation::session(&state, &headers, None, opening.map(|m| &m.content)),
+        session: aggregation::session(
+            &state,
+            &headers,
+            Some(Dialect::Ollama),
+            None,
+            opening.map(|m| &m.content),
+        ),
         stays: req.messages.is_empty(),
         ..opt_load_options(&req.options)
     };
@@ -1996,7 +2003,7 @@ pub(super) async fn handle_ollama_generate(
     let model_ref = req.model.clone();
     let started = Instant::now();
     let opts = LoadOptions {
-        session: aggregation::session(&state, &headers, None, None::<()>),
+        session: aggregation::session(&state, &headers, Some(Dialect::Ollama), None, None::<()>),
         stays: req.prompt.is_empty(),
         ..opt_load_options(&req.options)
     };

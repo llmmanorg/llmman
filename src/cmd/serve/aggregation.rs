@@ -35,6 +35,7 @@ use super::{AppError, AppState, LoadOptions, PeerTarget, StatusCode, Target, Tas
 use crate::hf::pull::is_stale_stored_model;
 use crate::metrics::{self, ForwardReason};
 use crate::storage::{default_tag, split_ref_revision, OciStore};
+use crate::wire::{agents, Dialect};
 
 /// Marks a request forwarded by a peer: answer for this node alone.
 pub(super) const HOP: &str = "x-llmman-hop";
@@ -61,13 +62,13 @@ const REPLICA_RETRY: Duration = Duration::from_secs(60);
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_SESSIONS: usize = 4096;
 
-/// Where agents name their conversation: Claude Code, opencode (1.x sends
-/// only the second), Codex (now and before).
-const SESSION_HEADERS: [&str; 5] = [
-    "x-claude-code-session-id",
-    super::OPENCODE_SESSION_HEADER,
-    "x-session-affinity",
-    "session-id",
+/// Where clients that [`agents::identify`] cannot place name their
+/// conversation, the first one sent winning.
+const UNPLACED_SESSION_HEADERS: [&str; 5] = [
+    agents::CLAUDE_CODE_SESSION_HEADER,
+    agents::OPENCODE_SESSION_HEADER,
+    agents::SESSION_AFFINITY_HEADER,
+    agents::CODEX_SESSION_HEADER,
     "session_id",
 ];
 
@@ -609,19 +610,21 @@ fn choose(copies: &[Copy], bound: Option<At>) -> Option<Copy> {
 /// the client's own session id, if it sends one, with the first message that
 /// is not a system prompt, which tells an agent's subagents apart. System
 /// prompts are left out as some change on every request. `None` when nothing
-/// identifies it, or when this node routes nowhere.
+/// identifies it, or when this node routes nowhere. `dialect` is as in
+/// [`agents::Agent::session`].
 pub(super) fn session(
     state: &AppState,
     headers: &HeaderMap,
+    dialect: Option<Dialect>,
     cache_key: Option<&str>,
     opening: Option<impl Serialize>,
 ) -> Option<u64> {
     if !aggregates(state, headers) {
         return None;
     }
-    let header = SESSION_HEADERS.iter().find_map(|name| headers.get(*name));
-    let id = header
-        .map(|v| v.as_bytes())
+    let id = agents::identify(headers, dialect)
+        .map(|s| s.id.as_bytes())
+        .or_else(|| unplaced_session(headers))
         .or(cache_key.map(str::as_bytes));
     let opening = opening.and_then(|o| serde_json::to_value(o).ok());
     if id.is_none() && opening.is_none() {
@@ -635,8 +638,21 @@ pub(super) fn session(
     Some(hasher.finish())
 }
 
+/// The conversation named by a client no agent's rule places, whatever the
+/// value is: a wrong guess here costs a prompt cache, nothing else.
+fn unplaced_session(headers: &HeaderMap) -> Option<&[u8]> {
+    let mut sent = UNPLACED_SESSION_HEADERS.iter();
+    sent.find_map(|name| headers.get(*name))
+        .map(|v| v.as_bytes())
+}
+
 /// [`session`] of a chat completion, Responses or Messages body.
-pub(super) fn body_session(state: &AppState, headers: &HeaderMap, body: &Value) -> Option<u64> {
+pub(super) fn body_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    dialect: Option<Dialect>,
+    body: &Value,
+) -> Option<u64> {
     let messages = [&body["messages"], &body["input"]]
         .into_iter()
         .find_map(Value::as_array);
@@ -649,7 +665,8 @@ pub(super) fn body_session(state: &AppState, headers: &HeaderMap, body: &Value) 
         .map(|m| &m["content"])
         .or(Some(&body["input"]).filter(|i| i.is_string()))
         .filter(|c| !c.is_null());
-    session(state, headers, body["prompt_cache_key"].as_str(), content)
+    let cache_key = body["prompt_cache_key"].as_str();
+    session(state, headers, dialect, cache_key, content)
 }
 
 /// Hashes what a message says, not how it is written: a text part is its
@@ -1513,7 +1530,7 @@ mod tests {
     async fn a_conversation_is_known_by_its_opening() {
         let state = state_with(vec![Node::default()], |_| {}).await;
         let none = HeaderMap::new();
-        let key = |headers: &HeaderMap, body: Value| body_session(&state, headers, &body);
+        let key = |headers: &HeaderMap, body: Value| body_session(&state, headers, None, &body);
         let first = serde_json::json!({ "messages": [
             { "role": "system", "content": "build 1" },
             { "role": "user", "content": [
@@ -1555,7 +1572,7 @@ mod tests {
 
         let session = |id: &str| {
             HeaderMap::from_iter([(
-                axum::http::HeaderName::from_static("x-claude-code-session-id"),
+                axum::http::HeaderName::from_static(agents::CLAUDE_CODE_SESSION_HEADER),
                 id.parse().unwrap(),
             )])
         };
@@ -1566,7 +1583,104 @@ mod tests {
         assert_eq!(key(&none, serde_json::json!({ "prompt": "hi" })), None);
 
         let alone = AppState(Arc::new(test_inner(std::env::temp_dir())));
-        assert_eq!(body_session(&alone, &none, &first), None, "nowhere to go");
+        assert_eq!(
+            body_session(&alone, &none, None, &first),
+            None,
+            "nowhere to go"
+        );
+    }
+
+    /// The key of a request with only these headers, on `state`.
+    fn header_key(
+        state: &AppState,
+        dialect: Option<Dialect>,
+        sent: &[(&'static str, &[u8])],
+    ) -> Option<u64> {
+        let headers = sent.iter().map(|(name, value)| {
+            let value = axum::http::HeaderValue::from_bytes(value).unwrap();
+            (axum::http::HeaderName::from_static(name), value)
+        });
+        // `collect` would keep the last of a repeated header.
+        let mut map = HeaderMap::new();
+        headers.for_each(|(name, value)| {
+            map.append(name, value);
+        });
+        session(state, &map, dialect, None, None::<()>)
+    }
+
+    /// A client without an agent's marker is still known by any one of the
+    /// headers, and by the first of several.
+    #[tokio::test]
+    async fn an_unplaced_client_is_known_by_the_header_it_sends() {
+        let state = state_with(vec![Node::default()], |_| {}).await;
+        let key = |sent: &[(&'static str, &[u8])]| header_key(&state, None, sent);
+        let known = key(&[("session_id", b"a")]);
+        assert!(known.is_some());
+        assert_eq!(key(&[]), None);
+        assert_eq!(key(&[("x-session-id", b"a")]), None);
+        let order = [
+            "x-claude-code-session-id",
+            "x-opencode-session",
+            "x-session-affinity",
+            "session-id",
+            "session_id",
+        ];
+        for (i, name) in order.into_iter().enumerate() {
+            assert_eq!(key(&[(name, b"a")]), known, "{name}");
+            assert_ne!(key(&[(name, b"b")]), known, "{name}");
+            for later in &order[i + 1..] {
+                assert_eq!(key(&[(later, b"b"), (name, b"a")]), known, "{name} {later}");
+            }
+        }
+        // No identity for the library, a conversation all the same.
+        let long = [b'x'; agents::MAX_SESSION_BYTES + 1];
+        for odd in [&b"a,b"[..], b"a\xff", &long] {
+            for name in order {
+                assert!(key(&[(name, odd)]).is_some(), "{name}");
+                assert_ne!(key(&[(name, odd)]), known, "{name}");
+            }
+        }
+        let twice: [(_, &[u8]); 2] = [("session-id", b"a"), ("session-id", b"b")];
+        assert_eq!(key(&twice), known);
+    }
+
+    /// An agent's own header comes before a stray one; where two agents
+    /// could be meant, the order of the headers decides.
+    #[tokio::test]
+    async fn a_known_agents_session_comes_first() {
+        let state = state_with(vec![Node::default()], |_| {}).await;
+        let known = header_key(&state, None, &[("session_id", b"a")]);
+        let key = |dialect, sent: &[(&'static str, &[u8])]| header_key(&state, dialect, sent);
+        let chat = Some(Dialect::OpenAi);
+        let codex = ("originator", &b"codex_exec"[..]);
+        let pi = ("user-agent", &b"pi/1"[..]);
+        let (own, stray) = (("session-id", &b"a"[..]), ("x-session-affinity", &b"b"[..]));
+        assert_eq!(key(None, &[codex, stray, own]), known);
+        assert_ne!(key(None, &[stray, own]), known);
+
+        let affinity = ("x-session-affinity", &b"a"[..]);
+        let other = ("x-opencode-session", &b"b"[..]);
+        assert_eq!(key(chat, &[pi, other, affinity]), known);
+        let responses = Some(Dialect::Responses);
+        assert_ne!(key(responses, &[pi, other, affinity]), known);
+        // Pi keeps its node from one API to the next.
+        assert_eq!(key(responses, &[pi, affinity]), known);
+
+        // OpenCode keeps its node whichever header names the conversation.
+        let opencode = ("user-agent", &b"opencode/1"[..]);
+        let named = ("x-opencode-session", &b"a"[..]);
+        for dialect in [None, chat, responses] {
+            assert_eq!(key(dialect, &[named]), known);
+            assert_eq!(key(dialect, &[opencode, named]), known);
+            assert_eq!(key(dialect, &[opencode, affinity]), known);
+            assert_eq!(key(dialect, &[opencode, named, affinity]), known);
+            // Two ids: the order of the headers decides.
+            assert_eq!(key(dialect, &[opencode, named, stray]), known);
+        }
+
+        let claude = ("x-claude-code-session-id", &b"a"[..]);
+        let codex_b = ("session-id", &b"b"[..]);
+        assert_eq!(key(None, &[codex, codex_b, claude]), known);
     }
 
     // -- further copies -------------------------------------------------------

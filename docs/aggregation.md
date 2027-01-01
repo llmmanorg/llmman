@@ -164,10 +164,11 @@ conversation moves, and stays where it went. For a conversation held by a
 peer, that peer alone is asked first.
 
 A conversation is recognized by the session id its agent sends (Claude
-Code and Codex do) or `prompt_cache_key`, if any, together with its first
-message that is not a system prompt. Only a hash of these is kept, in
-memory, for the 4096 latest conversations, and it counts for half an hour
-after the last request.
+Code, Codex and OpenCode do, and Pi when its session affinity setting is
+on) or `prompt_cache_key`, if any, together with its first message that is
+not a system prompt. Only a hash of these is kept, in memory, for the 4096
+latest conversations, and it counts for half an hour after the last
+request.
 
 ## Seeing the aggregation
 

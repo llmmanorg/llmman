@@ -392,9 +392,14 @@ pub(super) async fn proxy_openai_generation(
 ) -> Result<Response, AppError> {
     let req = parse_openai_request(&body)?;
     let model_ref = req["model"].as_str().unwrap_or("").to_string();
+    let dialect = match llama_path {
+        CHAT_COMPLETIONS_ROUTE => Some(Dialect::OpenAi),
+        RESPONSES_ROUTE => Some(Dialect::Responses),
+        _ => None,
+    };
     let opts = LoadOptions {
-        session: aggregation::body_session(state, headers, &req),
-        completion: !matches!(llama_path, CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE),
+        session: aggregation::body_session(state, headers, dialect, &req),
+        completion: dialect.is_none(),
         ..LoadOptions::default()
     };
     let limits: &[&str] = match llama_path {
@@ -1796,7 +1801,7 @@ pub(super) async fn handle_infill(
     }
     let model = route_model(&headers, model_ref, &INFILL)?;
     let opts = LoadOptions {
-        session: aggregation::body_session(&state, &headers, &req),
+        session: aggregation::body_session(&state, &headers, None, &req),
         ..LoadOptions::default()
     };
     // A speech model, or a cold one another engine would serve, is refused

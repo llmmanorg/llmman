@@ -34,6 +34,7 @@ use crate::modelpack::{resolve_model, ModelPath};
 use crate::providers::Wire;
 use crate::sources::torrent::reference::Fetch;
 use crate::storage::OciStore;
+use crate::wire::agents::OPENCODE_SESSION_HEADER;
 use crate::wire::anthropic as upstream_anthropic;
 
 mod aggregation;
@@ -2341,9 +2342,6 @@ impl Target {
 const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 
 const CHAT_INPUT_TOKENS_ROUTE: &str = "/v1/chat/completions/input_tokens";
-
-/// The header opencode's Go gateway routes a conversation by.
-const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// The caller's own [`OPENCODE_SESSION_HEADER`], trimmed; `None` when it is
 /// absent or empty.

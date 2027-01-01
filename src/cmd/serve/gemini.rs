@@ -23,6 +23,7 @@ use crate::wire::gemini::{
     GeminiMethod, GeminiRequest, StreamConverter,
 };
 use crate::wire::sse::data_payload;
+use crate::wire::Dialect;
 
 // -- Gemini /v1beta/models/<model>:<method> --------------------------------
 
@@ -131,7 +132,7 @@ async fn answer_gemini(
         .map_err(|error| AppError::status(StatusCode::BAD_REQUEST, error.to_string()))?;
     let opening = req.contents.first().map(|c| &c.parts);
     let opts = LoadOptions {
-        session: aggregation::session(state, headers, None, opening),
+        session: aggregation::session(state, headers, Some(Dialect::Gemini), None, opening),
         ..LoadOptions::default()
     };
     send_with_hybrid_fallback(
