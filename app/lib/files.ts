@@ -96,21 +96,197 @@ const LANGUAGES: Record<string, string> = {
 /** Names with no extension that are text. */
 const NAMED: Record<string, string> = { dockerfile: "dockerfile", makefile: "makefile", readme: "" };
 
+/** Extensions of well-known binary files: documents, images, audio, video, archives and programs. */
+const BINARY_EXTENSIONS = new Set([
+  "pdf",
+  "doc",
+  "docx",
+  "docm",
+  "dotx",
+  "xls",
+  "xlsx",
+  "xlsm",
+  "xlsb",
+  "ppt",
+  "pptx",
+  "pptm",
+  "pps",
+  "ppsx",
+  "odt",
+  "ods",
+  "odp",
+  "odg",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "tif",
+  "tiff",
+  "heic",
+  "heif",
+  "avif",
+  "psd",
+  "mp3",
+  "wav",
+  "ogg",
+  "oga",
+  "opus",
+  "flac",
+  "aac",
+  "m4a",
+  "wma",
+  "aiff",
+  "aif",
+  "mid",
+  "midi",
+  "mp4",
+  "m4v",
+  "mov",
+  "avi",
+  "mkv",
+  "webm",
+  "wmv",
+  "flv",
+  "mpg",
+  "mpeg",
+  "3gp",
+  "3g2",
+  "ogv",
+  "zip",
+  "rar",
+  "7z",
+  "tar",
+  "gz",
+  "gzip",
+  "bz2",
+  "bzip2",
+  "xz",
+  "lzma",
+  "zst",
+  "zstd",
+  "lz4",
+  "tgz",
+  "tbz2",
+  "txz",
+  "jar",
+  "war",
+  "ear",
+  "apk",
+  "ipa",
+  "deb",
+  "rpm",
+  "dmg",
+  "iso",
+  "cab",
+  "exe",
+  "dll",
+  "so",
+  "dylib",
+  "com",
+  "msi",
+  "sys",
+  "drv",
+  "ocx",
+  "cpl",
+  "scr",
+  "appimage",
+  "class",
+  "pyc",
+  "pyo",
+  "pyd",
+  "wasm",
+  "o",
+  "a",
+  "elf",
+  "dex",
+]);
+
+/** Application MIME types that are binary. */
+const BINARY_MIME_TYPES = new Set([
+  "application/java-archive",
+  "application/zip",
+  "application/x-zip-compressed",
+  "application/gzip",
+  "application/x-gzip",
+  "application/wasm",
+  "application/x-msdownload",
+  "application/x-msdos-program",
+  "application/x-executable",
+  "application/x-sharedlib",
+  "application/x-mach-binary",
+  "application/x-dosexec",
+  "application/x-elf",
+  "application/x-msi",
+  "application/x-apple-diskimage",
+  "application/x-iso9660-image",
+  "application/x-rar-compressed",
+  "application/x-rar",
+  "application/x-7z-compressed",
+  "application/x-bzip2",
+  "application/x-xz",
+  "application/x-tar",
+  "application/x-compress",
+  "application/zstd",
+  "application/x-zstd",
+  "application/x-pdf",
+]);
+
 function extensionOf(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? name;
   const dot = base.lastIndexOf(".");
   return dot > 0 ? base.slice(dot + 1).toLowerCase() : base.toLowerCase();
 }
 
-/** Whether a file is one this app reads as text, from its name and (when it has one) its type. */
-export function isTextFile(name: string, mimeType?: string | null): boolean {
+/** Text MIME types that would otherwise match a broad binary media or vendor rule. */
+const TEXT_MIME_TYPES = new Set([
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "audio/mpegurl",
+  "audio/x-mpegurl",
+]);
+
+function mimeOf(mimeType?: string | null): string {
+  return (mimeType ?? "").split(";")[0]!.trim().toLowerCase();
+}
+
+function isBinaryMime(mimeType: string): boolean {
+  if (!mimeType) return false;
+  if (mimeType === "image/svg+xml") return false;
+  if (/^(?:image|audio|video)\//.test(mimeType)) return true;
+  if (mimeType === "application/pdf" || mimeType === "application/msword") return true;
   if (
-    mimeType &&
-    (mimeType.startsWith("text/") || /^application\/(json|xml|x-yaml|yaml|toml)/.test(mimeType))
+    /^application\/vnd\.(?:ms-|openxmlformats-officedocument\.|oasis\.opendocument\.|apple\.|rar$|android\.package-archive$|microsoft\.portable-executable$)/.test(
+      mimeType,
+    )
   )
     return true;
+  return BINARY_MIME_TYPES.has(mimeType);
+}
+
+function hasBinaryExtension(name: string): boolean {
+  const base = name.split(/[\\/]/).pop() ?? name;
+  return base.lastIndexOf(".") > 0 && BINARY_EXTENSIONS.has(extensionOf(name));
+}
+
+/** Whether a file's name or type says it is text. */
+export function isKnownText(name: string, mimeType?: string | null): boolean {
   const ext = extensionOf(name);
-  return ext in LANGUAGES || ext in NAMED;
+  if (ext in LANGUAGES || ext in NAMED) return true;
+  if (hasBinaryExtension(name)) return false;
+  const mime = mimeOf(mimeType);
+  return (
+    mime.startsWith("text/") ||
+    TEXT_MIME_TYPES.has(mime) ||
+    /^application\/(json|xml|x-yaml|yaml|toml)/.test(mime)
+  );
+}
+
+/** Whether a file may be read as text, from its name and (when it has one) its type. Unknown names pass so the content can decide. */
+export function isTextFile(name: string, mimeType?: string | null): boolean {
+  return isKnownText(name, mimeType) || (!hasBinaryExtension(name) && !isBinaryMime(mimeOf(mimeType)));
 }
 
 /** The info string for the fence around a file, from its name. */

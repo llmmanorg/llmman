@@ -4,7 +4,15 @@
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 
-import { isTextFile, MAX_FILES, MAX_READ_BYTES, prepareFile, roomLeft, type AttachedFile } from "@/lib/files";
+import {
+  isKnownText,
+  isTextFile,
+  MAX_FILES,
+  MAX_READ_BYTES,
+  prepareFile,
+  roomLeft,
+  type AttachedFile,
+} from "@/lib/files";
 
 export interface PickedFiles {
   files: AttachedFile[];
@@ -57,6 +65,12 @@ export async function readTextFiles(
     }
     try {
       const text = await c.text();
+      // Bytes that are not valid text read as U+FFFD. A file known to be text may
+      // still hold some, in an older encoding.
+      if (text.includes("\uFFFD") && !isKnownText(c.name, c.mimeType)) {
+        problems.push(`${c.name} is not a text file.`);
+        continue;
+      }
       files.push(prepareFile(c.name, text, c.size ?? text.length));
     } catch (e) {
       problems.push(e instanceof Error ? e.message : `${c.name} could not be read.`);
