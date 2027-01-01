@@ -85,17 +85,24 @@ function renderBlock(block: Block, c: Palette, color: string): React.ReactElemen
         <View style={styles.list}>
           {block.items.map((item, i) => {
             // A task item's state replaces its marker; the boxes are inert,
-            // the text belongs to the reply (issue #1117).
+            // the text belongs to the reply (issue #1117). An ordered list
+            // keeps its number beside the box, so the sequence stays visible.
             const task = block.checked[i];
+            const ordinal = block.ordered ? `${block.start + i}. ` : "";
+            const marker =
+              task == null ? (
+                <Text style={[base, styles.marker]}>{block.ordered ? `${block.start + i}.` : "•"}</Text>
+              ) : (
+                <Text
+                  style={[base, styles.marker]}
+                  accessibilityLabel={`${ordinal}${task ? "Done" : "Not done"}`}
+                >
+                  {`${ordinal}${task ? "☑" : "☐"}`}
+                </Text>
+              );
             return (
               <View key={i} style={styles.item}>
-                {task == null ? (
-                  <Text style={[base, styles.marker]}>{block.ordered ? `${block.start + i}.` : "•"}</Text>
-                ) : (
-                  <Text style={[base, styles.marker]} accessibilityLabel={task ? "Done" : "Not done"}>
-                    {task ? "☑" : "☐"}
-                  </Text>
-                )}
+                {marker}
                 <View style={styles.itemBody}>
                   {item.map((b, j) => (
                     <View key={j}>{renderBlock(b, c, color)}</View>

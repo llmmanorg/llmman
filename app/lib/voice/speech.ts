@@ -41,7 +41,12 @@ function blockLines(block: Block): string[] {
     case "quote":
       return block.children.flatMap(blockLines);
     case "list":
-      return block.items.map((item) => ended(item.flatMap(blockLines).join(" ")));
+      return block.items.map((item, i) => {
+        // Spoken replies carry a task's state too, as the boxes do.
+        const task = block.checked[i];
+        const state = task == null ? "" : task ? "Done, " : "Not done, ";
+        return ended(state + item.flatMap(blockLines).join(" "));
+      });
     case "table":
       return block.rows.map((row) => ended(row.map((c) => inlineText(parseInline(c))).join(", ")));
   }

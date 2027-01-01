@@ -64,6 +64,35 @@ describe("blocks", () => {
     expect(ordered.checked).toEqual([false, true]);
   });
 
+  it("takes a tab or the end of the item after a task marker", () => {
+    const list = parseMarkdown("- [x]\n- [ ]\ttwo\n- [ ]x not a marker")[0] as Extract<
+      Block,
+      { type: "list" }
+    >;
+    expect(list.checked).toEqual([true, false, null]);
+    expect((list.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("");
+    expect((list.items[1]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("two");
+    expect((list.items[2]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("[ ]x not a marker");
+  });
+
+  it("keeps block reading out of a task marker's stripped text", () => {
+    // The marker lives inside the item's paragraph, so what follows it stays
+    // text rather than becoming a rule or a nested list (issue #1436 review).
+    const rule = parseMarkdown("- [ ] ---")[0] as Extract<Block, { type: "list" }>;
+    expect(rule.checked).toEqual([false]);
+    expect((rule.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("---");
+    const num = parseMarkdown("- [x] 1. call support")[0] as Extract<Block, { type: "list" }>;
+    expect(num.checked).toEqual([true]);
+    expect(types(num.items[0]!)).toEqual(["paragraph"]);
+    expect((num.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("1. call support");
+    for (const source of ["- [x] \ncontinues here", "- [x]\ncontinues here", "- [x]\n  continues here"]) {
+      const lone = parseMarkdown(source)[0] as Extract<Block, { type: "list" }>;
+      expect(lone.checked).toEqual([true]);
+      expect(lone.items).toHaveLength(1);
+      expect((lone.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("continues here");
+    }
+  });
+
   it("gives each block its raw source so unchanged blocks can be reused", () => {
     const a = parseMarkdown("one\n\ntwo");
     const b = parseMarkdown("one\n\ntwo and more");
