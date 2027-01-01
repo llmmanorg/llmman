@@ -28,12 +28,13 @@ export function Sheet({
   const card = web && width >= 600;
   return (
     <Modal visible={visible} transparent animationType={web ? "fade" : "slide"} onRequestClose={onClose}>
-      <Pressable
-        style={[styles.backdrop, card && styles.centered]}
-        onPress={onClose}
-        accessibilityRole="button"
-        accessibilityLabel="Close"
-      >
+      <View style={[styles.backdrop, card && styles.centered]}>
+        <Pressable
+          style={styles.backdropClose}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close"
+        />
         <Pressable
           onPress={() => {}}
           accessible={false}
@@ -50,13 +51,14 @@ export function Sheet({
           <View style={[styles.grip, { backgroundColor: c.border }]} />
           {children}
         </Pressable>
-      </Pressable>
+      </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.35)", justifyContent: "flex-end" },
+  backdropClose: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 },
   centered: { justifyContent: "center", alignItems: "center" },
   sheet: {
     borderTopLeftRadius: 28,

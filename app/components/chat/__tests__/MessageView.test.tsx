@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, act } from "@testing-library/react-native";
-import { Platform } from "react-native";
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import { AccessibilityInfo, Platform } from "react-native";
 
 import { MessageView } from "../MessageView";
 import type { Message } from "@/lib/conversations";
@@ -8,7 +8,20 @@ jest.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
 jest.mock("expo-clipboard", () => ({ setStringAsync: jest.fn() }));
-jest.mock("@/components/ActionSheet", () => ({ ActionSheet: () => null }));
+jest.mock("@/components/ActionSheet", () => {
+  const { Text } = require("react-native");
+  return {
+    ActionSheet: ({
+      visible,
+      title,
+      actions,
+    }: {
+      visible: boolean;
+      title?: string;
+      actions: { label: string }[];
+    }) => (visible ? <Text>{`${title}: ${actions.map((a) => a.label).join(", ")}`}</Text> : null),
+  };
+});
 jest.mock("@/components/Markdown", () => ({ Markdown: () => null }));
 jest.mock("@/components/chat/MediaView", () => ({
   GenerationStatus: () => null,
@@ -64,6 +77,70 @@ describe("MessageView Continue button", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  });
+});
+
+describe("MessageView screen reader actions", () => {
+  const isScreenReaderEnabled = jest.spyOn(AccessibilityInfo, "isScreenReaderEnabled");
+  const addScreenReaderListener = jest.spyOn(AccessibilityInfo, "addEventListener");
+  let screenReaderChanged: ((enabled: boolean) => void) | undefined;
+
+  beforeEach(() => {
+    screenReaderChanged = undefined;
+    isScreenReaderEnabled.mockResolvedValue(false);
+    addScreenReaderListener.mockImplementation((event, listener) => {
+      if (event === "screenReaderChanged") screenReaderChanged = listener as (enabled: boolean) => void;
+      return { remove: jest.fn() } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>;
+    });
+  });
+
+  const earlier = (overrides: Partial<Message> = {}) =>
+    assistant({ content: "An earlier reply", ...overrides });
+
+  it("offers More actions under an earlier reply and opens the reply menu", async () => {
+    isScreenReaderEnabled.mockResolvedValue(true);
+    await render(
+      <MessageView message={earlier()} live={false} last={false} phase="idle" onRetry={jest.fn()} />,
+    );
+    const button = await screen.findByRole("button", { name: "More actions" });
+    await fireEvent.press(button);
+    expect(screen.getByText("Reply: Copy, Select text, Regenerate")).toBeTruthy();
+  });
+
+  it("adds no More actions button without a screen reader", async () => {
+    await render(<MessageView message={earlier()} live={false} last={false} phase="idle" />);
+    await act(async () => {});
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+  });
+
+  it("shows More actions when a screen reader turns on", async () => {
+    await render(<MessageView message={earlier()} live={false} last={false} phase="idle" />);
+    await act(async () => {});
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    await act(async () => screenReaderChanged?.(true));
+    expect(screen.getByRole("button", { name: "More actions" })).toBeTruthy();
+    await act(async () => screenReaderChanged?.(false));
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+  });
+
+  it("keeps More actions off the newest reply and the web", async () => {
+    isScreenReaderEnabled.mockResolvedValue(true);
+    await render(
+      <MessageView message={earlier()} live={false} last={true} phase="idle" onRetry={jest.fn()} />,
+    );
+    await act(async () => {});
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+
+    const platform = jest.replaceProperty(Platform, "OS", "web");
+    try {
+      await render(
+        <MessageView message={earlier()} live={false} last={false} phase="idle" onRetry={jest.fn()} />,
+      );
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    } finally {
+      platform.restore();
+    }
   });
 });
 
