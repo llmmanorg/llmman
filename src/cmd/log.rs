@@ -13,7 +13,13 @@ use clap::Args;
 
 use crate::promptlog::Entry;
 
-const AFTER_HELP: &str = "Colors show only on a terminal, and not with NO_COLOR set.";
+const AFTER_HELP: &str = "\
+Colors show only on a terminal, and not with NO_COLOR set.
+
+Examples:
+  llmman log -n 5 --grep error
+  llmman log --oneline --since yesterday
+  llmman log --follow";
 
 #[derive(Args, Debug)]
 #[command(after_help = AFTER_HELP)]
