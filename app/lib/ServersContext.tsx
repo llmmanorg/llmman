@@ -75,27 +75,35 @@ export function ServersProvider({ children }: { children: ReactNode }) {
 
   // A new client when the active server or its key changes. `keyVersion`
   // bumps on every save so a changed key is picked up for the same URL.
+  // Renaming the server, in Settings or elsewhere, or saving its chat defaults keeps the client.
   const [keyVersion, setKeyVersion] = useState(0);
-  const [loaded, setLoaded] = useState<{ server: Server; keyVersion: number; client: ApiClient } | null>(
-    null,
-  );
+  const [loaded, setLoaded] = useState<{
+    id: string;
+    url: string;
+    keyVersion: number;
+    client: ApiClient;
+  } | null>(null);
+  const activeId = active?.id;
+  const activeUrl = active?.url;
   useEffect(() => {
     let cancelled = false;
-    if (!active) return;
-    getServerKey(active)
+    if (!activeId || !activeUrl) return;
+    getServerKey({ id: activeId })
       .catch(() => undefined)
       .then((key) => {
         if (cancelled) return;
         // The page's own daemon (web): its key is the page's, asked for on llmman's 401.
-        setLoaded({ server: active, keyVersion, client: buildClient(active, key) });
+        setLoaded({ id: activeId, url: activeUrl, keyVersion, client: buildClient({ url: activeUrl }, key) });
       });
     return () => {
       cancelled = true;
     };
-  }, [active, keyVersion]);
+  }, [activeId, activeUrl, keyVersion]);
   // A client built for another server, or before the last key change, is not handed out.
   const client =
-    loaded && loaded.server === active && loaded.keyVersion === keyVersion ? loaded.client : null;
+    loaded && loaded.id === activeId && loaded.url === activeUrl && loaded.keyVersion === keyVersion
+      ? loaded.client
+      : null;
 
   const run = useCallback((update: (l: ServerList) => Promise<ServerList>) => {
     const next = queue.current.then(async () => {
@@ -133,11 +141,17 @@ export function ServersProvider({ children }: { children: ReactNode }) {
       active,
       client,
       save: async (entry, opts) => {
-        await run((l) => saveServer(l, entry, opts));
+        // A name-only edit keeps the client; only a new key needs a new one.
+        let keyChanged = true;
+        await run(async (l) => {
+          const existing = l.servers.find((s) => s.url === entry.url);
+          if (existing) keyChanged = (await getServerKey(existing)) !== (entry.key?.trim() || undefined);
+          return saveServer(l, entry, opts);
+        });
         // The page's own daemon is sent the page's key (page.web.ts), so a
         // key saved for it goes there too; another server's never does.
         if (entry.url === pageUrl()) setPageKey(entry.key?.trim() || undefined);
-        setKeyVersion((v) => v + 1);
+        if (keyChanged) setKeyVersion((v) => v + 1);
       },
       remove: (url) => run((l) => removeServer(l, url)),
       activate: (url) => run((l) => setActiveServer(l, url)),

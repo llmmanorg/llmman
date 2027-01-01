@@ -109,3 +109,48 @@ test("a rejected daemon key keeps the repair action", async () => {
   await act(async () => result.current.loadProvider("a"));
   expect(explain(result.current.providers[0]?.error, mockClient).keyRejected).toBe(true);
 });
+
+function pending(models: string[]) {
+  let answer!: () => void;
+  const client = {
+    ...mockClient,
+    showModel: async () => ({ capabilities: ["completion"] }),
+    listLocal: () =>
+      new Promise<{ id: string; loaded: boolean }[]>(
+        (r) => (answer = () => r(models.map((id) => ({ id, loaded: false })))),
+      ),
+  } as unknown as typeof mockClient;
+  return { client, answer: () => answer() };
+}
+
+test("a late answer from the previous server leaves the new server's models", async () => {
+  const old = pending(["old-model"]);
+  mockActive = old.client;
+  const { result, rerender } = await renderHook(() => useModels(), { wrapper });
+  const next = pending(["new-model"]);
+  mockActive = { ...next.client, url: "https://other.test" };
+  await rerender({});
+
+  await act(async () => old.answer());
+  expect(result.current.local).toEqual([]);
+  expect(result.current.loading).toBe(true);
+
+  await act(async () => next.answer());
+  expect(result.current.local.map((m) => m.id)).toEqual(["new-model"]);
+  expect(result.current.loading).toBe(false);
+});
+
+test("switching away and back drops the first answer from the same server", async () => {
+  const first = pending(["first"]);
+  mockActive = first.client;
+  const { result, rerender } = await renderHook(() => useModels(), { wrapper });
+  mockActive = { ...pending([]).client, url: "https://other.test" };
+  await rerender({});
+  const again = pending(["again"]);
+  mockActive = again.client;
+  await rerender({});
+
+  await act(async () => again.answer());
+  await act(async () => first.answer());
+  expect(result.current.local.map((m) => m.id)).toEqual(["again"]);
+});
