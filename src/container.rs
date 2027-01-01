@@ -607,7 +607,7 @@ pub(crate) fn image_identity(
     if let Some(identity) = pinned_image_identity(&image) {
         return Ok(identity);
     }
-    let Some(id) = image_id(ociman, &image)? else {
+    let Some(id) = image_id(ociman.binary(), &image)? else {
         bail!(
             "image {image} is not here yet; `{} pull {image}` gets it",
             ociman.binary()
@@ -617,10 +617,9 @@ pub(crate) fn image_identity(
 }
 
 /// The ID of a local image; `None` when it is not here.
-fn image_id(ociman: ContainerManager, image: &str) -> Result<Option<String>> {
+fn image_id(cli: &str, image: &str) -> Result<Option<String>> {
     use std::io::Read;
 
-    let cli = ociman.binary();
     let mut cmd = std::process::Command::new(cli);
     cmd.args(["image", "inspect", "--format", "{{.Id}}", image])
         .stdin(std::process::Stdio::null())
@@ -651,7 +650,7 @@ pub(crate) fn pull_missing_image(
     vllm_image: Option<&str>,
 ) -> Result<()> {
     let image = image_for(engine, llama_pin, version, vllm_image)?;
-    if image_id(ociman, &image)?.is_some() {
+    if image_id(ociman.binary(), &image)?.is_some() {
         return Ok(());
     }
     pull_image(ociman, engine, llama_pin, version, vllm_image)
@@ -708,6 +707,9 @@ fn pinned_image_identity(image: &str) -> Option<String> {
 /// `--pull-only` stops right after it), rather than relying on `spawn`'s
 /// own implicit pull; under `--runtime auto` a failed pull is also what
 /// moves it on to the next engine.
+///
+/// A pull that fails, offline for example, is an error only when the image
+/// is not here yet.
 pub fn pull_image(
     ociman: ContainerManager,
     engine: ContainerEngine,
@@ -715,26 +717,37 @@ pub fn pull_image(
     version: Option<&str>,
     vllm_image: Option<&str>,
 ) -> Result<()> {
+    let image = image_for(engine, llama_pin, version, vllm_image)?;
+    pull_or_use_local(ociman.binary(), &image)
+}
+
+fn pull_or_use_local(cli: &str, image: &str) -> Result<()> {
     use std::io::Write;
 
-    let image = image_for(engine, llama_pin, version, vllm_image)?;
-    let cli = ociman.binary();
     let header = format!("[llmman] {cli}: pulling {image}...");
     eprintln!("{header}");
     let (success, reason) = match pull_progress_sink() {
         Some((mut sink, cols)) => {
             let _ = write!(sink, "{header}\r\n");
-            let run = run_on_pty(cli, &["pull", &image], cols, &mut sink)?;
+            let run = run_on_pty(cli, &["pull", image], cols, &mut sink)?;
             (run.success, run.last_line)
         }
         None => {
             let status =
-                crate::childproc::status(std::process::Command::new(cli).args(["pull", &image]))
+                crate::childproc::status(std::process::Command::new(cli).args(["pull", image]))
                     .with_context(|| format!("run {cli} pull {image}"))?;
             (status.success(), None)
         }
     };
     if !success {
+        if matches!(image_id(cli, image), Ok(Some(_))) {
+            let notice = format!("[llmman] {cli}: pull failed, using the local {image}");
+            eprintln!("{notice}");
+            if let Some((mut sink, _)) = pull_progress_sink() {
+                let _ = write!(sink, "{notice}\r\n");
+            }
+            return Ok(());
+        }
         anyhow::bail!(
             "{cli} pull {image} failed{}",
             reason.map(|l| format!(": {l}")).unwrap_or_default()
@@ -2462,6 +2475,13 @@ case "$1" in
     rm -f "$dir/$name.pid"
     echo "$name" >> "$dir/killed.log"
     ;;
+  pull)
+    [ ! -f "$dir/unreachable" ]
+    ;;
+  image)
+    # `image inspect --format {{.Id}} <image>`
+    [ "$5" = local-image ] && echo sha256:abc123
+    ;;
 esac
 "#;
 
@@ -2504,7 +2524,7 @@ esac
             container.cli = PathBuf::from("/nonexistent/llmman-fake-runtime");
         }
 
-        /// Makes every `ps` fail, as with a daemon that is down.
+        /// Makes every `ps` and `pull` fail, as with a daemon that is down.
         pub(crate) fn make_unreachable(&self) {
             std::fs::write(self.dir.join("unreachable"), "").unwrap();
         }
@@ -2652,6 +2672,20 @@ mod tests {
         assert!(text.contains("half\rdone"), "got: {text:?}");
         assert!(!run.success);
         assert_eq!(run.last_line.as_deref(), Some("boom: nope"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_pull_falls_back_to_the_local_image() {
+        let runtime = fake_runtime::FakeRuntime::new("pull");
+        let cli = runtime.cli();
+        let cli = cli.to_str().unwrap();
+        pull_or_use_local(cli, "local-image").unwrap();
+        assert_eq!(runtime.commands(), ["pull local-image"]);
+        runtime.make_unreachable();
+        pull_or_use_local(cli, "local-image").unwrap();
+        let err = pull_or_use_local(cli, "new-image").unwrap_err();
+        assert!(err.to_string().contains("pull new-image failed"), "{err:#}");
     }
 
     #[cfg(unix)]
