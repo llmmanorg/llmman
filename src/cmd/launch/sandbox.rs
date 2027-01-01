@@ -382,6 +382,7 @@ pub fn run_sbx(
     model: Option<&str>,
     provider: Option<&str>,
     overflow: Option<(&str, &str)>,
+    variant: Option<&str>,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
     let agent = sbx_agent(integration)?;
@@ -390,7 +391,9 @@ pub fn run_sbx(
     workspace(&cwd, &home)?;
     let sbx = crate::find_on_path("sbx").context("sbx is not installed")?;
     let mut cmd = Command::new(sbx);
-    cmd.args(sbx_args(agent, model, provider, overflow, extra_args));
+    cmd.args(sbx_args(
+        agent, model, provider, overflow, variant, extra_args,
+    ));
     std::process::exit(status_code(cmd, "sbx")?);
 }
 
@@ -420,6 +423,7 @@ fn sbx_args(
     model: Option<&str>,
     provider: Option<&str>,
     overflow: Option<(&str, &str)>,
+    variant: Option<&str>,
     extra_args: &[String],
 ) -> Vec<String> {
     let mut args = vec!["run".to_string(), agent.to_string()];
@@ -429,6 +433,7 @@ fn sbx_args(
         ("--provider", provider),
         ("--overflow-provider", overflow_provider),
         ("--overflow-model", overflow_model),
+        ("--variant", variant),
     ] {
         if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
             args.extend([name.to_string(), value.to_string()]);
@@ -2083,6 +2088,7 @@ mod tests {
                 Some("qwen3.8"),
                 Some("openrouter"),
                 None,
+                Some("thinking"),
                 &strings(&["--continue"])
             ),
             strings(&[
@@ -2092,6 +2098,8 @@ mod tests {
                 "qwen3.8",
                 "--provider",
                 "openrouter",
+                "--variant",
+                "thinking",
                 "--",
                 "--continue"
             ])
@@ -2102,6 +2110,7 @@ mod tests {
                 Some("gemma4"),
                 None,
                 Some(("anthropic", "claude-sonnet-5")),
+                None,
                 &[]
             ),
             strings(&[
@@ -2117,7 +2126,7 @@ mod tests {
         );
         // No model: sbx's own default, not an empty flag.
         assert_eq!(
-            sbx_args("codex", Some("  "), None, None, &[]),
+            sbx_args("codex", Some("  "), None, None, None, &[]),
             strings(&["run", "codex"])
         );
     }

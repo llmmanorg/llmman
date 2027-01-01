@@ -169,17 +169,18 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
 
     // Before the daemon starts. A forwarded --model would get the
     // variant checked against this one.
+    let has_model = args.model.as_deref().is_some_and(|m| !m.trim().is_empty());
     let variant = args.variant.as_deref();
     if let Some(variant) = variant {
-        anyhow::ensure!(
-            args.sandbox != Some(Sandbox::Sbx),
-            "--variant does not work with --sandbox sbx"
-        );
         anyhow::ensure!(
             !has_forwarded_model_flag(name, &args.extra_args),
             "--variant needs the model as llmman's --model, not after --"
         );
-        spell_variant(name, variant)?;
+        if args.sandbox == Some(Sandbox::Sbx) {
+            anyhow::ensure!(has_model, "--variant needs --model with --sandbox sbx");
+        } else {
+            spell_variant(name, variant)?;
+        }
     }
 
     // Before sbx returns below, which would never reach it, and before the
@@ -197,6 +198,7 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
             args.model.as_deref(),
             provider,
             overflow,
+            variant,
             &args.extra_args,
         );
     }
@@ -212,7 +214,7 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
         common::check_daemon_key_transport(name)?;
     }
     anyhow::ensure!(
-        overflow.is_none() || args.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
+        overflow.is_none() || has_model,
         "--overflow-model needs --model naming the local model to pair it with"
     );
     // Before the install check, which an image-based sandbox makes moot
