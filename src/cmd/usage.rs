@@ -1,11 +1,11 @@
 //! `llmman usage` — requests, tokens and cost from `crate::usage`'s
-//! ledger, per model, provider, client, day or route. Reads the file
-//! directly, as `llmman log` does.
+//! ledger, per model, provider, client, day, week, month or route. Reads
+//! the file directly, as `llmman log` does.
 
 use std::collections::HashMap;
 
 use anyhow::Context;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc, Weekday};
 use clap::{Args, ValueEnum};
 use serde_json::{json, Value};
 
@@ -50,7 +50,8 @@ pub struct UsageArgs {
     /// Match the limiting patterns without regard to letter case
     #[arg(short = 'i', long = "regexp-ignore-case")]
     pub ignore_case: bool,
-    /// One row per model, provider, client, day (local time) or route
+    /// One row per model, provider, client, route, or local day, week (from
+    /// Monday) or month
     #[arg(long, value_enum, default_value_t = By::Model)]
     pub by: By,
     /// One row summing every matching request
@@ -70,6 +71,8 @@ pub enum By {
     Provider,
     Client,
     Day,
+    Week,
+    Month,
     Route,
 }
 
@@ -80,6 +83,8 @@ impl By {
             Self::Provider => "provider",
             Self::Client => "client",
             Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
             Self::Route => "route",
         }
     }
@@ -203,7 +208,7 @@ fn total(entries: &[LedgerLine]) -> Row {
     row
 }
 
-/// Days in order, anything else most expensive first, unpriced last.
+/// Days, weeks and months in order, anything else most expensive first, unpriced last.
 fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
     let mut rows: HashMap<(String, Option<String>), Row> = HashMap::new();
     for line in entries {
@@ -212,7 +217,14 @@ fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
             By::Model => (e.model.clone(), e.provider.clone()),
             By::Provider => (e.provider.clone().unwrap_or_else(|| "-".into()), None),
             By::Client => (e.client.clone().unwrap_or_else(|| "-".into()), None),
-            By::Day => (day(&e.time), None),
+            By::Day => (period(&e.time, |day| day.to_string()), None),
+            By::Week => (
+                period(&e.time, |day| {
+                    day.week(Weekday::Mon).first_day().to_string()
+                }),
+                None,
+            ),
+            By::Month => (period(&e.time, |day| day.format("%Y-%m").to_string()), None),
             By::Route => (e.route.clone(), None),
         };
         rows.entry(key.clone())
@@ -224,7 +236,7 @@ fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
             .add(line);
     }
     let mut rows: Vec<Row> = rows.into_values().collect();
-    if by == By::Day {
+    if matches!(by, By::Day | By::Week | By::Month) {
         rows.sort_by(|a, b| a.key.cmp(&b.key));
     } else {
         rows.sort_by(|a, b| {
@@ -239,9 +251,9 @@ fn group(entries: &[LedgerLine], by: By) -> Vec<Row> {
     rows
 }
 
-/// The local calendar day of an RFC 3339 time.
-fn day(time: &str) -> String {
-    local_day(time).map_or_else(|| "-".into(), |day| day.to_string())
+/// The key `name` gives the local calendar day of an RFC 3339 time.
+fn period(time: &str, name: impl FnOnce(NaiveDate) -> String) -> String {
+    local_day(time).map_or_else(|| "-".into(), name)
 }
 
 /// The line under the table when a daily cap is set: today's spend against
@@ -466,6 +478,60 @@ mod tests {
     }
 
     #[test]
+    fn weeks_start_on_monday_and_months_are_in_order() {
+        // Noon local time, so that the day is the same in every time zone.
+        let at = |day: &str, cost| {
+            let noon = day.parse::<chrono::NaiveDate>().unwrap();
+            let noon = noon.and_hms_opt(12, 0, 0).unwrap();
+            let time = noon.and_local_timezone(chrono::Local).unwrap();
+            entry(&time.to_rfc3339(), "m", Some("p"), cost)
+        };
+        let entries = [
+            at("2027-01-03", Some(16.0)), // Sunday
+            at("2026-09-07", Some(8.0)),  // Monday
+            at("2026-09-06", None),       // Sunday
+            at("2026-09-01", Some(2.0)),
+            at("2026-08-31", Some(1.0)), // Monday
+        ];
+        let rows = |by| -> Vec<(String, String)> {
+            group(&entries, by)
+                .iter()
+                .map(|row| (row.key.clone(), dollars(row)))
+                .collect()
+        };
+        let want = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(key, cost)| (key.to_string(), cost.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            rows(By::Week),
+            want(&[
+                ("2026-08-31", "$3.00+"),
+                ("2026-09-07", "$8.00"),
+                ("2026-12-28", "$16.00"),
+            ])
+        );
+        assert_eq!(
+            rows(By::Month),
+            want(&[
+                ("2026-08", "$1.00"),
+                ("2026-09", "$10.00+"),
+                ("2027-01", "$16.00"),
+            ])
+        );
+
+        for (by, name) in [(By::Week, "week"), (By::Month, "month")] {
+            let rows = group(&entries, by);
+            assert!(table(&rows, Some(by)).starts_with(&name.to_ascii_uppercase()));
+            assert_eq!(row_json(&rows[0], Some(by))[name], rows[0].key);
+        }
+        let unreadable = [entry("?", "m", None, None)];
+        assert_eq!(group(&unreadable, By::Week)[0].key, "-");
+        assert_eq!(group(&unreadable, By::Month)[0].key, "-");
+    }
+
+    #[test]
     fn money_keeps_a_cheap_turn_visible_and_free_distinct_from_unknown() {
         assert_eq!(money(0.0), "$0.00");
         assert_eq!(money(0.00001), "<$0.0001");
@@ -636,6 +702,7 @@ mod tests {
         assert!(parse(&["--raw", "--model", "x"]));
         assert!(!parse(&["--total", "--by", "day"]));
         assert!(!parse(&["--raw", "--json"]));
-        assert!(!parse(&["--by", "week"]));
+        assert!(parse(&["--by", "week"]) && parse(&["--by", "month"]));
+        assert!(!parse(&["--by", "year"]));
     }
 }

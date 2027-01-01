@@ -14,7 +14,7 @@ The Homebrew and RPM packages install the same as man pages: `man llmman`, `man 
 | `list` (`ls`) | List locally stored models, a hosted provider's (`--provider`) models, or the store of another machine over ssh (`llmman list user@host:`, see [ssh.md](ssh.md)). `--json` prints the name, digest, size in bytes and modification time of each stored model |
 | `ps`      | List models currently loaded; `--json` for scripts |
 | `log`     | Show the prompts `serve` has seen, newest first, like `git log`; `--json` for scripts |
-| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, day or route. See [raw usage exports](#raw-usage-exports). |
+| `usage`   | Show the tokens and cost of what `serve` has served, per model, provider, client, route, day, week or month. See [raw usage exports](#raw-usage-exports). |
 | `providers` | List the hosted providers `--provider` can route to, or (`--search`) the [web search](web-search.md) services; `--json` for scripts |
 | `stop`    | Stop (unload) one or more running models |
 | `pair`    | Pair a phone with `serve`: a QR code with a one-time code, for a device token of its own; `--list` and `--revoke` manage them ([api.md](api.md#pairing-devices)) |
