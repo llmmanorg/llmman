@@ -80,32 +80,37 @@ impl ContainerManager {
         if crate::find_on_path(cli).is_none() {
             anyhow::bail!("{cli} is not on PATH");
         }
-        let mut cmd = std::process::Command::new(cli);
-        cmd.arg("info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        let mut child =
-            crate::childproc::spawn(&mut cmd).with_context(|| format!("run {cli} info"))?;
-        let status = wait_with_timeout(&mut child, PROBE_TIMEOUT)
-            .with_context(|| format!("run {cli} info"))?;
-        match status {
-            Some(status) if status.success() => {}
-            Some(_) => {
-                use std::io::Read;
-                let mut stderr = Vec::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_end(&mut stderr);
-                }
-                anyhow::bail!("{}", info_failure(cli, &String::from_utf8_lossy(&stderr)));
-            }
-            None => anyhow::bail!("{cli} info did not answer within {PROBE_TIMEOUT:?}"),
-        }
+        info_probe(cli, PROBE_TIMEOUT)?;
         let wants_gpus = detect_backend().engine_args().iter().any(|a| a == "--gpus");
         gpu_gate(require_gpu_toolkit, wants_gpus, cli, || {
             nvidia_toolkit_present(self)
         })
     }
+}
+
+/// Runs `<cli> info`, draining stderr while it runs so a full pipe cannot
+/// block it, and reading what was captured once it exits. A process it
+/// left running cannot hold the probe open past the grace period.
+fn info_probe(cli: &str, timeout: Duration) -> Result<()> {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = crate::childproc::spawn(&mut cmd).with_context(|| format!("run {cli} info"))?;
+    // Start reading before waiting: a CLI that fills stderr must not block.
+    let stderr = child.stderr.take().map(crate::tk::Reader::spawn);
+    let status =
+        wait_with_timeout(&mut child, timeout).with_context(|| format!("run {cli} info"))?;
+    let Some(status) = status else {
+        bail!("{cli} info did not answer within {timeout:?}");
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + crate::tk::PIPE_GRACE;
+    let (stderr, _) = stderr.map_or_else(|| (String::new(), true), |r| r.finish(deadline));
+    bail!("{}", info_failure(cli, &stderr))
 }
 
 /// The toolkit rule of [`ContainerManager::probe`]: when the detected
@@ -2783,6 +2788,89 @@ mod tests {
             info_failure("podman", " \n\n"),
             "podman info failed (is its daemon running?)"
         );
+    }
+
+    #[cfg(unix)]
+    fn script_cli(test: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "llmman-info-probe-{test}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docker");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nif [ \"$1\" = version ]; then exit 0; fi\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for attempt in 0.. {
+            match std::process::Command::new(&path).arg("version").output() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 100 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("the fake CLI will not run: {e}"),
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A probe that writes more stderr than a pipe holds before exiting is
+    /// drained while it runs, instead of blocking until the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_drains_a_large_stderr_while_the_cli_runs() {
+        let cli = script_cli(
+            "drain",
+            "yes noise | head -c 200000 >&2\n\
+             echo 'permission denied while trying to connect to the daemon' >&2\n\
+             exit 1",
+        );
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission denied"), "{err}");
+    }
+
+    /// A descendant of the CLI can keep stderr open after the CLI exits;
+    /// the probe still returns what was read within the grace period.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_does_not_wait_for_a_descendant_holding_stderr() {
+        let cli = script_cli(
+            "descendant",
+            "(sleep 10) &\necho 'Cannot connect to the Docker daemon' >&2\nexit 1",
+        );
+        let start = Instant::now();
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Cannot connect to the Docker daemon"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Invalid UTF-8 on stderr still leaves the readable diagnostic.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_reads_invalid_utf8_stderr_lossily() {
+        let cli = script_cli(
+            "utf8",
+            "printf 'bad \\377 bytes: permission denied\\n' >&2\nexit 1",
+        );
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission denied"), "{err}");
     }
 
     /// Whatever GPU this host has, the speech worker's image is the CPU

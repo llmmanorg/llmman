@@ -416,16 +416,16 @@ impl Bounded {
 
 /// How long, once the command has exited, to wait for its pipes to close.
 /// A process it left running holds them open.
-const PIPE_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// A stream read on its own thread into bounded memory.
-struct Reader {
+pub(crate) struct Reader {
     kept: Arc<Mutex<Bounded>>,
     ended: mpsc::Receiver<()>,
 }
 
 impl Reader {
-    fn spawn(source: impl Read + Send + 'static) -> Self {
+    pub(crate) fn spawn(source: impl Read + Send + 'static) -> Self {
         let kept = Arc::new(Mutex::new(Bounded::default()));
         let (done, ended) = mpsc::channel();
         let into = Arc::clone(&kept);
@@ -438,7 +438,7 @@ impl Reader {
 
     /// What was read, once the stream ends or `deadline` passes, and whether
     /// it ended.
-    fn finish(self, deadline: Instant) -> (String, bool) {
+    pub(crate) fn finish(self, deadline: Instant) -> (String, bool) {
         let ended = self
             .ended
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
