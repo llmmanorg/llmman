@@ -880,7 +880,6 @@ const VARIANT_UNSUPPORTED: &[(&str, &str)] = &[
     ("goose", "it sends effort only for OpenAI's models"),
     ("goose-desktop", "it sends effort only for OpenAI's models"),
     ("docker-agent", "it ignores thinking_budget here"),
-    ("vibe", "llmman does not set its thinking yet"),
     (
         "pool",
         "Pool offers no thinking level for an OpenAI-compatible endpoint",
@@ -908,6 +907,7 @@ const VARIANT_SPELLINGS: &[(&str, Option<&str>, &[&str])] = &[
     ("qwen", Some("none"), LOW_TO_MAX),
     ("grok", Some("none"), EFFORT_LEVELS),
     ("dsh", Some("off"), EFFORT_LEVELS),
+    ("vibe", Some("off"), LOW_TO_MAX),
     // Muse Code's `meta` provider refuses `--reasoning-effort none`.
     ("muse", None, EFFORT_LEVELS),
 ];
@@ -950,8 +950,8 @@ struct Effort<'a> {
     default: &'a str,
 }
 
-/// The flags that start `integration` at `effort`; opencode, qwen and
-/// dsh take it in their configuration instead, and muse's launcher adds
+/// The flags that start `integration` at `effort`; opencode, qwen, dsh
+/// and vibe take it in their configuration instead, and muse's launcher adds
 /// its flag itself.
 fn effort_args(integration: &str, effort: &str) -> Vec<String> {
     let flags: &[&str] = match integration {
@@ -1098,7 +1098,7 @@ fn launch(
         ),
         "grok" => grok::launch_grok(model, api_key, listed.as_ref(), models, extra_args),
         "docker-agent" => docker_agent::launch_docker_agent(model, api_key, models, extra_args),
-        "vibe" => vibe::launch_vibe(model, api_key, context_window, models, extra_args),
+        "vibe" => vibe::launch_vibe(model, api_key, context_window, effort, models, extra_args),
         "muse" => muse::launch_muse(model, api_key, effort, models, extra_args),
         "pool" => pool::launch_pool(model, api_key, context_window, models, extra_args),
         other => Err(unknown_integration(other)),
@@ -2224,6 +2224,7 @@ mod tests {
         assert_eq!(ok("codex", "none"), "none");
         assert_eq!(ok("pi", "none"), "off");
         assert_eq!(ok("dsh", "none"), "off");
+        assert_eq!(ok("vibe", "none"), "off");
         assert_eq!(ok("claude", "max"), "max");
         // A switch-only template's on is a level llmman serves as on.
         assert_eq!(ok("cline", "thinking"), "medium");
@@ -2254,7 +2255,7 @@ mod tests {
             let spelled = spell_variant(i.name, "thinking").is_ok();
             let refused = VARIANT_UNSUPPORTED.iter().any(|(id, _)| *id == i.name);
             // These set the effort in their own launcher.
-            let configured = matches!(i.name, "opencode" | "qwen" | "dsh" | "muse");
+            let configured = matches!(i.name, "opencode" | "qwen" | "dsh" | "vibe" | "muse");
             assert!(spelled != refused, "{}", i.name);
             assert!(
                 refused || configured || !effort_args(i.name, "medium").is_empty(),

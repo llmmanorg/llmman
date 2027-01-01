@@ -30,13 +30,14 @@ pub(super) fn launch_vibe(
     model: &str,
     api_key: &str,
     context_window: Option<u64>,
+    effort: Option<&str>,
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
     let bin = find_on_path_or_local_bin("vibe").ok_or_else(|| super::not_installed("vibe"))?;
     let server = server();
     if !models.goes_in_a_file() {
-        let mut env = vibe_single_env(model, api_key, &server, context_window);
+        let mut env = vibe_single_env(model, api_key, &server, context_window, effort);
         if !model.is_empty() {
             env.extend(daemon_no_proxy_env(&server));
         }
@@ -49,7 +50,7 @@ pub(super) fn launch_vibe(
     // are the same ones, and are not taken from under it.
     let claim = models::SharedUse::claim(&config.with_file_name(VIBE_LOCK))?;
     edit_vibe_config(&config, |text| {
-        merge_vibe_models(text, models, &format!("{server}/v1"))
+        merge_vibe_models(text, models, effort, &format!("{server}/v1"))
     })?;
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let code = run_with_env(&bin, extra_args, &env);
@@ -76,6 +77,7 @@ fn vibe_single_env(
     api_key: &str,
     server: &str,
     context_window: Option<u64>,
+    effort: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     if model.is_empty() {
         return Vec::new();
@@ -87,6 +89,9 @@ fn vibe_single_env(
     });
     if let Some(window) = context_window {
         preset["max_context_length"] = window.into();
+    }
+    if let Some(effort) = effort {
+        preset["thinking"] = effort.into();
     }
     let provider = serde_json::json!({
         "name": VIBE_PROVIDER,
@@ -144,8 +149,14 @@ fn edit_vibe_config(
 }
 
 /// `text` with the provider and every model of `models` in place of those
-/// llmman put there before, and nothing else touched.
-fn merge_vibe_models(text: &str, models: &ModelList, base_url: &str) -> anyhow::Result<String> {
+/// llmman put there before, and nothing else touched. `effort` is the level
+/// of the first, which Vibe starts on.
+fn merge_vibe_models(
+    text: &str,
+    models: &ModelList,
+    effort: Option<&str>,
+    base_url: &str,
+) -> anyhow::Result<String> {
     let mut document: DocumentMut = text.parse().context("parse as TOML")?;
     remove_ours(&mut document)?;
 
@@ -157,12 +168,13 @@ fn merge_vibe_models(text: &str, models: &ModelList, base_url: &str) -> anyhow::
     provider["backend"] = value("generic");
     push_entry(&mut document, "providers", provider)?;
 
+    let mut effort = effort;
     for (entry, alias) in models.entries().iter().zip(vibe_aliases(models)) {
-        push_entry(
-            &mut document,
-            "models",
-            vibe_model(entry, &alias, &entry.shown()),
-        )?;
+        let mut model = vibe_model(entry, &alias, &entry.shown());
+        if let Some(effort) = effort.take() {
+            model["thinking"] = value(effort);
+        }
+        push_entry(&mut document, "models", model)?;
     }
     Ok(document.to_string())
 }
@@ -288,8 +300,13 @@ mod tests {
     }
 
     fn merged(text: &str, entries: Vec<ModelEntry>) -> (String, toml::Value) {
-        let out =
-            merge_vibe_models(text, &ModelList::of(entries), "http://127.0.0.1:11434/v1").unwrap();
+        let out = merge_vibe_models(
+            text,
+            &ModelList::of(entries),
+            None,
+            "http://127.0.0.1:11434/v1",
+        )
+        .unwrap();
         let parsed = out.parse::<toml::Value>().expect("valid TOML");
         (out, parsed)
     }
@@ -313,14 +330,20 @@ mod tests {
     #[test]
     fn vibe_env_without_a_model_leaves_vibes_own_configuration() {
         assert!(vibe_env(&ModelList::default(), "k").is_empty());
-        assert!(vibe_single_env("", "k", "http://h", Some(1)).is_empty());
+        assert!(vibe_single_env("", "k", "http://h", Some(1), None).is_empty());
     }
 
     /// One model, or an `--sandbox openshell` Vibe that sees no file: the
     /// environment alone carries it.
     #[test]
     fn a_single_model_is_defined_in_the_environment_with_no_file() {
-        let env = vibe_single_env("qwen3.5:0.8b", "k", "http://127.0.0.1:11434", Some(32_768));
+        let env = vibe_single_env(
+            "qwen3.5:0.8b",
+            "k",
+            "http://127.0.0.1:11434",
+            Some(32_768),
+            None,
+        );
         assert_eq!(get(&env, "VIBE_ACTIVE_MODEL"), Some("llmman"));
         assert_eq!(get(&env, "LLMMAN_API_KEY"), Some("k"));
         let providers: serde_json::Value =
@@ -333,10 +356,36 @@ mod tests {
         assert_eq!(models[0]["provider"], providers[0]["name"]);
         assert_eq!(models[0]["alias"], "llmman");
         assert_eq!(models[0]["max_context_length"], 32_768);
-        let env = vibe_single_env("m", "k", "http://h", None);
+        let env = vibe_single_env("m", "k", "http://h", None, None);
         let models: serde_json::Value =
             serde_json::from_str(get(&env, "VIBE_MODELS").unwrap()).unwrap();
         assert!(models[0].get("max_context_length").is_none());
+    }
+
+    #[test]
+    fn a_variant_is_the_level_of_the_single_model() {
+        let models = |effort| -> serde_json::Value {
+            let env = vibe_single_env("m", "k", "http://h", None, effort);
+            serde_json::from_str(get(&env, "VIBE_MODELS").unwrap()).unwrap()
+        };
+        assert_eq!(models(Some("high"))[0]["thinking"], "high");
+        assert!(models(None)[0].get("thinking").is_none());
+    }
+
+    #[test]
+    fn a_variant_is_the_level_of_the_start_model_only() {
+        let list = ModelList::of(vec![hosted("alpha", "a"), hosted("alpha", "b")]);
+        let merge = |effort| -> toml::Value {
+            let text = merge_vibe_models("", &list, effort, "http://h/v1").unwrap();
+            text.parse().expect("valid TOML")
+        };
+        let doc = merge(Some("off"));
+        assert_eq!(rows(&doc, "models")[0]["thinking"].as_str(), Some("off"));
+        assert!(rows(&doc, "models")[1].get("thinking").is_none());
+        let doc = merge(None);
+        assert!(rows(&doc, "models")
+            .iter()
+            .all(|m| m.get("thinking").is_none()));
     }
 
     #[test]
@@ -523,12 +572,13 @@ alias = "mine"
         let error = merge_vibe_models(
             table,
             &ModelList::of(vec![hosted("alpha", "m")]),
+            None,
             "http://h/v1",
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains("`models` is not a list"), "{error}");
-        assert!(merge_vibe_models("= broken", &ModelList::default(), "http://h/v1").is_err());
+        assert!(merge_vibe_models("= broken", &ModelList::default(), None, "http://h/v1").is_err());
     }
 
     /// Written where Vibe reads it, created if need be, left alone when there
@@ -538,7 +588,7 @@ alias = "mine"
         let dir = super::super::test_temp_dir("vibe-config");
         let path = dir.join("home").join("config.toml");
         let list = ModelList::of(vec![hosted("alpha", "m")]);
-        let put = |text: &str| merge_vibe_models(text, &list, "http://h/v1");
+        let put = |text: &str| merge_vibe_models(text, &list, None, "http://h/v1");
 
         edit_vibe_config(&path, put).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
