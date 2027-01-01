@@ -266,8 +266,13 @@ model's context is cut to it by `/api/embed` (unless `truncate` is `false`)
 and is a `400` on `/v1/embeddings`, as on OpenAI's.
 
 A request to generate text with a local GGUF embedding model or reranker
-returns `400` before loading the model. The same check applies to a model
-already in memory. You can still preload it without a prompt.
+returns `400` before loading the model. This also applies to a safetensors
+model whose `modules.json` declares a Sentence Transformers `Pooling` module.
+If a compressed archive exceeds the 64 MiB scan limit, the listing falls
+back to `completion`. Serving still checks the extracted model.
+The same check applies to a model already in memory. You can still preload
+it without a prompt. Computing embeddings still needs a backend that supports
+them. [MLX](backends.md#mlx-macos) does not.
 
 `/api/tags` lists each model with the `details` `/api/show` gives it (`format`,
 `family`, `parameter_size`, `quantization_level`), read from the GGUF header

@@ -13961,6 +13961,94 @@ async fn show_mounted(state: &AppState, name: &str) -> (StatusCode, serde_json::
 }
 
 #[tokio::test]
+async fn a_cached_document_does_not_turn_a_stored_model_into_an_embedder() {
+    use crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state_at(dir.path().join("store"));
+    Arc::get_mut(&mut state.0).unwrap().cache_path = dir.path().join("cache");
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    let name = "docker.io/ai/generator:latest";
+    store_one_model(
+        &store,
+        "generator",
+        MEDIA_TYPE_MODEL_WEIGHT_RAW,
+        "model.safetensors",
+        b"w",
+    );
+    let mut manifest = store
+        .read_manifest(&store.find(name).unwrap().digest)
+        .unwrap();
+    let mut doc = store
+        .write_blob(
+            "application/vnd.cncf.model.doc.v1.raw",
+            br#"[{"type":"sentence_transformers.models.Pooling"}]"#,
+        )
+        .unwrap();
+    doc.annotations = Some(HashMap::from([(
+        "org.cncf.model.filepath".into(),
+        "modules.json".into(),
+    )]));
+    manifest.layers.push(doc);
+    store
+        .tag(store.write_manifest(&manifest).unwrap(), name)
+        .unwrap();
+    assert_eq!(
+        crate::modelpack::capabilities(&store, &manifest),
+        ["completion"]
+    );
+
+    // `resolve --dir` also places docs in the cache used for serving.
+    let tree =
+        crate::modelpack::resolve_model_tree(store.root(), &state.0.cache_path, name).unwrap();
+    assert!(tree.root.join("modules.json").is_file());
+    let Err(err) = ensure_model_for(&state, name, None, LoadOptions::default(), Task::Infill).await
+    else {
+        panic!("infill needs llama-server");
+    };
+    assert_eq!(err.1, StatusCode::NOT_IMPLEMENTED, "{:#}", err.0);
+    assert!(tree.root.join("modules.json").is_file());
+}
+
+#[tokio::test]
+async fn a_mounted_safetensors_embedding_model_refuses_generation_before_loading() {
+    let model = "mounted";
+    let (mut state, dir) = mounted_state(model);
+    std::fs::write(
+        dir.path().join("modules.json"),
+        br#"[{"type":"sentence_transformers.base.modules.transformer.Transformer"},
+             {"type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"}]"#,
+    )
+    .unwrap();
+    // Occupy the only slot. The model's own 400 must come before a capacity error.
+    Arc::get_mut(&mut state.0).unwrap().max_loaded_models = 1;
+    let key = running_key(&state, "docker.io/ai/busy");
+    state
+        .0
+        .manager
+        .lock()
+        .await
+        .running
+        .insert(key, running_model_fixture(None, Duration::ZERO, 1));
+    for task in [Task::Generate, Task::Infill] {
+        let Err(err) = ensure_model_for(&state, model, None, LoadOptions::default(), task).await
+        else {
+            panic!("unexpected load");
+        };
+        assert_eq!(err.1, StatusCode::BAD_REQUEST, "{:#}", err.0);
+        let message = err.0.to_string();
+        assert!(
+            message.contains("/v1/embeddings") && message.contains("/api/embed"),
+            "{message}"
+        );
+    }
+    let (status, shown) = show_mounted(&state, model).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["capabilities"], serde_json::json!(["embedding"]));
+    let _ = std::fs::remove_dir_all(&state.0.store_path);
+}
+
+#[tokio::test]
 async fn a_mounted_decision_model_is_shown_as_one() {
     let (state, dir) = mounted_state("decider");
     let config = br#"{"architectures": ["NemotronForDecision"]}"#;

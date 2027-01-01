@@ -192,8 +192,8 @@ impl ModelFacts {
             None => crate::modelpack::dir_chat_template(dir),
         };
         let kind = match &path {
-            crate::modelpack::ModelPath::SafeTensors(d) if crate::modelpack::dir_is_decision(d) => {
-                crate::modelpack::CAPABILITY_DECISION
+            crate::modelpack::ModelPath::SafeTensors(d) => {
+                crate::modelpack::dir_safetensors_capability(d)
             }
             _ => crate::modelpack::CAPABILITY_COMPLETION,
         };

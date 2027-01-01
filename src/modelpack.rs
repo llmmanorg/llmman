@@ -1343,7 +1343,7 @@ pub const CAPABILITY_AUDIO: &str = "audio";
 
 /// The part of ollama's `Model.Capabilities()` (server/images.go) a
 /// manifest alone can answer, without extracting or opening a GGUF:
-/// `"completion"`, or `"decision"` for a safetensors decision model, plus
+/// `"completion"`, `"decision"` or `"embedding"` for safetensors, plus
 /// `"vision"` when a companion mmproj layer is present
 /// (`projectorCapabilities`) or the CNCF config's
 /// `config.capabilities.inputTypes` lists `"image"` (`configCapabilities`).
@@ -1392,11 +1392,11 @@ pub fn capabilities(store: &OciStore, manifest: &crate::storage::oci::Manifest) 
         return vec![CAPABILITY_AUDIO.to_string()];
     }
 
-    let decides = manifest_format(manifest) == Some(ModelFormat::SafeTensors)
-        && served_config(store, manifest).is_some_and(|text| is_decision_config(&text));
-    let kind = match decides {
-        true => CAPABILITY_DECISION,
-        false => CAPABILITY_COMPLETION,
+    let kind = match manifest_format(manifest) {
+        Some(ModelFormat::SafeTensors) => {
+            listed_safetensors_capability(store, manifest, MAX_COMPRESSED_TEXT)
+        }
+        _ => CAPABILITY_COMPLETION,
     };
     let mut caps = vec![kind.to_string()];
 
@@ -1424,18 +1424,150 @@ fn native_layout_has_vision(store: &OciStore, manifest: &crate::storage::oci::Ma
             .is_some_and(|params| mistral::has_vision(&params))
 }
 
-/// The `config.json` a safetensors model is served with: the shallowest
-/// one, as in [`safetensors_model_dir`].
-fn served_config(store: &OciStore, manifest: &crate::storage::oci::Manifest) -> Option<String> {
-    let layer = manifest
-        .layers
-        .iter()
-        .filter(|l| layers::parse_media_type(&l.media_type).is_some_and(|(servable, _)| servable))
-        .filter_map(|l| Some((l, layer_filepath(l)?)))
-        .filter(|(_, path)| path.rsplit('/').next() == Some("config.json"))
-        .min_by_key(|(_, path)| path.matches('/').count())?
-        .0;
-    read_layer_text(store, layer).ok()
+/// Only inspect metadata beside the served config. A component in a
+/// subdirectory can have its own modules.json even on a generation model.
+fn listed_safetensors_capability(
+    store: &OciStore,
+    manifest: &crate::storage::oci::Manifest,
+    limit: u64,
+) -> &'static str {
+    // A later member can change the served directory or replace a file.
+    // Never classify a model from only a prefix of its metadata.
+    let Ok(mut files) = listing_metadata(store, manifest, limit) else {
+        return CAPABILITY_COMPLETION;
+    };
+    let paths: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let dir = safetensors_model_dir(Path::new(""), &paths);
+    safetensors_capability(|name| {
+        let path = dir.join(name);
+        // As when extracting an updated archive, the last entry wins.
+        let (_, text) = files.iter_mut().rev().find(|(p, _)| Path::new(p) == path)?;
+        Some(std::mem::take(text))
+    })
+}
+
+fn listing_metadata(
+    store: &OciStore,
+    manifest: &crate::storage::oci::Manifest,
+    limit: u64,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use std::io::Read;
+
+    let mut files = Vec::new();
+    let mut remaining = limit;
+    for layer in &manifest.layers {
+        let Some((true, encoding)) = layers::parse_media_type(&layer.media_type) else {
+            continue;
+        };
+        let first = files.len();
+        let mut inspect = |path: &str, size: u64, reader: &mut dyn Read| -> anyhow::Result<()> {
+            if capability_file(path) {
+                remaining = remaining
+                    .checked_sub(size)
+                    .context("metadata exceeds listing budget")?;
+                let mut text = String::new();
+                anyhow::ensure!(
+                    reader.take(size).read_to_string(&mut text)? as u64 == size,
+                    "incomplete metadata file"
+                );
+                files.push((path.to_owned(), text));
+            }
+            Ok(())
+        };
+        match encoding {
+            Encoding::Raw => {
+                let Some(path) = layer_filepath(layer)
+                    .filter(|p| capability_file(p) && crate::sources::is_safe_relative_path(p))
+                else {
+                    continue;
+                };
+                let mut file = layers::open_layer(store.root(), layer, Compression::None)?;
+                inspect(path, layer.size, &mut file)?;
+            }
+            Encoding::Tar(_) if draft_filepath(layer).is_some() => continue,
+            Encoding::Tar(Compression::None) => {
+                // Seek past weights even when they precede the config.
+                let file = std::fs::File::open(raw_blob_path(store.root(), layer)?)?;
+                inspect_tar(tar::Archive::new(file).entries_with_seek()?, &mut inspect)?;
+            }
+            Encoding::Tar(compression) => {
+                anyhow::ensure!(
+                    layer.size <= limit,
+                    "compressed layer exceeds listing budget"
+                );
+                let reader = layers::open_layer(store.root(), layer, compression)?;
+                let mut archive = tar::Archive::new(reader.take(limit));
+                inspect_tar(archive.entries()?, &mut inspect)?;
+                // Exhausting Take between members looks like a clean EOF to tar.
+                anyhow::ensure!(archive.into_inner().limit() > 0, "incomplete tar listing");
+            }
+        }
+        // place_tar_layer walks each extracted tree in file-name order.
+        // Compare components (e.g. a/ before a-alt/), preserving layer order
+        // and the last value of a repeated entry.
+        files[first..].sort_by(|a, b| Path::new(&a.0).cmp(Path::new(&b.0)));
+    }
+    Ok(files)
+}
+
+fn capability_file(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("config.json" | DIFFUSERS_MODEL_INDEX | "modules.json")
+    )
+}
+
+fn inspect_tar<R: std::io::Read>(
+    entries: tar::Entries<'_, R>,
+    mut inspect: impl FnMut(&str, u64, &mut dyn std::io::Read) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for entry in entries {
+        let mut entry = entry?;
+        if let layers::EntryTarget::File(path) = layers::entry_target(&entry)? {
+            inspect(&path, entry.size(), &mut entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// A mounted directory has no layer manifest.
+pub(crate) fn dir_safetensors_capability(dir: &Path) -> &'static str {
+    safetensors_capability(|name| read_safetensors_metadata(dir, name))
+}
+
+fn read_safetensors_metadata(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(name);
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || (name == "modules.json" && meta.len() > MAX_COMPRESSED_TEXT) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// A model's architecture can be shared by chat and embedding checkpoints
+/// (e.g. Qwen3ForCausalLM). Use the module Sentence Transformers declares.
+fn is_embedding_pipeline(text: &str) -> bool {
+    serde_json::from_str::<Vec<serde_json::Value>>(text).is_ok_and(|modules| {
+        modules.iter().any(|module| {
+            matches!(
+                module["type"].as_str(),
+                Some(
+                    "sentence_transformers.models.Pooling"
+                        | "sentence_transformers.sentence_transformer.modules.pooling.Pooling"
+                )
+            )
+        })
+    })
+}
+
+fn safetensors_capability(mut file: impl FnMut(&str) -> Option<String>) -> &'static str {
+    if file("config.json").is_some_and(|text| is_decision_config(&text)) {
+        CAPABILITY_DECISION
+    } else if file("modules.json").is_some_and(|text| is_embedding_pipeline(&text)) {
+        CAPABILITY_EMBEDDING
+    } else {
+        CAPABILITY_COMPLETION
+    }
 }
 
 /// Whether a `config.json` is a decision model's: its architecture is
@@ -2418,7 +2550,7 @@ pub fn resolve_model(
     }
 
     // ── safetensors → vllm / vllm-omni / mlx_lm.server ──────────────────
-    let model_dir = extract_safetensors_dir(store_path, cache_path, &desc.digest, &manifest)?;
+    let model_dir = extract_safetensors_dir(store_path, cache_path, &desc.digest, &manifest)?.dir;
     Ok(match format {
         ModelFormat::Omni => ModelPath::Omni(model_dir),
         _ => {
@@ -2648,14 +2780,30 @@ fn extract_model_layers(
     Ok((root, placed))
 }
 
-/// Extract CNCF-format safetensors layers to a cache directory and return the
-/// model directory (see [`safetensors_model_dir`]).
-fn extract_safetensors_dir(
+/// The directory and metadata placed by the servable layers. A prior
+/// full checkout can leave unrelated files in the same directory.
+pub(crate) struct ExtractedSafetensors {
+    pub(crate) dir: PathBuf,
+    metadata: Vec<&'static str>,
+}
+
+impl ExtractedSafetensors {
+    pub(crate) fn capability(&self) -> &'static str {
+        safetensors_capability(|name| {
+            if !self.metadata.contains(&name) {
+                return None;
+            }
+            read_safetensors_metadata(&self.dir, name)
+        })
+    }
+}
+
+pub(crate) fn extract_safetensors_dir(
     store_path: &Path,
     cache_path: &Path,
     manifest_digest: &str,
     manifest: &crate::storage::oci::Manifest,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<ExtractedSafetensors> {
     let (cache_dir, placed) = extract_model_tree(
         store_path,
         cache_path,
@@ -2664,7 +2812,16 @@ fn extract_safetensors_dir(
         TreeScope::Servable,
     )?;
     let rel_paths: Vec<&str> = placed.iter().map(String::as_str).collect();
-    Ok(safetensors_model_dir(&cache_dir, &rel_paths))
+    let dir = safetensors_model_dir(&cache_dir, &rel_paths);
+    let relative = dir.strip_prefix(&cache_dir)?;
+    let metadata = ["config.json", "modules.json"]
+        .into_iter()
+        .filter(|name| {
+            let path = relative.join(name);
+            placed.iter().any(|file| Path::new(file) == path)
+        })
+        .collect();
+    Ok(ExtractedSafetensors { dir, metadata })
 }
 
 /// The model directory of an extracted OpenVINO IR checkout: the parent of the
@@ -3269,6 +3426,143 @@ mod tests {
         }
         assert!(!is_decision_config("{}"));
         assert!(!is_decision_config("not json"));
+    }
+
+    #[test]
+    fn safetensors_embedding_needs_pooling_in_the_served_directory() {
+        use crate::hf::oci::{MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW, MEDIA_TYPE_MODEL_WEIGHT_RAW};
+
+        let (store, mut m) = manifest_with(vec![]);
+        let config =
+            |path, body: &[u8]| raw_layer(&store, MEDIA_TYPE_MODEL_WEIGHT_CONFIG_RAW, path, body);
+        // Qwen3 and Qwen3-Embedding share an architecture.
+        let causal = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
+        let pool = br#"[{"type":"sentence_transformers.models.Pooling"}]"#;
+        let path = "runtime/modules.json";
+        m.layers = vec![
+            raw_layer(
+                &store,
+                MEDIA_TYPE_MODEL_WEIGHT_RAW,
+                "runtime/model.safetensors",
+                b"weights",
+            ),
+            config("runtime/config.json", causal),
+            config("modules.json", pool),
+            config("runtime/part/modules.json", pool),
+            raw_layer(&store, "application/vnd.cncf.model.doc.v1.raw", path, pool),
+        ];
+        assert_eq!(capabilities(&store, &m), ["completion"]);
+        for modules in [
+            "not json",
+            r#"{"type":"sentence_transformers.models.Pooling"}"#,
+            r#"[{"type":"custom.Pooling","path":"1_Pooling"}]"#,
+            r#"[{"type":"sentence_transformers.cross_encoder.modules.logit_score.LogitScore"}]"#,
+        ] {
+            m.layers.push(config(path, modules.as_bytes()));
+            assert_eq!(capabilities(&store, &m), ["completion"], "{modules}");
+            m.layers.pop();
+        }
+        m.layers.push(config(path, pool));
+        // A malformed top-level config still selects the top-level model.
+        m.layers
+            .retain(|l| layer_filepath(l) != Some("modules.json"));
+        m.layers.push(config("config.json", &[0xff]));
+        assert_eq!(capabilities(&store, &m), ["completion"]);
+        m.layers.pop();
+        let caps = model_capabilities(capabilities(&store, &m), None, Some(TOOLS_AND_THINKING));
+        assert_eq!(caps, ["embedding"]);
+    }
+
+    #[test]
+    fn safetensors_listing_matches_the_model_extracted_from_a_shared_tar() {
+        let pool = br#"[{"type":"sentence_transformers.models.Pooling"}]"#;
+        for suffix in ["tar", "tar+gzip", "tar+zstd"] {
+            let (store, mut m) = manifest_with(vec![]);
+            let weights = raw_layer(
+                &store,
+                crate::hf::oci::MEDIA_TYPE_MODEL_WEIGHT_RAW,
+                "runtime/model.safetensors",
+                b"weights",
+            );
+            let mut config = tar_layer(
+                &store,
+                "weight.config",
+                suffix,
+                &[
+                    // The archive order differs from extraction's directory walk.
+                    ("runtime-alt/config.json", b"{}"),
+                    ("runtime/config.json", b"{}"),
+                    ("runtime/part/modules.json", b"[]"),
+                    ("runtime/modules.json", pool),
+                ],
+            );
+            if suffix == "tar+gzip" {
+                config.annotations = None;
+            }
+            m.layers = vec![weights, config];
+
+            assert_eq!(capabilities(&store, &m), ["embedding"], "{suffix}");
+            if suffix != "tar" {
+                // Simulate a compressed archive just over the listing budget
+                // without adding a 64 MiB fixture to the suite.
+                let limit = m.layers[1].size - 1;
+                assert_eq!(
+                    listed_safetensors_capability(&store, &m, limit),
+                    CAPABILITY_COMPLETION
+                );
+            }
+            let cache = tempfile::tempdir().unwrap();
+            let digest = manifest_digest(&store, &m);
+            let extracted =
+                extract_safetensors_dir(store.root(), cache.path(), &digest, &m).unwrap();
+            assert_eq!(extracted.capability(), CAPABILITY_EMBEDDING);
+        }
+    }
+
+    #[test]
+    fn incomplete_archive_cannot_identify_the_served_model() {
+        for suffix in ["tar+gzip", "tar+zstd"] {
+            let (store, mut m) = manifest_with(vec![]);
+            let component = tar_layer(
+                &store,
+                "weight.config",
+                suffix,
+                &[
+                    ("part/config.json", b"{}"),
+                    (
+                        "part/modules.json",
+                        br#"[{"type":"sentence_transformers.models.Pooling"}]"#,
+                    ),
+                ],
+            );
+            let model = tar_layer(
+                &store,
+                "weight",
+                suffix,
+                &[("model.safetensors", &[0; 4096]), ("config.json", b"{}")],
+            );
+            m.layers = vec![component, model];
+            assert_eq!(
+                listed_safetensors_capability(&store, &m, 8192),
+                CAPABILITY_COMPLETION
+            );
+
+            // The first layer fits. The second hides the root config.
+            assert_eq!(
+                listed_safetensors_capability(&store, &m, 3072),
+                CAPABILITY_COMPLETION
+            );
+            m.layers.pop();
+            assert_eq!(
+                listed_safetensors_capability(&store, &m, 3072),
+                CAPABILITY_EMBEDDING
+            );
+            // A cut exactly between members looks like EOF.
+            assert_eq!(
+                listed_safetensors_capability(&store, &m, 2048),
+                CAPABILITY_COMPLETION
+            );
+        }
     }
 
     #[test]
@@ -4263,7 +4557,9 @@ mod tests {
         ];
         let digest = manifest_digest(&store, &m);
         let cache = store.root().join("cache");
-        let dir = extract_safetensors_dir(store.root(), &cache, &digest, &m).unwrap();
+        let dir = extract_safetensors_dir(store.root(), &cache, &digest, &m)
+            .unwrap()
+            .dir;
         assert_eq!(
             dir,
             cache.join(digest_hex(&digest).unwrap()).join("runtime")
