@@ -114,6 +114,51 @@ describe("inline", () => {
     expect(parseInline("a_b_c 2 * 3")).toEqual([{ type: "text", text: "a_b_c 2 * 3" }]);
   });
 
+  it("shows <br> as a line break", () => {
+    const broken = [{ type: "text", text: "a" }, { type: "br" }, { type: "text", text: "b" }];
+    for (const src of ["a<br>b", "a<br/>b", "a<BR />b"]) expect(parseInline(src)).toEqual(broken);
+    expect(parseInline("**a<br>b**")).toEqual([{ type: "strong", children: broken }]);
+    const [table] = parseMarkdown("| x |\n|---|\n| a<br>b |") as Extract<Block, { type: "table" }>[];
+    expect(parseInline(table!.rows[0]![0]!)).toEqual(broken);
+    // An address after a break is a link, as at the start of a line.
+    expect(parseInline("a<br>https://e.com/b").at(-1)).toMatchObject({
+      type: "link",
+      url: "https://e.com/b",
+    });
+  });
+
+  it("shows common entities as their character, once", () => {
+    expect(parseInline("a&nbsp;b &quot;c&quot; &#39;d&#39;")).toEqual([
+      { type: "text", text: "a\u00a0b \"c\" 'd'" },
+    ]);
+    // The result is only text: no tag, no emphasis and no second entity.
+    expect(parseInline("&lt;b&gt;")).toEqual([{ type: "text", text: "<b>" }]);
+    expect(parseInline("&lt;br&gt; &amp;lt;")).toEqual([{ type: "text", text: "<br> &lt;" }]);
+  });
+
+  it("ends an address at an entity for a space or angle bracket", () => {
+    for (const [src, rest] of [
+      ["https://e.com/a&nbsp;for b", "\u00a0for b"],
+      ["https://e.com/a&gt; b", "> b"],
+    ] as const) {
+      expect(parseInline(src)).toEqual([
+        expect.objectContaining({ type: "link", url: "https://e.com/a" }),
+        { type: "text", text: rest },
+      ]);
+    }
+    expect(parseInline("https://e.com/?a=1&b=2")).toEqual([
+      expect.objectContaining({ type: "link", url: "https://e.com/?a=1&b=2" }),
+    ]);
+  });
+
+  it("leaves other HTML and code as written", () => {
+    for (const src of ["<b>x</b>", "<br", "<brx>", "<br class=x>", "&copy; &amp", "R&D"]) {
+      expect(parseInline(src)).toEqual([{ type: "text", text: src }]);
+    }
+    expect(parseInline("`<br>&lt;`")).toEqual([{ type: "code", text: "<br>&lt;" }]);
+    expect(parseMarkdown("```\n<br>&lt;\n```")[0]).toMatchObject({ type: "code", text: "<br>&lt;" });
+  });
+
   it("makes links and autolinks", () => {
     expect(parseInline('[site](https://e.com "T") and https://x.org/a.')).toEqual([
       {

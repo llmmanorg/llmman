@@ -270,6 +270,8 @@ function matchAutolink(text: string, wrapped: boolean): string | null {
   for (; end < text.length; end++) {
     const c = text[end]!;
     if (/[\s<>]/.test(c)) break;
+    // Written as an entity, a space or angle bracket ends the address too.
+    if (!wrapped && c === "&" && matchAt(SEPARATOR, text, end)) break;
     if (!wrapped && c === ")") {
       if (depth === 0) break;
       depth--;
@@ -279,6 +281,25 @@ function matchAutolink(text: string, wrapped: boolean): string | null {
   if (wrapped) return text[end] === ">" ? text.slice(0, end) : null;
   while (end > prefix[0].length && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
   return end > prefix[0].length ? text.slice(0, end) : null;
+}
+
+// The only HTML a reply can use. The result is text or a line break, never markup.
+const BREAK = /<br(?: ?\/)?>/iy;
+const ENTITY = /&(?:nbsp|amp|lt|gt|quot|#39);/y;
+const SEPARATOR = /&(?:nbsp|lt|gt);/y;
+const ENTITIES: Record<string, string> = {
+  "&nbsp;": "\u00a0",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+/** What the sticky `pattern` matches in `text` at `at`, or "". */
+function matchAt(pattern: RegExp, text: string, at: number): string {
+  pattern.lastIndex = at;
+  return pattern.exec(text)?.[0] ?? "";
 }
 
 /** Whether the app may open `url` (http, https, mailto). */
@@ -291,6 +312,8 @@ export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
   let i = 0;
   let buf = "";
+  // Where the text starts after the last `<br>`: an address can start there.
+  let lineStart = 0;
   // No `]` past here means no link can start here: skips the quadratic
   // rescans a reply full of stray `[` would otherwise cause.
   const lastClose = text.lastIndexOf("]");
@@ -323,6 +346,25 @@ export function parseInline(text: string): Inline[] {
       out.push({ type: "br" });
       i++;
       continue;
+    }
+
+    if (c === "<") {
+      const br = matchAt(BREAK, text, i);
+      if (br) {
+        flush();
+        out.push({ type: "br" });
+        i += br.length;
+        lineStart = i;
+        continue;
+      }
+    }
+    if (c === "&") {
+      const entity = matchAt(ENTITY, text, i);
+      if (entity) {
+        buf += ENTITIES[entity];
+        i += entity.length;
+        continue;
+      }
     }
 
     // Inline code: matching run of backticks.
@@ -365,7 +407,7 @@ export function parseInline(text: string): Inline[] {
 
     // Autolinks.
     const wrapped = c === "<";
-    if (wrapped || ((c === "h" || c === "H") && (i === 0 || /[\s(<]/.test(text[i - 1]!)))) {
+    if (wrapped || ((c === "h" || c === "H") && (i === lineStart || /[\s(<]/.test(text[i - 1]!)))) {
       const start = wrapped ? i + 1 : i;
       const url = matchAutolink(text.slice(start), wrapped);
       if (url) {
