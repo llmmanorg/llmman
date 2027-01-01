@@ -2,7 +2,7 @@
 // the daemon's answers read the same way they always have. Nothing here knows a
 // model name; everything comes from the daemon.
 
-import type { PullProgress } from "@/api/client";
+import type { PullProgress, RunningModel } from "@/api/client";
 import type { Variant } from "@/api/search";
 
 /** What the Models tab needs of a local model (`/v1/models`). */
@@ -133,14 +133,56 @@ export function localStorageSummary(stored: Readonly<Record<string, number>>): L
   return { models: names.length, repos: new Set(names.map(repoOf)).size, bytes, sized };
 }
 
+/** A `Loaded` line summarises only this computer's `/api/ps` rows; peers are filtered out before this. */
+export type LoadedSummary = {
+  models: number;
+  /** Engine-reported bytes in use when every loaded model's engine reported memory, else null. */
+  memory: number | null;
+  /** Engine-reported GPU bytes (0 for CPU only) when every engine reported memory, else null. */
+  vram: number | null;
+  /** Context windows used by loaded models when every one reports it, else empty. */
+  contexts: number[];
+};
+
+/** Whether `/api/ps`'s processor text says the engine reported memory (see docs/api.md). */
+function engineReportedMemory(model: RunningModel): boolean {
+  return typeof model.processor === "string" && /, \d+% GPU$/.test(model.processor);
+}
+
+/** Summarises this computer's loaded rows from `/api/ps`. */
+export function loadedSummary(running: readonly RunningModel[]): LoadedSummary {
+  const nonnegative = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  const models = running.length;
+  // Without the engine's `, N% GPU` suffix, `/api/ps`'s `size` is only the stored size.
+  const reported = models > 0 && running.every(engineReportedMemory);
+  const sum = (pick: (m: RunningModel) => number) => running.reduce((total, m) => total + pick(m), 0);
+  return {
+    models,
+    memory: reported && running.every((m) => nonnegative(m.size) && m.size > 0) ? sum((m) => m.size!) : null,
+    vram: reported && running.every((m) => nonnegative(m.size_vram)) ? sum((m) => m.size_vram!) : null,
+    contexts:
+      models > 0 && running.every((m) => nonnegative(m.context_length) && m.context_length > 0)
+        ? [...new Set(running.map((m) => m.context_length as number))].sort((a, b) => a - b)
+        : [],
+  };
+}
+
+/** `16384` → `16K`; a positive number that is not reported as a dash. */
+export function formatContext(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "—";
+  if (tokens < 1024) return String(Math.round(tokens));
+  const k = Math.round((tokens / 1024) * 10) / 10;
+  return `${k}K`;
+}
+
 // ---- Fit ----------------------------------------------------------------
 
 export type Fit = "ok" | "warn" | "bad";
 
 export const FIT_WORDS: Record<Fit, string> = {
-  ok: "Fits this computer",
-  warn: "Tight on this computer",
-  bad: "Too big for this computer",
+  ok: "Fits this computer (weights only)",
+  warn: "Tight on this computer (weights only)",
+  bad: "Too big for this computer (weights only)",
 };
 
 /** ok / tight / too big, against this computer's model memory; null when either is unknown. */
@@ -154,7 +196,7 @@ export function fitOf(size: number, memory: number): Fit | null {
 export function fitSentence(v: Variant, memory: number): string {
   const fit = fitOf(v.size, memory);
   if (!fit) return v.size ? "" : "Size unknown until pulled.";
-  return `${FIT_WORDS[fit]}: ${formatBytes(v.size)} of weights, ${formatBytes(memory)} of model memory (context and runtime need more).`;
+  return `${FIT_WORDS[fit]}: ${formatBytes(v.size)}, ${formatBytes(memory)} of model memory (context and runtime need more).`;
 }
 
 // ---- Variants -----------------------------------------------------------

@@ -13,16 +13,79 @@ it("shows stored model totals, repository count, and unknown sizes", async () =>
     "hf.co/o/One:Q8": 512 * MiB,
     "docker.io/ai/Two:latest": 0,
   };
-  await render(<LocalStorageSummary stored={stored} />);
+  await render(<LocalStorageSummary stored={stored} running={[]} />);
   expect(screen.getByText("Local storage")).toBeTruthy();
   expect(screen.getByText("2.5 GB")).toBeTruthy();
   expect(screen.getByText("3 models · 2 repositories · size unknown for 1")).toBeTruthy();
   expect(
     screen.getByLabelText(
-      "Local model storage: 2.5 GB across 3 models in 2 repositories, size unknown for 1",
+      "Local model storage: 2.5 GB across 3 models in 2 repositories, size unknown for 1, loaded: none",
     ),
   ).toBeTruthy();
   expect(screen.getByText("Deleting a model removes its local copy from this computer.")).toBeTruthy();
+});
+
+it("shows engine-reported memory, VRAM and context from local rows", async () => {
+  const running = [
+    {
+      name: "One:Q4",
+      size: 7 * GiB,
+      size_vram: 5 * GiB,
+      context_length: 16384,
+      processor: "llama-server (local), 71% GPU",
+    },
+    {
+      name: "Two:Q4",
+      size: 2 * GiB,
+      size_vram: 1 * GiB,
+      context_length: 32768,
+      processor: "llama-server (local), 50% GPU",
+    },
+  ];
+  await render(<LocalStorageSummary stored={{}} running={running} />);
+  expect(
+    screen.getByLabelText(
+      "Local model storage: 0 B across 0 models in 0 repositories, loaded: 2 models, 9.0 GB memory, 6.0 GB VRAM, 16K, 32K context",
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText("Loaded 2 models · 9.0 GB memory · 6.0 GB VRAM · 16K, 32K context")).toBeTruthy();
+});
+
+it("shows dashes for values a silent engine did not report, and zero VRAM for CPU only", async () => {
+  await render(
+    <LocalStorageSummary
+      stored={{}}
+      running={[{ name: "silent", size: 2 * GiB, size_vram: 0, processor: "vllm (local)" }]}
+    />,
+  );
+  expect(
+    screen.getByLabelText(
+      "Local model storage: 0 B across 0 models in 0 repositories, loaded: 1 model, — memory, — VRAM, — context",
+    ),
+  ).toBeTruthy();
+  await render(
+    <LocalStorageSummary
+      stored={{}}
+      running={[
+        {
+          name: "cpu",
+          size: 3 * GiB,
+          size_vram: 0,
+          context_length: 8192,
+          processor: "llama-server (local), 0% GPU",
+        },
+      ]}
+    />,
+  );
+  expect(
+    screen.getByLabelText(
+      "Local model storage: 0 B across 0 models in 0 repositories, loaded: 1 model, 3.0 GB memory, 0 B VRAM, 8K context",
+    ),
+  ).toBeTruthy();
+  await render(<LocalStorageSummary stored={{}} running={null} />);
+  expect(
+    screen.getByLabelText("Local model storage: 0 B across 0 models in 0 repositories, loaded: unknown"),
+  ).toBeTruthy();
 });
 
 it("confirms a deletion with its size and lets the banner be dismissed", async () => {

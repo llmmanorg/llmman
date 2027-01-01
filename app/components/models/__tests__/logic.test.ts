@@ -10,6 +10,8 @@ import {
   filterVariants,
   fitOf,
   fitSentence,
+  formatContext,
+  loadedSummary,
   formatBytes,
   formatCount,
   heldModel,
@@ -188,6 +190,66 @@ describe("the local store", () => {
     expect(stored).not.toHaveProperty("hf.co/peer/OnlyThere:latest");
   });
 
+  it("summarises loaded local models and dashes unreported values", () => {
+    const GiB = 1024 ** 3;
+    expect(
+      loadedSummary([
+        {
+          name: "one",
+          size: 8 * GiB,
+          size_vram: 6 * GiB,
+          context_length: 16384,
+          processor: "llama-server (local), 75% GPU",
+        },
+        {
+          name: "two",
+          size: GiB,
+          size_vram: GiB,
+          context_length: 32768,
+          processor: "llama-server (local), 100% GPU",
+        },
+      ]),
+    ).toEqual({
+      models: 2,
+      memory: 9 * GiB,
+      vram: 7 * GiB,
+      contexts: [16384, 32768],
+    });
+    // Without the engine's `, N% GPU` suffix, size is only the stored size.
+    expect(
+      loadedSummary([{ name: "silent", size: 2 * GiB, size_vram: 0, processor: "vllm (local)" }]),
+    ).toEqual({ models: 1, memory: null, vram: null, contexts: [] });
+    // CPU only: the engine reported memory, and zero VRAM is a real value.
+    expect(
+      loadedSummary([
+        {
+          name: "cpu",
+          size: 3 * GiB,
+          size_vram: 0,
+          context_length: 8192,
+          processor: "llama-server (local), 0% GPU",
+        },
+      ]),
+    ).toEqual({ models: 1, memory: 3 * GiB, vram: 0, contexts: [8192] });
+    // A CPU-only row and a GPU row still sum both totals.
+    expect(
+      loadedSummary([
+        { name: "cpu", size: 3 * GiB, size_vram: 0, processor: "llama-server (local), 0% GPU" },
+        { name: "gpu", size: 6 * GiB, size_vram: 5 * GiB, processor: "llama-server (local), 83% GPU" },
+      ]),
+    ).toEqual({ models: 2, memory: 9 * GiB, vram: 5 * GiB, contexts: [] });
+    // One silent engine makes the totals incomplete.
+    expect(
+      loadedSummary([
+        { name: "known", size: 3 * GiB, size_vram: 2 * GiB, processor: "llama-server (local), 67% GPU" },
+        { name: "silent", size: 2 * GiB, size_vram: 0, processor: "vllm (local)" },
+      ]),
+    ).toEqual({ models: 2, memory: null, vram: null, contexts: [] });
+    expect(loadedSummary([])).toEqual({ models: 0, memory: null, vram: null, contexts: [] });
+    expect(formatContext(16384)).toBe("16K");
+    expect(formatContext(0)).toBe("—");
+  });
+
   it("groups local models by repo", () => {
     const repos = localRepos(local);
     expect(repos.map((r) => [r.name, r.local.length])).toEqual([
@@ -211,7 +273,7 @@ describe("fit", () => {
   it("says it against this computer's memory", () => {
     const latest = docker.variants.find((v) => v.default)!;
     expect(fitSentence(latest, memory)).toBe(
-      "Fits this computer: 21 GB of weights, 64 GB of model memory (context and runtime need more).",
+      "Fits this computer (weights only): 21 GB, 64 GB of model memory (context and runtime need more).",
     );
     expect(fitSentence(variant("x", 0), memory)).toBe("Size unknown until pulled.");
     expect(fitSentence(variant("x", 5), 0)).toBe("");
@@ -391,11 +453,17 @@ describe("screen reader labels", () => {
 
   it("says a version's size and fit in words", () => {
     const latest = docker.variants.find((v) => v.default)!;
-    expect(variantLabel(latest, local, memory)).toBe("latest, default, 21 GB, Fits this computer");
+    expect(variantLabel(latest, local, memory)).toBe(
+      "latest, default, 21 GB, Fits this computer (weights only)",
+    );
     const held = docker.variants.find((v) => v.tag === "0.8b")!;
-    expect(variantLabel(held, local, memory)).toBe("0.8b, 703 MB, Fits this computer, on this computer");
+    expect(variantLabel(held, local, memory)).toBe(
+      "0.8b, 703 MB, Fits this computer (weights only), on this computer",
+    );
     expect(variantLabel(variant("x", 0), [], memory)).toBe("x, size unknown");
-    expect(variantLabel(variant("big", 95), [], 100)).toBe("big, 95 B, Too big for this computer");
+    expect(variantLabel(variant("big", 95), [], 100)).toBe(
+      "big, 95 B, Too big for this computer (weights only)",
+    );
   });
 });
 

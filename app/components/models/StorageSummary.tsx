@@ -5,20 +5,43 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { Icon } from "@/components/Icon";
-import { formatBytes, localStorageSummary, shortName } from "./logic";
+import type { RunningModel } from "@/api/client";
+import { formatBytes, formatContext, loadedSummary, localStorageSummary, shortName } from "./logic";
 import type { RemovedModel } from "./ModelsTabContext";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
 
-export function LocalStorageSummary({ stored }: { stored: Readonly<Record<string, number>> }) {
+/** One line for the Models summary: what is loaded here, with a dash for an unreported value. */
+export function loadedLine(running: readonly RunningModel[] | null): string {
+  if (running === null) return "—";
+  if (!running.length) return "None";
+  const s = loadedSummary(running);
+  const models = `${s.models} ${s.models === 1 ? "model" : "models"}`;
+  const used = s.memory !== null ? `${formatBytes(s.memory)} memory` : "— memory";
+  const vram = s.vram !== null ? `${formatBytes(s.vram)} VRAM` : "— VRAM";
+  const context = s.contexts.length ? `${s.contexts.map(formatContext).join(", ")} context` : "— context";
+  return [models, used, vram, context].join(" · ");
+}
+
+export function LocalStorageSummary({
+  stored,
+  running,
+}: {
+  stored: Readonly<Record<string, number>>;
+  running: readonly RunningModel[] | null;
+}) {
   const c = useTheme();
   const summary = localStorageSummary(stored);
   const models = `${summary.models} ${summary.models === 1 ? "model" : "models"}`;
   const repos = `${summary.repos} ${summary.repos === 1 ? "repository" : "repositories"}`;
   const size = formatBytes(summary.bytes);
   const unknown = summary.models - summary.sized;
+  const loaded = loadedLine(running);
+  const loadedLabel =
+    running === null ? "unknown" : running.length === 0 ? "none" : loaded.replaceAll(" · ", ", ");
   const label = [
     `Local model storage: ${size} across ${models} in ${repos}`,
     unknown > 0 ? `size unknown for ${unknown}` : "",
+    `loaded: ${loadedLabel}`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -40,6 +63,10 @@ export function LocalStorageSummary({ stored }: { stored: Readonly<Record<string
         <Text style={[styles.summaryMeta, { color: c.textMuted }]}>
           {models} · {repos}
           {unknown > 0 ? ` · size unknown for ${unknown}` : ""}
+        </Text>
+        <Text style={[styles.summaryMeta, { color: c.textMuted }]}>
+          <Text style={{ color: c.text, fontWeight: "600" }}>Loaded </Text>
+          {loaded}
         </Text>
         <Text style={[styles.summaryHint, { color: c.textMuted }]}>
           Deleting a model removes its local copy from this computer.

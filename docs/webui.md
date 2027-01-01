@@ -131,9 +131,15 @@ start another chat or open another page.
   links, headings and text, and its images are left out, so it renders
   like a reply. A model already here can be chatted with, loaded,
   unloaded or deleted; the Models page also shows a **Local storage**
-  summary (model count, repositories and summed model size), the delete
-  confirmation names the local copy's size and whether it is loaded, and a
-  dismissible banner confirms the removal and the model copy's size. The
+  summary (model count, repositories and summed model size) with a **Loaded**
+  line for this computer: the number of loaded models, engine-reported memory
+  (`size` from `/api/ps`), VRAM (`size_vram`) and context (`context_length`).
+  Peer-reported rows from `/api/ps` are left out; an engine that reports no
+  memory shows `—` rather than its stored size, while a CPU-only engine shows
+  `0 B` VRAM. The
+  delete confirmation names the local copy's size and whether it is loaded
+  here, and a dismissible banner confirms the removal and the model copy's
+  size. The
   search box also takes a full reference, with
   its registry or scheme — an OCI image, `hf.co/…`, `ms://…`, `ngc://…`,
   `s3://…`, `gs://…`, a `magnet:?…` link or an https `.torrent` URL — and
