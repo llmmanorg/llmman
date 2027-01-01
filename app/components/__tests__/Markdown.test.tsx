@@ -12,6 +12,14 @@ it("gives every cell in a column the same width, including the header", async ()
   }
 });
 
+it("labels task boxes and keeps ordered numbers beside them", async () => {
+  await render(<Markdown source={"1. [x] done\n2. [ ] open\n- [ ] task\n- plain"} />);
+  expect(screen.getByLabelText("1. Done")).toBeTruthy();
+  expect(screen.getByLabelText("2. Not done")).toBeTruthy();
+  expect(screen.getByLabelText("Not done")).toBeTruthy();
+  expect(screen.getByText("•")).toBeTruthy();
+});
+
 it("uses the wider CJK body cell for every cell in its column", async () => {
   const wide = "表格內容測試";
   await render(<Markdown source={`| A | B |\n| --- | --- |\n| ${wide} | hello |`} />);

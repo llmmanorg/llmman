@@ -222,14 +222,6 @@ function parseList(lines: string[], start: number, depth: number): [BlockNoRaw, 
     if (!m || m[1]!.length !== indent) break;
     const contentIndent = m[0].length - m[3]!.length;
     const body = [m[3]!];
-    // A GFM task marker: `[ ]`, `[x]` or `[X]` followed by a space. Stripped
-    // here so the text stays plain and inline parsing never sees it;
-    // `[link](...)` and other bracketed text do not match, and the marker
-    // only ever sits on an item's first line. `contentIndent` is untouched,
-    // so nesting keeps working.
-    const task = /^\[([ xX])\] +/.exec(body[0]!);
-    checked.push(task ? task[1] !== " " : null);
-    if (task) body[0] = body[0]!.slice(task[0].length);
     i++;
     // Continuation lines: blank lines followed by indented content, or
     // indented lines, belong to this item.
@@ -267,9 +259,32 @@ function parseList(lines: string[], start: number, depth: number): [BlockNoRaw, 
       }
       break;
     }
-    items.push(parseBlocks(body, depth + 1));
+    const parsed = parseBlocks(body, depth + 1);
+    items.push(parsed);
+    checked.push(taskState(parsed));
   }
   return [{ type: "list", ordered, start: startNumber, checked, items }, i];
+}
+
+/** A GFM task marker on a list item's first line: `[ ]`, `[x]` or `[X]`,
+ * followed by a space, a tab, or the end of the line. */
+const TASK_MARKER = /^[ \t]*\[([ xX])\](?:[ \t]+|(?=\n)|$)/;
+
+/** Reads a task item's state off its first paragraph and takes the marker
+ * out of the text, so the boxes can carry the state (issue #1117). The
+ * marker is stripped *after* block parsing, as GFM keeps it inside the
+ * item's paragraph: stripping earlier would let `- [ ] ---` become a rule
+ * and `- [x] 1. call support` become a nested list. A lone marker on its
+ * line drops the empty first line, keeping lazy continuations in the item.
+ * Returns null for an item that is not a task. */
+function taskState(item: Block[]): boolean | null {
+  const first = item[0];
+  if (!first || first.type !== "paragraph") return null;
+  const m = TASK_MARKER.exec(first.text);
+  if (!m) return null;
+  const rest = first.text.slice(m[0].length);
+  first.text = rest.startsWith("\n") ? rest.slice(1) : rest.trimStart();
+  return m[1] !== " ";
 }
 
 function leading(line: string): number {
