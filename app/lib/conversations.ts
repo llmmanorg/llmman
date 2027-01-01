@@ -6,6 +6,7 @@
 import type { ChatSettings } from "@/lib/chatSettings";
 import type { AttachedFile } from "@/lib/files";
 import { importWebUiChats as importFromWebUi, storage } from "@/lib/chatStorage";
+import { errorText } from "@/lib/errorText";
 import { newId } from "@/lib/id";
 import type { GeneratedMedia, MediaOptions } from "@/lib/media";
 import { removeConversationMedia } from "@/lib/mediaFiles";
@@ -186,12 +187,19 @@ export async function loadConversation(id: string): Promise<Conversation | null>
   }
 }
 
+/** The chat itself was written, but the list in the drawer was not updated. */
+export class ChatIndexError extends Error {}
+
 /** Saves a conversation that has messages; an empty or temporary one is not kept. */
 export async function saveConversation(conv: Conversation): Promise<void> {
   if (!conv.messages.length || conv.temporary) return;
   await storage.setChat(conv);
   const summary = summarize(conv);
-  await updateIndex((index) => [summary, ...index.filter((s) => s.id !== conv.id)]);
+  try {
+    await updateIndex((index) => [summary, ...index.filter((s) => s.id !== conv.id)]);
+  } catch (cause) {
+    throw new ChatIndexError(errorText(cause ?? "") || "Storage unavailable.", { cause });
+  }
 }
 
 export async function deleteConversation(id: string): Promise<void> {

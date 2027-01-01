@@ -96,7 +96,7 @@ export function ChatScreen({
   const server = active ? { name: active.name, url: active.url } : undefined;
   const models = useModels();
   const prefs = usePrefs();
-  const { conv, phase, generation } = useConversation(id);
+  const { conv, phase, generation, saveError, indexError } = useConversation(id);
   const focused = useIsFocused();
   const readAloud = useReadAloud();
   // A chat goes only to the server it was had with. Opened from a link
@@ -569,6 +569,18 @@ export function ChatScreen({
                 <Text style={{ color: c.text, fontSize: font.small, fontWeight: "600" }}>Cancel</Text>
               </Pressable>
             </View>
+          ) : null}
+          {(saveError || indexError) && !conv?.temporary ? (
+            <Text
+              accessibilityLiveRegion="polite"
+              accessibilityRole="alert"
+              style={{ color: c.danger, fontSize: font.small + 1, marginBottom: spacing.xs }}
+            >
+              {indexError
+                ? "This chat was saved, but the chat list could not be updated."
+                : "This chat could not be saved and will be lost when you close llmman."}{" "}
+              {indexError ?? saveError}
+            </Text>
           ) : null}
           <Composer
             draft={draft}
