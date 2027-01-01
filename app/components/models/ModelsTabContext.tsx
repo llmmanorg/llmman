@@ -9,7 +9,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from "react";
 import { AppState } from "react-native";
 
-import { ApiError, isAbort, type LocalModel, type TagModel } from "@/api/client";
+import { ApiError, isAbort, type LocalModel, type RunningModel, type TagModel } from "@/api/client";
 import { modelCard, type ModelCard, type NodeInfo } from "@/api/search";
 import { useModels as useChatModels } from "@/lib/ModelsContext";
 import { useServers } from "@/lib/ServersContext";
@@ -39,6 +39,8 @@ export interface ModelsTabState {
   memory: number;
   /** Models physically in this computer's store, from `/llmman/node`'s `stored` map. */
   stored: Record<string, number>;
+  /** Models loaded on this computer from `/api/ps`; null until a read succeeds or when it fails. */
+  running: RunningModel[] | null;
   /** False until the first read of the local store finished (or failed). */
   localReady: boolean;
   localError: Error | null;
@@ -79,6 +81,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
   const [details, setDetails] = useState<Map<string, TagModel>>(new Map());
   const [memory, setMemory] = useState(0);
   const [stored, setStored] = useState<Record<string, number>>({});
+  const [running, setRunning] = useState<RunningModel[] | null>(null);
   const [localReady, setLocalReady] = useState(false);
   const [localError, setLocalError] = useState<Error | null>(null);
   const [cards, setCards] = useState<Map<string, CardEntry>>(new Map());
@@ -90,11 +93,13 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
   const pullRunning = useRef(false);
   const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const removedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runningRequest = useRef(0);
 
   // The layout remounts this per server, so all of it belongs to one; a
   // pull still followed when it goes is stopped being followed.
   useEffect(
     () => () => {
+      runningRequest.current++;
       pullAbort.current?.abort();
       if (doneTimer.current) clearTimeout(doneTimer.current);
       if (removedTimer.current) clearTimeout(removedTimer.current);
@@ -102,8 +107,27 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  // /api/ps can be slow: read it separately so the local model list does not wait,
+  // and let only the newest answer land.
+  const refreshRunning = useCallback(() => {
+    if (!client) return;
+    const request = ++runningRequest.current;
+    client.listRunning().then(
+      (rows) => {
+        if (runningRequest.current !== request) return;
+        // /api/ps aggregates peers too. Local storage and the Loaded line are
+        // about this computer; a row with `node` was reported by another one.
+        setRunning(rows.filter((m) => !m.node));
+      },
+      () => {
+        if (runningRequest.current === request) setRunning(null);
+      },
+    );
+  }, [client]);
+
   const reloadLocal = useCallback(async () => {
     if (!client) return;
+    refreshRunning();
     const [models, tags, node] = await Promise.allSettled([
       client.listLocal(),
       client.listLocalDetailed(),
@@ -121,7 +145,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       setStored(node.value.stored || {});
     }
     setLocalReady(true);
-  }, [client]);
+  }, [client, refreshRunning]);
 
   useEffect(() => {
     reloadLocal();
@@ -221,6 +245,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       details,
       memory,
       stored,
+      running,
       localReady,
       localError,
       reloadLocal,
@@ -259,6 +284,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       details,
       memory,
       stored,
+      running,
       localReady,
       localError,
       reloadLocal,

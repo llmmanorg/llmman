@@ -42,12 +42,13 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 /** A daemon answering the store routes from fixtures and `/api/pull` with `pull()`. */
-function daemon(pull: (init: RequestInitLike) => ResponseLike) {
+function daemon(pull: (init: RequestInitLike) => ResponseLike, running?: unknown[]) {
   const { fetch, calls } = fakeFetch((url, init) => {
     const path = url.slice(URL.length + 1);
     if (path === "v1/models") return response(fixture("v1-models.json"));
     if (path === "api/tags") return response(fixture("tags.json"));
     if (path === "llmman/node") return response(fixture("node.json"));
+    if (path === "api/ps" && running) return response(JSON.stringify({ models: running }));
     if (path === "api/pull") return pull(init);
     return response('{"error":"not found"}', { status: 404 });
   });
@@ -107,6 +108,55 @@ it("reads the store, the details and the memory", async () => {
   expect(result.current.details.get("docker.io/ai/qwen3.5:0.8b")?.size).toBe(737504352);
   expect(result.current.memory).toBe(68719476736);
   expect(result.current.stored["docker.io/ai/qwen3.5:0.8b"]).toBe(737504352);
+});
+
+it("reads this computer's loaded models from /api/ps and ignores peer rows", async () => {
+  const local = {
+    name: "docker.io/ai/qwen3.5:0.8b",
+    size: 2 * 1024 ** 3,
+    size_vram: 0,
+    context_length: 16384,
+  };
+  daemon(() => response(""), [local, { ...local, name: "peer-model", node: "http://10.0.0.6:17434" }]);
+  const { result } = await mounted();
+  expect(result.current.running).toEqual([local]);
+});
+
+it("does not wait for a slow /api/ps, and ignores an older /api/ps answer", async () => {
+  const first = Promise.withResolvers<ResponseLike>();
+  let psCalls = 0;
+  const { fetch } = fakeFetch((url) => {
+    const path = url.slice(URL.length + 1);
+    if (path === "v1/models") return response(fixture("v1-models.json"));
+    if (path === "api/tags") return response(fixture("tags.json"));
+    if (path === "llmman/node") return response(fixture("node.json"));
+    if (path === "api/ps") {
+      psCalls += 1;
+      if (psCalls === 1) return first.promise;
+      return response(
+        JSON.stringify({
+          models: [{ name: "newer", size: 1, size_vram: 0, processor: "llama-server (local), 0% GPU" }],
+        }),
+      );
+    }
+    return response('{"error":"not found"}', { status: 404 });
+  });
+  mockClient = new ApiClient({ url: URL }, fetch);
+  const { result } = await mounted();
+  expect(result.current.local.map((m) => m.id)).toContain("docker.io/ai/qwen3.5:0.8b");
+  expect(result.current.running).toBeNull();
+
+  await act(async () => {
+    await result.current.reloadLocal();
+  });
+  await waitFor(() => expect(result.current.running?.map((m) => m.name)).toEqual(["newer"]));
+
+  await act(async () => {
+    first.resolve(response(JSON.stringify({ models: [{ name: "older", size: 1, size_vram: 0 }] })));
+    await Promise.resolve();
+  });
+  expect(result.current.running?.map((m) => m.name)).toEqual(["newer"]);
+  await settle();
 });
 
 it("keeps a deleted model's confirmation and lets it be dismissed", async () => {

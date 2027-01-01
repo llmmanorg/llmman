@@ -73,7 +73,8 @@ const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 export default function Models() {
   const c = useTheme();
   const { client, active } = useServers();
-  const { local, stored, localError, reloadLocal, storeChanged, pull, startPull, pick } = useModelsTab();
+  const { local, stored, running, localError, reloadLocal, storeChanged, pull, startPull, pick } =
+    useModelsTab();
   // `q` opens the search with a name filled in (Set up suggests a small model).
   const { q } = useLocalSearchParams<{ q?: string }>();
   const [query, setQuery] = useState(q ?? "");
@@ -180,7 +181,8 @@ export default function Models() {
 
   const storedModels = localStorageSummary(stored).models;
   const showStorage =
-    storedModels > 0 && (filter === "local" || (filter === "all" && !searching && !reference));
+    (storedModels > 0 || (running?.length ?? 0) > 0) &&
+    (filter === "local" || (filter === "all" && !searching && !reference));
   const pulling = !!pull && !pull.error && !pull.done;
   const renderItem = useCallback(
     ({ item }: { item: Row }) => {
@@ -277,7 +279,7 @@ export default function Models() {
               />
             ) : null}
             <Segments options={FILTERS} value={filter} onChange={setFilter} label="Show models from" />
-            {showStorage ? <LocalStorageSummary stored={stored} /> : null}
+            {showStorage ? <LocalStorageSummary stored={stored} running={running} /> : null}
             {pull ? <PullBanner pull={pull} onPress={() => openModel(repoOf(pull.ref))} /> : null}
           </>
         }

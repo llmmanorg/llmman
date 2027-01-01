@@ -202,6 +202,23 @@ export interface LocalModel {
   loaded: boolean;
 }
 
+/** One row of `GET /api/ps`: a model currently resident on this daemon or a peer. */
+export interface RunningModel {
+  name: string;
+  model?: string;
+  /** Engine-reported memory, or the stored size when the engine is silent. 0 when unknown. */
+  size?: number;
+  /** The part in GPU memory. 0 also means CPU-only or unreported; see `processor`. */
+  size_vram?: number;
+  /** Engine/progress prose; a trailing `, N% GPU` means the engine reported memory. */
+  processor?: string;
+  /** Absent when not known, or from an older peer. */
+  context_length?: number | null;
+  /** Set only for a model a peer holds; absent for this computer. */
+  node?: string | null;
+  [key: string]: unknown;
+}
+
 export interface TagModel {
   name: string;
   size?: number;
@@ -476,6 +493,12 @@ export class ApiClient {
   /** `GET /api/tags`: local models with sizes and formats. */
   async listLocalDetailed(opts?: RequestOptions): Promise<TagModel[]> {
     const body = await this.getJson<{ models?: TagModel[] }>("api/tags", opts);
+    return body.models || [];
+  }
+
+  /** `GET /api/ps`: models loaded now, including those a peer reports (see `node`). */
+  async listRunning(opts?: RequestOptions): Promise<RunningModel[]> {
+    const body = await this.getJson<{ models?: RunningModel[] }>("api/ps", opts);
     return body.models || [];
   }
 

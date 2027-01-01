@@ -42,7 +42,7 @@ export interface ModelCard {
   readme?: string | null;
 }
 
-/** `GET /llmman/node`: `memory` is bytes of model memory, absent when unknown. */
+/** `GET /llmman/node`: `memory` is bytes of model memory, 0 when unknown; loaded and stored are this computer's. */
 export interface NodeInfo {
   memory?: number;
   loaded?: Record<string, unknown>;
