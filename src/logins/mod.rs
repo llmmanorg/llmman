@@ -1231,6 +1231,8 @@ pub(crate) fn prompt(question: &str, secret: bool) -> anyhow::Result<String> {
         std::io::stdin().lock().read_line(&mut line)?;
         line
     };
+    // On Windows `Term::read_secure_line` ends the line itself.
+    #[cfg(unix)]
     if secret && std::io::stdin().is_terminal() {
         eprintln!();
     }
@@ -1260,6 +1262,12 @@ fn read_hidden() -> anyhow::Result<String> {
 
 #[cfg(not(unix))]
 fn read_hidden() -> anyhow::Result<String> {
+    let term = console::Term::stderr();
+    if term.is_term() {
+        return Ok(term.read_secure_line()?);
+    }
+    // Not a terminal, for example with stderr redirected: read the line as
+    // usual so login does not get an empty key.
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(line)
