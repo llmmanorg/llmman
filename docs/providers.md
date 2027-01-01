@@ -266,6 +266,18 @@ llmman run --provider docker zai-org/glm-5.3
 llmman launch opencode --provider docker --model zai-org/glm-5.3
 ```
 
+Once you are signed in, `run` and `launch` also take the plain name of a model
+it serves, and say that they use it:
+
+```sh
+llmman run glm-5.3                       # zai-org/glm-5.3 on Docker AI Models
+llmman launch opencode --model glm-5.3
+```
+
+A model you have pulled is run locally instead, and so is a name `[aliases]`
+maps. To run the local model without pulling it first, write its full name
+(`docker.io/ai/glm-5.3`) or a tag.
+
 It takes that login only: a Docker personal access token, or what `docker
 login` stored, is refused. models.dev does not list it, so the daemon asks the
 gateway for its models, windows and image input once you are signed in. The

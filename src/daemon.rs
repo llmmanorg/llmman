@@ -2536,6 +2536,11 @@ impl ProviderDetail {
             .and_then(|m| m.output)
     }
 
+    /// Whether the catalog says `model` takes images.
+    pub fn vision(&self, model: &str) -> bool {
+        self.models.iter().any(|m| m.id == model && m.vision)
+    }
+
     /// Where a key for this provider would go (see
     /// `crate::providers::key_hint`).
     pub fn key_hint(&self) -> String {

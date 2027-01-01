@@ -252,6 +252,27 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     // after the daemon has started and the model has been pulled: a
     // missing agent would otherwise cost a download first.
     check_installed(name)?;
+    let hosted = match args.model.as_deref().map(str::trim) {
+        Some(model)
+            if provider.is_none()
+                && overflow.is_none()
+                && check_provider_supported(name).is_ok() =>
+        {
+            crate::cmd::docker_hosted(model)?
+        }
+        _ => None,
+    };
+    let routed;
+    let (args, provider) = match hosted {
+        Some(id) => {
+            routed = LaunchArgs {
+                model: Some(id),
+                ..args.clone()
+            };
+            (&routed, Some(providers::DOCKER))
+        }
+        None => (args, provider),
+    };
     let plan = match overflow {
         Some(pair) => plan::pair(name, args, pair)?,
         None => plan::resolve(name, args, provider, speech.as_deref())?,

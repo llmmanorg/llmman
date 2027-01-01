@@ -1786,8 +1786,8 @@ fn xai_subscription(xai: Option<&Provider>) -> Provider {
     }
 }
 
-/// The id of [`docker_ai_models`], and of its login.
-const DOCKER: &str = "docker";
+/// The id of Docker AI Models, and of its login.
+pub const DOCKER: &str = "docker";
 
 /// Docker AI Models, which models.dev does not list: an OpenAI-compatible
 /// gateway that takes a Docker account's login and no API key. Its models are

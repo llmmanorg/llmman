@@ -262,9 +262,14 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     // lookup or pull applies — the same call ensure_model makes
     // server-side. Resolved before the daemon starts, so a malformed
     // local reference still fails without one.
-    let route = match provider {
-        Some(provider) => Route::Provider(provider),
-        None => Route::Local(crate::cmd::local_model(&args.model)?),
+    let hosted = match (provider, overflow) {
+        (None, None) => crate::cmd::docker_hosted(&args.model)?,
+        _ => None,
+    };
+    let route = match (provider, &hosted) {
+        (Some(provider), _) => Route::Provider(provider, &args.model),
+        (None, Some(id)) => Route::Provider(crate::providers::DOCKER, id),
+        (None, None) => Route::Local(crate::cmd::local_model(&args.model)?),
     };
 
     // Starts `llmman serve` detached, left running indefinitely, if one
@@ -289,14 +294,12 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     let interactive = prompt.is_empty() && io::stdin().is_terminal() && io::stdout().is_terminal();
 
     let (model, api_key, multimodal) = match route {
-        Route::Provider(provider) => {
+        Route::Provider(provider, model) => {
             decide::reject_questions(args)?;
             // No pull takes the token here, and it must not become the chat.
             args.hf_token
                 .consume_piped_stdin(io::stdin(), io::stdin().is_terminal())?;
-            let (model, key) = provider_model(provider, &args.model)?;
-            // /api/show has no capabilities for a provider-routed model.
-            (model, key, false)
+            provider_model(provider, model)?
         }
         Route::Local(model) => {
             // Only llmman resolves a bare name to a registry reference; an
@@ -374,7 +377,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
                 // The hosted half is validated and keyed as a bare
                 // --provider model is, then paired with the local model.
                 Some((provider, hosted)) => {
-                    let (remote, key) = provider_model(provider, hosted)?;
+                    let (remote, key, _) = provider_model(provider, hosted)?;
                     (
                         crate::hybrid::pair_with_local(&model, &remote)?,
                         key,
@@ -431,21 +434,22 @@ fn check_keepalive(keepalive: Option<&str>) -> anyhow::Result<()> {
 }
 
 /// Where this chat goes: a local reference, already resolved (see `run`),
-/// or a provider id `provider_model` still has to validate.
+/// or a provider id and its model, which `provider_model` still has to
+/// validate.
 enum Route<'a> {
     Local(String),
-    Provider(&'a str),
+    Provider(&'a str, &'a str),
 }
 
 /// Validates `--provider`/MODEL against the daemon's catalog, returning
 /// the reference the daemon routes on (see
-/// [`crate::providers::REMOTE_PREFIX`]) and the key to send with each
-/// request, if this shell has one.
+/// [`crate::providers::REMOTE_PREFIX`]), the key to send with each request,
+/// if this shell has one, and whether the model takes images.
 ///
 /// Mirrors `cmd::launch`'s `resolve_provider_model` minus the
 /// integrations: the key travels per request in an `Authorization` header
 /// (see `client_api_key` in cmd::serve), never to disk.
-fn provider_model(provider: &str, model: &str) -> anyhow::Result<(String, Option<String>)> {
+fn provider_model(provider: &str, model: &str) -> anyhow::Result<(String, Option<String>, bool)> {
     // Same rule as `launch --provider` (see check_provider_supported in
     // cmd::launch): a key sent to a daemon elsewhere on the network over
     // plain http would cross it in cleartext. A wildcard bind is fine —
@@ -477,7 +481,11 @@ fn provider_model(provider: &str, model: &str) -> anyhow::Result<(String, Option
         entry.name,
         entry.key_hint()
     );
-    Ok((crate::providers::format_remote_ref(provider, model), key))
+    Ok((
+        crate::providers::format_remote_ref(provider, model),
+        key,
+        entry.vision(model),
+    ))
 }
 
 // ---------------------------------------------------------------------------
