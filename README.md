@@ -705,6 +705,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/kubernetes.md](docs/kubernetes.md) | The CSI driver that mounts ModelPack models into pods, and its Helm chart |
 | [docs/configuration.md](docs/configuration.md) | `llmman.conf`, `llmman config`, registry mirrors, environment variables, store layout |
 | [docs/providers.md](docs/providers.md) | Hosted providers, API keys, and which integrations can use them |
+| [docs/editors/vscode.md](docs/editors/vscode.md) | Pointing VS Code's own chat and agent at `llmman serve` |
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
 | [docs/optimizers.md](docs/optimizers.md) | `launch --optimizer`: what `none`, `tk`, `cvmn` and `hdrm` do, what `tk` filters, and their limits |
 | [docs/verification.md](docs/verification.md) | Signing models and pull-time trust policy |
