@@ -83,16 +83,27 @@ function renderBlock(block: Block, c: Palette, color: string): React.ReactElemen
     case "list":
       return (
         <View style={styles.list}>
-          {block.items.map((item, i) => (
-            <View key={i} style={styles.item}>
-              <Text style={[base, styles.marker]}>{block.ordered ? `${block.start + i}.` : "•"}</Text>
-              <View style={styles.itemBody}>
-                {item.map((b, j) => (
-                  <View key={j}>{renderBlock(b, c, color)}</View>
-                ))}
+          {block.items.map((item, i) => {
+            // A task item's state replaces its marker; the boxes are inert,
+            // the text belongs to the reply (issue #1117).
+            const task = block.checked[i];
+            return (
+              <View key={i} style={styles.item}>
+                {task == null ? (
+                  <Text style={[base, styles.marker]}>{block.ordered ? `${block.start + i}.` : "•"}</Text>
+                ) : (
+                  <Text style={[base, styles.marker]} accessibilityLabel={task ? "Done" : "Not done"}>
+                    {task ? "☑" : "☐"}
+                  </Text>
+                )}
+                <View style={styles.itemBody}>
+                  {item.map((b, j) => (
+                    <View key={j}>{renderBlock(b, c, color)}</View>
+                  ))}
+                </View>
               </View>
-            </View>
-          ))}
+            );
+          })}
         </View>
       );
     case "table": {

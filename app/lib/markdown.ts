@@ -24,7 +24,14 @@ export type Block =
   | { type: "hr"; raw: string }
   | { type: "code"; lang: string; text: string; raw: string }
   | { type: "quote"; children: Block[]; raw: string }
-  | { type: "list"; ordered: boolean; start: number; items: Block[][]; raw: string }
+  | {
+      type: "list";
+      ordered: boolean;
+      start: number;
+      checked: (boolean | null)[];
+      items: Block[][];
+      raw: string;
+    }
   | { type: "table"; header: string[]; aligns: Align[]; rows: string[][]; raw: string };
 
 type Unraw<T> = T extends unknown ? Omit<T, "raw"> : never;
@@ -200,6 +207,10 @@ function parseList(lines: string[], start: number, depth: number): [BlockNoRaw, 
   const ordered = /\d/.test(first[2]!);
   const indent = first[1]!.length;
   const items: Block[][] = [];
+  // Per item: true for `[x]`, false for `[ ]`, null when the item is not a
+  // task (issue #1117). Rides alongside `items`, so every other list keeps
+  // its shape and every non-task item stays bullet-led.
+  const checked: (boolean | null)[] = [];
   let i = start;
   const startNumber = ordered ? parseInt(first[2]!, 10) : 1;
 
@@ -211,6 +222,14 @@ function parseList(lines: string[], start: number, depth: number): [BlockNoRaw, 
     if (!m || m[1]!.length !== indent) break;
     const contentIndent = m[0].length - m[3]!.length;
     const body = [m[3]!];
+    // A GFM task marker: `[ ]`, `[x]` or `[X]` followed by a space. Stripped
+    // here so the text stays plain and inline parsing never sees it;
+    // `[link](...)` and other bracketed text do not match, and the marker
+    // only ever sits on an item's first line. `contentIndent` is untouched,
+    // so nesting keeps working.
+    const task = /^\[([ xX])\] +/.exec(body[0]!);
+    checked.push(task ? task[1] !== " " : null);
+    if (task) body[0] = body[0]!.slice(task[0].length);
     i++;
     // Continuation lines: blank lines followed by indented content, or
     // indented lines, belong to this item.
@@ -250,7 +269,7 @@ function parseList(lines: string[], start: number, depth: number): [BlockNoRaw, 
     }
     items.push(parseBlocks(body, depth + 1));
   }
-  return [{ type: "list", ordered, start: startNumber, items }, i];
+  return [{ type: "list", ordered, start: startNumber, checked, items }, i];
 }
 
 function leading(line: string): number {

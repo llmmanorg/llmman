@@ -47,6 +47,23 @@ describe("blocks", () => {
     expect(blocks[1]).toMatchObject({ type: "paragraph", text: "after" });
   });
 
+  it("reads task list markers into checked states, leaving other markers alone", () => {
+    const source = "- [x] done\n- [ ] open\n- plain\n  - [X] nested ticked\n- [link](https://e.com)";
+    const list = parseMarkdown(source)[0] as Extract<Block, { type: "list" }>;
+    expect(list.checked).toEqual([true, false, null, null]);
+    expect((list.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("done");
+    expect((list.items[1]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("open");
+    // The nested list reads its own markers.
+    const nested = list.items[2]![1] as Extract<Block, { type: "list" }>;
+    expect(nested.checked).toEqual([true]);
+    expect((nested.items[0]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("nested ticked");
+    // `[link](...)` is a link, not a marker.
+    expect((list.items[3]![0] as Extract<Block, { type: "paragraph" }>).text).toBe("[link](https://e.com)");
+    // Ordered lists keep their numbers and still read tasks.
+    const ordered = parseMarkdown("1. [ ] one\n2. [x] two")[0] as Extract<Block, { type: "list" }>;
+    expect(ordered.checked).toEqual([false, true]);
+  });
+
   it("gives each block its raw source so unchanged blocks can be reused", () => {
     const a = parseMarkdown("one\n\ntwo");
     const b = parseMarkdown("one\n\ntwo and more");
