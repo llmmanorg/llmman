@@ -99,12 +99,16 @@ stored, how busy that is, how much memory it has) and picks:
    **stored**: loading from disk beats pulling over the network.
 3. Otherwise the node with the **most room**. Ties go to this node.
 
-If that is this node, it loads the model as it always did. If it is a
-peer, the request is forwarded there — the same bytes, the same
-streaming, with an `x-llmman-hop: 1` header — and the peer treats it as
-an ordinary request: its own queue, keep-alive and eviction apply. A
-node that receives a hopped request never forwards it again, so two
-nodes that name each other never bounce one between them.
+A registry model stored without a tag counts as `:latest`. A node with
+`docker.io/ai/m` loaded can serve `docker.io/ai/m:latest` and vice versa.
+Other tags and pinned revisions stay distinct.
+
+If this node wins, it loads the model as usual. Otherwise it forwards
+the request to the peer with an `x-llmman-hop: 1` header. The model
+name can already be resolved (for example, with `:latest` added).
+Streaming still works. The peer applies its own queue, keep-alive and
+eviction rules. It never forwards a hopped request again, so two nodes
+that name each other never bounce one between them.
 
 Memory is the VRAM llmman's GPU probe finds, or system RAM for a node
 with no accelerator (which is what a CPU-only `llama-server` fills).
