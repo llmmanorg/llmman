@@ -9,6 +9,8 @@ import {
   allConversations,
   deleteAllConversations,
   deleteConversation,
+  exportJson,
+  importJson,
   importWebUiChats,
   listConversations,
   loadConversation,
@@ -41,10 +43,15 @@ it("saves, lists, loads and deletes as on a phone", async () => {
   expect(await loadConversation(a.id)).toEqual(a);
   expect((await allConversations()).map((c) => c.id)).toEqual([b.id, a.id]);
 
+  const json = exportJson(await allConversations());
   await deleteConversation(a.id);
   expect(await loadConversation(a.id)).toBeNull();
   expect(await deleteAllConversations()).toEqual([b.id]);
   expect(await listConversations(SERVER)).toEqual([]);
+
+  expect(await importJson(json, SERVER)).toEqual({ added: 2, skipped: 0 });
+  expect(await allConversations()).toEqual([b, a]);
+  await deleteAllConversations();
 });
 
 it("imports the web UI's chats through the list, telling the drawer", async () => {

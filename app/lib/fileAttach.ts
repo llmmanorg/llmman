@@ -79,6 +79,27 @@ export async function readTextFiles(
   return fitTextFiles({ files, problems }, have);
 }
 
+/** The text of a picked file. The web hands over the File itself; a phone a copy in the cache, which is removed once read. */
+async function textOf(a: DocumentPicker.DocumentPickerAsset): Promise<string> {
+  if (a.file) return a.file.text();
+  const copy = new File(a.uri);
+  try {
+    return await copy.text();
+  } finally {
+    try {
+      copy.delete();
+    } catch {
+      // The cache is cleared by the system anyway.
+    }
+  }
+}
+
+/** The system's file picker for one file, of any size, and its text; null when cancelled. */
+export async function pickText(): Promise<string | null> {
+  const result = await DocumentPicker.getDocumentAsync({ type: "*/*", copyToCacheDirectory: true });
+  return result.canceled ? null : textOf(result.assets[0]!);
+}
+
 /** The system's file picker, then the chosen files read as text. Empty when cancelled. */
 export async function pickTextFiles(): Promise<PickedFiles> {
   const result = await DocumentPicker.getDocumentAsync({
@@ -92,20 +113,7 @@ export async function pickTextFiles(): Promise<PickedFiles> {
       name: a.name,
       size: a.size,
       mimeType: a.mimeType,
-      // The web hands over the File itself; a phone a copy in the cache, which is removed once read.
-      text: async () => {
-        if (a.file) return a.file.text();
-        const copy = new File(a.uri);
-        try {
-          return await copy.text();
-        } finally {
-          try {
-            copy.delete();
-          } catch {
-            // The cache is cleared by the system anyway.
-          }
-        }
-      },
+      text: () => textOf(a),
     })),
   );
 }
