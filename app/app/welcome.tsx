@@ -19,9 +19,10 @@ export default function Welcome() {
             Connect to llmman
           </Text>
           <Text style={[styles.lead, { color: c.textMuted }]}>
-            llmman runs on a computer (llmman serve) or on an Android phone with the llmman app. This app is a
-            remote for it: enter the address it listens on and, if it has one, its API key (LLMMAN_API_KEYS).
-            Once connected, you pick a provider and sign in there.
+            llmman runs on a computer (llmman serve) or on an Android phone with the llmman app, and this app
+            is a remote for it. The easy way in is a pairing code from llmman pair; you can also type the
+            address it listens on and, if it has one, its API key (LLMMAN_API_KEYS). Once connected, you pick
+            a provider and sign in there.
           </Text>
           <ConnectForm onConnected={() => router.replace("/")} />
         </ScrollView>
