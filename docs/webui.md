@@ -172,7 +172,9 @@ start another chat or open another page.
   starts on its flagship (else its first chat model).
 - **Settings** — theme (the system's unless set), the name the greeting
   uses, whether Enter or Cmd/Ctrl+Enter sends, this daemon's API key, and
-  the conversations: export as JSON (without generated media) or delete.
+  the conversations: export as JSON (without images or generated media),
+  import such a file into the server in use (a chat that is already here is
+  skipped), or delete.
   *Connect a phone* pairs the llmman app on a phone as `llmman pair` does
   ([api.md](api.md#pairing-devices)): *Pair a phone* shows a one-time code
   and its QR code for the address picked, the server's own or one

@@ -2,9 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { FlatList, Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
-import { editFrom } from "@/lib/chatStore";
+import { editFrom, openConversation } from "@/lib/chatStore";
 import { pickImages } from "@/lib/attachments";
 import type { Phase } from "@/lib/chatStore";
+import { importJson } from "@/lib/conversations";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
 import { readTextFiles } from "@/lib/fileAttach";
 import { MAX_FILE_CHARS, MAX_TOTAL_CHARS } from "@/lib/files";
@@ -140,6 +141,15 @@ afterEach(() => jest.restoreAllMocks());
 
 const atHour = (h: number) => jest.spyOn(Date.prototype, "getHours").mockReturnValue(h);
 const title = (name: string) => expect(screen.getByRole("header", { name })).toBeTruthy();
+
+it("shows a deleted chat again once it is imported", async () => {
+  jest.mocked(openConversation).mockResolvedValueOnce(null);
+  await render(<ChatScreen id="a" />);
+  await screen.findByText(/no longer exists/);
+  const messages = [{ role: "user", content: "hi", at: 1 }];
+  await act(() => importJson(JSON.stringify([{ id: "a", messages }]), mockServer.url));
+  expect(screen.queryByText(/no longer exists/)).toBeNull();
+});
 
 describe("empty chat", () => {
   it("greets by the time of day, and by name", async () => {

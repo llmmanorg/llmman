@@ -3,6 +3,7 @@
 // reading every chat. Where: AsyncStorage on a phone, IndexedDB on the web
 // (lib/chatStorage.ts and .web.ts).
 
+import { fromExport } from "@/lib/chatImport";
 import type { ChatSettings } from "@/lib/chatSettings";
 import type { AttachedFile } from "@/lib/files";
 import { importWebUiChats as importFromWebUi, storage } from "@/lib/chatStorage";
@@ -249,6 +250,49 @@ export function exportJson(convs: Conversation[]): string {
     return value;
   };
   return JSON.stringify(convs, omitMedia, 2);
+}
+
+/**
+ * Adds the chats of an export file (exportJson) to `server`. A chat that is
+ * already on this device, and a record that is not a chat, are skipped. A
+ * file that is not an export throws, and then nothing is added.
+ */
+export function importJson(text: string, server: string): Promise<{ added: number; skipped: number }> {
+  // In the index queue, as importWebUiChats below.
+  const next = indexQueue.then(async () => {
+    let records: unknown;
+    try {
+      records = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch {
+      // Said below.
+    }
+    const chats = Array.isArray(records) ? records.map((r) => fromExport(r, server)) : [];
+    if (!Array.isArray(records) || (records.length && !chats.some((c) => c))) {
+      throw new Error("This file is not an export of llmman chats.");
+    }
+    const index = await readIndexStrict();
+    const have = new Set(index.map((s) => s.id));
+    const fresh: Conversation[] = [];
+    for (const conv of chats) {
+      if (!conv || have.has(conv.id)) continue;
+      have.add(conv.id);
+      fresh.push(conv);
+    }
+    if (fresh.length) {
+      try {
+        for (const conv of fresh) await storage.setChat(conv);
+        await storage.setIndex([...fresh.map(summarize), ...index]);
+      } catch (e) {
+        // Storage is full, say: a chat the list does not have could never be deleted.
+        await storage.removeChats(fresh.map((conv) => conv.id)).catch(() => {});
+        throw e;
+      }
+      conversationsChanged();
+    }
+    return { added: fresh.length, skipped: chats.length - fresh.length };
+  });
+  indexQueue = next.catch(() => {});
+  return next;
 }
 
 /**

@@ -12,8 +12,9 @@ import { Button, Field } from "@/components/ui";
 import { alert, confirmDelete } from "@/lib/alert";
 import { dropConversations } from "@/lib/chatStore";
 import { useDaemon } from "@/lib/DaemonContext";
-import { allConversations, deleteAllConversations, exportJson } from "@/lib/conversations";
+import { allConversations, deleteAllConversations, exportJson, importJson } from "@/lib/conversations";
 import { errorText } from "@/lib/errorText";
+import { pickText } from "@/lib/fileAttach";
 import { chooseModel } from "@/lib/modelChoice";
 import { useModels } from "@/lib/ModelsContext";
 import { setPrefs, usePrefs, type SendWith, type ThemePref } from "@/lib/prefs";
@@ -54,6 +55,7 @@ export default function Settings() {
   const [name, setName] = useState(prefs.name);
   const [key, setKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   // The web shows the daemon key it holds for this page's server.
   useEffect(() => {
@@ -85,6 +87,24 @@ export default function Settings() {
       alert("Could not export", errorText(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const importAll = async () => {
+    if (!active) return;
+    setImporting(true);
+    try {
+      const text = await pickText();
+      if (text === null) return;
+      const { added, skipped } = await importJson(text, active.url);
+      alert(
+        added === 1 ? "1 chat added" : `${added} chats added`,
+        skipped ? `${skipped} skipped: already on this device, or not a chat.` : undefined,
+      );
+    } catch (e) {
+      alert("Could not import", errorText(e));
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -167,9 +187,13 @@ export default function Settings() {
 
       <Section title="Conversations">
         <Text style={[styles.hint, { color: c.textMuted }]}>
-          Stored on this device. The export is JSON, without generated media.
+          Stored on this device. The export is JSON, without images or generated media. An import adds its
+          chats to the server in use.
         </Text>
         <Button title="Export all chats" kind="secondary" onPress={() => void exportAll()} busy={busy} />
+        {active ? (
+          <Button title="Import chats" kind="secondary" onPress={() => void importAll()} busy={importing} />
+        ) : null}
         <Button title="Delete all chats" kind="danger" onPress={deleteAll} />
       </Section>
 

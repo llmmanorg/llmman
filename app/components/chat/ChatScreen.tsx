@@ -43,6 +43,7 @@ import {
   stop,
   useConversation,
 } from "@/lib/chatStore";
+import { onConversationsChanged } from "@/lib/conversations";
 import { attachToDraft, clearDraft, getDraft, setDraft, useDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/errorText";
 import { fitTextFiles, pickTextFiles, readTextFiles, type PickedFiles } from "@/lib/fileAttach";
@@ -149,8 +150,15 @@ export function ChatScreen({
     openConversation(id).then((found) => {
       if (!cancelled && !found) setMissing(true);
     });
+    // A deleted chat may come back from an import.
+    const stopWatching = onConversationsChanged(() => {
+      void openConversation(id).then((found) => {
+        if (!cancelled && found) setMissing(false);
+      });
+    });
     return () => {
       cancelled = true;
+      stopWatching();
     };
   }, [id]);
 
