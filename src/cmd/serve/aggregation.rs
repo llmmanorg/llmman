@@ -34,7 +34,7 @@ use super::backend::load_timeout_from_env;
 use super::{AppError, AppState, LoadOptions, PeerTarget, StatusCode, Target, Task};
 use crate::hf::pull::is_stale_stored_model;
 use crate::metrics::{self, ForwardReason};
-use crate::storage::OciStore;
+use crate::storage::{default_tag, split_ref_revision, OciStore};
 
 /// Marks a request forwarded by a peer: answer for this node alone.
 pub(super) const HOP: &str = "x-llmman-hop";
@@ -108,6 +108,24 @@ impl From<&super::RunningModel> for Load {
     }
 }
 
+/// The pool uses the default tag for its keys. A peer reports the spelling
+/// in its store, which can omit `:latest` (including before an HF revision).
+/// Try that spelling too without scanning the inventory or counting the
+/// same weights twice. Paths and URI sources have no default tag.
+fn on_node<'a, T>(items: &'a HashMap<String, T>, model: &str) -> Option<&'a T> {
+    items.get(model).or_else(|| {
+        let (base, revision) = split_ref_revision(model);
+        let bare = base.strip_suffix(":latest")?;
+        if crate::storage::oci::is_opaque(model) {
+            return None;
+        }
+        match revision {
+            Some(rev) => items.get(&format!("{bare}@{rev}")),
+            None => items.get(bare),
+        }
+    })
+}
+
 impl Node {
     /// Capacity less loaded weights; an estimate, but the same for all.
     fn free(&self) -> u64 {
@@ -118,9 +136,9 @@ impl Node {
     /// fit beside what is loaded. An older version would pull or evict.
     fn takes_replica(&self, model: &str) -> bool {
         self.load.is_some()
-            && !self.loaded.contains_key(model)
+            && on_node(&self.loaded, model).is_none()
             && self.memory > 0
-            && self.stored.get(model).is_some_and(|&s| self.free() >= s)
+            && on_node(&self.stored, model).is_some_and(|&s| self.free() >= s)
     }
 }
 
@@ -412,8 +430,8 @@ impl Pool {
         let sent = lock(&self.sent);
         let copy = |(i, peer): (usize, &Peer)| {
             let node = peer.node.as_ref()?;
-            node.loaded.get(model)?;
-            let load = node.load.as_ref().and_then(|l| l.get(model).copied());
+            on_node(&node.loaded, model)?;
+            let load = node.load.as_ref().and_then(|l| on_node(l, model).copied());
             let load = load.unwrap_or_default();
             let now = sent.get(&(i, model.to_string())).copied().unwrap_or(0);
             let then = peer.sent.get(model).copied().unwrap_or(0);
@@ -477,7 +495,10 @@ impl Pool {
 
     /// Gives up a copy of `model` being started, for an unload.
     pub(super) fn cancel_start(&self, model: &str) {
-        if let Some(task) = lock(&self.starts).remove(model).and_then(|s| s.task) {
+        if let Some(task) = lock(&self.starts)
+            .remove(&default_tag(model))
+            .and_then(|s| s.task)
+        {
             task.abort();
         }
     }
@@ -669,6 +690,8 @@ pub(super) async fn route(
     if local_copy(state, model).await.is_some() {
         return None;
     }
+    let model = default_tag(model);
+    let model = model.as_str();
     let pool = &state.0.pool;
     let mut peers = pool.peers(state).await;
     refresh(state, &mut peers, PEER_TIMEOUT, |_, p| p.stale()).await;
@@ -691,7 +714,7 @@ pub(super) async fn route(
             }
         }
         // Any name can be asked for, and each label is a series for good.
-        if copies.is_empty() && !nodes.iter().any(|n| n.stored.contains_key(model)) {
+        if copies.is_empty() && !nodes.iter().any(|n| on_node(&n.stored, model).is_some()) {
             label = "other";
         }
         let reason = match copies.is_empty() {
@@ -725,7 +748,7 @@ pub(super) async fn route(
 /// anything, except the peer that holds this conversation's prompt cache.
 pub(super) async fn spill(
     state: &AppState,
-    model: &str,
+    local: &str,
     headers: Option<&HeaderMap>,
     opts: LoadOptions,
 ) -> Option<Forward> {
@@ -733,10 +756,13 @@ pub(super) async fn spill(
     if !aggregates(state, headers?) || pool.max_replicas == 1 || opts.stays {
         return None;
     }
+    // The manager still keys its running model by the local spelling.
+    let model = default_tag(local);
+    let model = model.as_str();
     let key = pool.session_key(model, opts.session);
     let bound = pool.bound(key, Instant::now());
     let holder = bound.flatten();
-    let free = !local_copy(state, model).await?.full();
+    let free = !local_copy(state, local).await?.full();
     if free && holder.is_none() {
         pool.bind(key, None, Instant::now());
         return None;
@@ -749,7 +775,7 @@ pub(super) async fn spill(
     })
     .await;
     // Again: a slot may have come free meanwhile.
-    let here = local_copy(state, model).await?;
+    let here = local_copy(state, local).await?;
     let mut copies = vec![here];
     // A smaller window could refuse what this one takes, and a different one
     // would be reloaded for `num_ctx`. One that does not say how busy it is
@@ -811,7 +837,7 @@ fn replicate(state: &AppState, model: &str, here: Option<&Node>, peers: &[Peer],
         let peers = peers.filter_map(|(i, p)| Some((Some(i), p.node.as_ref()?)));
         here.map(|node| (None, node)).into_iter().chain(peers)
     };
-    let loaded = nodes().filter(|(_, n)| n.loaded.contains_key(model));
+    let loaded = nodes().filter(|(_, n)| on_node(&n.loaded, model).is_some());
     let loaded = loaded.count() + usize::from(here.is_none());
     if pool.max_replicas != 0 && loaded >= pool.max_replicas {
         return;
@@ -921,7 +947,10 @@ pub(super) async fn admit_replica(state: &AppState, model: &str) -> Result<(), A
             .and_then(|s| s.find(model))
             .is_ok_and(|d| !is_stale_stored_model(store, model, &d.digest))
     };
-    if state.0.pool.max_replicas != 1 && local_node(state).await.takes_replica(model) && current() {
+    if state.0.pool.max_replicas != 1
+        && local_node(state).await.takes_replica(&default_tag(model))
+        && current()
+    {
         return Ok(());
     }
     Err(refuse_replica(model))
@@ -938,13 +967,18 @@ pub(super) fn refuse_replica(model: &str) -> AppError {
 /// that has it stored, then the most room; else the most room. Ties go
 /// to the first (this node).
 fn place(nodes: &[Node], model: &str) -> usize {
-    if let Some(i) = nodes.iter().position(|n| n.loaded.contains_key(model)) {
+    if let Some(i) = nodes
+        .iter()
+        .position(|n| on_node(&n.loaded, model).is_some())
+    {
         return i;
     }
-    let size = nodes.iter().find_map(|n| n.stored.get(model).copied());
+    let size = nodes
+        .iter()
+        .find_map(|n| on_node(&n.stored, model).copied());
     let rank = |n: &Node| {
         let fits = size.is_none_or(|size| n.memory == 0 || n.free() >= size);
-        (fits, fits && n.stored.contains_key(model), n.free())
+        (fits, fits && on_node(&n.stored, model).is_some(), n.free())
     };
     // `max_by_key` keeps the *last* maximum; reversed, that is the first.
     (0..nodes.len())
@@ -1092,6 +1126,61 @@ mod tests {
         state
     }
 
+    #[test]
+    fn placement_and_replication_find_the_default_tag_without_widening_the_match() {
+        let peer = |name| Node {
+            load: Some(HashMap::new()),
+            ..node(8 * GIB, &[], &[(name, 4 * GIB)])
+        };
+        for (stored, requested, same) in [
+            ("docker.io/ai/m", M, true),
+            ("hf.co/o/m@rev", "hf.co/o/m:latest@rev", true),
+            ("hf.co/o/m@rev", "hf.co/o/m:latest@other", false),
+            ("docker.io/ai/m", "docker.io/ai/m@sha256:abc", false),
+            ("docker.io/ai/m", "docker.io/ai/m:v2", false),
+            ("docker.io/ai/m:v2", M, false),
+            ("s3://bucket/m", "s3://bucket/m:latest", false),
+            ("/models/m", "/models/m:latest", false),
+        ] {
+            let nodes = [node(64 * GIB, &[], &[]), peer(stored)];
+            assert_eq!(place(&nodes, requested) == 1, same, "{requested}");
+            assert_eq!(nodes[1].takes_replica(requested), same, "{requested}");
+        }
+        let full = node(3 * GIB, &[], &[("docker.io/ai/m", 4 * GIB)]);
+        assert_eq!(place(&[node(8 * GIB, &[], &[]), full], M), 0);
+    }
+
+    #[tokio::test]
+    async fn both_spellings_share_a_loaded_copy_its_slots_and_claims() {
+        let bare = "docker.io/ai/m";
+        for (stored, requested) in [(bare, M), (M, bare)] {
+            let load = Load {
+                in_flight: 1,
+                slots: Some(4),
+                context: Some(4096),
+            };
+            let peer = Node {
+                load: Some(HashMap::from([(stored.to_string(), load)])),
+                ..node(8 * GIB, &[(stored, GIB)], &[(stored, GIB)])
+            };
+            assert!(!peer.takes_replica(M));
+            let state = state_with(vec![peer], |inner| inner.pool = Pool::new(1)).await;
+            let headers = HeaderMap::new();
+            let sent = route(&state, requested, Some(&headers), LoadOptions::default())
+                .await
+                .unwrap();
+            let pool = &state.0.pool;
+            let peers = pool.peers(&state).await;
+            let copies = pool.copies(&peers, M);
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].used, 2);
+            assert_eq!(copies[0].slots, Some(4));
+            assert_eq!(copies[0].context, Some(4096));
+            drop(sent);
+            assert_eq!(pool.copies(&peers, M)[0].used, 1);
+        }
+    }
+
     /// A peer with [`M`] loaded.
     fn busy_node(in_flight: u32, slots: Option<u32>, context: Option<u32>) -> Node {
         let load = Load {
@@ -1103,6 +1192,30 @@ mod tests {
             load: Some(HashMap::from([(M.to_string(), load)])),
             ..node(8 * GIB, &[(M, GIB)], &[(M, GIB)])
         }
+    }
+
+    #[tokio::test]
+    async fn spill_keeps_the_local_spelling_but_finds_a_tagged_peer() {
+        let bare = "docker.io/ai/m";
+        let state = state_with(vec![busy_node(0, Some(2), Some(4096))], |_| {}).await;
+        load_here(&state, 2, 1).await;
+        {
+            let mut mgr = state.0.manager.lock().await;
+            let running = mgr.running.remove(M).unwrap();
+            mgr.running.insert(bare.to_string(), running);
+        }
+        let opts = LoadOptions {
+            session: Some(4),
+            ..LoadOptions::default()
+        };
+        let sent = spill(&state, bare, Some(&HeaderMap::new()), opts)
+            .await
+            .unwrap();
+        let pool = &state.0.pool;
+        let key = pool.session_key(M, Some(4));
+        assert_eq!(pool.bound(key, Instant::now()), Some(Some(0)));
+        assert_eq!(pool.sent_to(0).get(M), Some(&1));
+        drop(sent);
     }
 
     /// [`M`] loaded here, the request asking among its `in_flight`.
@@ -1577,7 +1690,8 @@ mod tests {
         lock(&state.0.pool.starts).clear();
         assert!(spill_as(&state, None).await.is_none());
         assert!(starting(&state));
-        state.0.pool.cancel_start(M);
+        // The local store can return the tagless spelling at unload.
+        state.0.pool.cancel_start("docker.io/ai/m");
         assert!(!starting(&state));
     }
 
