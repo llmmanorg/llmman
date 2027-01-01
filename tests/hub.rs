@@ -3866,6 +3866,122 @@ async fn gc_keeps_the_layers_a_remaining_image_shares_and_removes_the_rest() {
     );
 }
 
+/// Deletions request a background GC with the normal grace window: old unreferenced blobs go,
+/// blobs another repository still holds stay, and fresh blobs are protected by the grace period.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_repository_reclaims_its_old_unreferenced_blobs_in_the_background() {
+    let s = start().await;
+    let shared = b"shared layer".to_vec();
+    let (dropped_manifest, dropped) = s
+        .push_model(
+            "o/drop",
+            "v1",
+            &[
+                ("shared.bin", shared.clone()),
+                ("only-drop.bin", b"only this repo".to_vec()),
+            ],
+        )
+        .await;
+    let (kept_manifest, kept) = s
+        .push_model("o/keep", "v1", &[("shared.bin", shared)])
+        .await;
+    let digest = |v: &Value| v["digest"].as_str().unwrap().to_string();
+    let old = |digest: &str| {
+        let path = s
+            .dir
+            .path()
+            .join("blobs/sha256")
+            .join(digest.trim_start_matches("sha256:"));
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        llmman::fsutil::set_mtime(&path, at).unwrap();
+    };
+    for (manifest_digest, model) in [(&dropped_manifest, &dropped), (&kept_manifest, &kept)] {
+        old(manifest_digest);
+        old(&digest(&model["config"]));
+        for layer in model["layers"].as_array().unwrap() {
+            old(&digest(layer));
+        }
+    }
+    let unique = digest(&dropped["layers"][1]);
+    let shared_digest = digest(&dropped["layers"][0]);
+    let kept_only = digest(&kept["layers"][0]);
+
+    let r =
+        s.c.delete(s.url("/api/repos/delete"))
+            .json(&json!({ "name": "drop", "organization": "o", "type": "model" }))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // The background sweep runs without another `hub gc` call.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while s.hub.store.has_blob(unique.trim_start_matches("sha256:")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unique layer was not reclaimed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!s
+        .hub
+        .store
+        .has_blob(dropped_manifest.trim_start_matches("sha256:")));
+    assert!(s
+        .hub
+        .store
+        .has_blob(shared_digest.trim_start_matches("sha256:")));
+    assert!(s
+        .hub
+        .store
+        .has_blob(kept_only.trim_start_matches("sha256:")));
+    assert!(s
+        .hub
+        .store
+        .has_blob(kept_manifest.trim_start_matches("sha256:")));
+}
+
+/// Deleting a manifest by digest also starts the background sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_manifest_by_digest_reclaims_its_old_unreferenced_blobs() {
+    let s = start().await;
+    let (manifest_digest, model) = s
+        .push_model("o/dig", "v1", &[("only.bin", b"manifest delete".to_vec())])
+        .await;
+    let layer = model["layers"][0]["digest"].as_str().unwrap().to_string();
+    for digest in [
+        manifest_digest.as_str(),
+        model["config"]["digest"].as_str().unwrap(),
+        layer.as_str(),
+    ] {
+        let path = s
+            .dir
+            .path()
+            .join("blobs/sha256")
+            .join(digest.trim_start_matches("sha256:"));
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        llmman::fsutil::set_mtime(&path, at).unwrap();
+    }
+    let r =
+        s.c.delete(s.url(&format!("/v2/o/dig/manifests/{manifest_digest}")))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 202);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while s.hub.store.has_blob(layer.trim_start_matches("sha256:")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the layer was not reclaimed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!s
+        .hub
+        .store
+        .has_blob(manifest_digest.trim_start_matches("sha256:")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_layer_is_fetched_as_parallel_ranges_and_arrives_byte_exact() {
     let src = start().await;

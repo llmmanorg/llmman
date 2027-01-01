@@ -397,7 +397,10 @@ async fn blob(
             r
         }
         Method::DELETE => match hub.delete_blob_link(name, digest) {
-            Ok(()) => empty(202),
+            Ok(()) => {
+                state.hub.schedule_gc();
+                empty(202)
+            }
             Err(e) => oci_error_response(&e),
         },
         _ => method_not_allowed(),
@@ -838,8 +841,15 @@ async fn manifest(
             })
             .await;
             match res {
-                Ok(Ok(())) => empty(202),
-                Ok(Err(e)) => oci_error_response(&e),
+                Ok(Ok(())) => {
+                    state.hub.schedule_gc();
+                    empty(202)
+                }
+                Ok(Err(e)) => {
+                    // A partial delete may still have removed references.
+                    state.hub.schedule_gc();
+                    oci_error_response(&e)
+                }
                 Err(e) => oci_error_response(&OciError::internal(e)),
             }
         }

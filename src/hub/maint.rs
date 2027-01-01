@@ -1,6 +1,7 @@
 //! Operations: `stats`, `gc`, `fsck`, `reindex` and `rescan`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -219,6 +220,13 @@ pub fn gc(
     dry_run: bool,
 ) -> anyhow::Result<GcReport> {
     let mut report = GcReport::default();
+    // Hold through reload, mark and unlink. A quarantined publish hands off
+    // to a scan worker before releasing its read lock.
+    let _exclusive = hub.publication.write().unwrap_or_else(|e| e.into_inner());
+    if !dry_run && hub.scans_running() != 0 {
+        report.transfer_in_flight = true;
+        return Ok(report);
+    }
     if !dry_run {
         report.uploads_removed = hub.uploads.sweep(hub.opts.upload_ttl);
         super::hf_api::forget_swept_lfs_uploads();
@@ -620,4 +628,142 @@ pub fn rescan(hub: &Hub, all: bool) -> anyhow::Result<RescanReport> {
     Ok(r)
 }
 
+impl Hub {
+    /// HTTP handlers request one pass. A full channel already promises
+    /// another pass, even if the worker is currently sweeping.
+    pub(crate) fn schedule_gc(self: &Arc<Self>) {
+        if crate::storage::gc::noprune_from_env() {
+            return;
+        }
+        self.request_gc(DEFAULT_GRACE, Duration::from_secs(30));
+    }
+
+    fn request_gc(self: &Arc<Self>, grace: Duration, retry: Duration) {
+        let mut requests = self.gc_requests.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = requests.as_ref() {
+            if !matches!(
+                tx.try_send(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+            ) {
+                return;
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *requests = Some(tx);
+        tokio::spawn(Self::run_scheduled_gc(
+            Arc::downgrade(self),
+            rx,
+            grace,
+            retry,
+        ));
+    }
+
+    // Only the running pass owns a strong reference. Dropping the Hub closes
+    // the channel and cancels even a long grace-period wait.
+    async fn run_scheduled_gc(
+        hub: std::sync::Weak<Self>,
+        mut requests: tokio::sync::mpsc::Receiver<()>,
+        grace: Duration,
+        retry: Duration,
+    ) {
+        use tokio::time::{timeout_at, Instant};
+        let mut follow_up = Instant::now() + grace;
+        loop {
+            let Some(owner) = hub.upgrade() else { return };
+            let started = Instant::now();
+            let pass = tokio::task::spawn_blocking(move || gc(&owner, grace, false, false)).await;
+            let result = pass.context("background GC task failed").and_then(|r| r);
+            let skipped = matches!(&result, Ok(r) if r.transfer_in_flight);
+            match result {
+                Ok(report) if report.transfer_in_flight => super::metrics::log_event(
+                    "info",
+                    "gc_after_delete_skipped",
+                    json!({ "reason": "transfer in flight", "retry_ms": retry.as_millis() }),
+                ),
+                Ok(report) => super::metrics::log_event(
+                    "info",
+                    "gc_after_delete",
+                    json!({
+                        "blobs_removed": report.blobs_removed,
+                        "bytes_freed": report.bytes_freed,
+                        "uploads_removed": report.uploads_removed,
+                        "pending_removed": report.pending_removed,
+                        "untagged_pruned": report.untagged_pruned,
+                        "ms": started.elapsed().as_millis() as u64,
+                    }),
+                ),
+                Err(e) => super::metrics::log_event(
+                    "error",
+                    "gc_after_delete_failed",
+                    json!({ "error": format!("{e:#}") }),
+                ),
+            }
+            // A successful immediate pass can still leave young blobs. Mark
+            // again from scratch after the last delete's grace period. Each
+            // new request interrupts either wait and sweeps immediately.
+            let request = if skipped {
+                timeout_at(Instant::now() + retry, requests.recv()).await
+            } else if started < follow_up {
+                timeout_at(follow_up, requests.recv()).await
+            } else {
+                Ok(requests.recv().await)
+            };
+            match request {
+                Ok(None) => return,
+                Ok(Some(())) => follow_up = Instant::now() + grace,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
 pub const DEFAULT_GRACE: Duration = GC_GRACE_PERIOD;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::registry::HubOptions;
+
+    async fn wait_removed(path: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no follow-up sweep");
+    }
+
+    #[tokio::test]
+    async fn scheduled_gc_revisits_young_blobs_without_a_second_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubOptions::new(dir.path())).unwrap();
+        let blob = |data| {
+            let info = hub.store.put_small(data).unwrap();
+            hub.store.blob_path(digest_hex(&info.digest).unwrap())
+        };
+        let old = blob(b"old");
+        crate::fsutil::set_mtime(&old, std::time::SystemTime::UNIX_EPOCH).unwrap();
+        let young = blob(b"young");
+        hub.request_gc(Duration::from_secs(1), Duration::from_millis(20));
+        wait_removed(&old).await;
+        assert!(young.exists());
+        wait_removed(&young).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_gc_retries_a_skipped_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubOptions::new(dir.path())).unwrap();
+        let blob = hub.store.put_small(b"old").unwrap();
+        let path = hub.store.blob_path(digest_hex(&blob.digest).unwrap());
+        crate::fsutil::set_mtime(&path, std::time::SystemTime::UNIX_EPOCH).unwrap();
+        let scratch = dir.path().join(".llmman-pull-test");
+        std::fs::create_dir(&scratch).unwrap();
+        hub.request_gc(DEFAULT_GRACE, Duration::from_millis(30));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(path.exists());
+        std::fs::remove_dir(scratch).unwrap();
+        wait_removed(&path).await;
+    }
+}

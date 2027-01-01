@@ -6297,6 +6297,148 @@ async fn handle_delete_unloads_only_the_deleted_model() {
     }
 }
 
+/// `/api/delete`, the route behind the web UI's Delete action, frees the
+/// deleted model's blobs immediately, as `llmman rm` does, while blobs another
+/// tag still holds stay on disk.
+#[tokio::test]
+async fn handle_delete_frees_the_deleted_models_blobs_and_keeps_shared_ones() {
+    let state = test_state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    let shared = b"shared layer bytes";
+    store_one_model(
+        &store,
+        "kept",
+        "application/vnd.cncf.model.weight.v1.raw",
+        "shared.bin",
+        shared,
+    );
+    store_one_model(
+        &store,
+        "dropped",
+        "application/vnd.cncf.model.weight.v1.raw",
+        "only.bin",
+        b"only this model",
+    );
+    let kept = store.find("docker.io/ai/kept:latest").unwrap();
+    let dropped = store.find("docker.io/ai/dropped:latest").unwrap();
+    let kept_manifest = store.read_manifest(&kept.digest).unwrap();
+    let dropped_manifest = store.read_manifest(&dropped.digest).unwrap();
+    let shared_blob = kept_manifest.layers[0].digest.clone();
+    let unique_blob = dropped_manifest.layers[0].digest.clone();
+    assert!(store.blob_path(&unique_blob).unwrap().is_file());
+
+    let resp = handle_delete(
+        State(state.clone()),
+        Json(OllamaDeleteRequest {
+            model: "docker.io/ai/dropped:latest".into(),
+            name: None,
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(store.find("docker.io/ai/dropped:latest").is_err());
+    assert!(
+        !store.blob_path(&unique_blob).unwrap().exists(),
+        "the deleted model's unique layer must be freed"
+    );
+    assert!(
+        store.blob_path(&shared_blob).unwrap().is_file(),
+        "a layer the kept model still uses must stay"
+    );
+    assert!(
+        !store.blob_path(&dropped.digest).unwrap().exists(),
+        "the deleted model's manifest blob must be freed"
+    );
+    assert!(store.find("docker.io/ai/kept:latest").is_ok());
+}
+
+#[tokio::test]
+async fn handle_delete_waits_for_a_pull_reusing_the_layer() {
+    let state = test_state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    let key = "docker.io/ai/reused:latest";
+    store_one_model(
+        &store,
+        "reused",
+        "application/vnd.cncf.model.weight.v1.raw",
+        "a.bin",
+        b"shared",
+    );
+    let desc = store.find(key).unwrap();
+    let layer = store.read_manifest(&desc.digest).unwrap().layers[0]
+        .digest
+        .clone();
+    let transfer = TRANSFERS.read().await;
+    let delete = tokio::spawn(async move {
+        handle_delete(
+            State(state),
+            Json(OllamaDeleteRequest {
+                model: key.into(),
+                name: None,
+            }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.find(key).is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!delete.is_finished());
+    // The waiting delete does not hold up another transfer.
+    sleep(Duration::from_millis(200)).await;
+    let another = tokio::time::timeout(Duration::from_secs(5), TRANSFERS.read()).await;
+    drop(another.expect("a new transfer must not queue behind the delete"));
+    store.tag(desc, "docker.io/ai/another:latest").unwrap();
+    drop(transfer);
+    assert_eq!(
+        delete.await.unwrap().unwrap().into_response().status(),
+        StatusCode::OK
+    );
+    assert!(store.blob_path(&layer).unwrap().is_file());
+}
+
+#[tokio::test]
+async fn copy_waits_for_reclamation_before_publishing_the_destination() {
+    let state = test_state();
+    let store = OciStore::open(&state.0.store_path).unwrap();
+    store_one_model(
+        &store,
+        "source",
+        "application/vnd.cncf.model.weight.v1.raw",
+        "a.bin",
+        b"weights",
+    );
+    let guard = TRANSFERS.write().await;
+    let copy = tokio::spawn({
+        let state = state.clone();
+        async move {
+            handle_copy(
+                State(state),
+                Json(OllamaCopyRequest {
+                    source: "docker.io/ai/source:latest".into(),
+                    destination: "docker.io/ai/copy:latest".into(),
+                }),
+            )
+            .await
+            .into_response()
+            .status()
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        !copy.is_finished(),
+        "the copy must wait before reading the source"
+    );
+    drop(guard);
+    assert_eq!(copy.await.unwrap(), StatusCode::OK);
+    assert!(store.find("docker.io/ai/copy:latest").is_ok());
+    assert!(store.find("docker.io/ai/source:latest").is_ok());
+}
+
 /// A delete waits for a load of the same model, so the runner that load
 /// registers is stopped too.
 #[tokio::test]
