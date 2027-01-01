@@ -31,6 +31,7 @@ import { mediaFileName } from "@/lib/media";
 import { MODIFICATIONS, type Modification } from "@/lib/modify";
 import { canSaveToPhotos, downloadMedia, saveToPhotos, shareMedia } from "@/lib/mediaFiles";
 import { font, radius, spacing, useTheme } from "@/lib/theme";
+import { useScreenReader } from "@/lib/useScreenReader";
 
 export const MessageView = memo(function MessageView({
   message,
@@ -83,6 +84,7 @@ export const MessageView = memo(function MessageView({
   const [selecting, setSelecting] = useState<string | null>(null);
   // The attached image opened full size, as a data URL (issue #1112).
   const [zoomed, setZoomed] = useState<string | null>(null);
+  const reader = useScreenReader();
   const web = Platform.OS === "web";
   const copy = async () => {
     await Clipboard.setStringAsync(message.content);
@@ -452,6 +454,17 @@ export const MessageView = memo(function MessageView({
           ) : null}
         </View>
       ) : null}
+      {reader && !last && menu ? (
+        <Pressable
+          onPress={menu}
+          accessibilityRole="button"
+          accessibilityLabel="More actions"
+          hitSlop={8}
+          style={({ pressed }) => [styles.moreActions, { opacity: pressed ? 0.5 : 1 }]}
+        >
+          <Text style={{ color: c.textMuted, fontSize: font.small, fontWeight: "600" }}>More actions</Text>
+        </Pressable>
+      ) : null}
     </Pressable>
   );
 });
@@ -665,6 +678,12 @@ const styles = StyleSheet.create({
   },
   action: { width: 30, height: 30, borderRadius: 8, alignItems: "center", justifyContent: "center" },
   footerActions: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
+  moreActions: {
+    alignSelf: "flex-start",
+    minHeight: 32,
+    justifyContent: "center",
+    paddingHorizontal: spacing.xs,
+  },
   userActions: { flexDirection: "row", gap: spacing.xs, marginRight: -6 },
   note: { fontSize: font.small },
   shrink: { flexShrink: 1 },
