@@ -20,7 +20,14 @@ use serde::Serialize;
 use crate::modelpack::{resolve_model, ModelPath};
 use crate::storage::OciStore;
 
+const AFTER_HELP: &str = "\
+Examples:
+  llmman show qwen3
+  llmman show --template qwen3
+  llmman show --json qwen3";
+
 #[derive(Args, Debug)]
+#[command(after_help = AFTER_HELP)]
 pub struct ShowArgs {
     /// Model to show, or its ID as `llmman ls` shows it
     #[arg(value_name = "MODEL")]

@@ -1613,6 +1613,29 @@ fn llama_cpp_assets_is_listed_in_the_help() {
 }
 
 #[test]
+fn help_ends_with_examples() {
+    for command in ["pull", "list", "search", "show", "log", "usage"] {
+        let out = llmman()
+            .args([command, "--help"])
+            .output()
+            .expect("spawn llmman");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (_, examples) = stdout
+            .split_once("Examples:\n")
+            .unwrap_or_else(|| panic!("{command}: {stdout}"));
+        let lines: Vec<&str> = examples.trim_end().lines().collect();
+        assert!((2..=4).contains(&lines.len()), "{command}: {examples}");
+        for line in lines {
+            assert!(
+                line.starts_with(&format!("  llmman {command}")),
+                "{command}: {line}"
+            );
+            assert!(line.len() < 80, "{command}: {line}");
+        }
+    }
+}
+
+#[test]
 fn completion_prints_a_script_for_each_shell() {
     for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
         let out = llmman()

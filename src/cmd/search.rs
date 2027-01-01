@@ -47,7 +47,12 @@ const FIT_HELP: &str = "\
 FIT is the percent of this machine's model memory (GPU, else RAM) that a \
 row's default download takes, weights only. Green is up to 60%, yellow up \
 to 90%, red above; `-` is unknown. Colors show only on a terminal, and not \
-with NO_COLOR set.";
+with NO_COLOR set.
+
+Examples:
+  llmman search qwen
+  llmman search qwen --registry docker -n 5
+  llmman search qwen --json";
 
 /// Size lookups in flight at once for FIT.
 const SIZE_LOOKUPS: usize = 16;

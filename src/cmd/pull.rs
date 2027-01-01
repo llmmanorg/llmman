@@ -6,7 +6,14 @@ use crate::daemon::{PullEnd, ShowResponse};
 use crate::modelpack::{CAPABILITY_COMPLETION, CAPABILITY_TOOLS};
 use crate::sources::torrent::reference::redact;
 
+const AFTER_HELP: &str = "\
+Examples:
+  llmman pull qwen3
+  llmman pull hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M
+  llmman pull user@host:gemma4";
+
 #[derive(Args, Debug)]
+#[command(after_help = AFTER_HELP)]
 pub struct PullArgs {
     /// Registry reference to pull (e.g. registry.example.com/mymodel:latest);
     /// for Hugging Face, owner/repo[:quant][@commit-or-branch] pins a revision;

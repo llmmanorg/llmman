@@ -14,7 +14,14 @@ use crate::fmt::{human_size, relative_time, short_id};
 use crate::storage::oci::ImageSummary;
 use crate::storage::OciStore;
 
+const AFTER_HELP: &str = "\
+Examples:
+  llmman list qwen3
+  llmman list --format '{{.Name}}'
+  llmman list --json";
+
 #[derive(Args, Debug)]
+#[command(after_help = AFTER_HELP)]
 pub struct ListArgs {
     /// Do not pipe output into a pager
     #[arg(long)]
