@@ -786,6 +786,10 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
             server()
         );
     }
+    // The daemon's own warning goes to its log file, so say it in the
+    // user's terminal here too when this starts the local daemon.
+    #[cfg(target_os = "linux")]
+    crate::hostgpu::warn_if_nvidia_driver_missing();
     let exe = std::env::current_exe().context("could not resolve own executable")?;
 
     let (log_path, in_temp) =

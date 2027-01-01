@@ -97,6 +97,70 @@ fn warn_once_if_nvidia_probe_failed(gpu: HostGpu) {
             );
         });
     }
+    #[cfg(target_os = "linux")]
+    if nvidia_probe_failed(nvidia_card_without_driver(), gpu) {
+        warn_nvidia_driver_missing_once();
+    }
+}
+
+/// The warning when an NVIDIA display card is present but its driver is not
+/// loaded.
+#[cfg(target_os = "linux")]
+const NVIDIA_DRIVER_MISSING_WARNING: &str = concat!(
+    "[llmman] an NVIDIA GPU is present but its driver is not loaded, so models run on the CPU; ",
+    "install the NVIDIA driver, then restart llmman"
+);
+
+/// Prints [`NVIDIA_DRIVER_MISSING_WARNING`] once per process.
+#[cfg(target_os = "linux")]
+fn warn_nvidia_driver_missing_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!("{NVIDIA_DRIVER_MISSING_WARNING}"));
+}
+
+/// Whether `devices_dir` (`/sys/bus/pci/devices`) holds an NVIDIA display
+/// device: vendor `0x10de` and a display class starting `0x03`. A missing
+/// directory or unreadable file counts as no card.
+#[cfg(any(target_os = "linux", test))]
+fn nvidia_display_card_in(devices_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(devices_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let dir = entry.path();
+        let field = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+        };
+        field("vendor").as_deref() == Some("0x10de")
+            && field("class")
+                .as_deref()
+                .is_some_and(|class| class.starts_with("0x03"))
+    })
+}
+
+/// An NVIDIA display card is present without a loaded driver:
+/// `/dev/nvidiactl` is missing. Linux only.
+#[cfg(target_os = "linux")]
+fn nvidia_card_without_driver() -> bool {
+    nvidia_display_card_in(std::path::Path::new("/sys/bus/pci/devices"))
+        && !std::path::Path::new("/dev/nvidiactl").exists()
+}
+
+/// Warns when an NVIDIA display card has no loaded driver, for a process that
+/// starts a local daemon: the daemon's own warning goes to its log file.
+/// Looks for the card before probing, and does nothing when
+/// `LLMMAN_LLM_LIBRARY` selects the backend. Linux only.
+#[cfg(target_os = "linux")]
+pub fn warn_if_nvidia_driver_missing() {
+    if llm_library_override().is_some() || !nvidia_card_without_driver() {
+        return;
+    }
+    let gpu = detect();
+    if nvidia_probe_failed(true, gpu) {
+        warn_nvidia_driver_missing_once();
+    }
 }
 
 /// [`detect`]'s `LLMMAN_LLM_LIBRARY` override. Accepts (case-insensitive)
@@ -520,6 +584,31 @@ mod tests {
             assert!(!nvidia_probe_failed(true, gpu), "{gpu:?}");
             assert!(!nvidia_probe_failed(false, gpu), "{gpu:?}");
         }
+    }
+
+    fn fake_pci_device(dir: &std::path::Path, vendor: &str, class: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("vendor"), format!("{vendor}\n")).unwrap();
+        std::fs::write(dir.join("class"), format!("{class}\n")).unwrap();
+    }
+
+    #[test]
+    fn nvidia_display_cards_are_told_from_other_devices() {
+        let root = tempfile::tempdir().unwrap();
+        let devices = root.path();
+        // An empty directory has no card.
+        assert!(!nvidia_display_card_in(devices));
+        // Another vendor's display device.
+        fake_pci_device(&devices.join("display-other-vendor"), "0x1002", "0x030000");
+        assert!(!nvidia_display_card_in(devices));
+        // An NVIDIA audio device is not a display device.
+        fake_pci_device(&devices.join("audio-nvidia"), "0x10de", "0x0403");
+        assert!(!nvidia_display_card_in(devices));
+        // A missing or unreadable directory means no card.
+        assert!(!nvidia_display_card_in(&devices.join("missing")));
+        // An NVIDIA display device is found whatever else is beside it.
+        fake_pci_device(&devices.join("display-nvidia"), "0x10de", "0x030000");
+        assert!(nvidia_display_card_in(devices));
     }
 
     #[test]
