@@ -80,21 +80,37 @@ impl ContainerManager {
         if crate::find_on_path(cli).is_none() {
             anyhow::bail!("{cli} is not on PATH");
         }
-        let mut cmd = std::process::Command::new(cli);
-        cmd.arg("info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match run_with_timeout(cmd, PROBE_TIMEOUT).with_context(|| format!("run {cli} info"))? {
-            Some(status) if status.success() => {}
-            Some(_) => anyhow::bail!("{cli} info failed (is its daemon running?)"),
-            None => anyhow::bail!("{cli} info did not answer within {PROBE_TIMEOUT:?}"),
-        }
+        info_probe(cli, PROBE_TIMEOUT)?;
         let wants_gpus = detect_backend().engine_args().iter().any(|a| a == "--gpus");
         gpu_gate(require_gpu_toolkit, wants_gpus, cli, || {
             nvidia_toolkit_present(self)
         })
     }
+}
+
+/// Runs `<cli> info`, draining stderr while it runs so a full pipe cannot
+/// block it, and reading what was captured once it exits. A process it
+/// left running cannot hold the probe open past the grace period.
+fn info_probe(cli: &str, timeout: Duration) -> Result<()> {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = crate::childproc::spawn(&mut cmd).with_context(|| format!("run {cli} info"))?;
+    // Start reading before waiting: a CLI that fills stderr must not block.
+    let stderr = child.stderr.take().map(crate::tk::Reader::spawn);
+    let status =
+        wait_with_timeout(&mut child, timeout).with_context(|| format!("run {cli} info"))?;
+    let Some(status) = status else {
+        bail!("{cli} info did not answer within {timeout:?}");
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + crate::tk::PIPE_GRACE;
+    let (stderr, _) = stderr.map_or_else(|| (String::new(), true), |r| r.finish(deadline));
+    bail!("{}", info_failure(cli, &stderr))
 }
 
 /// The toolkit rule of [`ContainerManager::probe`]: when the detected
@@ -111,10 +127,46 @@ fn gpu_gate(
     if require_gpu_toolkit && wants_gpus && !toolkit_present() {
         anyhow::bail!(
             "an NVIDIA GPU was detected but no NVIDIA Container Toolkit for {cli} \
-             (`{cli} run --gpus all` would fail)"
+             (`{cli} run --gpus all` would fail); install it: \
+             https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
         );
     }
     Ok(())
+}
+
+/// The message for a failed `<cli> info` probe: include the useful stderr
+/// line and point Docker's permission error at the docker group setup.
+fn info_failure(cli: &str, stderr: &str) -> String {
+    let mut lines = stderr.lines().map(str::trim);
+    let denied = lines
+        .clone()
+        .find(|line| line.to_ascii_lowercase().contains("permission denied"));
+    let detail = denied
+        .or_else(|| lines.clone().find(|line| starts_with_error(line)))
+        .or_else(|| lines.find(|line| !line.is_empty()));
+    let mut message = match detail {
+        Some(line) => format!("{cli} info failed (is its daemon running?): {line}"),
+        None => format!("{cli} info failed (is its daemon running?)"),
+    };
+    if denied.is_some() && cli == "docker" {
+        message.push_str(
+            "; you may need to join the docker group (see \
+             https://docs.docker.com/engine/install/linux-postinstall/)",
+        );
+    }
+    message
+}
+
+/// Whether `line` starts with the word `error`, so Docker's trailing
+/// "errors pretty printing info" is not taken as the failure line.
+fn starts_with_error(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .strip_prefix("error")
+        .is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
 }
 
 /// How long [`ContainerManager::probe`] waits on `docker info`/`podman
@@ -2673,6 +2725,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("NVIDIA Container Toolkit"), "{err}");
+        assert!(
+            err.contains(
+                "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
+            ),
+            "{err}"
+        );
         gpu_gate(false, true, "docker", || false).unwrap();
         gpu_gate(true, true, "docker", || true).unwrap();
         gpu_gate(true, false, "docker", || {
@@ -2683,6 +2741,155 @@ mod tests {
             unreachable!("no GPU, no toolkit check")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn info_failure_explains_a_permission_error() {
+        let stderr = "some warning\n\
+            permission denied while trying to connect to the Docker daemon socket\n\
+            errors pretty printing info\n";
+        let message = info_failure("docker", stderr);
+        assert!(
+            message.contains(
+                "docker info failed (is its daemon running?): permission denied while trying to connect to the Docker daemon socket"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("docker group"), "{message}");
+        assert!(
+            message.contains("https://docs.docker.com/engine/install/linux-postinstall/"),
+            "{message}"
+        );
+        assert!(!message.contains("some warning"), "{message}");
+        // Podman has no such group.
+        assert!(!info_failure("podman", stderr).contains("docker group"));
+        assert!(
+            !message.contains("errors pretty printing info"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn info_failure_prefers_an_error_line_then_the_first_line() {
+        let message = info_failure(
+            "docker",
+            "warning\nError response from daemon: something failed\nanother line\n",
+        );
+        assert!(
+            message.contains("Error response from daemon: something failed"),
+            "{message}"
+        );
+        assert!(!message.contains("warning"), "{message}");
+
+        let message = info_failure(
+            "docker",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. \
+             Is the docker daemon running?\nerrors pretty printing info\n",
+        );
+        assert!(
+            message.contains("Cannot connect to the Docker daemon"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("errors pretty printing info"),
+            "{message}"
+        );
+        assert!(!message.contains("docker group"), "{message}");
+    }
+
+    #[test]
+    fn info_failure_without_stderr_keeps_the_daemon_hint() {
+        assert_eq!(
+            info_failure("docker", ""),
+            "docker info failed (is its daemon running?)"
+        );
+        assert_eq!(
+            info_failure("podman", " \n\n"),
+            "podman info failed (is its daemon running?)"
+        );
+    }
+
+    #[cfg(unix)]
+    fn script_cli(test: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "llmman-info-probe-{test}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docker");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nif [ \"$1\" = version ]; then exit 0; fi\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for attempt in 0.. {
+            match std::process::Command::new(&path).arg("version").output() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 100 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("the fake CLI will not run: {e}"),
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A probe that writes more stderr than a pipe holds before exiting is
+    /// drained while it runs, instead of blocking until the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_drains_a_large_stderr_while_the_cli_runs() {
+        let cli = script_cli(
+            "drain",
+            "yes noise | head -c 200000 >&2\n\
+             echo 'permission denied while trying to connect to the daemon' >&2\n\
+             exit 1",
+        );
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission denied"), "{err}");
+    }
+
+    /// A descendant of the CLI can keep stderr open after the CLI exits;
+    /// the probe still returns what was read within the grace period.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_does_not_wait_for_a_descendant_holding_stderr() {
+        let cli = script_cli(
+            "descendant",
+            "(sleep 10) &\necho 'Cannot connect to the Docker daemon' >&2\nexit 1",
+        );
+        let start = Instant::now();
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Cannot connect to the Docker daemon"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Invalid UTF-8 on stderr still leaves the readable diagnostic.
+    #[cfg(unix)]
+    #[test]
+    fn info_probe_reads_invalid_utf8_stderr_lossily() {
+        let cli = script_cli(
+            "utf8",
+            "printf 'bad \\377 bytes: permission denied\\n' >&2\nexit 1",
+        );
+        let err = info_probe(&cli, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission denied"), "{err}");
     }
 
     /// Whatever GPU this host has, the speech worker's image is the CPU
