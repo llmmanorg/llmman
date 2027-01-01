@@ -450,6 +450,8 @@ pub struct Model {
     /// models.dev's `release_date`, `YYYY-MM-DD` or `YYYY-MM`; `None` where
     /// the catalog (or a cache that predates the field) has none.
     pub released: Option<String>,
+    /// `created` in the provider's own listing, seconds since the epoch.
+    pub created: Option<u64>,
 }
 
 impl Model {
@@ -464,6 +466,7 @@ impl Model {
             max_context: None,
             thinking: None,
             released: None,
+            created: None,
             id,
         }
     }
@@ -475,6 +478,7 @@ impl From<listing::Listed> for Model {
         model.caps.vision = listed
             .input
             .is_some_and(|input| input.contains(&listing::Modality::Image));
+        model.created = listed.created;
         model.max_context = listed.context_length;
         model.max_output = listed.max_output.and_then(|n| u32::try_from(n).ok());
         model
@@ -1556,6 +1560,7 @@ fn models_of(
                 max_output,
                 caps: caps_of(&model),
                 released: released_of(&model),
+                created: None,
                 id,
             }
         })
@@ -2117,6 +2122,7 @@ mod tests {
                     thinking: None,
                     caps: Caps::default(),
                     released: None,
+                    created: None,
                 },
                 Model {
                     id: "z-model".into(),
@@ -2127,6 +2133,7 @@ mod tests {
                     thinking: None,
                     caps: Caps::default(),
                     released: None,
+                    created: None,
                 },
             ]
         );

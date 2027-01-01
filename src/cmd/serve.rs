@@ -4779,6 +4779,9 @@ struct ProviderModelResponse {
     /// See [`crate::providers::Model::released`].
     #[serde(skip_serializing_if = "Option::is_none")]
     released: Option<String>,
+    /// See [`crate::providers::Model::created`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<u64>,
 }
 
 impl From<&crate::providers::Model> for ProviderModelResponse {
@@ -4799,6 +4802,7 @@ impl From<&crate::providers::Model> for ProviderModelResponse {
             vision: m.caps.vision,
             tools: m.caps.tools,
             released: m.released.clone(),
+            created: m.created,
         }
     }
 }

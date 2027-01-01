@@ -1301,6 +1301,7 @@ mod tests {
             thinking: Some(vec!["none".into(), "low".into(), "high".into()]),
             caps: crate::providers::Caps::default(),
             released: None,
+            created: None,
         };
         let base = Facts::from_model("openai", &model);
         assert_eq!(base.reasons, Some(true));

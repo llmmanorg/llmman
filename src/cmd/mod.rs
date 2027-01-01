@@ -119,17 +119,54 @@ fn stored_here(reference: &str) -> bool {
     })
 }
 
-/// The one chat model in `models` whose id, without its publisher, is `name`.
+/// The one chat model in `models` whose id, without its publisher, is `name`;
+/// without one, the newest that is `name`, "-" and a release date.
 fn hosted_as<'a>(name: &str, models: &'a [crate::daemon::ProviderModel]) -> Option<&'a str> {
-    let mut named = models.iter().filter(|m| {
-        m.answers_chat()
-            && m.id
-                .rsplit('/')
-                .next()
-                .is_some_and(|model| model.eq_ignore_ascii_case(name))
-    });
-    let only = named.next()?;
-    named.next().is_none().then_some(only.id.as_str())
+    let (mut exact, mut dated) = (Vec::new(), Vec::new());
+    for m in models.iter().filter(|m| m.answers_chat()) {
+        let (publisher, model) = m.id.rsplit_once('/').unwrap_or(("", &m.id));
+        if model.eq_ignore_ascii_case(name) {
+            exact.push(m.id.as_str());
+        } else if let Some((_, digits)) = model
+            .rsplit_once('-')
+            .filter(|(base, _)| base.eq_ignore_ascii_case(name))
+        {
+            let Some(date) = release_date(digits) else {
+                continue;
+            };
+            // MMDD wraps at new year, so only the listing can order it.
+            let age = match digits.len() {
+                4 => m.created.filter(|&created| created > 0),
+                _ => Some(date.into()),
+            };
+            dated.push(((publisher, digits.len()), age, m.id.as_str()));
+        }
+    }
+    match (&exact[..], &dated[..]) {
+        ([only], _) | ([], [(.., only)]) => Some(only),
+        ([], [(kind, ..), ..]) if dated.iter().all(|(k, age, _)| k == kind && age.is_some()) => {
+            let newest = dated.iter().map(|(_, age, _)| age).max()?;
+            let mut newest = dated.iter().filter(|(_, age, _)| age == newest);
+            let (.., only) = newest.next()?;
+            newest.next().is_none().then_some(only)
+        }
+        _ => None,
+    }
+}
+
+/// `digits` as YYYYMMDD when it is a valid MMDD, YYMMDD or YYYYMMDD date. An
+/// MMDD gets the year 2000, a leap year.
+fn release_date(digits: &str) -> Option<u32> {
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let date = match digits.len() {
+        4 | 6 => 20_000_000 + digits.parse::<u32>().ok()?,
+        8 => digits.parse().ok()?,
+        _ => return None,
+    };
+    let year = i32::try_from(date / 10_000).ok()?;
+    chrono::NaiveDate::from_ymd_opt(year, date / 100 % 100, date % 100).map(|_| date)
 }
 
 /// Where to look after a mistyped name, for [`with_not_found_hint`].
@@ -229,6 +266,71 @@ mod tests {
         ] {
             assert_eq!(hosted_as(name, &models), id, "{name}");
         }
+    }
+
+    #[test]
+    fn a_name_is_hosted_when_a_dated_chat_model_has_it() {
+        // Each model's id and the listing's `created`.
+        type Listed<'a> = &'a [(&'a str, Option<u64>)];
+        let cases: &[(Listed, Option<&str>)] = &[
+            (&[("a/m-1017", None)], Some("a/m-1017")),
+            (&[("a/M-0229", None)], Some("a/M-0229")),
+            (&[("a/m-261017", None)], Some("a/m-261017")),
+            (&[("a/m-20261017", None)], Some("a/m-20261017")),
+            // An exact match wins, and two of them are not settled by a date.
+            (&[("a/m-1017", None), ("b/m", None)], Some("b/m")),
+            (&[("a/m", None), ("b/m", None), ("a/m-1017", None)], None),
+            // Another suffix, or no date.
+            (&[("a/m-27b", None)], None),
+            (&[("a/m-flash", None)], None),
+            (&[("a/m-1m", None)], None),
+            (&[("a/m-flash-1017", None)], None),
+            (&[("a/m1017", None)], None),
+            (&[("a/m-", None)], None),
+            (&[("a/m-+101", None)], None),
+            (&[("a/m-1317", None)], None),
+            (&[("a/m-0230", None)], None),
+            (&[("a/m-250229", None)], None),
+            (&[("a/m-20261301", None)], None),
+            (&[("a/m-2026101", None)], None),
+            // Several: one publisher, one format.
+            (&[("a/m-1017", None), ("b/m-1017", None)], None),
+            (&[("a/m-261017", None), ("a/m-20261018", None)], None),
+            (
+                &[("a/m-251214", None), ("a/m-260105", None)],
+                Some("a/m-260105"),
+            ),
+            (
+                &[("a/m-20260105", None), ("a/m-20251214", None)],
+                Some("a/m-20260105"),
+            ),
+            // MMDD is ordered by `created` alone.
+            (&[("a/m-0105", None), ("a/m-1214", None)], None),
+            (&[("a/m-0105", Some(2)), ("a/m-1214", None)], None),
+            (&[("a/m-0105", Some(2)), ("a/m-1214", Some(0))], None),
+            (&[("a/m-0105", Some(2)), ("a/m-1214", Some(2))], None),
+            (
+                &[("a/m-0105", Some(2)), ("a/m-1214", Some(1))],
+                Some("a/m-0105"),
+            ),
+        ];
+        for (listed, id) in cases {
+            let models: Vec<crate::daemon::ProviderModel> = listed
+                .iter()
+                .map(|(id, created)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "chat": true, "created": created,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(hosted_as("m", &models), *id, "{listed:?}");
+        }
+        let embedder = serde_json::json!([{ "id": "a/m-1017", "chat": false }]);
+        assert_eq!(
+            hosted_as("m", &serde_json::from_value::<Vec<_>>(embedder).unwrap()),
+            None
+        );
     }
 
     #[test]

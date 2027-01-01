@@ -274,6 +274,9 @@ llmman run glm-5.3                       # zai-org/glm-5.3 on Docker AI Models
 llmman launch opencode --model glm-5.3
 ```
 
+A name also finds a model listed with a release date after it
+(`glm-5.3-1017`), the newest where several dates can be ordered.
+
 A model you have pulled is run locally instead, and so is a name `[aliases]`
 maps. To run the local model without pulling it first, write its full name
 (`docker.io/ai/glm-5.3`) or a tag.
