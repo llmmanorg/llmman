@@ -20,6 +20,7 @@ import {
   stop,
   subscribe,
 } from "../chatStore";
+import { storage } from "../chatStorage";
 import { exportJson, loadConversation, newConversation, type Message } from "../conversations";
 import { removeConversationMedia, removeMedia, storeMedia } from "../mediaFiles";
 
@@ -42,6 +43,8 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   jest.clearAllMocks();
 });
+
+afterEach(() => jest.restoreAllMocks());
 
 async function fresh(model = "sd") {
   const conv = newConversation(URL, model);
@@ -77,6 +80,21 @@ describe("historyFor", () => {
       { role: "user", content: "and you?" },
     ]);
   });
+});
+
+it("keeps generated media on screen if its chat cannot be saved and clears the warning on retry", async () => {
+  const id = await fresh();
+  const client = new ApiClient({ url: URL }, fakeFetch(() => imageStream()).fetch);
+  jest
+    .spyOn(storage, "setChat")
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("Quota exceeded"));
+  await send(client, id, "a fox", { mediaKinds: ["image"] });
+  expect(state(id).conv!.messages[1]?.media?.kind).toBe("image");
+  expect(state(id).saveError).toBe("Quota exceeded");
+  await retry(client, id, { mediaKinds: ["image"] });
+  expect(state(id).saveError).toBeUndefined();
+  expect(await loadConversation(id)).toEqual(state(id).conv);
 });
 
 it("generates an image: marks the prompt, reports steps, stores the result with the chat", async () => {

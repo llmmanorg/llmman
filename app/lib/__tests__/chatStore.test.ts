@@ -17,9 +17,11 @@ import {
   send,
   setEffort,
   setModel,
+  setPinned,
   setSettings,
   stop,
 } from "../chatStore";
+import { storage } from "../chatStorage";
 import { loadConversation, newConversation } from "../conversations";
 import { getDraft, setDraft } from "../drafts";
 import { adoptTemporary, endTemporary } from "../temporaryChat";
@@ -35,6 +37,8 @@ beforeEach(async () => {
   __resetChatStore();
   await AsyncStorage.clear();
 });
+
+afterEach(() => jest.restoreAllMocks());
 
 async function fresh(model = "m") {
   const conv = newConversation(URL, model);
@@ -71,6 +75,161 @@ it("sends, streams the reply, titles and saves the conversation", async () => {
   ]);
   expect(JSON.parse(calls[0]!.init.body!).messages).toEqual([{ role: "user", content: "Say hello" }]);
   expect(await loadConversation(id)).toEqual(conv);
+});
+
+it("keeps the reply and warns only this chat until a later save succeeds", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const other = await fresh();
+  jest
+    .spyOn(storage, "setChat")
+    .mockRejectedValueOnce(new Error("Storage blocked"))
+    .mockRejectedValueOnce(new Error("Disk full"));
+  await send(new ApiClient({ url: URL }, fetch), id, "hello");
+  expect(state(id).conv!.messages[1]).toMatchObject({ content: "Hello!", finishReason: "stop" });
+  expect(state(id).saveError).toBe("Disk full");
+  expect(state(other).saveError).toBeUndefined();
+
+  await setPinned(id, true);
+  expect(state(id).saveError).toBeUndefined();
+  expect(await loadConversation(id)).toEqual(state(id).conv);
+});
+
+it("distinguishes a failed list update from a lost reply and clears it on recovery", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const index = jest.spyOn(storage, "setIndex").mockRejectedValue(new Error("Index busy"));
+  await send(new ApiClient({ url: URL }, fetch), id, "hello");
+  expect(await loadConversation(id)).toEqual(state(id).conv);
+  expect(state(id).saveError).toBeUndefined();
+  expect(state(id).indexError).toBe("Index busy");
+  index.mockRestore();
+  await setPinned(id, true);
+  expect(state(id).indexError).toBeUndefined();
+});
+
+async function startSavingReply(id: string) {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const write = jest
+    .spyOn(storage, "setChat")
+    .mockResolvedValueOnce(undefined)
+    .mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+  const sending = send(new ApiClient({ url: URL }, fetch), id, "hello");
+  await started.promise;
+  return { sending, write, pending };
+}
+
+it.each([true, false])("handles a pin while the reply is saving (pin succeeds: %s)", async (succeeds) => {
+  const id = await fresh();
+  const { sending, write, pending } = await startSavingReply(id);
+  if (succeeds) await setPinned(id, true);
+  else {
+    write.mockRejectedValueOnce(new Error("Disk full"));
+    await expect(setPinned(id, true)).rejects.toThrow("Disk full");
+  }
+  pending.reject(new Error("Disk full"));
+  await sending;
+  expect(state(id).saveError).toBe(succeeds ? undefined : "Disk full");
+});
+
+it.each([true, false])(
+  "handles a new turn while the reply is saving (next save succeeds: %s)",
+  async (succeeds) => {
+    const id = await fresh();
+    const { sending, write, pending } = await startSavingReply(id);
+    if (!succeeds) write.mockRejectedValueOnce(new Error("Disk full"));
+
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const { fetch } = fakeFetch(async () => {
+      started.resolve();
+      await reply.promise;
+      return response(fixture("chat-smollm.sse"));
+    });
+    const next = send(new ApiClient({ url: URL }, fetch), id, "again");
+    await started.promise;
+    pending.reject(new Error("Disk full"));
+    await sending;
+    const warning = state(id).saveError;
+    reply.resolve();
+    await next;
+
+    expect(warning).toBe(succeeds ? undefined : "Disk full");
+    expect(state(id).saveError).toBeUndefined();
+  },
+);
+
+it("does not let an older success clear a newer failure", async () => {
+  const id = await fresh();
+  const { sending, write, pending } = await startSavingReply(id);
+  write.mockRejectedValueOnce(new Error("Pin failed"));
+  await expect(setPinned(id, true)).rejects.toThrow("Pin failed");
+  pending.resolve();
+  await sending;
+  expect(state(id).saveError).toBe("Pin failed");
+});
+
+it("ignores a late failure after editing away the last message", async () => {
+  const id = await fresh();
+  const { sending, pending } = await startSavingReply(id);
+  await editFrom(id, 0);
+  pending.reject(new Error("Old write"));
+  await sending;
+  expect(state(id).saveError).toBeUndefined();
+});
+
+it.each(["settings", "edit"])(
+  "warns when a change cannot be saved (%s) until a later save",
+  async (change) => {
+    const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+    const client = new ApiClient({ url: URL }, fetch);
+    const id = await fresh();
+    await send(client, id, "first");
+    if (change === "edit") await send(client, id, "second");
+    jest.spyOn(storage, "setChat").mockRejectedValueOnce(new Error("Disk full"));
+
+    if (change === "edit") await editFrom(id, 2);
+    else {
+      setSettings(id, { maxTokens: 8 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(state(id).saveError).toContain("Disk full");
+    await setPinned(id, true);
+    expect(state(id).saveError).toBeUndefined();
+    expect(await loadConversation(id)).toEqual(state(id).conv);
+  },
+);
+
+it("uses a fallback when storage rejects without a reason", async () => {
+  const id = await fresh();
+  const { sending, pending } = await startSavingReply(id);
+  pending.reject(null);
+  await sending;
+  expect(state(id).saveError).toBe("Storage unavailable.");
+});
+
+it("does not warn when the first save fails but the reply is saved", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  jest.spyOn(storage, "setChat").mockRejectedValueOnce(new Error("Busy"));
+  await send(new ApiClient({ url: URL }, fetch), id, "hello");
+  expect(state(id).saveError).toBeUndefined();
+  expect(await loadConversation(id)).toEqual(state(id).conv);
+});
+
+it("never tries to save a temporary chat or shows a save warning for it", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const conv = newConversation(URL, "m", undefined, { temporary: true });
+  await openConversation(conv.id, conv);
+  const write = jest.spyOn(storage, "setChat").mockRejectedValue(new Error("Storage blocked"));
+  await send(new ApiClient({ url: URL }, fetch), conv.id, "hello");
+  expect(write).not.toHaveBeenCalled();
+  expect(state(conv.id).saveError).toBeUndefined();
 });
 
 it("sends the chat's thinking level, and forgets it with another model", async () => {

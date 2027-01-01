@@ -48,7 +48,9 @@ jest.mock("@/lib/voice/useReadAloud", () => ({ useReadAloud: () => ({ reading: n
 
 const mockSend = jest.fn(async () => {});
 let mockPhase: Phase = "idle";
-let mockConv: { id: string; server: string; model: string; messages: unknown[] };
+let mockSaveError: string | undefined;
+let mockIndexError: string | undefined;
+let mockConv: { id: string; server: string; model: string; messages: unknown[]; temporary?: boolean };
 jest.mock("@/lib/chatStore", () => ({
   editFrom: jest.fn(),
   openConversation: jest.fn(async () => ({})),
@@ -57,7 +59,12 @@ jest.mock("@/lib/chatStore", () => ({
   setMediaOptions: jest.fn(),
   setModel: jest.fn(),
   stop: jest.fn(),
-  useConversation: () => ({ conv: mockConv, phase: mockPhase }),
+  useConversation: () => ({
+    conv: mockConv,
+    phase: mockPhase,
+    saveError: mockSaveError,
+    indexError: mockIndexError,
+  }),
 }));
 
 const mockServer = { id: "s", name: "Home", url: "http://127.0.0.1:17434" };
@@ -121,6 +128,8 @@ beforeEach(() => {
   mockActive = mockServer;
   mockFocused = true;
   mockPhase = "idle";
+  mockSaveError = undefined;
+  mockIndexError = undefined;
   mockTaskCount = 0;
   mockMediaKinds = [];
   mockName = "";
@@ -347,6 +356,35 @@ describe("keeping the phone awake", () => {
     const view = await show("streaming");
     await change(view, "idle");
     expect(field()).toBeTruthy();
+  });
+});
+
+describe("save failures", () => {
+  const warning = "This chat could not be saved and will be lost when you close llmman.";
+
+  it("shows one warning with the reason until saving succeeds", async () => {
+    mockSaveError = "Disk full";
+    const { rerender } = await render(<ChatScreen id="a" />);
+    expect(screen.getByText(`${warning} ${mockSaveError}`)).toBeTruthy();
+
+    mockSaveError = undefined;
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByText(/This chat could not be saved|Disk full/)).toBeNull();
+  });
+
+  it("warns about the list without saying the saved chat will be lost", async () => {
+    mockIndexError = "Index busy";
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByText(/chat list could not be updated.*Index busy/)).toBeTruthy();
+    expect(screen.queryByText(/will be lost/)).toBeNull();
+  });
+
+  it("keeps the temporary chat notice without a save warning", async () => {
+    mockConv.temporary = true;
+    mockSaveError = "Disk full";
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByText(/Temporary chat: not saved/)).toBeTruthy();
+    expect(screen.queryByText(warning, { exact: false })).toBeNull();
   });
 });
 

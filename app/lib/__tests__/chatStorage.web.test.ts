@@ -127,6 +127,29 @@ describe("the adapter", () => {
     expect(await s.getChat("b")).toEqual(conv("b"));
   });
 
+  it("reports the failed write request's error before the transaction aborts", async () => {
+    const idb = new IDBFactory();
+    // A unique index makes the second put fail asynchronously.
+    await new Promise<void>((resolve, reject) => {
+      const req = idb.open("llmman-app", 1);
+      req.onupgradeneeded = () => {
+        const chats = req.result.createObjectStore("chats", { keyPath: "id" });
+        chats.createIndex("title", "title", { unique: true });
+      };
+      req.onsuccess = () => {
+        req.result.close();
+        resolve();
+      };
+      req.onerror = () => reject(req.error);
+    });
+    const s = createWebStorage(idb, null);
+    await s.setChat(conv("a"));
+    await expect(s.setChat(conv("b", { title: "a" }))).rejects.toMatchObject({
+      name: "ConstraintError",
+      message: expect.stringMatching(/./),
+    });
+  });
+
   it("keeps a generated result's Blob as it is", async () => {
     const s = createWebStorage(new IDBFactory(), null);
     const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });

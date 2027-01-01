@@ -10,6 +10,7 @@ import { explain } from "@/api/errors";
 import { generateAudio, generateImage, generateVideo } from "@/api/media";
 import type { ChatSettings } from "@/lib/chatSettings";
 import {
+  ChatIndexError,
   deleteConversation,
   loadConversation,
   saveConversation,
@@ -27,6 +28,7 @@ import {
 } from "@/lib/media";
 import { removeConversationMedia, removeMedia, storeMedia } from "@/lib/mediaFiles";
 import { clearDraft } from "@/lib/drafts";
+import { errorText } from "@/lib/errorText";
 import { promptWithFiles, type AttachedFile } from "@/lib/files";
 
 export type Phase = "idle" | "loading-model" | "thinking" | "streaming" | "generating";
@@ -47,6 +49,8 @@ export interface ConversationState {
   conv: Conversation | null;
   phase: Phase;
   generation?: Generation;
+  saveError?: string;
+  indexError?: string;
 }
 
 const states = new Map<string, ConversationState>();
@@ -61,6 +65,37 @@ function emit() {
 function set(id: string, next: Partial<ConversationState>) {
   states.set(id, { ...(states.get(id) ?? IDLE), ...next });
   emit();
+}
+
+// A new turn can start before the previous reply finishes saving. Only
+// a newer completed write can supersede the result of an earlier one.
+const saves = new Map<string, { started: number; settled: number }>();
+
+async function save(conv: Conversation | null | undefined, { rethrow = false, removeEmpty = false } = {}) {
+  if (!conv || conv.temporary || (!conv.messages.length && !removeEmpty)) return;
+  const { id } = conv;
+  const order = saves.get(id) ?? { started: 0, settled: 0 };
+  saves.set(id, order);
+  const attempt = ++order.started;
+  let saveError: string | undefined;
+  let indexError: string | undefined;
+  try {
+    if (conv.messages.length) await saveConversation(conv);
+    else await deleteConversation(id);
+  } catch (e) {
+    const reason = errorText(e ?? "") || "Storage unavailable.";
+    if (e instanceof ChatIndexError) indexError = reason;
+    else saveError = reason;
+    if (rethrow) throw e;
+  } finally {
+    if (saves.get(id) === order && attempt > order.settled) {
+      order.settled = attempt;
+      const current = states.get(id);
+      if (current && (current.saveError !== saveError || current.indexError !== indexError)) {
+        set(id, { saveError, indexError });
+      }
+    }
+  }
 }
 
 /** Calls `fn` after any change to any conversation; returns an unsubscribe. */
@@ -129,7 +164,7 @@ export function setModel(id: string, model: string) {
   if (!conv || conv.model === model) return;
   const { effort: _old, ...rest } = conv;
   set(id, { conv: { ...rest, model } });
-  void saveConversation(states.get(id)!.conv!).catch(() => {});
+  void save(states.get(id)?.conv);
 }
 
 /** The chat's thinking level; undefined for the model's default. */
@@ -138,7 +173,7 @@ export function setEffort(id: string, effort: string | undefined) {
   if (!conv || conv.effort === effort) return;
   const { effort: _old, ...rest } = conv;
   set(id, { conv: effort ? { ...rest, effort } : rest });
-  void saveConversation(states.get(id)!.conv!).catch(() => {});
+  void save(states.get(id)?.conv);
 }
 
 /** The chat's media generation options (the settings sheet, the kind toggle). */
@@ -147,7 +182,7 @@ export function setMediaOptions(id: string, media: MediaOptions) {
   if (!conv) return;
   const next = { ...conv, media };
   set(id, { conv: next });
-  void saveConversation(next).catch(() => {});
+  void save(next);
 }
 
 export function setSettings(id: string, settings: ChatSettings) {
@@ -156,7 +191,7 @@ export function setSettings(id: string, settings: ChatSettings) {
   const { settings: _old, ...rest } = conv;
   const next = Object.keys(settings).length ? { ...rest, settings } : rest;
   set(id, { conv: next });
-  void saveConversation(next).catch(() => {});
+  void save(next);
 }
 
 /** Forgets conversations that were deleted with their server. */
@@ -167,7 +202,7 @@ export async function renameConversation(id: string, title: string): Promise<voi
   const first = conv.messages.find((m) => m.role === "user")?.content ?? "";
   const next = { ...states.get(id)!.conv!, title: title.trim() || titleFrom(first) };
   set(id, { conv: next });
-  await saveConversation(next);
+  await save(next, { rethrow: true });
 }
 
 /** Pins a chat to the top of the list, or unpins it. Its place in time is left as it is. */
@@ -177,13 +212,14 @@ export async function setPinned(id: string, pinned: boolean): Promise<void> {
   const { pinned: _old, ...rest } = states.get(id)!.conv!;
   const next = pinned ? { ...rest, pinned } : rest;
   set(id, { conv: next });
-  await saveConversation(next);
+  await save(next, { rethrow: true });
 }
 
 export function dropConversations(ids: string[]) {
   for (const id of ids) {
     running.get(id)?.abort();
     clearDraft(id);
+    saves.delete(id);
     states.delete(id);
   }
   emit();
@@ -265,11 +301,8 @@ export async function send(
     updatedAt: Date.now(),
   };
   set(id, { conv: next });
-  try {
-    await saveConversation(next);
-  } catch {
-    // Storage trouble must not lose the reply; the end of the turn saves again.
-  }
+  // A failed write must not stop the reply. The end of the turn saves again.
+  await save(next);
   await generate(client, id, controller, opts);
 }
 
@@ -326,8 +359,7 @@ export async function editFrom(
     for (const m of dropped) if (m.media) void removeMedia(m.media);
     const next: Conversation = { ...conv, messages: kept, updatedAt: Date.now() };
     set(id, { conv: next });
-    if (kept.length) await saveConversation(next).catch(() => {});
-    else await deleteConversation(id).catch(() => {});
+    await save(next, { removeEmpty: true });
   } finally {
     running.delete(id);
   }
@@ -449,8 +481,7 @@ async function chatTurn(
       if (states.get(id)?.conv?.messages[index]?.role === "assistant")
         write({ durationMs: Date.now() - began });
       set(id, { phase: "idle" });
-      const final = states.get(id)?.conv;
-      if (final) await saveConversation(final).catch(() => {});
+      await save(states.get(id)?.conv);
     } else {
       set(id, { phase: "idle" });
     }
@@ -549,8 +580,7 @@ async function generateMedia(
       set(id, { conv: { ...conv, messages: conv.messages.filter((_, k) => k !== index) } });
     }
     set(id, { phase: "idle", generation: undefined });
-    const final = states.get(id)?.conv;
-    if (final) await saveConversation(final).catch(() => {});
+    await save(states.get(id)?.conv);
   }
 }
 
@@ -564,6 +594,7 @@ function abortLike(): Error {
 export function __resetChatStore() {
   for (const c of running.values()) c.abort();
   running.clear();
+  saves.clear();
   states.clear();
   emit();
 }

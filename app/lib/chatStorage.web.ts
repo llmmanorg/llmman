@@ -37,7 +37,11 @@ function done<T>(req: IDBRequest<T>): Promise<T> {
 function finished(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    // A request error bubbles up before the transaction aborts and sets tx.error.
+    tx.onerror = (event) => {
+      const error = tx.error ?? (event.target as IDBRequest).error;
+      if (error) reject(error);
+    };
     tx.onabort = () => reject(tx.error ?? new Error("the transaction was aborted"));
   });
 }

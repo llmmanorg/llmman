@@ -199,6 +199,11 @@ sheet.
 Conversations and generated media are stored in the browser (IndexedDB),
 not by the daemon. Chats kept by the earlier built-in UI on the same
 origin are imported once, and its theme and settings carry over.
+If a chat cannot be saved, a warning above the message box explains why.
+The reply stays on screen. Copy anything you need before closing or reloading
+the page. The warning disappears when the chat saves successfully.
+If only the chat list fails to update, the warning says the chat was saved
+but may be missing from the list.
 
 A daemon that requires an API key ([api.md](api.md#authentication))
 serves the page itself without one — it is only files — and the page
