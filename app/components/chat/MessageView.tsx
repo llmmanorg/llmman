@@ -18,6 +18,7 @@ import {
 import { FileChip } from "@/components/chat/FileChip";
 import { ActionSheet, type SheetAction } from "@/components/ActionSheet";
 import { GenerationStatus, MediaResult } from "@/components/chat/MediaView";
+import { ImageViewer } from "@/components/chat/ImageViewer";
 import { SelectTextSheet } from "@/components/chat/SelectTextSheet";
 import { Icon, type IconName } from "@/components/Icon";
 import { Markdown } from "@/components/Markdown";
@@ -80,6 +81,8 @@ export const MessageView = memo(function MessageView({
   const [menuOpen, setMenuOpen] = useState(false);
   const [modifyOpen, setModifyOpen] = useState(false);
   const [selecting, setSelecting] = useState<string | null>(null);
+  // The attached image opened full size, as a data URL (issue #1112).
+  const [zoomed, setZoomed] = useState<string | null>(null);
   const web = Platform.OS === "web";
   const copy = async () => {
     await Clipboard.setStringAsync(message.content);
@@ -122,6 +125,7 @@ export const MessageView = memo(function MessageView({
           onClose={() => setMenuOpen(false)}
         />
         <SelectTextSheet text={selecting} onClose={() => setSelecting(null)} />
+        <ImageViewer uri={zoomed} onClose={() => setZoomed(null)} />
         {message.files?.length ? (
           <View style={styles.userImages}>
             {message.files.map((f, i) => (
@@ -138,12 +142,19 @@ export const MessageView = memo(function MessageView({
         {message.images?.length ? (
           <View style={styles.userImages}>
             {message.images.map((uri, i) => (
-              <Image
+              // The preview opens full size; the button role and label give
+              // keyboard and screen-reader users the way in (issue #1112).
+              <Pressable
                 key={i}
-                source={{ uri }}
-                style={[styles.userImage, message.images!.length > 1 && styles.userImageSmall]}
-                accessibilityLabel={`Your image ${i + 1}`}
-              />
+                onPress={() => setZoomed(uri)}
+                accessibilityRole="button"
+                accessibilityLabel={`Open your image ${i + 1}`}
+              >
+                <Image
+                  source={{ uri }}
+                  style={[styles.userImage, message.images!.length > 1 && styles.userImageSmall]}
+                />
+              </Pressable>
             ))}
           </View>
         ) : null}
