@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: llmman
+    static_configs:
+      - targets: ["host.docker.internal:17434"]
+    # For shared-network or authenticated scrapes, use TLS + an API key
+    # (see README.md and compose.yaml):
+    # scheme: https
+    # tls_config:
+    #   ca_file: /etc/prometheus/ca.pem
+    #   server_name: llmman.example.com  # if cert SAN omits host.docker.internal
+    # authorization:
+    #   credentials_file: /etc/prometheus/llmman_api_key
