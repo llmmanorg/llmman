@@ -28,7 +28,7 @@ scrape_configs:
 ```
 
 For a ready-to-run Prometheus and Grafana Compose stack with a prebuilt
-dashboard, see [examples/monitoring/](../examples/monitoring/).
+dashboard and example alert rules, see [examples/monitoring/](../examples/monitoring/).
 
 ## Metric families
 
