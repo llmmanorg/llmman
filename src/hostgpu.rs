@@ -141,11 +141,15 @@ fn nvidia_display_card_in(devices_dir: &std::path::Path) -> bool {
 }
 
 /// An NVIDIA display card is present without a loaded driver:
-/// `/dev/nvidiactl` is missing. Linux only.
+/// `/dev/nvidiactl` is missing. Unreadable paths count as no warning. Linux
+/// only.
 #[cfg(target_os = "linux")]
 fn nvidia_card_without_driver() -> bool {
     nvidia_display_card_in(std::path::Path::new("/sys/bus/pci/devices"))
-        && !std::path::Path::new("/dev/nvidiactl").exists()
+        && matches!(
+            std::fs::metadata("/dev/nvidiactl"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
 }
 
 /// Warns when an NVIDIA display card has no loaded driver, for a process that
