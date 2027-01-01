@@ -61,7 +61,7 @@ The app stores and logs no key and clears the field on success.
 `signOutProvider` also removes a key the older `PUT
 /llmman/providers/:id/key` put in `llmman.conf`.
 
-## Voice and Tasks
+## Voice, Tasks and Assistants
 
 Features: [docs/webui.md](../docs/webui.md). Where things are:
 
@@ -70,6 +70,10 @@ Features: [docs/webui.md](../docs/webui.md). Where things are:
   `heard.ts` (non-speech answers), `speech.ts` (markdown to spoken sentences),
   `models.ts` (which model hears and speaks), `useMicRecorder.ts` / `.web.ts`,
   `useDictation.ts`, `useLive.ts`, `speaker.ts`, `readAloud.ts`
+- `lib/assistants/`: `types.ts`, `store.ts` (local profiles), `prompt.ts`
+  (instructions and notes copied into a chat's system prompt), `chat.ts`
+  (a conversation started with an assistant), and `lib/useOpenAssistantChat.ts`;
+  screens in `app/(drawer)/assistants`. Tasks are not linked to assistants yet.
 - `lib/tasks/`: `schedule.ts` (next run, DST, catch-up, what a run leaves: pure
   and tested), `store.ts`, `runner.ts`, `notify.ts` / `.web.ts`, `background.ts`
   / `.web.ts`, `useTaskLifecycle.ts`

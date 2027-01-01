@@ -72,12 +72,14 @@ export function fromExport(raw: unknown, server: string): Conversation | null {
   const settings = settingsFrom(raw.settings);
   const media = optionsFrom(raw.media);
   const createdAt = num(raw.createdAt) ?? messages[0]!.at;
+  const assistant = str(raw.assistant);
   return {
     id,
     server,
     title: str(raw.title) ?? "",
     model: str(raw.model) ?? "",
     ...(raw.effort && typeof raw.effort === "string" ? { effort: raw.effort } : {}),
+    ...(assistant ? { assistant } : {}),
     ...(settings ? { settings } : {}),
     ...(media ? { media } : {}),
     ...(raw.pinned === true ? { pinned: true } : {}),

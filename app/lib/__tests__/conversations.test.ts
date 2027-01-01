@@ -165,6 +165,7 @@ describe("importJson", () => {
     const full = {
       effort: "high",
       pinned: true,
+      assistant: "a1",
       settings: { systemPrompt: "Be brief", temperature: 0, maxTokens: 64 },
       media: { kind: "video", seconds: 2 },
     };

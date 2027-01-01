@@ -36,6 +36,8 @@ let mockFocused = true;
 jest.mock("expo-router/react-navigation", () => ({ useIsFocused: () => mockFocused }));
 let mockTaskCount = 0;
 jest.mock("@/lib/tasks/store", () => ({ getTasks: () => new Array(mockTaskCount).fill({}) }));
+let mockAssistants: { id: string; name: string }[] = [];
+jest.mock("@/lib/assistants/store", () => ({ useAssistants: () => mockAssistants }));
 
 let mockDictation: Dictation;
 let mockOnText: (text: string) => void = () => {};
@@ -51,7 +53,14 @@ const mockSend = jest.fn(async () => {});
 let mockPhase: Phase = "idle";
 let mockSaveError: string | undefined;
 let mockIndexError: string | undefined;
-let mockConv: { id: string; server: string; model: string; messages: unknown[]; temporary?: boolean };
+let mockConv: {
+  id: string;
+  server: string;
+  model: string;
+  messages: unknown[];
+  temporary?: boolean;
+  assistant?: string;
+};
 jest.mock("@/lib/chatStore", () => ({
   editFrom: jest.fn(),
   openConversation: jest.fn(async () => ({})),
@@ -132,6 +141,7 @@ beforeEach(() => {
   mockSaveError = undefined;
   mockIndexError = undefined;
   mockTaskCount = 0;
+  mockAssistants = [];
   mockMediaKinds = [];
   mockName = "";
   mockConv = { id: "a", server: mockServer.url, model: "llama3", messages: [] };
@@ -167,6 +177,23 @@ describe("empty chat", () => {
     atHour(hour);
     await render(<ChatScreen id="a" />);
     title(text);
+  });
+
+  it("shows which assistant the chat belongs to and opens its profile", async () => {
+    mockAssistants = [{ id: "a1", name: "Editor" }];
+    mockConv = { ...mockConv, assistant: "a1" };
+    await render(<ChatScreen id="a" />);
+    expect(screen.getByText("Assistant · Editor")).toBeTruthy();
+    await fireEvent.press(screen.getByRole("button", { name: "View assistant Editor" }));
+    expect(mockRouter.push).toHaveBeenCalledWith({ pathname: "/assistants/[id]", params: { id: "a1" } });
+  });
+
+  it("shows no assistant banner for a plain chat or a deleted assistant", async () => {
+    await render(<ChatScreen id="a" />);
+    expect(screen.queryByText(/^Assistant ·/)).toBeNull();
+    mockConv = { ...mockConv, assistant: "missing" };
+    await screen.rerender(<ChatScreen id="a" />);
+    expect(screen.queryByText(/^Assistant ·/)).toBeNull();
   });
 
   it("shows the title alone: no subtitle, no prompt cards", async () => {

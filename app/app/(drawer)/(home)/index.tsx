@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 
 import { ChatScreen } from "@/components/chat/ChatScreen";
+import { conversationForAssistant } from "@/lib/assistants/chat";
+import { getAssistants } from "@/lib/assistants/store";
 import {
   getConversationState,
   openConversation,
@@ -47,18 +49,17 @@ export default function Home() {
     let cancelled = false;
     const isRequest = isPendingRequest(request);
     void (async () => {
-      const fresh = newConversation(
-        active.url,
-        selected,
-        active.chatDefaults,
-        temporary ? { temporary: true } : {},
-      );
+      const assistantId = isRequest ? request.assistant : undefined;
+      const assistant = assistantId ? getAssistants().find((a) => a.id === assistantId) : undefined;
+      const fresh = assistant
+        ? conversationForAssistant(assistant, active, selected)
+        : newConversation(active.url, selected, active.chatDefaults, temporary ? { temporary: true } : {});
       await openConversation(fresh.id, fresh);
       if (cancelled) return;
       consumeRequest(request);
-      adoptTemporary(temporary ? fresh.id : null);
+      adoptTemporary(!assistant && temporary ? fresh.id : null);
       const prompt = isRequest ? request.prompt : undefined;
-      custom.current = { chat: temporary || !!prompt, task: false };
+      custom.current = { chat: temporary || !!prompt || !!assistant, task: false };
       setHomeCustom(custom.current.chat);
       setLaunch(prompt ? { prompt, send: request.send } : {});
       setId(fresh.id);
@@ -70,11 +71,13 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.url, defaults, round, request.id, temporary]);
 
-  // Until it has a message, the new chat uses the last chosen model.
+  // Until it has a message, a plain new chat uses the last chosen model. An
+  // assistant's chat keeps the model copied from its profile.
+  const empty = !conv?.messages.length;
+  const assistantChat = !!conv?.assistant;
   useEffect(() => {
-    if (id && selected && !conv?.messages.length) setModel(id, selected);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, selected]);
+    if (id && selected && empty && !assistantChat) setModel(id, selected);
+  }, [id, selected, empty, assistantChat]);
 
   // Not while another screen (Live) is over home: the move waits until it closes.
   useEffect(() => {

@@ -9,6 +9,7 @@ import { useEffect, useMemo } from "react";
 
 import { DialogHost } from "@/components/DialogHost";
 import { WebChrome } from "@/components/shell/WebChrome";
+import { loadAssistants } from "@/lib/assistants/store";
 import { DaemonProvider } from "@/lib/DaemonContext";
 import { ModelsProvider } from "@/lib/ModelsContext";
 import { loadPrefs } from "@/lib/prefs";
@@ -34,6 +35,7 @@ export default function RootLayout() {
   useEffect(() => {
     void loadPrefs();
     void loadVoicePrefs();
+    void loadAssistants().catch(() => {});
   }, []);
   // Wide screens show the model menu as a popover over the chat (model-picker.tsx).
   const wide = useWindowDimensions().width >= SIDEBAR_MIN_WIDTH;

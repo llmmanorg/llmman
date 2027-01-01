@@ -7,6 +7,8 @@ export interface NewChatRequest {
   id: number;
   prompt?: string;
   send?: boolean;
+  /** Start the chat with this assistant (its id), copying its prompt when the chat is made. */
+  assistant?: string;
 }
 
 const requests = createStore<NewChatRequest>({ id: 0 });
@@ -32,6 +34,13 @@ export function consumeRequest(request: NewChatRequest): void {
 
 export function setHomeCustom(custom: boolean): void {
   homeCustom = custom;
+}
+
+/** Used by tests: forget a pending request. */
+export function __resetNewChat(): void {
+  requests.set({ id: 0 });
+  consumed = 0;
+  homeCustom = false;
 }
 
 export const useNewChatRequest = (): NewChatRequest => useStore(requests);

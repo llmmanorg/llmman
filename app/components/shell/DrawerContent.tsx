@@ -161,6 +161,12 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
         selected={section === "tasks"}
         onPress={() => go(() => router.navigate("/tasks"))}
       />
+      <Row
+        icon={{ ios: "sparkles", android: "auto_awesome" }}
+        label="Assistants"
+        selected={section === "assistants"}
+        onPress={() => go(() => router.navigate("/assistants"))}
+      />
       <View style={[styles.search, { backgroundColor: c.surface }]}>
         <Icon name={{ ios: "magnifyingglass", android: "search" }} color={c.textMuted} size={18} />
         <TextInput
