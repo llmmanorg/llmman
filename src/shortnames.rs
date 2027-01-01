@@ -770,6 +770,23 @@ fn resolve_inner(
     format!("hf.co/{reference}")
 }
 
+/// `reference`, when it is nothing but a model's name (`gemma4`) and
+/// `[aliases]` does not say where it goes. A tag, `latest` too, asks for a
+/// stored model.
+#[cfg(feature = "daemon")]
+pub(crate) fn plain_name(reference: &str) -> Option<&str> {
+    plain_name_with(reference, aliases())
+}
+
+/// [`plain_name`] with `aliases` injected for tests.
+#[cfg(feature = "daemon")]
+fn plain_name_with<'a>(reference: &'a str, aliases: &HashMap<String, String>) -> Option<&'a str> {
+    (!reference.contains(['/', ':', '@'])
+        && alias_for(aliases, reference).is_none()
+        && validate_reference(reference).is_ok())
+    .then_some(reference)
+}
+
 /// Whether `reference` has no "/". Dots are not checked: "3.5" in
 /// "qwen3.5:0.8B" is part of the name, not a host.
 fn is_bare(reference: &str) -> bool {
@@ -779,6 +796,23 @@ fn is_bare(reference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_plain_name_has_no_registry_tag_or_alias() {
+        let aliases = HashMap::from([("mine".to_string(), "hf.co/me/mine".to_string())]);
+        for (reference, name) in [
+            ("glm-5.3", Some("glm-5.3")),
+            ("glm-5.3:latest", None),
+            ("glm-5.3:q4", None),
+            ("zai-org/glm-5.3", None),
+            ("docker.io/ai/glm-5.3", None),
+            ("mine", None),
+            ("", None),
+        ] {
+            assert_eq!(plain_name_with(reference, &aliases), name, "{reference}");
+        }
+    }
 
     #[test]
     fn validate_reference_accepts_valid_shapes() {

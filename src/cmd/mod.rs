@@ -72,6 +72,66 @@ pub fn local_model_with(
     }
 }
 
+/// The Docker AI Models id that `raw` stands for, said on stderr: `glm-5.3` is
+/// `zai-org/glm-5.3` there. Only for a plain name of a model that is not
+/// stored, and only with a Docker login the daemon may spend. Starts the
+/// daemon, unless the model is stored here.
+pub fn docker_hosted(raw: &str) -> anyhow::Result<Option<String>> {
+    use crate::{daemon, providers, shortnames};
+
+    let Some(name) = shortnames::plain_name(raw) else {
+        return Ok(None);
+    };
+    let local = local_model(raw)?;
+    if stored_here(&local) {
+        return Ok(None);
+    }
+    daemon::ensure_server("")?;
+    if daemon::server_is_foreign()
+        || !daemon::connects_securely()
+        || daemon::show(&local)?.is_some()
+    {
+        return Ok(None);
+    }
+    // A daemon that predates the provider does not know it.
+    let Ok(docker) = daemon::provider(providers::DOCKER, None) else {
+        return Ok(None);
+    };
+    if !docker.key_usable {
+        return Ok(None);
+    }
+    let id = hosted_as(name, &docker.models).map(str::to_string);
+    if let Some(id) = &id {
+        eprintln!(
+            "[llmman] {name}: using {id} from {}; `llmman pull {name}` gets a local copy",
+            docker.name
+        );
+    }
+    Ok(id)
+}
+
+/// Whether this machine's store holds `reference`. Looking never creates it.
+fn stored_here(reference: &str) -> bool {
+    crate::default_store().is_ok_and(|path| {
+        path.join("oci-layout").exists()
+            && crate::storage::OciStore::open(&path)
+                .is_ok_and(|store| store.find(reference).is_ok())
+    })
+}
+
+/// The one chat model in `models` whose id, without its publisher, is `name`.
+fn hosted_as<'a>(name: &str, models: &'a [crate::daemon::ProviderModel]) -> Option<&'a str> {
+    let mut named = models.iter().filter(|m| {
+        m.answers_chat()
+            && m.id
+                .rsplit('/')
+                .next()
+                .is_some_and(|model| model.eq_ignore_ascii_case(name))
+    });
+    let only = named.next()?;
+    named.next().is_none().then_some(only.id.as_str())
+}
+
 /// Where to look after a mistyped name, for [`with_not_found_hint`].
 pub const LIST_HINT: &str = "`llmman list` shows the models you have.";
 
@@ -148,6 +208,27 @@ mod tests {
                 .unwrap();
         }
         with_not_found_hint(store.find(name).unwrap_err(), &store, LIST_HINT).to_string()
+    }
+
+    #[test]
+    fn a_name_is_hosted_when_one_chat_model_has_it() {
+        let models: Vec<crate::daemon::ProviderModel> = serde_json::from_value(serde_json::json!([
+            { "id": "zai-org/glm-5.3", "chat": true },
+            { "id": "zai-org/glm-5.3-flash", "chat": true },
+            { "id": "a/twin", "chat": true },
+            { "id": "b/twin", "chat": true },
+            { "id": "a/embedder", "chat": false },
+        ]))
+        .unwrap();
+        for (name, id) in [
+            ("glm-5.3", Some("zai-org/glm-5.3")),
+            ("GLM-5.3-Flash", Some("zai-org/glm-5.3-flash")),
+            ("glm", None),
+            ("twin", None),
+            ("embedder", None),
+        ] {
+            assert_eq!(hosted_as(name, &models), id, "{name}");
+        }
     }
 
     #[test]
