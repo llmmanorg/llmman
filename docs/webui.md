@@ -150,8 +150,10 @@ start another chat or open another page.
 - **Set up** (`/setup`): the first screen when the daemon has nothing to chat
   with (no usable hosted provider, no local model): "Choose how to chat", with
   Anthropic, OpenAI and Google, *More providers* (the catalogue, searchable),
-  *Run a model on this device* (the Models page with a small model searched
-  for) and a quiet *Use another computer running llmman* link. *Skip for now*
+  *Run a model on* `<label>` (the connected server's name, or its host and port
+  if it has no name; *this computer* on the same machine, or *this phone* on
+  Android; the Models page with a small model searched for) and a quiet
+  *Use another computer running llmman* link. *Skip for now*
   goes to the chat, which then offers *Add a provider*. It is decided once per
   server per launch; a skip is remembered, and *Providers* has an *Open Set up*
   link. A page served by the daemon itself (this UI, the Android app) never
