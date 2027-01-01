@@ -91,8 +91,8 @@ export default function Setup() {
             onPress={() => setMore(true)}
           />
           <ChoiceCard
-            title="Run a model on this device"
-            body={`Download a small model such as ${SMALL_MODEL} and chat without an account.`}
+            title={`Run a model on ${where}`}
+            body={`Download a small model such as ${SMALL_MODEL} to ${where} and chat without an account.`}
             onPress={() => router.navigate({ pathname: "/models", params: { q: SMALL_MODEL } })}
           />
         </View>
