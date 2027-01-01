@@ -32,6 +32,7 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
   const openChat = useOpenChat();
   const [chats, setChats] = useState<ConversationSummary[]>([]);
   const [hovered, setHovered] = useState<string | null>(null);
+  const [focused, setFocused] = useState<string | null>(null);
   const daemon = useDaemon();
   const shell = daemon.features?.shell ?? null;
 
@@ -225,13 +226,21 @@ export function DrawerContent({ state, navigation }: DrawerContentComponentProps
             {item.pinned && !query.trim() ? (
               <Icon name={{ ios: "pin.fill", android: "push_pin" }} color={c.textMuted} size={14} />
             ) : null}
-            {/* The web has no long press to speak of: a ⋯ on the row under the pointer. */}
-            {Platform.OS === "web" && (hovered === item.id || current === item.id) ? (
+            {/* The web has no long press to speak of: a ⋯ shown on the row under the pointer or with focus. */}
+            {Platform.OS === "web" ? (
               <Pressable
                 onPress={() => openActions(item)}
+                onFocus={() => setFocused(item.id)}
+                onBlur={() => setFocused((f) => (f === item.id ? null : f))}
                 accessibilityRole="button"
                 accessibilityLabel={`Rename, pin or delete ${item.title || "New chat"}`}
                 hitSlop={6}
+                // Hidden, it takes no taps: they open the chat, as on a touch screen without hover.
+                style={
+                  hovered === item.id || focused === item.id || current === item.id
+                    ? { opacity: 1 }
+                    : { opacity: 0, pointerEvents: "none" }
+                }
               >
                 <Icon name={{ ios: "ellipsis", android: "more_horiz" }} color={c.textMuted} size={18} />
               </Pressable>
