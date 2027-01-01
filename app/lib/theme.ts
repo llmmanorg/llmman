@@ -19,6 +19,12 @@ export interface Palette {
   userBubble: string;
   onUserBubble: string;
   codeBackground: string;
+  // Syntax colours for code blocks, each with at least 4.5:1 contrast on
+  // codeBackground.
+  codeComment: string;
+  codeString: string;
+  codeNumber: string;
+  codeKeyword: string;
   /** The drawer and the wide-screen sidebar. */
   sidebar: string;
 }
@@ -40,6 +46,10 @@ export const light: Palette = {
   userBubble: "#E1F0ED",
   onUserBubble: "#0D0D0D",
   codeBackground: "#F6F6F6",
+  codeComment: "#5C6370",
+  codeString: "#2E7D32",
+  codeNumber: "#9A5B00",
+  codeKeyword: "#1F7A72",
   sidebar: "#F9F9F9",
 };
 
@@ -58,6 +68,10 @@ export const dark: Palette = {
   userBubble: "#21403B",
   onUserBubble: "#ECECEC",
   codeBackground: "#1F1F1F",
+  codeComment: "#9A9A9A",
+  codeString: "#81C784",
+  codeNumber: "#FFB74D",
+  codeKeyword: "#7FD1BF",
   sidebar: "#0F0F0F",
 };
 
