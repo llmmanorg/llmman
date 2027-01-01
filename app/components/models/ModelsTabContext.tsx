@@ -24,12 +24,21 @@ export type Pull = PullState & {
 
 export type CardEntry = ModelCard | ApiError | Error | "loading";
 
+/** The model just deleted from this computer, shown briefly in a confirmation banner. */
+export type RemovedModel = {
+  id: string;
+  /** Bytes of model data reported before deletion, 0 when unknown. */
+  bytes: number;
+};
+
 export interface ModelsTabState {
   local: LocalModel[];
   /** `/api/tags` rows by lowercase name. */
   details: Map<string, TagModel>;
   /** Bytes of model memory, 0 while unknown. */
   memory: number;
+  /** Models physically in this computer's store, from `/llmman/node`'s `stored` map. */
+  stored: Record<string, number>;
   /** False until the first read of the local store finished (or failed). */
   localReady: boolean;
   localError: Error | null;
@@ -51,27 +60,36 @@ export interface ModelsTabState {
   dismissPull(): void;
   /** The daemon's notices (signature verification) from this session's finished pulls of repo `name`. */
   noticesFor(name: string): { ref: string; notices: string[] }[];
+  /** The most recently deleted local model, for a transient confirmation banner. */
+  removed: RemovedModel | null;
+  noteRemoved(id: string, bytes: number): void;
+  dismissRemoved(): void;
 }
 
 const ModelsTabContext = createContext<ModelsTabState | null>(null);
 
 /** How long the banner says "Pulled …" after a pull succeeds. */
 const DONE_FOR_MS = 4000;
+/** How long the banner says "Deleted …" after a model is removed. */
+const REMOVED_FOR_MS = 6000;
 
 export function ModelsTabProvider({ children }: { children: ReactNode }) {
   const { client } = useServers();
   const [local, setLocal] = useState<LocalModel[]>([]);
   const [details, setDetails] = useState<Map<string, TagModel>>(new Map());
   const [memory, setMemory] = useState(0);
+  const [stored, setStored] = useState<Record<string, number>>({});
   const [localReady, setLocalReady] = useState(false);
   const [localError, setLocalError] = useState<Error | null>(null);
   const [cards, setCards] = useState<Map<string, CardEntry>>(new Map());
   const [choices, setChoices] = useState<Map<string, string>>(new Map());
   const [pull, setPull] = useState<Pull | null>(null);
   const [notices, setNotices] = useState<Map<string, string[]>>(new Map());
+  const [removed, setRemoved] = useState<RemovedModel | null>(null);
   const pullAbort = useRef<AbortController | null>(null);
   const pullRunning = useRef(false);
   const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const removedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // The layout remounts this per server, so all of it belongs to one; a
   // pull still followed when it goes is stopped being followed.
@@ -79,6 +97,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
     () => () => {
       pullAbort.current?.abort();
       if (doneTimer.current) clearTimeout(doneTimer.current);
+      if (removedTimer.current) clearTimeout(removedTimer.current);
     },
     [],
   );
@@ -97,7 +116,10 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       setLocalError(asError(models.reason));
     }
     if (tags.status === "fulfilled") setDetails(new Map(tags.value.map((t) => [t.name.toLowerCase(), t])));
-    if (node.status === "fulfilled") setMemory(node.value.memory || 0);
+    if (node.status === "fulfilled") {
+      setMemory(node.value.memory || 0);
+      setStored(node.value.stored || {});
+    }
     setLocalReady(true);
   }, [client]);
 
@@ -198,6 +220,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       local,
       details,
       memory,
+      stored,
       localReady,
       localError,
       reloadLocal,
@@ -216,11 +239,26 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
         [...notices]
           .filter(([ref]) => repoOf(ref).toLowerCase() === name.toLowerCase())
           .map(([ref, n]) => ({ ref, notices: n })),
+      removed,
+      noteRemoved: (id, bytes) => {
+        const next = { id, bytes };
+        setRemoved(next);
+        if (removedTimer.current) clearTimeout(removedTimer.current);
+        removedTimer.current = setTimeout(() => {
+          setRemoved((current) => (current === next ? null : current));
+        }, REMOVED_FOR_MS);
+      },
+      dismissRemoved: () => {
+        if (removedTimer.current) clearTimeout(removedTimer.current);
+        removedTimer.current = null;
+        setRemoved(null);
+      },
     }),
     [
       local,
       details,
       memory,
+      stored,
       localReady,
       localError,
       reloadLocal,
@@ -231,6 +269,7 @@ export function ModelsTabProvider({ children }: { children: ReactNode }) {
       pull,
       startPullFn,
       notices,
+      removed,
     ],
   );
 

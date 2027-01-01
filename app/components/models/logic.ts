@@ -109,6 +109,30 @@ export function localOf<M extends LocalModel>(name: string, local: readonly M[])
   return local.filter((m) => repoOf(m.id).toLowerCase() === repo);
 }
 
+/** The count and summed model size of this computer's local copies. */
+export type LocalStorageSummary = {
+  models: number;
+  repos: number;
+  bytes: number;
+  /** Models whose reported size was known; less than `models` when a tag omitted it. */
+  sized: number;
+};
+
+/** Summarises the `stored` map from `/llmman/node` (models physically in this computer's store). */
+export function localStorageSummary(stored: Readonly<Record<string, number>>): LocalStorageSummary {
+  const names = Object.keys(stored);
+  let bytes = 0;
+  let sized = 0;
+  for (const name of names) {
+    const size = stored[name];
+    if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+      bytes += size;
+      sized += 1;
+    }
+  }
+  return { models: names.length, repos: new Set(names.map(repoOf)).size, bytes, sized };
+}
+
 // ---- Fit ----------------------------------------------------------------
 
 export type Fit = "ok" | "warn" | "bad";
