@@ -3989,6 +3989,137 @@ fn spawn_test_daemon(host: &str, env: &[(&str, &str)]) -> std::process::Child {
     }
 }
 
+/// The store lists a tagless build verbatim, but the front daemon routes
+/// the canonical name. Exercise both cold placement and reuse over HTTP.
+#[cfg(unix)]
+#[test]
+fn serve_routes_latest_to_a_tagless_peer() {
+    use llmman::storage::OciStore;
+    use serde_json::{json, Value};
+
+    let _guard = lock_serial();
+    if !on_path("llama-server") {
+        eprintln!("skipping: llama-server not on PATH");
+        return;
+    }
+
+    // Reuse the suite's GGUF without adding a tag to the shared store.
+    let store = llmman::default_store().unwrap();
+    let reference = model_reference();
+    if OciStore::open(&store).unwrap().find(&reference).is_err() {
+        warm_model();
+    }
+    unload_model_and_wait();
+    let model =
+        llmman::modelpack::resolve_model(&store, &llmman::default_cache().unwrap(), &reference)
+            .unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let weights = src.path().join("model.gguf");
+    if std::fs::hard_link(model.path(), &weights).is_err() {
+        std::fs::copy(model.path(), &weights).unwrap();
+    }
+    // A missed route must fail locally, never pull from a real registry.
+    let name = "127.0.0.1:1/test/pooled";
+    let latest = format!("{name}:latest");
+    let peer = tempfile::tempdir().unwrap();
+    let front = tempfile::tempdir().unwrap();
+    OciStore::open(peer.path().join("store"))
+        .unwrap()
+        .build(src.path(), name, &Default::default(), true)
+        .unwrap();
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            terminate_daemon(&mut self.0);
+        }
+    }
+    // Keep the loopback pair independent of the user's daemon and peer keys.
+    let key = llmman::auth::random_hex(16).unwrap();
+    let start = |home: &Path, peers: &str| {
+        let host = format!("127.0.0.1:{}", free_loopback_port());
+        let daemon = spawn_test_daemon(
+            &host,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_DATA_HOME", data_home(home).to_str().unwrap()),
+                ("LLMMAN_MODELS", home.join("store").to_str().unwrap()),
+                ("LLMMAN_RUNTIME", "path"),
+                ("LLMMAN_AUTH", "on"),
+                ("LLMMAN_API_KEYS", &key),
+                ("LLMMAN_API_KEY", &key),
+                ("LLMMAN_PEER_API_KEY", &key),
+                ("LLMMAN_TLS_CERT", ""),
+                ("LLMMAN_TLS_KEY", ""),
+                ("LLMMAN_PEERS", peers),
+                ("LLMMAN_KEEP_ALIVE", "5m"),
+                ("LLMMAN_MAX_REPLICAS", "1"),
+                ("LLMMAN_CONTEXT_LENGTH", "2048"),
+                ("LLMMAN_METRICS", "1"),
+                ("LLMMAN_SHELL", "off"),
+            ],
+        );
+        (Daemon(daemon), format!("http://{host}"))
+    };
+    let (_peer, backend) = start(peer.path(), "");
+    let (_front, entry) = start(front.path(), &backend);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let node = |base: &str| -> Value {
+        client
+            .get(format!("{base}/llmman/node"))
+            .bearer_auth(&key)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let cold = node(&backend);
+    assert!(cold["stored"].get(name).is_some(), "{cold}");
+    assert!(cold["stored"].get(&latest).is_none(), "{cold}");
+    for request in [latest.as_str(), name] {
+        let response = client
+            .post(format!("{entry}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(&json!({
+                "model": request,
+                "messages": [{"role":"user", "content":"Hello"}],
+                "max_tokens": 1
+            }))
+            .send()
+            .unwrap();
+        let status = response.status();
+        let reply: Value = response.json().unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+        assert!(reply["choices"][0].is_object(), "{reply}");
+        let peer_node = node(&backend);
+        assert!(peer_node["loaded"].get(name).is_some(), "{peer_node}");
+        let front_node = node(&entry);
+        assert_eq!(front_node["loaded"], json!({}), "{front_node}");
+        assert_eq!(front_node["stored"], json!({}), "{front_node}");
+    }
+
+    // A second cold placement could also give us two good completions.
+    let metrics = client
+        .get(format!("{entry}/metrics"))
+        .bearer_auth(&key)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for reason in ["placed", "loaded"] {
+        let expected =
+            format!(r#"llmman_requests_forwarded_total{{model="{latest}",reason="{reason}"}} 1"#);
+        assert!(
+            metrics.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
+
 /// `llmman run <model>` against a daemon of its own (fresh port,
 /// `<engine_var>=<engine>` plus `env`), asserting `llmman ps` reports
 /// `<engine> (local)`: the daemon's default engine could also answer
