@@ -53,6 +53,8 @@ its configuration into (for example `~/.config/llmman/launch/dsh`). Only
 those subdirectories are shared, never `llmman.conf` or the rest of
 `~/.config/llmman`. A state directory set by an environment variable (such
 as `CLAUDE_CONFIG_DIR`) that contains your home directory is refused.
+With `CODEX_HOME` set, both that directory and `~/.codex` are shared, because
+llmman writes the model list into `~/.codex`.
 
 - **seatbelt** leaves everything readable and the network open. Writes are
   allowed only to the workspace, the state directories, the temporary

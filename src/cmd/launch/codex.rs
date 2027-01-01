@@ -8,6 +8,7 @@ use toml_edit::{DocumentMut, Item};
 use super::common;
 use super::models::{write_transient, ModelEntry, ModelList};
 use super::optimizer::Optimizer;
+use super::sandbox::State;
 use super::{exec_with_env, server, UNKNOWN_CONTEXT_WINDOW};
 
 /// codex: a provider named `llmman` at our /v1 endpoint, set by `-c`
@@ -281,7 +282,7 @@ pub(super) fn codex_dir() -> anyhow::Result<PathBuf> {
 
 /// The directory the launched codex reads its config from: `$CODEX_HOME` when the caller set it
 /// (codex inherits it), else [`codex_dir`]. The trust decision is read there, not in `~/.codex`.
-fn codex_home() -> anyhow::Result<PathBuf> {
+pub(super) fn codex_home() -> anyhow::Result<PathBuf> {
     codex_home_of(std::env::var_os("CODEX_HOME"))
 }
 
@@ -290,6 +291,17 @@ fn codex_home_of(var: Option<std::ffi::OsString>) -> anyhow::Result<PathBuf> {
         Some(dir) => Ok(PathBuf::from(dir)),
         None => codex_dir(),
     }
+}
+
+/// What a `--sandbox` shares: `dir` ([`codex_dir`]) first, since llmman writes the model list
+/// there, and `home` ([`codex_home`]) when it is another directory.
+pub(super) fn codex_state(dir: PathBuf, home: PathBuf) -> Vec<State> {
+    let mut state = vec![State::Dir(dir)];
+    let home = State::Dir(home);
+    if !state.contains(&home) {
+        state.push(home);
+    }
+    state
 }
 
 /// The `model_catalog_json` for the list, one entry per model. The other
@@ -648,6 +660,20 @@ model = \"gpt-5\"
         for unset in [None, Some(std::ffi::OsString::new())] {
             assert_eq!(codex_home_of(unset).unwrap(), codex_dir().unwrap());
         }
+    }
+
+    #[test]
+    fn state_keeps_the_default_directory_beside_a_moved_one() {
+        let dir = PathBuf::from("/h/.codex");
+        assert_eq!(
+            codex_state(dir.clone(), dir.clone()),
+            [State::Dir(dir.clone())]
+        );
+        // The default stays first: `state_dir` puts the model list in the first one.
+        assert_eq!(
+            codex_state(dir.clone(), "/elsewhere".into()),
+            [State::Dir(dir), State::Dir("/elsewhere".into())]
+        );
     }
 
     #[test]
