@@ -438,6 +438,13 @@ struct ModelManager {
     pending_loads: usize,
 }
 
+/// A pooling GGUF scores documents or produces vectors. Neither mode generates text.
+#[derive(Clone, Copy)]
+enum Pooling {
+    Embed,
+    Rerank,
+}
+
 /// Everything `handle_ps` (and, transitively, `llmman ps`) needs to know
 /// about a running model — see cmd::ps for the CLI side of this.
 struct RunningModel {
@@ -502,6 +509,8 @@ struct RunningModel {
     context_window: Option<u32>,
     /// A decision model: refuses what [`Task::refuse_decision`] says.
     decision: bool,
+    /// A GGUF with a pooling type (see [`Task::refuse_embedding`]).
+    pooling: Option<Pooling>,
     /// `minimal` and `low` get a thinking budget (`openai::apply_effort_budget`):
     /// llama-server, the model's own template, which thinks without levels,
     /// and no `--reasoning-budget` of the user's.
@@ -2682,6 +2691,20 @@ impl Task {
         Some(AppError::status(StatusCode::BAD_REQUEST, message))
     }
 
+    fn refuse_embedding(self, model: &str, pooling: Pooling) -> Option<AppError> {
+        if !matches!(self, Self::Generate | Self::Infill) {
+            return None;
+        }
+        let hint = match pooling {
+            Pooling::Embed => "an embedding model: it answers /v1/embeddings and /api/embed",
+            Pooling::Rerank => "a reranker: it answers /v1/rerank",
+        };
+        Some(AppError::status(
+            StatusCode::BAD_REQUEST,
+            format!("{model} is {hint} and does not generate text"),
+        ))
+    }
+
     /// The 400 for sending this task to the speech model `model`, which
     /// transcribes audio and nothing else ([`Engine::Speech`]).
     fn refuse_speech(self, model: &str) -> Option<AppError> {
@@ -2725,11 +2748,6 @@ async fn ensure_model_for(
     opts: LoadOptions,
     task: Task,
 ) -> Result<(String, Target, ActivityGuard), AppError> {
-    // Another node's further copy is loaded whatever it will be asked.
-    let task = match aggregation::is_replica(headers) {
-        true => Task::Other,
-        false => task,
-    };
     let mut loading = None;
     let resolved = resolve_target(state, model_ref, headers, opts, task, &mut loading).await;
     let (model, target, guard) = resolved.inspect_err(|e| {
@@ -2744,22 +2762,23 @@ async fn ensure_model_for(
             metrics::record_load_failure(&model);
         }
     })?;
-    // A cold load was refused in resolve_target; this is a model already
-    // loaded: a decision model, or a speech worker another request loaded.
-    // A peer or provider judges for itself.
+    // resolve_target checks cold loads. Check models another request
+    // already loaded here. A peer or provider judges for itself.
     if task != Task::Other && matches!(target, Target::Local(_)) {
-        let (decision, speech) = {
+        let (decision, speech, pooling) = {
             let mgr = state.0.manager.lock().await;
             let running = mgr.running.get(&model);
             (
                 running.is_some_and(|m| m.decision),
                 running.is_some_and(|m| m.process.engine() == Engine::Speech),
+                running.and_then(|m| m.pooling),
             )
         };
         let refusal = decision
             .then(|| task.refuse_decision(&model))
             .flatten()
-            .or_else(|| speech.then(|| task.refuse_speech(&model)).flatten());
+            .or_else(|| speech.then(|| task.refuse_speech(&model)).flatten())
+            .or_else(|| pooling.and_then(|kind| task.refuse_embedding(&model, kind)));
         if let Some(refusal) = refusal {
             guard.release_idle();
             return Err(refusal);
@@ -3059,6 +3078,13 @@ async fn resolve_target(
     // `Some` marks an embedding model; see embedding_model_ctx.
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
     let reranker = gguf_info.as_ref().is_some_and(|info| info.is_reranker());
+    let pooling = embedding_ctx.map(|_| {
+        if reranker {
+            Pooling::Rerank
+        } else {
+            Pooling::Embed
+        }
+    });
     // Both refused before anything is evicted or spawned.
     let decision = match &model_path {
         ModelPath::SafeTensors(dir) => crate::modelpack::dir_is_decision(dir),
@@ -3102,6 +3128,11 @@ async fn resolve_target(
     }
     if speech {
         if let Some(refusal) = task.refuse_speech(model_ref) {
+            return Err(refusal);
+        }
+    }
+    if let Some(kind) = pooling {
+        if let Some(refusal) = task.refuse_embedding(model_ref, kind) {
             return Err(refusal);
         }
     }
@@ -3743,6 +3774,7 @@ async fn resolve_target(
             in_flight: 1,
             parallel_slots,
             decision,
+            pooling,
             effort_budget,
             effort_budget_message,
             thinking,

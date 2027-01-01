@@ -458,8 +458,14 @@ where
     Fut: std::future::Future<Output = Result<Response, AppError>>,
 {
     usage::note_reply(reply);
-    let resolve =
-        |m: String| async move { ensure_model_for(state, &m, headers, opts, Task::Generate).await };
+    // Only Ollama's empty chat and generate requests set `stays` here.
+    // They preload a model without asking it to generate text.
+    let task = if opts.stays {
+        Task::Other
+    } else {
+        Task::Generate
+    };
+    let resolve = |m: String| async move { ensure_model_for(state, &m, headers, opts, task).await };
     let retry = |hosted: String, refusal: String| async move {
         let held = admit(state, &hosted, Reason::Refused, declared_length(headers)).await;
         let (side, label, kept) = match &held {
