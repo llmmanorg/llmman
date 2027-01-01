@@ -156,7 +156,7 @@ enum Commands {
 // ---------------------------------------------------------------------------
 
 /// [`Cli::parse_from`], with [`LAUNCH_HINT`] on a stray `launch` argument and
-/// a model to try when `run` or `pull` got none.
+/// where to find a model when a command got none.
 fn parse_cli(args: Vec<std::ffi::OsString>) -> Cli {
     Cli::try_parse_from(&args).unwrap_or_else(|mut err| {
         add_launch_hint(&mut err, &args);
@@ -176,22 +176,23 @@ fn add_launch_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
     }
 }
 
-/// Says which model to try, and how to find others, when `run` or `pull` got
-/// no model.
+/// Says what to type when a command got no model: one to try for `run` and
+/// `pull`, and the list to pick from for `show`, `rm` and `stop`.
 fn add_model_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
     use clap::error::ErrorKind;
-    let Some(command @ ("run" | "pull")) = args.get(1).and_then(|a| a.to_str()) else {
+    if err.kind() != ErrorKind::MissingRequiredArgument {
         return;
-    };
-    if err.kind() == ErrorKind::MissingRequiredArgument {
-        add_tip(
-            err,
-            format!(
-                "try `llmman {command} qwen3.8`; `llmman list` shows the models you have, \
-                 `llmman search <words>` finds more"
-            ),
-        );
     }
+    let tip = match args.get(1).and_then(|a| a.to_str()) {
+        Some(command @ ("run" | "pull")) => format!(
+            "try `llmman {command} qwen3.8`; `llmman list` shows the models you have, \
+             `llmman search <words>` finds more"
+        ),
+        Some("show" | "rm") => "`llmman list` shows the models you have".into(),
+        Some("stop") => "`llmman ps` shows the models that are running".into(),
+        _ => return,
+    };
+    add_tip(err, tip);
 }
 
 /// Adds `tip` to the ones clap already has for this error.
@@ -395,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn run_and_pull_without_a_model_say_what_to_type() {
+    fn commands_without_a_model_say_what_to_type() {
         let shown = |a: &[&str]| {
             let args: Vec<std::ffi::OsString> = a.iter().map(Into::into).collect();
             let mut err = Cli::try_parse_from(&args).unwrap_err();
@@ -413,14 +414,23 @@ mod tests {
                 "{text}"
             );
         }
+        for (command, list) in [("show", "list"), ("rm", "list"), ("stop", "ps")] {
+            let text = shown(&["llmman", command]);
+            assert!(
+                text.contains("required arguments")
+                    && text.contains(&format!("tip: `llmman {list}` shows the models")),
+                "{text}"
+            );
+        }
         // Another mistake, or another command, is left as clap says.
         for args in [
             &["llmman", "run", "--nope"][..],
             &["llmman", "run", "qwen3.8", "--num-predict", "x"],
-            &["llmman", "rm"],
+            &["llmman", "show", "--nope"],
+            &["llmman", "push"],
         ] {
             let text = shown(args);
-            assert!(!text.contains("llmman search"), "{text}");
+            assert!(!text.contains("shows the models"), "{text}");
         }
     }
 
