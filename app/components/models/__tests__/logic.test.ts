@@ -21,6 +21,7 @@ import {
   isReference,
   localOf,
   localRepos,
+  localStorageSummary,
   ownerOf,
   formatTimeLeft,
   pullPercent,
@@ -169,6 +170,22 @@ describe("the local store", () => {
     ).toBe("hf.co/o/r:Q4_K_M");
     expect(holds({ ...variant("Q4_K_M", 1, false) }, [{ id: "hf.co/o/r:latest" }])).toBe(false);
     expect(heldModel({ ...variant("Q4_K_M", 1, false) }, [{ id: "hf.co/o/r:latest" }])).toBeUndefined();
+  });
+
+  it("summarises local model storage from the daemon's stored map", () => {
+    const stored = {
+      "docker.io/ai/qwen3.5:0.8b": 737_504_352,
+      "docker.io/ai/qwen3.5:0.8b-safetensors": 0,
+      "hf.co/bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M": 105_454_432,
+      "hf.co/unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M": 88_000_000,
+    };
+    expect(localStorageSummary(stored)).toEqual({
+      models: 4,
+      repos: 3,
+      bytes: 737_504_352 + 105_454_432 + 88_000_000,
+      sized: 3,
+    });
+    expect(stored).not.toHaveProperty("hf.co/peer/OnlyThere:latest");
   });
 
   it("groups local models by repo", () => {

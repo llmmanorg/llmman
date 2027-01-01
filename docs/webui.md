@@ -130,7 +130,11 @@ start another chat or open another page.
   The README's HTML is reduced to its
   links, headings and text, and its images are left out, so it renders
   like a reply. A model already here can be chatted with, loaded,
-  unloaded or deleted. The search box also takes a full reference, with
+  unloaded or deleted; the Models page also shows a **Local storage**
+  summary (model count, repositories and summed model size), the delete
+  confirmation names the local copy's size and whether it is loaded, and a
+  dismissible banner confirms the removal and the model copy's size. The
+  search box also takes a full reference, with
   its registry or scheme — an OCI image, `hf.co/…`, `ms://…`, `ngc://…`,
   `s3://…`, `gs://…`, a `magnet:?…` link or an https `.torrent` URL — and
   pulls it. Owners' pictures load from Hugging

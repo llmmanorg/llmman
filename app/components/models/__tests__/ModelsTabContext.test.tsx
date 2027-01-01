@@ -106,6 +106,17 @@ it("reads the store, the details and the memory", async () => {
   expect(result.current.local.map((m) => m.id)).toContain("docker.io/ai/qwen3.5:0.8b");
   expect(result.current.details.get("docker.io/ai/qwen3.5:0.8b")?.size).toBe(737504352);
   expect(result.current.memory).toBe(68719476736);
+  expect(result.current.stored["docker.io/ai/qwen3.5:0.8b"]).toBe(737504352);
+});
+
+it("keeps a deleted model's confirmation and lets it be dismissed", async () => {
+  daemon(() => response(""));
+  const { result } = await mounted();
+  await act(() => result.current.noteRemoved("docker.io/ai/qwen3.5:0.8b", 737_504_352));
+  expect(result.current.removed).toEqual({ id: "docker.io/ai/qwen3.5:0.8b", bytes: 737_504_352 });
+  await act(() => result.current.dismissRemoved());
+  expect(result.current.removed).toBeNull();
+  await settle();
 });
 
 it("follows a pull to success, keeps its notices, and refreshes the chat's list", async () => {

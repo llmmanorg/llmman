@@ -28,7 +28,7 @@ export function tagMeta(d: TagModel | undefined): string {
 export function LocalTagRow({ model, fullName = false }: { model: LocalModel; fullName?: boolean }) {
   const c = useTheme();
   const { client, active } = useServers();
-  const { details, storeChanged } = useModelsTab();
+  const { details, storeChanged, noteRemoved } = useModelsTab();
   const large = useLargeText();
   const chat = useChatModels();
   const openChat = useOpenChat();
@@ -39,9 +39,9 @@ export function LocalTagRow({ model, fullName = false }: { model: LocalModel; fu
   const [busy, setBusy] = useState<"load" | "unload" | "delete" | null>(null);
   // The friendly name, then the reference it stands for.
   const name = chat.displayName(model.id);
-  const meta = [fullName ? model.id : tagOf(model.id), tagMeta(details.get(model.id.toLowerCase()))]
-    .filter(Boolean)
-    .join(" · ");
+  const detail = details.get(model.id.toLowerCase());
+  const size = detail?.size && detail.size > 0 ? detail.size : 0;
+  const meta = [fullName ? model.id : tagOf(model.id), tagMeta(detail)].filter(Boolean).join(" · ");
 
   const act = async (kind: "load" | "unload" | "delete") => {
     if (!client) return;
@@ -49,7 +49,10 @@ export function LocalTagRow({ model, fullName = false }: { model: LocalModel; fu
     try {
       if (kind === "load") await client.loadModel(model.id);
       else if (kind === "unload") await client.unloadModel(model.id);
-      else await client.deleteModel(model.id);
+      else {
+        await client.deleteModel(model.id);
+        noteRemoved(model.id, size);
+      }
     } catch (e) {
       const what = { load: "load", unload: "unload", delete: "delete" }[kind];
       const { title, detail } = explain(e, active ?? { url: "The server" });
@@ -60,11 +63,20 @@ export function LocalTagRow({ model, fullName = false }: { model: LocalModel; fu
     }
   };
 
-  const confirmDelete = () =>
-    alert(`Delete ${model.id}?`, "It is removed from this computer's store. You can pull it again later.", [
+  const confirmDelete = () => {
+    const copy = size ? ` (${formatBytes(size)})` : "";
+    const message = [
+      model.loaded ? "If it is loaded here, it is also unloaded." : "",
+      `Its local copy${copy} is removed from this computer.`,
+      "You can pull it again later.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    alert(`Delete ${model.id}?`, message, [
       { text: "Cancel", style: "cancel" },
       { text: "Delete", style: "destructive", onPress: () => act("delete") },
     ]);
+  };
 
   return (
     // Large text puts the actions on a line of their own rather than squeezing the name.

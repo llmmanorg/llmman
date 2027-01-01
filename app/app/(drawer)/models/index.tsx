@@ -28,6 +28,7 @@ import {
   isPulled,
   isReference,
   localRepos,
+  localStorageSummary,
   referenceOpensCard,
   registryOf,
   repoOf,
@@ -39,6 +40,7 @@ import { ModelCardView } from "@/components/models/ModelCard";
 import { MODELS_MAX_WIDTH, openModel, setCardPane } from "@/components/models/navigation";
 import { ErrorBox } from "@/components/models/ErrorBox";
 import { PullBanner } from "@/components/models/PullViews";
+import { LocalStorageSummary } from "@/components/models/StorageSummary";
 import { useWide } from "@/components/shell/Header";
 import { repoName } from "@/lib/modelName";
 import { useServers } from "@/lib/ServersContext";
@@ -71,7 +73,7 @@ const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 export default function Models() {
   const c = useTheme();
   const { client, active } = useServers();
-  const { local, localError, reloadLocal, storeChanged, pull, startPull, pick } = useModelsTab();
+  const { local, stored, localError, reloadLocal, storeChanged, pull, startPull, pick } = useModelsTab();
   // `q` opens the search with a name filled in (Set up suggests a small model).
   const { q } = useLocalSearchParams<{ q?: string }>();
   const [query, setQuery] = useState(q ?? "");
@@ -176,6 +178,9 @@ export default function Models() {
     [filter, local, localError, text, reference, searching, hits, popular],
   );
 
+  const storedModels = localStorageSummary(stored).models;
+  const showStorage =
+    storedModels > 0 && (filter === "local" || (filter === "all" && !searching && !reference));
   const pulling = !!pull && !pull.error && !pull.done;
   const renderItem = useCallback(
     ({ item }: { item: Row }) => {
@@ -272,6 +277,7 @@ export default function Models() {
               />
             ) : null}
             <Segments options={FILTERS} value={filter} onChange={setFilter} label="Show models from" />
+            {showStorage ? <LocalStorageSummary stored={stored} /> : null}
             {pull ? <PullBanner pull={pull} onPress={() => openModel(repoOf(pull.ref))} /> : null}
           </>
         }
