@@ -14,7 +14,7 @@ you never typed, and the GGUF it lands on goes straight into
 
 Signatures close that gap, and they do it per-artifact rather than
 per-registry: the check works the same on Docker Hub, GHCR, quay, or your
-own air-gapped mirror.
+own [air-gapped mirror](air-gapped.md#many-machines-on-an-isolated-network).
 
 ## Format
 
