@@ -27,6 +27,53 @@ it("reads text files, names the ones it will not take, and says why", async () =
   ]);
 });
 
+it("accepts text files with unknown extensions and decides by content", async () => {
+  const pdfText = jest.fn(async () => "ordinary text");
+  const out = await readTextFiles([
+    file(".gitignore", "node_modules\n"),
+    file("build.zig", 'const std = @import("std");\n'),
+    file("data.bin", "data\u0000bin"),
+    file("old.dat", "old\uFFFDdat"),
+    { name: "a.pdf", size: 13, text: pdfText },
+  ]);
+  expect(out.files.map((f) => f.name)).toEqual([".gitignore", "build.zig"]);
+  expect(out.problems).toEqual([
+    "data.bin is not a text file.",
+    "old.dat is not a text file.",
+    "a.pdf is not a text file.",
+  ]);
+  expect(pdfText).not.toHaveBeenCalled();
+});
+
+it("still takes a known text file in an older encoding", async () => {
+  const out = await readTextFiles([
+    file("names.csv", "Jos\uFFFD\n"),
+    file("notes", "caf\uFFFD\n", { mimeType: "text/plain" }),
+  ]);
+  expect(out.files.map((f) => f.name)).toEqual(["names.csv", "notes"]);
+  expect(out.problems).toEqual([]);
+});
+
+it("accepts text files whose names look like binary formats", async () => {
+  const out = await readTextFiles([
+    file("graph.dot", "digraph { a -> b }\n"),
+    file("mesh.obj", "v 0 0 0\n"),
+    file("app", "echo hi\n"),
+  ]);
+  expect(out.files.map((f) => f.name)).toEqual(["graph.dot", "mesh.obj", "app"]);
+  expect(out.problems).toEqual([]);
+});
+
+it("accepts text MIME types and extensionless names that match binary extensions", async () => {
+  const out = await readTextFiles([
+    file("stream.m3u8", "#EXTM3U\n", { mimeType: "application/vnd.apple.mpegurl" }),
+    file("radio.m3u8", "#EXTM3U\n", { mimeType: "audio/mpegurl" }),
+    file("war", "echo hi\n", { mimeType: "text/plain" }),
+  ]);
+  expect(out.files.map((f) => f.name)).toEqual(["stream.m3u8", "radio.m3u8", "war"]);
+  expect(out.problems).toEqual([]);
+});
+
 it("stops at the most files a message holds, counting the ones already there", async () => {
   const have = Array.from({ length: MAX_FILES - 1 }, (_, i) => ({
     name: `h${i}.txt`,
