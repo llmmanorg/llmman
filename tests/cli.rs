@@ -2273,6 +2273,36 @@ fn stored_models_are_named_by_the_id_ls_shows() {
     assert!(run(&["rm", &id[..6]]).starts_with("Removed docker.io/test/by-id:latest"));
 }
 
+/// `show` lists what a model can do under the names `/api/show` gives it.
+#[test]
+fn show_lists_the_capabilities_of_a_stored_model() {
+    let tools_and_thinking = "{%- if tools %}{{ tools | tojson }}{%- endif %}\
+                              {%- if enable_thinking %}<think>{%- endif %}";
+    for (template, expected) in [
+        (None, "completion"),
+        (Some("{{ messages[0].content }}"), "completion"),
+        (Some(tools_and_thinking), "completion, tools, thinking"),
+    ] {
+        let fields: Vec<_> = template
+            .map(|t| ("tokenizer.chat_template", t))
+            .into_iter()
+            .collect();
+        let name = "docker.io/test/capabilities:latest";
+        let (home, store_path) = store_with_tiny_gguf(name, &fields);
+        let out = llmman_with_store(home.path(), &store_path)
+            .args(["show", name])
+            .output()
+            .expect("spawn llmman");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        let listed = stdout
+            .lines()
+            .skip_while(|line| *line != "Capabilities")
+            .nth(1);
+        assert_eq!(listed.map(str::trim), Some(expected), "{stdout}");
+    }
+}
+
 /// `show --json` has exact numbers, `null` for what the model does not say,
 /// and does not mix with the flags that print one part as text.
 #[test]

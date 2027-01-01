@@ -777,7 +777,6 @@ pub(super) async fn handle_show(
         }
     })?;
     let manifest = store.read_manifest(&desc.digest)?;
-    let capabilities = crate::modelpack::capabilities(&store, &manifest);
     // Off the worker: parsing a GGUF header is 30-50ms of blocking reads
     // on this host's models, and every /api/show pays it.
     let (gguf, projector) = {
@@ -795,7 +794,6 @@ pub(super) async fn handle_show(
         .await
         .map_err(|e| AppError::from(anyhow::anyhow!("reading GGUF metadata: {e}")))?
     };
-    let capabilities = crate::modelpack::with_projector_caps(capabilities, projector.as_ref());
     // Read from the header already in hand rather than reading it twice;
     // a checkout-layout model has no header and takes the longer route.
     let template = match &gguf {
@@ -807,8 +805,13 @@ pub(super) async fn handle_show(
             &manifest,
         ),
     };
-    let capabilities =
-        crate::modelpack::model_capabilities(capabilities, gguf.as_ref(), template.as_deref());
+    let capabilities = crate::modelpack::stored_capabilities(
+        &store,
+        &manifest,
+        projector.as_ref(),
+        gguf.as_ref(),
+        template.as_deref(),
+    );
     let thinking = show_thinking(template.as_deref(), gguf.as_ref(), &capabilities);
     Ok(Json(OllamaShowResponse {
         model_info: gguf

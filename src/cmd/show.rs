@@ -1,6 +1,6 @@
 //! `llmman show MODEL` — display a locally stored model's metadata:
 //! architecture, parameter count, context length, quantization, license,
-//! and chat template — the llmman equivalent of `ollama show`.
+//! capabilities and chat template — the llmman equivalent of `ollama show`.
 //!
 //! Unlike `ollama show` (which always goes through a running server),
 //! this runs entirely against the local `OciStore`, same as `inspect`/
@@ -216,6 +216,20 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
         resolved.format(),
     );
 
+    let template = template();
+    let capabilities = crate::modelpack::stored_capabilities(
+        &store,
+        &manifest,
+        crate::modelpack::projector_info(&store_path, &cache_path, &manifest).as_ref(),
+        gguf_info.as_ref(),
+        template.as_deref(),
+    );
+    if !capabilities.is_empty() {
+        println!();
+        println!("Capabilities");
+        println!("    {}", capabilities.join(", "));
+    }
+
     if let Some(text) = find_license(&store, &manifest, gguf_info.as_ref()) {
         println!();
         println!("License");
@@ -227,7 +241,7 @@ pub fn run(args: &ShowArgs) -> anyhow::Result<()> {
         }
     }
 
-    if let Some(template) = template() {
+    if let Some(template) = template {
         println!();
         println!("Template");
         println!(
