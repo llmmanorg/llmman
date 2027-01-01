@@ -1590,6 +1590,9 @@ fn new_pull_bar(total: u64, reference: &str, target: ProgressDrawTarget) -> Prog
 /// every 30 seconds). Plain status lines go to stdout — matching how
 /// `llmman transfer`'s own mpb bars render foreground FFI progress.
 ///
+/// A pull to a server on this machine also warns, once, when the model is
+/// bigger than this computer's memory (see `memory_warning`).
+///
 /// One case gets special-cased rather than handed to the animated bar:
 /// llmman's local store is content-addressed, so a very common pull is
 /// one where every blob is already on disk under a *different* reference
@@ -1642,11 +1645,20 @@ pub fn stream_progress(
         );
     }
 
-    let progress = PullProgress::new(
+    let mut progress = PullProgress::new(
         &shown,
         ProgressDrawTarget::stderr,
         std::io::stderr().is_terminal(),
     );
+    // Not for a push, nor for a server on another machine, which loads the
+    // model into its own memory.
+    if path == "/api/pull" && host_is_local() {
+        let memory = std::sync::Arc::new(OnceLock::new());
+        let found = std::sync::Arc::clone(&memory);
+        // Detecting the GPU can take a moment: the download does not wait.
+        std::thread::spawn(move || found.set(crate::hostgpu::model_memory_bytes()));
+        progress.memory = Some(memory);
+    }
     progress.follow(
         std::io::BufReader::new(resp),
         &mut std::io::stdout(),
@@ -1695,6 +1707,19 @@ fn progress_client(carries_token: bool) -> anyhow::Result<reqwest::blocking::Cli
 const PLAIN_PROGRESS_STEP_PCT: u64 = 10;
 const PLAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The warning for a model of `size` bytes on a computer whose models can
+/// load into `memory` bytes (0 if unknown), when it does not fit.
+fn memory_warning(size: u64, memory: u64) -> Option<String> {
+    (memory > 0 && size > memory).then(|| {
+        format!(
+            "this model is {} and this computer has {} of memory; \
+             it may fail to load or be very slow (Ctrl-C to stop)",
+            crate::fmt::human_size(size),
+            crate::fmt::human_size(memory),
+        )
+    })
+}
+
 /// The state [`stream_progress`] keeps across a pull/push stream's
 /// lines, apart from the HTTP so it can be fed fake streams.
 struct PullProgress<'a> {
@@ -1721,6 +1746,10 @@ struct PullProgress<'a> {
     // the first layer on its own can be complete while the next is not.
     instant_total: Option<u64>,
     had_bar: bool,
+    // This computer's memory, for `memory_warning`, once a thread has
+    // found it (0 if unknown). None when there is nothing to warn about: a
+    // push, a server on another machine, or a warning already printed.
+    memory: Option<std::sync::Arc<OnceLock<u64>>>,
 }
 
 impl<'a> PullProgress<'a> {
@@ -1744,6 +1773,32 @@ impl<'a> PullProgress<'a> {
             layers: std::collections::HashMap::new(),
             instant_total: None,
             had_bar: false,
+            memory: None,
+        }
+    }
+
+    /// Prints `[llmman] {text}` to `err`, above the bar if one is drawn.
+    fn notice(&self, text: &str, err: &mut dyn std::io::Write) {
+        // suspend(), so the message doesn't land in the middle of a
+        // half-drawn bar and get overwritten by the next frame.
+        match &self.bar {
+            Some(b) => b.suspend(|| {
+                let _ = writeln!(err, "[llmman] {text}");
+            }),
+            None => {
+                let _ = writeln!(err, "[llmman] {text}");
+            }
+        }
+    }
+
+    /// Warns, once, when a model of `total` bytes is bigger than this
+    /// computer's memory. Checked on every byte line, as the total can
+    /// grow and the memory be found only after the first.
+    fn warn_if_too_big(&mut self, total: u64, err: &mut dyn std::io::Write) {
+        let memory = self.memory.as_ref().and_then(|m| m.get().copied());
+        if let Some(warning) = memory.and_then(|memory| memory_warning(total, memory)) {
+            self.memory = None;
+            self.notice(&warning, err);
         }
     }
 
@@ -1830,16 +1885,7 @@ impl<'a> PullProgress<'a> {
             return Ok(());
         }
         if let Some(notice) = msg.notice.filter(|n| !n.is_empty()) {
-            // suspend(), so the message doesn't land in the middle of a
-            // half-drawn bar and get overwritten by the next frame.
-            match &self.bar {
-                Some(b) => b.suspend(|| {
-                    let _ = writeln!(err, "[llmman] {notice}");
-                }),
-                None => {
-                    let _ = writeln!(err, "[llmman] {notice}");
-                }
-            }
+            self.notice(&notice, err);
             return Ok(());
         }
         if let Some(e) = msg.error.filter(|e| !e.is_empty()) {
@@ -1899,6 +1945,9 @@ impl<'a> PullProgress<'a> {
                 }
                 return Ok(());
             }
+
+            // Only while bytes are moving, when Ctrl-C saves the wait.
+            self.warn_if_too_big(total, err);
 
             // A byte-level progress line: render/update the bar instead of
             // printing a new line for every update.
@@ -4047,7 +4096,13 @@ mod tests {
     }
 
     fn pull_stream_with_tty(reference: &str, lines: &[&str], stderr_is_tty: bool) -> Pulled {
-        let mut progress = PullProgress::new(reference, ProgressDrawTarget::hidden, stderr_is_tty);
+        pull_stream_through(
+            PullProgress::new(reference, ProgressDrawTarget::hidden, stderr_is_tty),
+            lines,
+        )
+    }
+
+    fn pull_stream_through(mut progress: PullProgress, lines: &[&str]) -> Pulled {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut bars = Vec::new();
         for line in lines {
@@ -4260,6 +4315,81 @@ mod tests {
             stream_cut("m:1", Some(Path::new("/d/serve.log"))).to_string(),
             format!("{cut}. If llmman started it in the background, its log is /d/serve.log")
         );
+    }
+
+    #[test]
+    fn memory_warning_only_for_a_model_bigger_than_a_known_memory() {
+        const GB: u64 = 1_000_000_000;
+        assert_eq!(
+            memory_warning(40_200_000_000, 16 * GB).as_deref(),
+            Some(
+                "this model is 40.2 GB and this computer has 16.0 GB of memory; \
+                 it may fail to load or be very slow (Ctrl-C to stop)"
+            )
+        );
+        assert!(memory_warning(16 * GB + 1, 16 * GB).is_some());
+        assert_eq!(memory_warning(16 * GB, 16 * GB), None);
+        assert_eq!(memory_warning(8 * GB, 16 * GB), None);
+        assert_eq!(memory_warning(40 * GB, 0), None, "unknown memory");
+    }
+
+    /// Ollama's layers add up past the memory only at the second layer, and
+    /// the warning is printed once, above the bar, while the pull goes on.
+    #[test]
+    fn a_model_bigger_than_the_memory_is_warned_about_once() {
+        let mut progress = PullProgress::new("big:1", ProgressDrawTarget::hidden, true);
+        progress.memory = Some(std::sync::Arc::new(OnceLock::from(150)));
+        let pulled = pull_stream_through(
+            progress,
+            &[
+                r#"{"status":"pulling aaaa","digest":"sha256:aaaa","total":100,"completed":0}"#,
+                r#"{"status":"pulling bbbb","digest":"sha256:bbbb","total":100,"completed":0}"#,
+                r#"{"status":"pulling aaaa","digest":"sha256:aaaa","total":100,"completed":100}"#,
+                r#"{"status":"pulling bbbb","digest":"sha256:bbbb","total":100,"completed":100}"#,
+                r#"{"status":"success"}"#,
+            ],
+        );
+        assert_eq!(
+            pulled.err,
+            "[llmman] this model is 200 B and this computer has 150 B of memory; \
+             it may fail to load or be very slow (Ctrl-C to stop)\n"
+        );
+        assert!(pulled.result.is_ok());
+    }
+
+    /// Nothing is said of a model already stored: no download to stop.
+    #[test]
+    fn no_memory_warning_for_a_model_already_stored() {
+        let mut progress = PullProgress::new("big:1", ProgressDrawTarget::hidden, true);
+        progress.memory = Some(std::sync::Arc::new(OnceLock::from(150)));
+        let pulled = pull_stream_through(
+            progress,
+            &[
+                r#"{"status":"pulling","total":200,"completed":200}"#,
+                r#"{"status":"success"}"#,
+            ],
+        );
+        assert_eq!(pulled.out, "Already have big:1 (200 B)\nsuccess\n");
+        assert_eq!(pulled.err, "");
+    }
+
+    /// Nothing is said before the memory is known, nor when it is unknown.
+    #[test]
+    fn no_memory_warning_while_the_memory_is_not_known() {
+        for memory in [OnceLock::new(), OnceLock::from(0)] {
+            let mut progress = PullProgress::new("big:1", ProgressDrawTarget::hidden, true);
+            progress.memory = Some(std::sync::Arc::new(memory));
+            let pulled = pull_stream_through(
+                progress,
+                &[
+                    r#"{"status":"pulling","total":200,"completed":0}"#,
+                    r#"{"status":"pulling","total":200,"completed":200}"#,
+                    r#"{"status":"success"}"#,
+                ],
+            );
+            assert_eq!(pulled.err, "");
+            assert!(pulled.result.is_ok());
+        }
     }
 
     /// A relayed rate limit reaches stderr without ending the pull.

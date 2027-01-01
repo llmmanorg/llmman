@@ -172,6 +172,45 @@ pub fn memory_bytes(vram_bytes: u64) -> u64 {
     }
 }
 
+/// The memory a model can load into on this computer, or 0 if unknown: the
+/// GPU's and the system's together, as a model can be split between them.
+/// Can take a moment where detecting the GPU starts a probe process.
+pub fn model_memory_bytes() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let (vram, shared) = probe_subprocess_stdout().map_or((0, 0), |out| probe_memory(&out));
+    // A Mac's GPU uses the system memory.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let (vram, shared) = (0, 0);
+    model_memory(memory_bytes(0), vram, shared)
+}
+
+/// The GPU memory in the probe's output, and how much of it is the system's
+/// own: an integrated CUDA GPU's (a DGX Spark, a Jetson), or an Adreno's, the
+/// only OpenCL GPU. ROCm marks no GPU integrated and Vulkan lists no devices,
+/// so an AMD APU's, or an integrated GPU's with `LLMMAN_IGPU_ENABLE`, is
+/// counted twice.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn probe_memory(out: &str) -> (u64, u64) {
+    let Some((gpu, vram)) = parse_probe_output_with_vram(out) else {
+        return (0, 0);
+    };
+    if gpu == HostGpu::Opencl {
+        return (vram, vram);
+    }
+    let devices = parse_probe_devices(out);
+    let shared = devices.iter().filter(|d| d.integrated).map(|d| d.memory);
+    (vram, shared.sum())
+}
+
+/// [`model_memory_bytes`] from the system memory (0 if unknown) and the
+/// GPU's, of which `shared` is the system memory counted again.
+fn model_memory(system: u64, vram: u64, shared: u64) -> u64 {
+    if system == 0 {
+        return 0;
+    }
+    system + vram.saturating_sub(shared)
+}
+
 /// `GlobalMemoryStatusEx().ullTotalPhys`; no `windows` crate here.
 #[cfg(windows)]
 fn windows_memory_bytes() -> Option<u64> {
@@ -496,6 +535,14 @@ mod tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
+    fn model_memory_adds_the_gpu_but_not_memory_it_shares() {
+        assert_eq!(model_memory(32 * GIB, 8 * GIB, 0), 40 * GIB);
+        assert_eq!(model_memory(120 * GIB, 120 * GIB, 120 * GIB), 120 * GIB);
+        assert_eq!(model_memory(32 * GIB, 0, 0), 32 * GIB);
+        assert_eq!(model_memory(0, 8 * GIB, 0), 0, "unknown system memory");
+    }
+
+    #[test]
     fn parse_meminfo_reads_the_kib_line() {
         let meminfo = "MemTotal:        7864320 kB\nMemFree:         1234 kB\n";
         assert_eq!(parse_meminfo(meminfo, "MemTotal:"), Some(7864320 * 1024));
@@ -645,6 +692,16 @@ mod tests {
             [device("NVIDIA RTX A", false), device("", true)]
         );
         assert!(parse_probe_devices("none\n0\n").is_empty());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn probe_memory_tells_the_memory_a_gpu_shares_with_the_system() {
+        let out = "cuda:13\n48\n24\tfalse\tNVIDIA RTX A\n24\ttrue\t\n";
+        assert_eq!(probe_memory(out), (48, 24));
+        assert_eq!(probe_memory("opencl\n16\n"), (16, 16), "Adreno");
+        assert_eq!(probe_memory("vulkan\n8\n"), (8, 0));
+        assert_eq!(probe_memory("garbage"), (0, 0));
     }
 
     /// A crashing (or otherwise abnormally-exiting) probe subprocess must
