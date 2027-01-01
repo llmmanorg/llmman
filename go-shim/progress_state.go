@@ -33,14 +33,24 @@ import "C"
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
+	"time"
 )
 
 type progressEntry struct {
 	status    string
 	total     int64
 	completed int64
+	moved     time.Time // when total or completed last grew, or a read began to wait
+	waiting   int       // reads waiting for data
+	notices   []string  // for the client; drained by progressPoll
+	troubled  bool      // the client was told of the current outage
 }
+
+// stallNoticeAfter is how long a pull may get no data before its client is
+// told. A variable so tests need not wait.
+var stallNoticeAfter = 10 * time.Second
 
 var progressState struct {
 	mu      sync.Mutex
@@ -79,7 +89,7 @@ func progressReset(key, status string) {
 	if progressState.entries == nil {
 		progressState.entries = make(map[string]*progressEntry)
 	}
-	progressState.entries[key] = &progressEntry{status: status}
+	progressState.entries[key] = &progressEntry{status: status, moved: time.Now()}
 }
 
 // progressSetStatus updates only the status text (e.g. "pulling manifest"
@@ -104,7 +114,9 @@ func progressAddTotal(key string, delta int64) {
 	}
 	progressState.mu.Lock()
 	defer progressState.mu.Unlock()
-	entryLocked(key).total += delta
+	e := entryLocked(key)
+	e.total += delta
+	e.moved = time.Now()
 }
 
 // progressAddCompleted adds delta bytes to key's running completed count.
@@ -116,7 +128,57 @@ func progressAddCompleted(key string, delta int64) {
 	}
 	progressState.mu.Lock()
 	defer progressState.mu.Unlock()
-	entryLocked(key).completed += delta
+	e := entryLocked(key)
+	e.completed += delta
+	e.moved = time.Now()
+	e.troubled = false
+}
+
+// progressAddWaiting adjusts how many of key's reads are waiting for data.
+func progressAddWaiting(key string, delta int) {
+	if key == "" {
+		return
+	}
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	if e, ok := progressState.entries[key]; ok {
+		if e.waiting == 0 {
+			e.moved = time.Now() // the time before, hashing say, was no wait
+		}
+		e.waiting += delta
+	}
+}
+
+// progressTrouble queues notice for key's client, once per outage: nothing
+// more is said until data arrives again.
+func progressTrouble(key, notice string) {
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	if e, ok := progressState.entries[key]; ok {
+		e.troubleLocked(notice)
+	}
+}
+
+func (e *progressEntry) troubleLocked(notice string) {
+	if !e.troubled {
+		e.troubled = true
+		e.notices = append(e.notices, notice)
+	}
+}
+
+// progressCheckStalled tells key's client if no data came for stallNoticeAfter.
+func progressCheckStalled(key string) {
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	if e, ok := progressState.entries[key]; ok {
+		e.checkStalledLocked()
+	}
+}
+
+func (e *progressEntry) checkStalledLocked() {
+	if e.completed < e.total && time.Since(e.moved) >= stallNoticeAfter {
+		e.troubleLocked(fmt.Sprintf("no data for %v, waiting for the network", stallNoticeAfter))
+	}
 }
 
 // progressRollback undoes what a failed blob attempt credited to key (completed
@@ -149,9 +211,26 @@ func progressDone(key string) {
 // progressSnapshot is the JSON shape returned (as the `data` field of the
 // usual response envelope) by llmman_progress.
 type progressSnapshot struct {
-	Status    string `json:"status"`
-	Total     int64  `json:"total"`
-	Completed int64  `json:"completed"`
+	Status    string   `json:"status"`
+	Total     int64    `json:"total"`
+	Completed int64    `json:"completed"`
+	Notices   []string `json:"notices,omitempty"`
+}
+
+// progressPoll returns key's snapshot and drains its notices.
+func progressPoll(key string) progressSnapshot {
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	e, ok := progressState.entries[key]
+	if !ok {
+		return progressSnapshot{}
+	}
+	if e.waiting > 0 {
+		e.checkStalledLocked()
+	}
+	snap := progressSnapshot{Status: e.status, Total: e.total, Completed: e.completed, Notices: e.notices}
+	e.notices = nil
+	return snap
 }
 
 // llmman_progress returns key's current pull/push byte-level progress
@@ -165,13 +244,6 @@ type progressSnapshot struct {
 //
 //export llmman_progress
 func llmman_progress(cKey *C.char) *C.char {
-	key := C.GoString(cKey)
-	progressState.mu.Lock()
-	var snap progressSnapshot
-	if e, ok := progressState.entries[key]; ok {
-		snap = progressSnapshot{Status: e.status, Total: e.total, Completed: e.completed}
-	}
-	progressState.mu.Unlock()
-	data, _ := json.Marshal(snap)
+	data, _ := json.Marshal(progressPoll(C.GoString(cKey)))
 	return okResp(string(data))
 }

@@ -58,7 +58,7 @@ landing in your local store.
 
 ## Install
 
-**Linux, macOS:**
+**Linux, macOS** (uses [Homebrew](https://brew.sh)):
 
 ```
 curl -fsSL https://llmmanorg.github.io/install.sh | sh
@@ -134,6 +134,9 @@ llmman launch claude --model qwen3.8  # an agent on a local model
 llmman run qwen3.8                    # just chat with a model
 llmman serve                          # an Ollama/OpenAI/Anthropic-compatible endpoint
 ```
+
+qwen3.8 is a download of about 17.5 GB. For a small first model, start with `llmman run qwen3.5:0.8b`
+(about 0.7 GB).
 
 Run `llmman launch` with no arguments to see the supported agents and whether
 each is installed. Want a hosted model instead of a local one? Every command
@@ -532,8 +535,14 @@ says how many. An image `--sandbox` cannot see the file, so Copilot gets the
 one model it starts on through its environment variables.
 
 OpenClaw's first-run onboarding runs with `--auth-choice skip`, which
-registers no model provider and so pulls nothing. The provider and its models,
-with `/think` choices, are written on every launch. With no gateway running, a
+registers no model provider and so pulls nothing. Every launch writes a provider
+named `llmman` with its models and `/think` choices, and makes the starting one
+the primary model, saying so when that changes it. If you have a `llmman`
+provider for another server, it stays, and the launch writes `llmman-launch`
+instead. Your other providers, an `ollama` one included, are not touched. The
+config is the one OpenClaw reads: `OPENCLAW_CONFIG_PATH`, else `openclaw.json`
+in `OPENCLAW_STATE_DIR`, else `~/.openclaw/openclaw.json`; for a container or
+VM `--sandbox` it must be in the state directory. With no gateway running, a
 launch without arguments opens OpenClaw's local `chat`.
 
 AGY requires version 1.1.13 or newer for Gemini API-key and custom-endpoint

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -335,6 +336,54 @@ func resolverOver(hosts docker.RegistryHosts) remotes.Resolver {
 		Hosts:  hosts,
 		Client: &http.Client{Timeout: 120 * time.Second},
 	})
+}
+
+type bodyReadsKey struct{}
+
+// withBodyReads has onRead called whenever bytes of a response to a request
+// under the returned context arrive, also those containerd discards because
+// the registry ignored a Range. It needs hosts from reportBodyReads.
+func withBodyReads(ctx context.Context, onRead func()) context.Context {
+	return context.WithValue(ctx, bodyReadsKey{}, onRead)
+}
+
+// reportBodyReads works on copies: warmRegistry needs the transport itself.
+func reportBodyReads(hosts docker.RegistryHosts) docker.RegistryHosts {
+	return func(host string) ([]docker.RegistryHost, error) {
+		list, err := hosts(host)
+		list = slices.Clone(list)
+		for i := range list {
+			if c := list[i].Client; c != nil && c.Transport != nil {
+				client := *c
+				client.Transport = bodyReadsTransport{c.Transport}
+				list[i].Client = &client
+			}
+		}
+		return list, err
+	}
+}
+
+type bodyReadsTransport struct{ http.RoundTripper }
+
+func (t bodyReadsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if onRead, ok := req.Context().Value(bodyReadsKey{}).(func()); ok && err == nil {
+		resp.Body = reportedBody{resp.Body, onRead}
+	}
+	return resp, err
+}
+
+type reportedBody struct {
+	io.ReadCloser
+	onRead func()
+}
+
+func (b reportedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.onRead()
+	}
+	return n, err
 }
 
 // mirroredHosts puts a registry's configured mirrors ahead of containerd's
@@ -869,7 +918,7 @@ func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string,
 		}
 		manifestDesc = desc
 	}
-	resolver := resolverOver(hosts)
+	resolver := resolverOver(reportBodyReads(hosts))
 	fetcher, err := resolver.Fetcher(ctx, ref)
 	if err != nil {
 		return fmt.Errorf("create fetcher: %w", err)
@@ -908,21 +957,16 @@ func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string,
 	defer cancelConfig()
 	configDone := make(chan error, 1)
 	go func() {
-		configDone <- func() error {
-			configRC, err := fetcher.Fetch(configCtx, manifest.Config)
+		configDone <- fetchWithRetry(configCtx, fetcher, manifest.Config, "config", progressKey, func(r *stallReadCloser) error {
+			configData, err := io.ReadAll(r)
 			if err != nil {
-				return fmt.Errorf("fetch config: %w", err)
-			}
-			configData, readErr := io.ReadAll(configRC)
-			configRC.Close()
-			if readErr != nil {
-				return fmt.Errorf("read config: %w", readErr)
+				return fmt.Errorf("read config: %w", blobReadError{err})
 			}
 			if _, err := writeBlob(layoutDir, manifest.Config.MediaType, configData); err != nil {
 				return fmt.Errorf("write config blob: %w", err)
 			}
 			return nil
-		}()
+		})
 	}()
 	if err := ensureRoom(progressKey, layoutDir, layersMissing(layoutDir, manifest.Layers)); err != nil {
 		cancelConfig()
@@ -991,32 +1035,7 @@ func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string,
 			// received — and reporting a correctly signed model as
 			// unverified.
 			_, err := dedupBlobFetch(layoutDir+"\x00"+layer.Digest.String(), progressKey, layer.Size, func() (ocispec.Descriptor, error) {
-				layerRC, err := fetcher.Fetch(gctx, layer)
-				if err != nil {
-					return ocispec.Descriptor{}, fmt.Errorf("fetch layer %s: %w", layer.Digest, err)
-				}
-				// Resume from an existing partial download: seek the HTTP reader to
-				// the already-downloaded offset (containerd's httpReadSeeker issues a
-				// Range: bytes=N- request, or discards N bytes if the server doesn't
-				// support range requests) and pre-fill the progress bar.
-				partOffset := int64(0)
-				partPath := blobPath(layoutDir, layer.Digest) + ".part"
-				if fi, statErr := os.Stat(partPath); statErr == nil && fi.Size() > 0 {
-					if seeker, ok := layerRC.(io.ReadSeeker); ok {
-						if _, seekErr := seeker.Seek(fi.Size(), io.SeekStart); seekErr == nil {
-							partOffset = fi.Size()
-							bar.IncrInt64(partOffset)
-							progressAddCompleted(progressKey, partOffset)
-						}
-					}
-				}
-				proxyRC := proxyOrNop(bar, layerRC, progressKey)
-				desc, writeErr := writeBlobStream(layoutDir, layer.MediaType, proxyRC, layer.Size, layer.Digest, partOffset)
-				proxyRC.Close()
-				if writeErr != nil {
-					return ocispec.Descriptor{}, fmt.Errorf("write layer %s: %w", layer.Digest, writeErr)
-				}
-				return desc, nil
+				return fetchLayer(gctx, fetcher, layoutDir, layer, bar, progressKey)
 			})
 			if err != nil {
 				bar.Abort(false)
@@ -1043,6 +1062,73 @@ func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string,
 	}
 
 	return done(ref, manifestDesc)
+}
+
+// fetchWithRetry runs store on the content of desc until it succeeds, retrying
+// a blobReadError and giving up on a read that stalls.
+func fetchWithRetry(ctx context.Context, fetcher remotes.Fetcher, desc ocispec.Descriptor, kind, progressKey string, store func(*stallReadCloser) error) error {
+	isPermanent := func(err error) bool {
+		var readErr blobReadError
+		return !errors.As(err, &readErr) || isPermanentRegistryErr(ctx)(err) ||
+			isBackendNotFound(err) || errdefs.IsFailedPrecondition(err) // more bytes than declared
+	}
+	return retryStream(ctx, kind+" "+shortDigest(desc.Digest), progressKey, isPermanent, func() error {
+		attemptCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var r *stallReadCloser
+		rc, err := fetcher.Fetch(withBodyReads(attemptCtx, func() {
+			if r != nil {
+				r.heard()
+			}
+		}), desc)
+		if err != nil {
+			return fmt.Errorf("fetch %s %s: %w", kind, desc.Digest, err)
+		}
+		r = newStallReadCloser(rc, dlStallTimeout, cancel)
+		defer r.Close()
+		err = store(r)
+		if err != nil && attemptCtx.Err() != nil && ctx.Err() == nil {
+			return fmt.Errorf("stalled: no data for %v: %w", dlStallTimeout, err)
+		}
+		return err
+	})
+}
+
+// fetchLayer downloads layer into layoutDir, each attempt going on from the
+// .part file the one before, or an earlier pull, left.
+func fetchLayer(ctx context.Context, fetcher remotes.Fetcher, layoutDir string, layer ocispec.Descriptor, bar *mpb.Bar, progressKey string) (desc ocispec.Descriptor, err error) {
+	partPath := blobPath(layoutDir, layer.Digest) + ".part"
+	err = fetchWithRetry(ctx, fetcher, layer, "layer", progressKey, func(r *stallReadCloser) error {
+		// containerd's httpReadSeeker issues a Range: bytes=N- request, or
+		// discards N bytes if the server doesn't support range requests.
+		partOffset := int64(0)
+		if fi, statErr := os.Stat(partPath); statErr == nil && fi.Size() > 0 {
+			if seeker, ok := r.body.(io.Seeker); ok {
+				if _, seekErr := seeker.Seek(fi.Size(), io.SeekStart); seekErr == nil {
+					partOffset = fi.Size()
+					r.pause() // hashing the .part may take longer than the clock allows
+				}
+			}
+		}
+		// The bar already counts what an earlier attempt of this pull read.
+		counted := bar.Current()
+		bar.SetCurrent(partOffset)
+		progressAddCompleted(progressKey, partOffset-counted)
+		progressRollback(progressKey, max(counted-partOffset, 0), 0)
+
+		proxyRC := proxyOrNop(bar, r, progressKey)
+		var writeErr error
+		desc, writeErr = writeBlobStream(layoutDir, layer.MediaType, proxyRC, layer.Size, layer.Digest, partOffset)
+		if writeErr != nil {
+			var status remoteerrors.ErrUnexpectedStatus
+			if errors.As(writeErr, &status) && status.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+				os.Remove(partPath) // the registry will not resume it
+			}
+			return fmt.Errorf("write layer %s: %w", layer.Digest, writeErr)
+		}
+		return nil
+	})
+	return desc, err
 }
 
 // resolveManifestDigest returns the manifest digest the registry

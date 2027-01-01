@@ -231,6 +231,26 @@ impl Info {
         self.u64(&format!("{arch}.block_count"))
     }
 
+    /// The most KV cache one token of context can take, unquantized: that of
+    /// plain attention in every layer. `None` if the header does not give it,
+    /// or gives it per layer.
+    pub fn max_kv_bytes_per_token(&self) -> Option<u64> {
+        let arch = self.architecture()?;
+        let get = |key: &str| self.metadata.get(&format!("{arch}.{key}"));
+        let heads = get("attention.head_count")?.as_u64().filter(|n| *n > 0)?;
+        let or = |key: &str, default: u64| match get(key) {
+            Some(value) => value.as_u64(),
+            None => Some(default),
+        };
+        let head = self.embedding_length()? / heads;
+        let width =
+            or("attention.key_length", head)?.checked_add(or("attention.value_length", head)?)?;
+        or("attention.head_count_kv", heads)?
+            .checked_mul(self.block_count()?)?
+            .checked_mul(width)?
+            .checked_mul(2)
+    }
+
     /// What this projector (`--mmproj`) GGUF takes in and gives out, from the
     /// `clip.has_*_encoder` keys llama.cpp's `mtmd_get_cap_from_file` reads;
     /// absent is `false`, as there.

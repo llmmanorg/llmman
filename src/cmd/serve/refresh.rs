@@ -113,6 +113,7 @@ async fn refresh(
             Ok(done(PullResult::UpToDate, notices))
         }
         Err(e) => {
+            let e = crate::hf::client::name_unreachable(e);
             let mut notices = super::check_usable(store_path, model, &store, &desc)?;
             notices.push(format!(
                 "kept the stored copy of {model} without checking for a newer one: {e:#}"

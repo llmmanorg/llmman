@@ -13,9 +13,9 @@
 //! what is on `PATH` (nothing here runs), `auto` tries these and falls
 //! back to `PATH` if the install fails ([`Fallback`]).
 //!
-//! `llmman serve` does this at startup, before it binds. The install
-//! holds [`crate::llama_release`]'s download marker so a waiting
-//! `daemon::ensure_server` can show what it is doing.
+//! The first safetensors load does this, or `llmman serve --pull-only`. The
+//! install holds [`crate::llama_release`]'s download marker so a waiting
+//! `llmman run` can show what it is doing.
 
 use std::ffi::OsStr;
 use std::io::IsTerminal;

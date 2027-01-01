@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -111,8 +112,26 @@ func openForResume(path string, resumeFrom int64) (f *os.File, digester digest.D
 	return f, digester, offset, nil
 }
 
+// blobReadError is a failure to read a blob from its source, which a retry may
+// fix, as opposed to one to store it.
+type blobReadError struct{ error }
+
+func (e blobReadError) Unwrap() error { return e.error }
+
+// readErrorMarker wraps every error of r except io.EOF in a blobReadError.
+type readErrorMarker struct{ r io.Reader }
+
+func (m readErrorMarker) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = blobReadError{err}
+	}
+	return n, err
+}
+
 // writeBlobStream writes a large stream to the OCI layout blobs directory with
-// resume support via a deterministic .part file.
+// resume support via a deterministic .part file. A failure to read r returns a
+// blobReadError and keeps the .part to resume from; any other failure deletes it.
 func writeBlobStream(layoutDir, mediaType string, r io.Reader, size int64, dgst digest.Digest, partOffset int64) (ocispec.Descriptor, error) {
 	dir := filepath.Join(layoutDir, "blobs", dgst.Algorithm().String())
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -137,14 +156,17 @@ func writeBlobStream(layoutDir, mediaType string, r io.Reader, size int64, dgst 
 	// could fill the disk before the size check fired. One byte past the
 	// limit is enough to detect and reject it. A zero/unknown size (the
 	// caller has nothing to check against) stays unbounded.
-	src := r
+	src := io.Reader(readErrorMarker{r})
 	if remaining := size - startOffset; size > 0 && remaining >= 0 {
-		src = io.LimitReader(r, remaining+1)
+		src = io.LimitReader(src, remaining+1)
 	}
 	written, err := io.Copy(io.MultiWriter(f, digester.Hash()), src)
 	f.Close()
 	if err != nil {
-		os.Remove(tmp)
+		var readErr blobReadError
+		if !errors.As(err, &readErr) {
+			os.Remove(tmp)
+		}
 		return ocispec.Descriptor{}, err
 	}
 	total := startOffset + written
@@ -178,14 +200,17 @@ func blobExists(layoutDir string, desc ocispec.Descriptor) bool {
 
 // ---------------------------------------------------------------------------
 // Retry/stall-detection primitives for the only download and transfer
-// paths left in this shim: backend_docker.go's pullToLayout, and
+// paths left in this shim: backend_docker.go's fetchToLayout, which resumes
+// a layer from its .part file, and
 // transfer_docker.go's dockerTransferOCI (streamed straight into a
 // registry push, NOT resumable — see transfer_docker.go's own comment on
 // why — so it retries a failed blob from scratch instead of resuming it).
 // ---------------------------------------------------------------------------
 
-const (
-	dlMaxAttempts  = 8               // generous budget: transient blips must never fail a whole transfer
+const dlMaxAttempts = 8 // generous budget: transient blips must never fail a whole transfer
+
+// Variables so tests need not wait.
+var (
 	dlRetryBase    = 1 * time.Second // doubles each retry: 1s, 2s, 4s, 8s, 16s, 32s, 64s
 	dlStallTimeout = 60 * time.Second
 )
@@ -235,6 +260,7 @@ type stallReader struct {
 	r      io.Reader
 	timer  *time.Timer
 	cancel context.CancelFunc
+	paused bool
 }
 
 func newStallReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *stallReader {
@@ -244,9 +270,13 @@ func newStallReader(r io.Reader, timeout time.Duration, cancel context.CancelFun
 }
 
 func (sr *stallReader) Read(p []byte) (int, error) {
+	if sr.paused {
+		sr.paused = false
+		sr.heard()
+	}
 	n, err := sr.r.Read(p)
 	if n > 0 {
-		sr.timer.Reset(dlStallTimeout) // bytes arrived, reset stall clock
+		sr.heard()
 	}
 	if err != nil {
 		sr.stop() // nothing left to wait for, though the upload may still be finishing
@@ -255,6 +285,15 @@ func (sr *stallReader) Read(p []byte) (int, error) {
 }
 
 func (sr *stallReader) stop() { sr.timer.Stop() }
+
+// heard resets the stall clock: bytes arrived.
+func (sr *stallReader) heard() { sr.timer.Reset(dlStallTimeout) }
+
+// pause stops the stall clock until the next Read.
+func (sr *stallReader) pause() {
+	sr.stop()
+	sr.paused = true
+}
 
 // stallReadCloser pairs a stallReader with the underlying response body's
 // Close, so callers can pass it around as a plain io.ReadCloser and have
@@ -351,20 +390,22 @@ func isHTTP4xx(err error) bool {
 // retryStream calls attempt up to dlMaxAttempts times with jittered
 // exponential backoff (see retryDelay), stopping immediately once
 // isPermanent reports the most recent error isn't worth retrying (e.g. a
-// 404 — see isHTTP4xx). Every attempt restarts its work from scratch:
-// there's no partial state to pick up from here (see the callers' own
-// comments for why).
+// 404 — see isHTTP4xx). Whether an attempt resumes or restarts its work is
+// up to the caller. key is the pull or push whose client hears of a retry
+// (see progressTrouble), "" for none.
 //
 // Retry-After honoring lived here only for HuggingFace downloads, which
 // now retry natively in Rust (src/hf/client.rs); the remaining callers are
 // OCI registry copies, which never carried one.
-func retryStream(ctx context.Context, label string, isPermanent func(error) bool, attempt func() error) error {
+func retryStream(ctx context.Context, label, key string, isPermanent func(error) bool, attempt func() error) error {
 	var lastErr error
 	attempts := 0
 	for i := 0; i < dlMaxAttempts; i++ {
 		if i > 0 {
 			delay := retryDelay(i)
 			fmt.Fprintf(os.Stderr, "\n[llmman] retrying %s (attempt %d/%d, wait %v)\n", label, i+1, dlMaxAttempts, delay)
+			progressTrouble(key, fmt.Sprintf("the connection was interrupted, trying again in %ds (attempt %d of %d)",
+				int(math.Ceil(delay.Seconds())), i+1, dlMaxAttempts))
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -403,7 +444,9 @@ type progressTrackingReadCloser struct {
 }
 
 func (p progressTrackingReadCloser) Read(b []byte) (int, error) {
+	progressAddWaiting(p.key, 1)
 	n, err := p.ReadCloser.Read(b)
+	progressAddWaiting(p.key, -1)
 	if n > 0 {
 		progressAddCompleted(p.key, int64(n))
 	}

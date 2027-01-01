@@ -209,7 +209,7 @@ fn without_profile(outcome: &Outcome) -> &'static str {
 /// A model in the user's own daemon would take the memory and the time this
 /// measures, and may not leave room for a second one.
 fn check_nothing_loaded() -> anyhow::Result<()> {
-    if !crate::daemon::connects_over_loopback() || !crate::daemon::server_alive() {
+    if !crate::daemon::connects_over_loopback() || !crate::daemon::server_answers()? {
         return Ok(());
     }
     let ps: serde_json::Value = crate::daemon::get_json("/api/ps")?;

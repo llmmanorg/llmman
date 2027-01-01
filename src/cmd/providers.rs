@@ -31,7 +31,7 @@ pub fn run(args: &ProvidersArgs) -> anyhow::Result<()> {
     // Same contract as `run`/`pull`/`launch`: start the daemon rather
     // than tell the user to. It owns the catalog, and whatever runs next
     // needs it anyway.
-    daemon::ensure_server("")?;
+    daemon::ensure_data_server()?;
     if args.search {
         let table = search_table(&daemon::search_services()?);
         return crate::pager::emit("providers", &table, !args.no_pager);

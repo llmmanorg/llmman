@@ -229,6 +229,14 @@ pub struct ImageSummary {
     pub modified_at: Option<std::time::SystemTime>,
 }
 
+impl ImageSummary {
+    /// `modified_at` in seconds since the Unix epoch.
+    pub fn modified_secs(&self) -> Option<u64> {
+        let since = self.modified_at?.duration_since(std::time::UNIX_EPOCH);
+        since.ok().map(|d| d.as_secs())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OciStore
 // ---------------------------------------------------------------------------

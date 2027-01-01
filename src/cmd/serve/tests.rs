@@ -280,6 +280,7 @@ fn client_api_key_ignores_the_local_placeholder_and_empty_values() {
         "Bearer llmman",
         "Bearer no-key-required",
         "Bearer ollama-local",
+        "Bearer llmman-local",
         "Bearer ",
         "Bearer    ",
         "",
@@ -4149,6 +4150,65 @@ async fn clearing_the_running_models_stops_every_container() {
 
     for pid in pids {
         assert!(ended(pid), "a container is still running");
+    }
+}
+
+/// A reply that never ends must not hold a stop, over HTTP or TLS.
+#[allow(clippy::async_yields_async)] // `serve_until` awaits it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_an_endless_reply_at_the_limit_or_a_second_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, pair.cert.pem()).unwrap();
+    std::fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let endless = || async {
+        let first = futures::stream::iter([Ok::<_, std::io::Error>("first")]);
+        Body::from_stream(first.chain(futures::stream::pending()))
+    };
+
+    for tls in [None, Some((cert, key))] {
+        for second_stop in [false, true] {
+            let case = format!("tls: {}, second stop: {second_stop}", tls.is_some());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let url = format!("{scheme}://{}/", listener.local_addr().unwrap());
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (again, stopped_again) = tokio::sync::oneshot::channel::<()>();
+            let limit = Duration::from_secs(if second_stop { 3600 } else { 1 });
+            let mut server = tokio::spawn(serve_until(
+                listener.into_std().unwrap(),
+                tls.clone(),
+                Router::new().route("/", get(endless)),
+                async {
+                    let _ = stopped.await;
+                    async {
+                        let _ = stopped_again.await;
+                    }
+                },
+                limit,
+            ));
+            let mut reply = client.get(&url).send().await.unwrap();
+            assert_eq!(reply.chunk().await.unwrap().unwrap(), "first", "{case}");
+
+            stop.send(()).unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut server).await;
+            assert!(early.is_err(), "{case}: did not wait for the reply");
+            if second_stop {
+                again.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(20), server)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: still waiting for the reply"))
+                .unwrap()
+                .unwrap();
+            assert!(reply.chunk().await.is_err(), "{case}: the reply goes on");
+        }
     }
 }
 
@@ -9393,8 +9453,11 @@ fn fake_llama_server_child() {
     // context) rounded up to 256, over `--parallel` slots rounded up again,
     // or all of it for the unified slots it picks without one; never past
     // the trained context.
+    // Without the flag it may fit the context to memory.
     let pad = |n: u64| n.div_ceil(256) * 256;
-    let n_ctx = pad(number("--ctx-size").filter(|n| *n > 0).unwrap_or(trained));
+    let fitted = std::env::var(FAKE_LLAMA_FIT).ok();
+    let unset = fitted.map_or(trained, |n| n.parse().unwrap());
+    let n_ctx = pad(number("--ctx-size").map_or(unset, |n| if n > 0 { n } else { trained }));
     let slot = number("--parallel")
         .map_or(n_ctx, |slots| pad(n_ctx / slots))
         .min(trained);
@@ -9419,6 +9482,10 @@ fn fake_llama_server_child() {
         );
     }
 }
+
+/// The context [`fake_llama_server_child`] picks when given none.
+#[cfg(unix)]
+const FAKE_LLAMA_FIT: &str = "LLMMAN_FAKE_LLAMA_FIT";
 
 #[cfg(unix)]
 const FAKE_LLAMA_VERSION: &str = "version: 1 (fake)";
@@ -9445,6 +9512,12 @@ impl FakeLlamaServer {
 
     /// One that runs the shell commands `on_spec_type` if given that flag.
     fn with_spec_type(name: &str, on_spec_type: &str) -> Self {
+        let start = format!("case \"$*\" in *--spec-type*) {on_spec_type};; esac");
+        Self::with_start(name, &start)
+    }
+
+    /// One that runs the shell commands `start` before it serves.
+    fn with_start(name: &str, start: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = fresh_store_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -9459,7 +9532,7 @@ impl FakeLlamaServer {
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in --selftest) exit 0;; --version) cat '{}'; exit 0;; esac\n\
              echo \"$*\" >> '{}'\n\
-             case \"$*\" in *--spec-type*) {on_spec_type};; esac\n\
+             {start}\n\
              LLMMAN_FAKE_LLAMA_ARGS=\"$(printf '%s\\n' \"$@\")\" exec '{}' --ignored --exact '{test}'\n",
             version.display(),
             log.display(),
@@ -9918,6 +9991,138 @@ async fn a_load_that_fails_with_the_bundled_draft_is_tried_once_without_it() {
     }
 }
 
+/// What `llama-server` logs before it cuts the context it was not given.
+#[cfg(unix)]
+const LLAMA_CUTS_CONTEXT: &str = "0.01.000.000 I common_params_fit_impl: cannot meet free memory \
+                                  target of 1024 MiB, need to reduce device memory by 500 MiB";
+
+/// A `llama-server` that a SIGKILL ends as it loads, as the kernel's OOM
+/// killer would, is started again with half the context. One the user set
+/// stays, and the error names the setting and a smaller value.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_killed_by_the_kernel_is_retried_with_a_smaller_context() {
+    let killed_above = |name: &str, limit: u32| {
+        // Without --ctx-size it takes the trained context, or cuts it.
+        let cut = match name {
+            "killed-cut" => format!("echo '{LLAMA_CUTS_CONTEXT}' >&2"),
+            _ => ":".to_string(),
+        };
+        let kill = format!(
+            "args=\"$*\"\n\
+             case \"$args\" in *--ctx-size*) size=\"${{args#*--ctx-size }}\";; *) size=65536; {cut};; esac\n\
+             [ \"${{size%% *}}\" -gt {limit} ] && kill -9 $$"
+        );
+        FakeLlamaServer::with_start(name, &kill)
+    };
+    let context = [("llama.context_length", 65536)];
+    let set = |ctx_size, explicit| {
+        move |inner: &mut Inner| {
+            inner.ctx_size = Some(ctx_size);
+            inner.ctx_size_explicit = explicit;
+        }
+    };
+    let num_ctx = LoadOptions {
+        ctx: Some(32768),
+        ..Default::default()
+    };
+    for (name, limit, explicit, opts, sizes, advice) in [
+        (
+            "killed-once",
+            32768,
+            false,
+            LoadOptions::default(),
+            &["(none)", "32768"][..],
+            None,
+        ),
+        (
+            "killed-always",
+            0,
+            false,
+            LoadOptions::default(),
+            &["(none)", "32768", "16384"],
+            Some("LLMMAN_CONTEXT_LENGTH=8192"),
+        ),
+        // Half the trained context may be more than it was cut to.
+        (
+            "killed-cut",
+            0,
+            false,
+            LoadOptions::default(),
+            &["(none)", "16384"],
+            Some("LLMMAN_CONTEXT_LENGTH=8192"),
+        ),
+        (
+            "killed-explicit",
+            0,
+            true,
+            LoadOptions::default(),
+            &["65536"],
+            Some("LLMMAN_CONTEXT_LENGTH=16384"),
+        ),
+        (
+            "killed-num-ctx",
+            0,
+            false,
+            num_ctx,
+            &["32768"],
+            Some("num_ctx, such as 16384"),
+        ),
+    ] {
+        let fake = killed_above(name, limit);
+        let state = fake.state_with("killed", &context, &[], set(65536, explicit));
+        let loaded = ensure_model_for(&state, "docker.io/ai/killed", None, opts, Task::Other).await;
+        assert_eq!(fake.ctx_sizes(), sizes, "{name}");
+        match (loaded, advice) {
+            // What `/api/tags` reports from then on.
+            (Ok(_), None) => {
+                let fitted = state.0.fitted_ctx.lock().unwrap();
+                assert_eq!(fitted.values().collect::<Vec<_>>(), [&32768], "{name}");
+            }
+            (Err(e), Some(advice)) => {
+                let e = format!("{:#}", e.0);
+                assert!(e.contains("SIGKILL") && e.contains(advice), "{name}: {e}");
+            }
+            (loaded, _) => panic!("{name}: loaded: {}", loaded.is_ok()),
+        }
+    }
+}
+
+/// A context in `LLMMAN_LLAMA_ARGS` wins over llmman's, so a smaller one of
+/// llmman's is not tried, and the error names that variable.
+#[cfg(unix)]
+#[test]
+fn a_load_killed_with_a_context_in_the_args_is_not_retried() {
+    let child = format!(
+        "{}::load_killed_with_a_context_in_the_args_child",
+        module_path!().split_once("::").unwrap().1
+    );
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", &child, "--nocapture"])
+        .env("LLMMAN_LLAMA_ARGS", "-c 65536")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "helper: run by a_load_killed_with_a_context_in_the_args_is_not_retried"]
+async fn load_killed_with_a_context_in_the_args_child() {
+    let fake = FakeLlamaServer::with_start("killed-args", "kill -9 $$");
+    let opts = LoadOptions::default();
+    let model = "docker.io/ai/ctxmodel";
+    let loaded = ensure_model_for(&fake.state(), model, None, opts, Task::Other).await;
+    let e = format!("{:#}", loaded.err().unwrap().0);
+    assert!(e.contains("--ctx-size in LLMMAN_LLAMA_ARGS"), "{e}");
+    assert_eq!(fake.ctx_sizes().len(), 1, "{e}");
+}
+
 /// A model with a sliding window is loaded with all of it in memory. What does
 /// not fit goes one by one: that first, then the bundled draft.
 #[cfg(unix)]
@@ -9965,11 +10170,98 @@ async fn a_load_short_of_memory_drops_the_full_window_before_the_draft() {
             .collect();
         assert_eq!(seen, starts, "{name}: {log}");
         for line in log.lines() {
-            // The slots share no prompt with both.
+            // The slots share no prompt with both, or with neither.
             let shifts = had(line, "--context-shift");
             assert_eq!(shifts, !had(line, "--swa-full"), "{name}: {line}");
         }
         assert!(loaded.is_ok(), "{name}");
+    }
+}
+
+/// The slots of a model without a sliding window share a prompt as they are,
+/// so it is not loaded with the shifting that stops them. Slots with a cache
+/// each cannot share, and shift.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn slots_that_share_a_prompt_do_not_shift_it() {
+    let fake = FakeLlamaServer::new("share-prompts");
+    for (parallel, flag) in [
+        (None, "--no-context-shift"),
+        (Some(2), "--context-shift"),
+        (Some(1), "--context-shift"),
+    ] {
+        let state = fake.state_with("ctxmodel", &[], &[], |inner| inner.num_parallel = parallel);
+        let opts = LoadOptions::default();
+        let loaded =
+            ensure_model_for(&state, "docker.io/ai/ctxmodel", None, opts, Task::Other).await;
+        assert!(loaded.is_ok(), "{parallel:?}");
+        let log = std::fs::read_to_string(&fake.log).unwrap();
+        let given: Vec<_> = log
+            .lines()
+            .last()
+            .unwrap()
+            .split(' ')
+            .filter(|arg| arg.ends_with("context-shift") || *arg == "--swa-full")
+            .collect();
+        assert_eq!(given, [flag], "{parallel:?}");
+    }
+}
+
+/// A default context that does not fit is left to llama-server, which cuts it
+/// where a given one moves layers to the CPU. One the user set is kept.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_context_short_of_memory_is_left_to_the_engine() {
+    let short = format!("echo '{LLAMA_CUTS_CONTEXT}' >&2");
+    // One from before `--fit` says nothing of it, and takes its own default.
+    let old = format!("export {FAKE_LLAMA_FIT}=2048");
+    let short = format!("{short}; {old}");
+    // LLMMAN_CONTEXT_LENGTH, LLMMAN_NUM_PARALLEL, a request's num_ctx; then the
+    // starts and the context an unloaded model is listed with afterwards. A
+    // default below the trained 4096 is tried first.
+    for (name, set, parallel, ctx, starts, listed_ctx) in [
+        ("fit-default", None, None, None, &["(none)"][..], 2048),
+        ("fit-one-slot", None, Some(1), None, &["(none)"], 2048),
+        (
+            "fit-below-trained",
+            None,
+            None,
+            None,
+            &["3072", "(none)"],
+            2048,
+        ),
+        ("fit-slots", None, Some(2), None, &["8192"], 4096),
+        ("fit-set", Some(4096), None, None, &["4096"], 4096),
+        ("fit-num-ctx", None, None, Some(4096), &["4096"], 4096),
+        ("fit-too-old", None, None, None, &["(none)", "4096"], 4096),
+    ] {
+        let on_start = if name == "fit-too-old" { &old } else { &short };
+        let fake = FakeLlamaServer::with_start(name, on_start);
+        let state = fake.state_with("ctxmodel", &[], &[], |inner| {
+            let default = match name {
+                "fit-below-trained" => 3072,
+                _ => DEFAULT_CTX_SIZE,
+            };
+            inner.ctx_size = set.or(Some(default));
+            inner.ctx_size_explicit = set.is_some();
+            inner.num_parallel = parallel;
+        });
+        let model = "docker.io/ai/ctxmodel";
+        let opts = LoadOptions {
+            ctx,
+            ..Default::default()
+        };
+        let loaded = ensure_model_for(&state, model, None, opts, Task::Other).await;
+        assert!(loaded.is_ok(), "{name}");
+        assert_eq!(fake.ctx_sizes(), starts, "{name}");
+        drop(loaded);
+
+        state.0.manager.lock().await.running.clear();
+        let base = serve_router(state.clone()).await;
+        let (_, v) = get_json(&base, "/v1/models").await;
+        let row = listed(&v, "ctxmodel");
+        assert_eq!(row["status"]["value"], "unloaded", "{name}");
+        assert_eq!(row["context_length"], listed_ctx, "{name}");
     }
 }
 
@@ -12580,9 +12872,16 @@ async fn v1_models_carries_the_trained_context_of_models_that_are_not_loaded() {
     .await;
     let (status, v) = get_json(&base, "/v1/models").await;
     assert_eq!(status, StatusCode::OK);
+    let (_, tags) = get_json(&base, "/api/tags").await;
     let _ = std::fs::remove_dir_all(&dir);
 
     let text = listed(&v, "modelstext");
+    let tagged = tags["models"].as_array().unwrap().iter();
+    let modified: Vec<_> = tagged
+        .filter(|m| m["name"] == text["id"])
+        .map(|m| chrono::DateTime::parse_from_rfc3339(m["modified_at"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(text["created"], modified[0].timestamp());
     assert_eq!(
         text["meta"],
         serde_json::json!({ "n_ctx": 4096, "n_ctx_train": 4096 })
@@ -13775,6 +14074,7 @@ async fn a_mounted_model_cannot_be_pulled_pushed_removed_copied_or_created_over(
             name: String::new(),
             stream: None,
             hf_token: None,
+            for_run: false,
         }),
     )
     .await

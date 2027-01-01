@@ -85,6 +85,76 @@ async fn moved_at(
     Ok(!info.sha().eq_ignore_ascii_case(&commit))
 }
 
+/// What a pull of a Hugging Face reference would store, read off the Hub's
+/// file list alone.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Contents {
+    /// GGUF, a diffusion model included.
+    Gguf,
+    /// Safetensors, and no GGUF.
+    Safetensors,
+    /// Something whose engine the file list does not tell.
+    Other,
+}
+
+/// The [`Contents`] of `reference` at the Hub `endpoint(host)`.
+pub async fn contents(
+    reference: &str,
+    endpoint: impl Fn(&str) -> String,
+    token: Option<&str>,
+) -> Result<Contents> {
+    let hf = api::parse_hf_ref(reference)?;
+    let files = list(&hf, &endpoint(&hf.host), token).await?;
+    let selected = if api::is_diffusion_repo(&files) {
+        api::select_diffusion_gguf(&files, &hf.tag)
+    } else {
+        api::select_gguf(&files, &hf.tag)
+    };
+    match selected {
+        Ok(_) => return Ok(Contents::Gguf),
+        Err(e) if !api::can_fall_back_to_weights(&hf.tag, &e) => return Err(e),
+        Err(_) => {}
+    }
+    let weights = api::select_downloadable_hf_files(&files);
+    let format = crate::modelpack::weight_format(weights.iter().map(|f| f.path.as_str()));
+    // The pull itself explains a NeMo checkpoint.
+    if format == Some("safetensors")
+        && !api::is_diffusers_repo(&files)
+        && !api::may_be_nemo_asr_checkpoint(&files)
+    {
+        return Ok(Contents::Safetensors);
+    }
+    Ok(Contents::Other)
+}
+
+/// The owner's repository named like `reference`'s with `-GGUF`, if the Hub
+/// has it and a pull of it finds a model.
+pub async fn gguf_repo(
+    reference: &str,
+    endpoint: impl Fn(&str) -> String,
+    token: Option<&str>,
+) -> Option<String> {
+    let mut hf = api::parse_hf_ref(reference).ok()?;
+    hf.repo.push_str("-GGUF");
+    hf.revision = None;
+    let files = list(&hf, &endpoint(&hf.host), token).await.ok()?;
+    api::select_gguf(&files, "").ok()?;
+    let repo = format!("{}/{}", hf.owner, hf.repo);
+    Some(match super::is_hf_host(&hf.host) {
+        true => repo,
+        false => format!("{}/{repo}", hf.host),
+    })
+}
+
+/// The files of `hf` at its revision.
+async fn list(hf: &api::HfRef, endpoint: &str, token: Option<&str>) -> Result<Vec<HfFile>> {
+    let token = super::PullToken::resolve(token);
+    let token = token.as_deref();
+    let client = super::api_client()?;
+    let info = hf.model_info(&client, endpoint, token).await?;
+    api::fetch_files(&client, endpoint, &hf.owner, &hf.repo, info.commit(), token).await
+}
+
 /// [`pull`] with the Hub resolved by `endpoint(host)` instead of the
 /// environment, so a test can point a pull at a local mock hub without
 /// touching the process-wide `MODEL_ENDPOINT`/`HF_ENDPOINT`.

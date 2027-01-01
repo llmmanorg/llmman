@@ -313,7 +313,7 @@ pub fn run(args: &RunArgs) -> anyhow::Result<()> {
             // surface until the first message was submitted to /api/chat,
             // well after the `> ` prompt had already been shown and read
             // from. The same Show also answers ollama's `opts.MultiModal`.
-            let info = args.hf_token.ensure_pulled(&model)?;
+            let info = args.hf_token.ensure_pulled(&model, overflow.is_some())?;
             // A decision model answers questions instead of chatting.
             if info.decision() {
                 return decide::run(&model, args, info.multimodal(), interactive);
@@ -895,7 +895,22 @@ fn start_spinner() -> Option<ProgressBar> {
     if !io::stderr().is_terminal() {
         return None;
     }
-    Some(crate::fmt::braille_spinner("{spinner} "))
+    let spinner = crate::fmt::braille_spinner("{spinner} {msg}");
+    // A first load may still wait for its engine's download.
+    if crate::daemon::host_is_local() {
+        let spinner = spinner.clone();
+        std::thread::spawn(move || {
+            while !spinner.is_finished() {
+                spinner.set_message(
+                    crate::llama_release::download_status()
+                        .map(|status| crate::daemon::fetch_message(&status))
+                        .unwrap_or_default(),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
+    Some(spinner)
 }
 
 /// RAII wrapper around `start_spinner`'s result — mirrors ollama's own
@@ -1062,6 +1077,12 @@ async fn chat_submit_async(
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
+    // Only this conversation's first turn can be the model's first load. A
+    // script's run sends nothing but the chat.
+    let first_load = spinner.0.is_some()
+        && messages.len() == 1
+        && daemon::running_model_async(client, model).await.is_none();
+
     let send = client
         .post(format!("{}/api/chat", daemon::server()))
         .json(&ChatReq {
@@ -1088,6 +1109,12 @@ async fn chat_submit_async(
         // provider's 401 naming the key it rejected is the whole of what
         // is needed here.
         anyhow::bail!("{}", daemon::api_error(&body).unwrap_or(body));
+    }
+    if let Some(spinner) = spinner.0.as_ref().filter(|_| first_load) {
+        let loaded = daemon::running_model_async(client, model).await;
+        if let Some(note) = loaded.as_ref().and_then(daemon::no_gpu_note) {
+            spinner.suspend(|| eprintln!("{note}"));
+        }
     }
 
     // Stream NDJSON lines as they arrive, async so each read can be
@@ -1198,6 +1225,55 @@ mod tests {
 
     fn think_json(argv: &[&str]) -> serde_json::Value {
         serde_json::to_value(Think::from_args(&parse(argv).unwrap())).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "entered by the test below, not a test of its own"]
+    fn two_turns_child() {
+        let opts = ChatOptions {
+            settings: Settings::from_args(&parse(&[]).unwrap()),
+            hide_thinking: false,
+            word_wrap: false,
+            api_key: None,
+            multimodal: false,
+            keep_alive: None,
+        };
+        let mut chat = Chat::new("ai/m", opts).unwrap();
+        for turn in ["one", "two"] {
+            chat.submit(turn.into()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_load_without_a_gpu_is_said_on_the_first_turn_only() {
+        let daemon = crate::testserver::server();
+        let row = serde_json::json!({ "name": "ai/m:latest", "processor": "llama-server, 0% GPU" });
+        daemon.fake.on(
+            "/api/ps",
+            vec![
+                (200, serde_json::json!({ "models": [] })),
+                (200, serde_json::json!({ "models": [row] })),
+            ],
+        );
+        let reply = serde_json::json!({
+            "message": { "role": "assistant", "content": "hi" }, "done": true,
+        });
+        daemon.fake.on("/api/chat", vec![(200, reply)]);
+        let module = module_path!().split_once("::").unwrap().1;
+        let (mut screen, terminal) = crate::testserver::terminal();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg(format!("{module}::two_turns_child"))
+            .env("LLMMAN_HOST", &daemon.origin)
+            .stderr(terminal)
+            .spawn()
+            .unwrap();
+        let stderr = screen.rest();
+        assert!(child.wait().unwrap().success(), "{stderr}");
+        assert_eq!(stderr.matches("runs on the CPU").count(), 1, "{stderr}");
+        assert_eq!(daemon.fake.hits("/api/chat").len(), 2);
     }
 
     /// The help is for users, who cannot look up a name in the source.

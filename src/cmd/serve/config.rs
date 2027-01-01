@@ -172,19 +172,44 @@ fn parse_num_parallel(value: Option<&str>) -> Option<u32> {
     (n != 0).then_some(n)
 }
 
-/// `--threads <n>` for every `llama-server` this daemon spawns:
-/// [`default_threads`] of `std::thread::available_parallelism`, which
-/// already reflects a cgroup quota or a narrowed affinity mask.
+/// `--threads <n>` for every `llama-server` this daemon spawns: a Mac's
+/// performance cores, elsewhere [`default_threads`] of
+/// `std::thread::available_parallelism`, which already reflects a cgroup
+/// quota or a narrowed affinity mask.
 /// `LLAMA_ARG_THREADS` set wins: `None` here, llama-server reads it
 /// itself (in a container, via `LLAMA_CPP_ENV_PASSTHROUGH_VARS`).
 pub(super) fn threads_from_env_or_host() -> Option<u32> {
     if std::env::var_os("LLAMA_ARG_THREADS").is_some() {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(cores) = performance_cores() {
+        return Some(cores);
+    }
     let available = std::thread::available_parallelism().ok()?.get();
     Some(default_threads(
         u32::try_from(available).unwrap_or(u32::MAX),
     ))
+}
+
+/// The performance cores of this Mac, llama.cpp's own default there: the
+/// efficiency cores hold up the threads that wait for them. `None` on Intel,
+/// which has one kind.
+#[cfg(target_os = "macos")]
+fn performance_cores() -> Option<u32> {
+    let mut cores: i32 = 0;
+    let mut len = std::mem::size_of_val(&cores);
+    // SAFETY: `cores` and `len` are a valid buffer and its size; nothing is set.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut cores).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    u32::try_from(cores).ok().filter(|n| rc == 0 && *n > 0)
 }
 
 /// Above this many available CPUs, [`default_threads`] uses half.
@@ -571,7 +596,7 @@ pub(super) const MAX_CTX_SHRINK_ATTEMPTS: u32 = 4;
 
 /// Floor below which a still-failing load is a hard failure, not
 /// something to keep shrinking.
-const MIN_CTX_SIZE_FOR_RETRY: u32 = 16384;
+pub(super) const MIN_CTX_SIZE_FOR_RETRY: u32 = 16384;
 
 /// Next `--ctx-size` to retry an OOM'd load with, or `None` if shrinking
 /// further wouldn't help (at/under the floor already).
@@ -580,6 +605,13 @@ pub(super) fn next_ctx_size_after_oom(current: u32) -> Option<u32> {
     // `next < current`, not `!=`: below the floor, halving+max would
     // otherwise suggest a *larger* ctx-size after an OOM.
     (next < current).then_some(next)
+}
+
+/// The context to try by hand after a load with `current` ran out of memory:
+/// the retry's floor, and below that half. `None` when it is small already.
+pub(super) fn ctx_size_to_suggest(current: u32) -> Option<u32> {
+    let next = MIN_CTX_SIZE_FOR_RETRY.min(current / 2);
+    (next >= 1024).then_some(next)
 }
 
 /// True if `detail` (a failed load's stderr tail, or an error message)
@@ -638,6 +670,13 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_has_no_more_performance_cores_than_cores() {
+        let all = std::thread::available_parallelism().unwrap().get() as u32;
+        assert!(performance_cores().is_none_or(|n| (1..=all).contains(&n)));
     }
 
     #[test]
@@ -1002,6 +1041,15 @@ mod tests {
         }
         assert_eq!(ctx, MIN_CTX_SIZE_FOR_RETRY);
         assert!(attempts <= MAX_CTX_SHRINK_ATTEMPTS);
+    }
+
+    #[test]
+    fn the_suggested_context_is_smaller_and_still_usable() {
+        assert_eq!(ctx_size_to_suggest(262144), Some(16384));
+        assert_eq!(ctx_size_to_suggest(MIN_CTX_SIZE_FOR_RETRY), Some(8192));
+        assert_eq!(ctx_size_to_suggest(2048), Some(1024));
+        assert_eq!(ctx_size_to_suggest(1024), None);
+        assert_eq!(ctx_size_to_suggest(0), None);
     }
 
     #[test]

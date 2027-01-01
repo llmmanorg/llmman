@@ -218,3 +218,56 @@ impl Rendezvous {
         let _ = tokio::time::timeout(RENDEZVOUS_TIMEOUT, open.wait_for(|open| *open)).await;
     }
 }
+
+/// What a test's child process shows on the terminal [`terminal`] made.
+#[cfg(unix)]
+pub struct Screen(std::fs::File);
+
+#[cfg(unix)]
+impl Screen {
+    /// All it shows up to `text`, or up to its end without it.
+    pub fn until(&mut self, text: &str) -> String {
+        self.read(Some(text))
+    }
+
+    /// All it shows until the child is gone.
+    pub fn rest(&mut self) -> String {
+        self.read(None)
+    }
+
+    fn read(&mut self, until: Option<&str>) -> String {
+        use std::io::Read as _;
+        let mut shown = String::new();
+        let mut buf = [0; 4096];
+        while !until.is_some_and(|text| shown.contains(text)) {
+            // An error is how Linux reports the end of a terminal.
+            let Ok(n @ 1..) = self.0.read(&mut buf) else {
+                break;
+            };
+            shown += &String::from_utf8_lossy(&buf[..n]);
+        }
+        shown
+    }
+}
+
+/// A terminal for a child process: its screen, and what to give the child. A
+/// progress bar only shows there with `TERM` set.
+#[cfg(unix)]
+pub fn terminal() -> (Screen, std::process::Stdio) {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both are written before the call returns 0, name, settings and
+    // size may be null, and nothing else owns the two new descriptors.
+    unsafe {
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+            0
+        );
+        for fd in [master, slave] {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let slave = OwnedFd::from_raw_fd(slave);
+        (Screen(std::fs::File::from_raw_fd(master)), slave.into())
+    }
+}

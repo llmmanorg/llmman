@@ -220,7 +220,8 @@ pub(super) fn resolve(
             // progress, rather than failing inside the agent. Serve's own preload is
             // fire-and-forget and only on a cold start. One that does not load stops the
             // launch, as the agent would retry it for minutes.
-            let (thinking, vision, window) = stored_facts(integration, args, &start.reference)?;
+            let (thinking, vision, window) =
+                stored_facts(integration, args, &start.reference, false)?;
             let window = window?;
             start.thinking = thinking
                 .as_ref()
@@ -260,13 +261,14 @@ pub(super) fn resolve(
 /// What only the loaded side of a stored model knows: its template's thinking controls, whether it
 /// takes images, and the window it is served (read live, which loads the model, and only for an
 /// integration with somewhere to put it), or why it does not load. The model is pulled first, with
-/// progress, if it is not.
+/// progress, if it is not; `hosted_half` as in `HfTokenArgs::ensure_pulled`.
 fn stored_facts(
     integration: &str,
     args: &LaunchArgs,
     reference: &str,
+    hosted_half: bool,
 ) -> anyhow::Result<(Option<Thinking>, bool, anyhow::Result<Option<u64>>)> {
-    let info = args.hf_token.ensure_pulled(reference)?;
+    let info = args.hf_token.ensure_pulled(reference, hosted_half)?;
     let window = (declares_context_window(integration)
         && (!integration.eq_ignore_ascii_case("claude")
             || claude::runs_model(reference, &args.extra_args)))
@@ -327,7 +329,7 @@ pub(super) fn pair(
         .transpose()?
         .unwrap_or_default();
     crate::daemon::ensure_server(&model)?;
-    let (thinking, vision, local_window) = stored_facts(integration, args, &model)?;
+    let (thinking, vision, local_window) = stored_facts(integration, args, &model, true)?;
     let local_window = local_window.unwrap_or_else(|e| {
         eprintln!("[llmman] warning: {e:#}; only requests routed to {hosted} will be answered");
         None

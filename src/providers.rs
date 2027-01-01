@@ -343,14 +343,15 @@ pub const REMOTE_PREFIX: &str = "llmman.provider/";
 pub const PLACEHOLDER_API_KEY: &str = "llmman";
 
 /// The other stand-ins clients send for "no key": hermes substitutes
-/// `no-key-required` for a placeholder of ours, and an Ollama client says
-/// `ollama-local`. Like [`PLACEHOLDER_API_KEY`] they are no credential, and
-/// forwarding one to a provider is a certain 401 and a key-shaped string
-/// sent where it means nothing.
+/// `no-key-required` for a placeholder of ours, an Ollama client says
+/// `ollama-local`, and OpenClaw documents `llmman-local`. Like
+/// [`PLACEHOLDER_API_KEY`] they are no credential, and forwarding one to a
+/// provider is a certain 401 and a key-shaped string sent where it means
+/// nothing.
 pub fn is_placeholder_key(key: &str) -> bool {
     matches!(
         key,
-        PLACEHOLDER_API_KEY | "no-key-required" | "ollama-local"
+        PLACEHOLDER_API_KEY | "no-key-required" | "ollama-local" | "llmman-local"
     )
 }
 

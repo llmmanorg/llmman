@@ -571,7 +571,7 @@ func copyImageWithProgress(ctx context.Context, pctx *signature.PolicyContext, d
 	// as a follow-up. Malformed refs never reach this path: validate_reference
 	// (Rust, Layer B) rejects them up front.
 	var manifestData []byte
-	err := retryStream(ctx, progressKey, copyRetryPolicy(), func() error {
+	err := retryStream(ctx, progressKey, progressKey, copyRetryPolicy(), func() error {
 		data, err := copyImageAttempt(ctx, pctx, dst, src, present, pastTense, summaryVerb, opts, changed, progressKey)
 		if err == nil {
 			manifestData = data
@@ -822,6 +822,9 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 							stale = key
 							break
 						}
+					}
+					if present == "Pulling" {
+						progressCheckStalled(progressKey)
 					}
 				}
 				if stale != "" {

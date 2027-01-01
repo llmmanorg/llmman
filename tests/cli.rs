@@ -598,6 +598,76 @@ fn stopping_serve_during_the_image_pull_stops_the_pull() {
     });
 }
 
+/// A registry on a port of its own that never answers a request for a model.
+/// Returns its address, and a receiver told of each such request.
+#[cfg(all(target_os = "linux", feature = "docker"))]
+fn stalled_registry() -> (String, std::sync::mpsc::Receiver<()>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stalled = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            if request[..read].starts_with(b"GET /v2/ ") {
+                let version = "docker-distribution-api-version: registry/2.0";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{version}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                );
+            } else if request[..read].windows(5).any(|w| w == b"/org/") {
+                let _ = tx.send(());
+                stalled.push(stream);
+            } else {
+                // TLS, answered as a server without it does.
+                let _ = write!(stream, "HTTP/1.0 400 Bad Request\r\n\r\n");
+            }
+        }
+    });
+    (addr, rx)
+}
+
+/// A registry pull that no client waits for any more does not hold up a stop.
+#[cfg(all(target_os = "linux", feature = "docker"))]
+#[test]
+fn stopping_serve_during_a_registry_pull_does_not_wait_for_it() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    let (registry, asked) = stalled_registry();
+    let home = tempfile::tempdir().unwrap();
+    let (mut daemon, log, _stderr) = serve_until_shell_line(home.path(), "127.0.0.1:0", None);
+    let addr = log
+        .lines()
+        .find_map(|l| l.strip_prefix("llmman serve listening on http://"))
+        .unwrap();
+    let body = format!(r#"{{"model":"{registry}/org/m:v1"}}"#);
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        client,
+        "POST /api/pull HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    asked.recv_timeout(Duration::from_secs(60)).unwrap();
+    drop(client);
+
+    let since = Instant::now();
+    let stopped = Command::new("kill")
+        .args(["-TERM", &daemon.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    let status = wait_for("serve to stop", || daemon.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
 #[cfg(unix)]
 fn shell_upgrade(shell_url: &str, protocol: Option<&str>) -> u16 {
     let mut req = reqwest::blocking::Client::new()
@@ -745,7 +815,6 @@ fn fake_server(version: String) -> (String, Seen) {
 }
 
 /// [`fake_ollama`] whose `/api/show` is a 404 until the first `/api/pull`.
-#[cfg(unix)]
 fn fake_ollama_without_the_model() -> (String, Seen) {
     fake_server_with("127.0.0.1", r#"{"version":"0.40.17"}"#.to_string(), true)
 }
@@ -1025,7 +1094,10 @@ fn assert_pull_reuses(addr: &str, seen: &Seen, what: &str) {
     assert!(!spawned_a_daemon(home.path()), "{what}");
     assert_eq!(
         *seen.lock().unwrap(),
-        ["POST /api/pull {\"model\":\"all-minilm:22m\"}"],
+        [
+            "GET /api/version ",
+            "POST /api/pull {\"model\":\"all-minilm:22m\"}"
+        ],
         "{what}"
     );
 }
@@ -1065,7 +1137,7 @@ fn assert_http_proxy_is_not_used_at(ip: &str) {
         .expect("spawn llmman");
     assert_eq!(*proxied.lock().unwrap(), [""; 0], "{out:?}");
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(seen.lock().unwrap().len(), 1, "{seen:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2, "{seen:?}");
 }
 
 const TORRENT_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1275,6 +1347,59 @@ fn pull_reuses_whatever_daemon_answers_at_llmman_host() {
         let (addr, seen) = fake_server(identity.to_string());
         assert_pull_reuses(&addr, &seen, what);
         assert!(daemon.alive(), "{what}: the daemon was signalled");
+    }
+}
+
+/// Another program at LLMMAN_HOST is named as such, not by a decoding error,
+/// and is sent no model.
+#[test]
+fn another_program_at_llmman_host_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    for answer in ["<html>hello</html>", "{}"] {
+        let (addr, seen) = fake_server(answer.to_string());
+        for args in [
+            &["run", "gemma4", "hi"][..],
+            &["pull", "gemma4"],
+            &["ps"],
+            &["stop", "gemma4"],
+        ] {
+            let out = llmman_at(&addr, home.path())
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}: {out:?}");
+            assert!(
+                stderr.starts_with(&format!("Error: http://{addr} is taken by another program")),
+                "{args:?}: {stderr}"
+            );
+        }
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|r| r == "GET /api/version "), "{seen:?}");
+    }
+    assert!(!spawned_a_daemon(home.path()));
+}
+
+/// `run` asks for a pull of what can run there, but not for a hybrid pair,
+/// which has the hosted model.
+#[test]
+fn run_asks_for_a_model_that_can_run_unless_a_hosted_one_stands_in() {
+    let pair = ["--overflow-provider", "openai", "--overflow-model", "x"];
+    for (flags, for_run) in [(&[][..], true), (&pair[..], false)] {
+        let home = tempfile::tempdir().unwrap();
+        let (addr, seen) = fake_ollama_without_the_model();
+        llmman_at(&addr, home.path())
+            .arg("run")
+            .args(flags)
+            .args(["gemma4", "hi"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let pull = seen.iter().find(|r| r.starts_with("POST /api/pull "));
+        let asked = pull.unwrap().contains("\"for_run\":true");
+        assert_eq!(asked, for_run, "{seen:?}");
     }
 }
 
@@ -1563,7 +1688,10 @@ fn no_autostart_still_uses_a_running_server() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         *seen.lock().unwrap(),
-        ["POST /api/pull {\"model\":\"all-minilm:22m\"}"]
+        [
+            "GET /api/version ",
+            "POST /api/pull {\"model\":\"all-minilm:22m\"}"
+        ]
     );
 }
 

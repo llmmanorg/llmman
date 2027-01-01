@@ -54,6 +54,7 @@ pub(crate) mod mounted;
 mod ollama;
 mod openai;
 mod pair;
+mod preflight;
 mod realtime;
 mod refresh;
 mod refusal;
@@ -76,6 +77,7 @@ mod webui;
 use crate::wire::gemini::gemini_method;
 use apierror::{Checked, Json};
 pub(crate) use backend::find_free_port;
+pub(crate) use backend::llama_fit_floor;
 use backend::{
     backend_json, ds4_context_length, failed_for_memory, gguf_arm, gguf_engine_from_env,
     gguf_goes_to_ds4, llama_total_slots, safetensors_engine_from_env, sglang_serve_args_from_env,
@@ -87,13 +89,13 @@ use backend::{
 };
 pub use backend::{GPU_VISIBLE_DEVICE_VARS, LLAMA_CPP_ENV_PASSTHROUGH_VARS};
 use config::{
-    backend_ctx_size, container_cpu_limit, effective_num_parallel,
+    backend_ctx_size, container_cpu_limit, ctx_size_to_suggest, effective_num_parallel,
     embedding_context_length_from_env, embedding_model_ctx, flash_attention_from_env,
     gguf_trained_ctx, initial_ctx_size, kv_cache_type_from_env, max_loaded_models_from_env,
     max_queue_from_env, metrics_access_from_env, metrics_forced_from_env, next_ctx_size_after_oom,
     num_parallel_from_env, num_thread_oversubscription_warning, sched_spread_from_env,
     supports_context_shift, threads_from_env_or_host, tls_from_env, whole_prompt_batch,
-    MetricsAccess, MAX_CTX_SHRINK_ATTEMPTS,
+    MetricsAccess, MAX_CTX_SHRINK_ATTEMPTS, MIN_CTX_SIZE_FOR_RETRY,
 };
 pub use config::{context_length_from_env, DEFAULT_CTX_SIZE};
 use gemini::{handle_gemini, handle_pinned_gemini, routed_model};
@@ -153,7 +155,7 @@ Environment Variables:
       LLMMAN_MODEL_DIRS              Comma-separated NAME=/absolute/directory models to serve where they are, without importing them
       LLMMAN_NUM_PARALLEL            Maximum number of parallel requests per model (GGUF only; default: llama-server's auto, one for embedding models)
       LLMMAN_MLX_LM_VERSION          Exact mlx-lm release to install on macOS (default: PyPI's current)
-      LLMMAN_SAFETENSORS_ENGINE      Engine for safetensors models: vllm or sglang (default: mlx_lm.server on macOS, installed at startup; else vllm)
+      LLMMAN_SAFETENSORS_ENGINE      Engine for safetensors models: vllm or sglang (default: mlx_lm.server on macOS, installed at the first load; else vllm)
       LLMMAN_VLLM_IMAGE              Container image to run vLLM from for safetensors models, e.g. dhi.io/vllm-openai:0.32 — same as --vllm-image
       LLMMAN_VLLM_ARGS               Extra whitespace-separated arguments ('quote' one to keep its spaces) appended to every `vllm serve`, before llmman's --port/--host (e.g. \"--dtype bfloat16 --tp 2\")
       LLMMAN_SGLANG_ARGS             Extra whitespace-separated arguments ('quote' one to keep its spaces) appended to every sglang launch, before llmman's --port/--host (e.g. \"--disable-cuda-graph\")
@@ -193,6 +195,7 @@ Environment Variables:
       LLMMAN_NO_AUTOSTART            Client commands never start a daemon: they fail when no server answers
       LLAMA_ARG_FIT                  Enable llama.cpp automatic fit of unset memory options (default \"on\")
       LLAMA_ARG_FIT_TARGET           Target free VRAM margin per device for llama.cpp fit (MiB)
+      LLAMA_ARG_FIT_CTX              Smallest context that fit may cut the default one to (default 16384; on a Mac llama.cpp's 4096)
       LLAMA_ARG_THREADS              Thread count for llama-server (default: half the available CPUs above 8, else all of them)
       LLMMAN_SHELL                   The web UI's Shell: off to remove it, or a command to run ('quote' an argument to keep its spaces) (default: the login shell)
 ";
@@ -335,6 +338,8 @@ struct Inner {
     // auto-shrinks the latter (mirrors Ollama's numCtxAuto gate): a
     // user's explicit choice isn't silently overridden.
     ctx_size_explicit: bool,
+    // Digest to the context llama-server cut a model to, see `note_fitted`.
+    fitted_ctx: StdMutex<HashMap<String, u32>>,
     // See embedding_context_length_from_env's doc comment.
     embedding_ctx_size: Option<u32>,
     // Largest request a hybrid pair serves locally (see
@@ -418,6 +423,21 @@ struct Inner {
 }
 
 impl Inner {
+    /// Keeps the context the model was cut to for memory, or forgets it.
+    fn note_fitted(&self, digest: &str, context: Option<u32>) {
+        let mut fitted = self.fitted_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        match context {
+            Some(n) => fitted.insert(digest.to_string(), n),
+            None => fitted.remove(digest),
+        };
+    }
+
+    /// The context the model was last cut to for memory, if it was.
+    fn fitted(&self, digest: &str) -> Option<u32> {
+        let fitted = self.fitted_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        fitted.get(digest).copied()
+    }
+
     /// The `(ctx_size, explicit)` a load without a `num_ctx` starts from.
     fn ctx_setting(&self, embedding: bool) -> (Option<u32>, bool) {
         match self.embedding_ctx_size.filter(|_| embedding) {
@@ -2921,6 +2941,7 @@ async fn resolve_target(
             .and_then(|s| s.find(model_ref))
             .is_ok();
         if !present {
+            preflight::check(state, model_ref, None).await?;
             eprintln!("[llmman] {model_ref} not in store — pulling");
         }
         let store_path = state.0.store_path.clone();
@@ -3207,14 +3228,22 @@ async fn resolve_target(
     let user_llama_args = backend::llama_extra_args_from_env();
     let mut llama_extra_args;
     let tunable = !(ds4 || speech || decision || embedding_ctx.is_some());
-    let mut full_window = match &gguf_info {
-        Some(info) if tunable => {
-            // A container does not get llmman's environment.
-            let inherits_env = state.0.runtime.ociman().await?.is_none();
-            backend::llama_wants_full_window(info, num_parallel, &user_llama_args, inherits_env)
-        }
-        _ => false,
+    // A container does not get llmman's environment.
+    let inherits_env = !tunable || state.0.runtime.ociman().await?.is_none();
+    // Not with several slots of their own: they would split what it finds.
+    let mut engine_may_fit = tunable
+        && !ctx_explicit
+        && num_parallel.is_none_or(|n| n == 1)
+        && !backend::llama_sets_context(&user_llama_args, inherits_env);
+    // An unreadable header may hide a sliding window: not shared.
+    let (share_prompts, sliding_window) = match &gguf_info {
+        Some(info) if tunable => (
+            backend::llama_shares_prompts(num_parallel, &user_llama_args, inherits_env),
+            backend::has_sliding_window(info),
+        ),
+        _ => (false, false),
     };
+    let mut full_window = share_prompts && sliding_window;
     let mut attempt = tuned::Attempt {
         profile: true,
         bundled_draft: true,
@@ -3223,6 +3252,14 @@ async fn resolve_target(
         true => tuned::resolve(state, model_ref, &digest, &model_path, attempt).await?,
         false => None,
     };
+    // Without --ctx-size, llama-server takes the trained context, or what of it
+    // memory holds: if that is the default, no first start to find out. The
+    // extras below go before any context does.
+    let mut engine_fits = engine_may_fit
+        && ctx_size.is_some()
+        && ctx_size == trained_ctx
+        && !full_window
+        && !tuned.as_ref().is_some_and(|t| t.is_draft_by_default());
     loop {
         // Before the user's own, which therefore win.
         let tuned_args = tuned.as_ref().map_or(&[][..], |t| &t.args);
@@ -3233,7 +3270,9 @@ async fn resolve_target(
         eprintln!("[llmman] loading {model_ref} on port {port}");
         // See backend_ctx_size's doc comment — the value actually
         // forwarded as --ctx-size, scaled up for num_parallel.
-        let scaled_ctx_size = backend_ctx_size(ctx_size, num_parallel);
+        // Without one, llama-server cuts the context to what memory holds;
+        // with one, it moves layers to the CPU.
+        let scaled_ctx_size = backend_ctx_size(ctx_size, num_parallel).filter(|_| !engine_fits);
         // Resolved once here, then forwarded verbatim to whichever of
         // the two llama-server spawners this load ends up using — see
         // container::LlamaOptions.
@@ -3243,7 +3282,7 @@ async fn resolve_target(
             flash_attention: state.0.flash_attention.as_deref(),
             kv_cache_type: state.0.kv_cache_type.as_deref(),
             // Slots that share a prompt cannot shift it.
-            context_shift: context_shift && !full_window,
+            context_shift: context_shift && !(share_prompts && full_window == sliding_window),
             split_mode,
             num_parallel,
             embeddings: embedding_ctx.is_some(),
@@ -3505,17 +3544,51 @@ async fn resolve_target(
 
         let tail = stderr_tail.as_ref();
         let default_draft = tuned.as_ref().is_some_and(|t| t.is_draft_by_default());
+        let mut short = false;
         let ready = tokio::select! {
             biased;
-            // The model would be slower or have less context than without them.
-            () = async { tail.unwrap().short_of_memory().await }, if (full_window || default_draft) && tail.is_some() => {
+            // The model would be slower or have less context than without them,
+            // and slower with a context nobody asked for.
+            () = async { tail.unwrap().short_of_memory().await }, if (full_window || default_draft || (engine_may_fit && !engine_fits)) && tail.is_some() => {
+                short = true;
                 // In words looks_like_oom knows.
                 Err(anyhow!("not enough memory for all of it"))
             }
             ready = wait_for_ready(&state.0.client, port, &mut process, tail) => ready,
         };
         match ready {
-            Ok(()) => break,
+            Ok(()) => {
+                if engine_fits {
+                    let facts =
+                        openai::backend_model_facts(&state.0.client, process.engine(), port).await;
+                    let context = facts.as_ref().and_then(reported_context);
+                    let enough = trained_ctx
+                        .map_or(MIN_CTX_SIZE_FOR_RETRY, |n| n.min(MIN_CTX_SIZE_FOR_RETRY));
+                    let too_small = context.is_some_and(|n| n < u64::from(enough));
+                    // One from before `--fit` takes 4096, whatever is free, and
+                    // does not say that it cut anything.
+                    if too_small
+                        && llama_log::raises_level(&llama_extra_args, inherits_env)
+                        && !tail.is_some_and(|t| t.was_short_of_memory())
+                    {
+                        let _ = process.stop_and_wait().await;
+                        (engine_may_fit, engine_fits) = (false, false);
+                        port = find_free_port()?;
+                        continue;
+                    }
+                    // Other models may hold the memory it lacks.
+                    if too_small && !evicted_others {
+                        evicted_others = true;
+                        if evict_other_models(state, model_ref).await {
+                            metrics::record_oom_retry(model_ref, metrics::OomRetry::EvictOthers);
+                            let _ = process.stop_and_wait().await;
+                            port = find_free_port()?;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
             // Only prompts that arrive together need it: the first to go.
             Err(e) if full_window && failed_for_memory(&e) => {
                 let _ = process.stop_and_wait().await;
@@ -3535,6 +3608,12 @@ async fn resolve_target(
                 );
                 attempt.bundled_draft = false;
                 tuned = tuned::resolve(state, model_ref, &digest, &model_path, attempt).await?;
+                port = find_free_port()?;
+            }
+            Err(_) if engine_may_fit && !engine_fits && short => {
+                let _ = process.stop_and_wait().await;
+                metrics::record_oom_retry(model_ref, metrics::OomRetry::CtxShrink);
+                engine_fits = true;
                 port = find_free_port()?;
             }
             // The engine's defaults may load where a profile's settings do not.
@@ -3629,12 +3708,41 @@ async fn resolve_target(
                 // would ignore the user's own stated choice (mirrors
                 // Ollama's own numCtxAuto gate on
                 // reduceAutoNumCtxForLoadOOM).
-                let can_shrink = !ctx_explicit && shrink_attempts < MAX_CTX_SHRINK_ATTEMPTS;
-                let Some(next) = can_shrink
-                    .then(|| ctx_size.and_then(next_ctx_size_after_oom))
-                    .flatten()
-                else {
-                    return Err(e.into());
+                // An image model's worker takes no context.
+                let takes_ctx = matches!(model_path, ModelPath::Gguf(..));
+                // LLMMAN_LLAMA_ARGS wins over any --ctx-size tried here.
+                let ctx_in_args = backend::llama_sets_context(&user_llama_args, false);
+                let can_shrink = takes_ctx
+                    && !ctx_explicit
+                    && !ctx_in_args
+                    && shrink_attempts < MAX_CTX_SHRINK_ATTEMPTS;
+                // Half the default may be more than llama-server had cut it to.
+                let was_cut = engine_fits && tail.is_some_and(|t| t.was_short_of_memory());
+                let smaller = |n: u32| match was_cut {
+                    true => (n > MIN_CTX_SIZE_FOR_RETRY).then_some(MIN_CTX_SIZE_FOR_RETRY),
+                    false => next_ctx_size_after_oom(n),
+                };
+                let Some(next) = can_shrink.then(|| ctx_size.and_then(smaller)).flatten() else {
+                    // 0 and none are the trained context.
+                    let ctx = ctx_size.filter(|n| *n > 0).or(trained_ctx);
+                    let suggested = ctx.filter(|_| takes_ctx).and_then(ctx_size_to_suggest);
+                    let Some(n) = suggested else {
+                        return Err(e.into());
+                    };
+                    let setting = if ctx_in_args {
+                        "start llmman serve with a smaller --ctx-size in LLMMAN_LLAMA_ARGS".into()
+                    } else if load_ctx.is_some() {
+                        format!("send a smaller num_ctx, such as {n}")
+                    } else if embedding_ctx.is_some() {
+                        format!("start llmman serve with LLMMAN_EMBEDDING_CONTEXT_LENGTH={n}")
+                    } else {
+                        format!("start llmman serve with LLMMAN_CONTEXT_LENGTH={n}")
+                    };
+                    return Err(anyhow!(
+                        "{e:#}. This looks like too little memory; a smaller context needs less: \
+                         {setting}"
+                    )
+                    .into());
                 };
                 eprintln!(
                     "[llmman] {model_ref} failed to load on port {port}, which looks like an out-of-memory error — retrying with --ctx-size {next} (was {}): {:#}",
@@ -3644,6 +3752,7 @@ async fn resolve_target(
                     e
                 );
                 ctx_size = Some(next);
+                (engine_may_fit, engine_fits) = (false, false);
                 shrink_attempts += 1;
                 metrics::record_oom_retry(model_ref, metrics::OomRetry::CtxShrink);
                 port = find_free_port()?;
@@ -3704,6 +3813,19 @@ async fn resolve_target(
             configured_window
         ),
     );
+    let context_window = match engine_fits {
+        true => reported_context(&model_facts).and_then(|n| u32::try_from(n).ok()),
+        false => context_window,
+    };
+    if let (true, Some(wanted), Some(got)) = (engine_fits, ctx_size, context_window) {
+        if got < wanted {
+            eprintln!(
+                "[llmman] {model_ref}: a context of {wanted} does not fit in memory, llama-server cut it to {got}"
+            );
+        }
+    }
+    let cut = engine_fits || shrink_attempts > 0;
+    state.0.note_fitted(&digest, context_window.filter(|_| cut));
     eprintln!(
         "[llmman] {}",
         ready_line(
@@ -5524,15 +5646,19 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let served = runtime.block_on(serve_async(args));
-    // Dropping the runtime drops what its tasks still hold, a loaded model
+    // Ending the runtime drops what its tasks still hold, a loaded model
     // among it. Container stops run on threads of their own: wait for them
     // here, so none is cut off by the process exiting.
-    drop(runtime);
+    runtime.shutdown_timeout(BLOCKING_LIMIT);
     // After the tasks: a reply cut off by the stop still logs its usage.
     crate::promptlog::flush();
     crate::container::wait_for_stops(CONTAINER_STOP_WAIT);
     served
 }
+
+/// How long the daemon waits at exit for blocking work, which cannot be
+/// cancelled: a pull can take hours, and the next one goes on where it ended.
+const BLOCKING_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long the daemon waits at exit for its containers to be stopped:
 /// the runtime's own grace period plus its removal, inside what a parent
@@ -6367,6 +6493,14 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     }
     // Before the store is touched, so a bad value has no side effects.
     backend::check_extra_args_env()?;
+    let tls = tls_from_env()?;
+    // Before the downloads too, not only at the bind.
+    if !_args.pull_only && !crate::daemon::os_picks_port() {
+        let taken = tokio::task::spawn_blocking(crate::daemon::server_alive);
+        if taken.await.unwrap_or(false) {
+            return Err(port_in_use(tls.is_some()).await);
+        }
+    }
     // Reject already-stored OpenVINO IR models before warming llama.cpp or
     // container images so native runtimes (`--runtime bin`, `auto` → native)
     // surface the same error as container runtimes without altering unstored
@@ -6422,21 +6556,13 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         resolved.clone(),
     );
 
-    // Likewise uv and mlx-lm, with the same failure policy; deferred with
-    // the runtime.
-    if let Some(fallback) = installs_mlx.filter(|_| !_args.defer_runtime) {
-        let installed =
-            tokio::task::spawn_blocking(move || crate::mlx_release::ensure_mlx_server(fallback))
-                .await
-                .context("ensure mlx_lm.server task panicked")?;
-        match installed {
-            Ok(_) => {}
-            Err(e) if _args.pull_only => return Err(e.context("install mlx-lm")),
-            Err(e) => eprintln!(
-                "[llmman] warning: could not install mlx-lm at startup ({e:#}); \
-                 the first safetensors model load will retry it"
-            ),
-        }
+    // Not for a daemon: most models never need uv and mlx-lm, so the first
+    // safetensors load installs them.
+    if let Some(fallback) = installs_mlx.filter(|_| _args.pull_only) {
+        tokio::task::spawn_blocking(move || crate::mlx_release::ensure_mlx_server(fallback))
+            .await
+            .context("ensure mlx_lm.server task panicked")?
+            .context("install mlx-lm")?;
     }
 
     // The watcher exits once the children are gone; returning would not wait.
@@ -6537,7 +6663,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     let cpu_limit = container_cpu_limit();
     let threads = threads_from_env_or_host();
     if let Some(n) = threads {
-        eprintln!("[llmman] llama-server gets --threads {n} (half the available CPUs above 8, else all of them)");
+        eprintln!("[llmman] llama-server gets --threads {n} (an Apple silicon Mac's performance cores, elsewhere half the available CPUs above 8, else all of them)");
     } else if std::env::var_os("LLAMA_ARG_THREADS").is_some() {
         eprintln!("[llmman] LLAMA_ARG_THREADS set: leaving llama-server thread count to it");
     }
@@ -6620,7 +6746,6 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     }
     let metrics_access =
         metrics_access_from_env(auth.enforced(), crate::daemon::reachable_only_locally());
-    let tls = tls_from_env()?;
     let managed_config = crate::config::managed().map_err(anyhow::Error::msg)?;
     if managed_config.enabled {
         if let Some((_, key)) = &tls {
@@ -6666,6 +6791,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
         sglang_version: _args.sglang_version.clone(),
         ctx_size,
         ctx_size_explicit: ctx_size_explicit.is_some(),
+        fitted_ctx: Default::default(),
         embedding_ctx_size: embedding_context_length_from_env(),
         hybrid_local_bytes: crate::hybrid::local_budget_bytes(
             ctx_size,
@@ -6728,15 +6854,7 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            let holder = tokio::task::spawn_blocking(crate::daemon::identify_server)
-                .await
-                .ok()
-                .flatten();
-            return Err(anyhow::Error::new(e).context(port_in_use_message(
-                &addr,
-                tls.is_some(),
-                holder.as_ref(),
-            )));
+            return Err(anyhow::Error::new(e).context(port_in_use(tls.is_some()).await));
         }
         Err(e) => return Err(e).with_context(|| format!("bind {addr}")),
     };
@@ -6814,48 +6932,17 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     let stop = startup.graceful();
     // Owns the port record, so clients stop using the port as soon as
     // shutdown begins, before the listener closes.
+    #[allow(clippy::async_yields_async)] // `serve_until` awaits it
     let shutdown = async move {
         stop.await;
+        // Subscribed first, so a second stop during the cleanup below counts.
+        let again = stop_signal();
         drop(port_record);
         // Before the drain: a request waiting on a pull would hold it.
         let _ = tokio::task::spawn_blocking(crate::childproc::terminate_all).await;
+        again
     };
-    match tls {
-        None => {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await?
-        }
-        Some((cert, key)) => {
-            // Both rustls providers are compiled in (reqwest's, the AWS
-            // SDK's), so none is the default until one is installed.
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
-                .await
-                .with_context(|| {
-                    format!(
-                        "load TLS certificate {} and key {}",
-                        cert.display(),
-                        key.display()
-                    )
-                })?;
-            let handle = axum_server::Handle::new();
-            tokio::spawn({
-                let handle = handle.clone();
-                async move {
-                    shutdown.await;
-                    handle.graceful_shutdown(Some(Duration::from_secs(30)));
-                }
-            });
-            axum_server::from_tcp_rustls(listener.into_std()?, config)
-                .handle(handle)
-                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .await?
-        }
-    }
+    serve_until(listener.into_std()?, tls, app, shutdown, DRAIN_LIMIT).await?;
 
     // Unload every running inference backend before exiting — the same
     // explicit unload `ollama serve` does when it traps SIGINT/SIGTERM
@@ -6867,6 +6954,70 @@ async fn serve_async(_args: &ServeArgs) -> anyhow::Result<()> {
     // loaded in memory.
     state.0.manager.lock().await.running.clear();
     Ok(())
+}
+
+/// How long a stop waits for running replies.
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+/// Serves `app` until `shutdown` resolves, then waits for running replies: at
+/// most `limit`, or until the future `shutdown` returned resolves.
+async fn serve_until<Again: std::future::Future<Output = ()>>(
+    listener: std::net::TcpListener,
+    tls: Option<(PathBuf, PathBuf)>,
+    app: Router,
+    shutdown: impl std::future::Future<Output = Again>,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let handle = axum_server::Handle::new();
+    let serve = async {
+        match tls {
+            None => {
+                axum_server::from_tcp(listener)
+                    .handle(handle.clone())
+                    .serve(app)
+                    .await?
+            }
+            Some((cert, key)) => {
+                // Both rustls providers are compiled in (reqwest's, the AWS
+                // SDK's), so none is the default until one is installed.
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "load TLS certificate {} and key {}",
+                            cert.display(),
+                            key.display()
+                        )
+                    })?;
+                axum_server::from_tcp_rustls(listener, config)
+                    .handle(handle.clone())
+                    .serve(app)
+                    .await?
+            }
+        }
+        anyhow::Ok(())
+    };
+    let cut_off = async {
+        let again = shutdown.await;
+        handle.graceful_shutdown(None);
+        if handle.connection_count() > 0 {
+            eprintln!(
+                "[llmman] waiting up to {}s for running replies; stop again to end them now",
+                limit.as_secs()
+            );
+        }
+        tokio::select! {
+            _ = sleep(limit) => {}
+            _ = again => {}
+        }
+        handle.shutdown();
+    };
+    tokio::select! {
+        served = serve => served,
+        _ = cut_off => Ok(()),
+    }
 }
 
 /// Resolves when the daemon is asked to shut down: SIGINT (Ctrl-C) on all
@@ -6930,6 +7081,19 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
         }
         eprintln!("llmman serve shutting down");
     }
+}
+
+/// The error for a `LLMMAN_HOST` something already listens at.
+async fn port_in_use(tls: bool) -> anyhow::Error {
+    let holder = tokio::task::spawn_blocking(crate::daemon::identify_server)
+        .await
+        .ok()
+        .flatten();
+    anyhow!(port_in_use_message(
+        &crate::daemon::bind_addr(),
+        tls,
+        holder.as_ref()
+    ))
 }
 
 /// Explains why `TcpListener::bind(&addr)` hit `AddrInUse`, given what

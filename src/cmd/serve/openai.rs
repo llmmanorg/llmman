@@ -112,7 +112,7 @@ async fn model_rows(
             let mut entry = serde_json::json!({
                 "id": img.reference,
                 "object": "model",
-                "created": 0,
+                "created": img.modified_secs().unwrap_or(0),
                 "owned_by": "llmman",
                 // status field consumed by the web UI to track loaded/unloaded state
                 "status": { "value": if serving.is_some() { "loaded" } else { "unloaded" } },
@@ -124,7 +124,9 @@ async fn model_rows(
             if let Some(trained) = facts.context_length() {
                 entry["meta"] = serde_json::json!({ "n_ctx_train": trained });
                 if serving.is_none() && !user_sizes_slots {
-                    if let Some(n_ctx) = facts.starting_context_window(state, gguf_engine) {
+                    if let Some(n_ctx) =
+                        facts.starting_context_window(state, gguf_engine, &img.digest, img.size)
+                    {
                         entry["meta"]["n_ctx"] = n_ctx.into();
                     }
                 }
@@ -518,6 +520,7 @@ pub(super) async fn proxy_openai_generation_to(
         _ => {
             apply_default_repeat_penalty(&mut req);
             if llama_path == CHAT_COMPLETIONS_ROUTE {
+                refuse_image_links(state, &target, &req).await?;
                 fit_chat_to_template(state, &target, &mut req).await;
             }
         }
@@ -573,6 +576,33 @@ async fn fit_chat_to_template(state: &AppState, target: &Target, req: &mut serde
     consolidate_chat_system_messages(req);
 }
 
+/// Refuses a chat with an image mlx-lm would fetch: it follows a link to any
+/// host, this machine's own services too, and reads a reply of any size.
+pub(super) async fn refuse_image_links(
+    state: &AppState,
+    target: &Target,
+    chat_req: &serde_json::Value,
+) -> Result<(), AppError> {
+    if has_image_link(chat_req) && local_engine(state, target).await == Some(Engine::Mlx) {
+        return Err(AppError::status(
+            StatusCode::BAD_REQUEST,
+            "mlx-lm takes an image only as a data: URL",
+        ));
+    }
+    Ok(())
+}
+
+fn has_image_link(chat_req: &serde_json::Value) -> bool {
+    let messages = chat_req["messages"].as_array().into_iter().flatten();
+    let mut parts = messages.filter_map(|m| m["content"].as_array()).flatten();
+    parts.any(|part| {
+        [&part["image_url"], &part["image"]].iter().any(|image| {
+            let url = image.as_str().or_else(|| image["url"].as_str());
+            url.is_some_and(|url| !url.starts_with("data:"))
+        })
+    })
+}
+
 async fn local_chat_from_responses(
     state: &AppState,
     target: &Target,
@@ -580,6 +610,7 @@ async fn local_chat_from_responses(
 ) -> Result<serde_json::Value, AppError> {
     let mut chat_req = translate_request(req)?;
     carry_engine_fields(req, &mut chat_req);
+    refuse_image_links(state, target, &chat_req).await?;
     // A peer knows the template of the engine it runs, and fits the request.
     if matches!(target, Target::Local(_)) {
         fit_chat_to_template(state, target, &mut chat_req).await;

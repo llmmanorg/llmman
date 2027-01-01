@@ -528,6 +528,60 @@ pub fn server_alive() -> bool {
     addrs.any(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
 }
 
+/// How long [`server_answers`] waits for a listener to say what it is.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a llmman daemon (of any version) or an Ollama serves at
+/// `LLMMAN_HOST`: `false` when nothing listens, an error when an address of
+/// this machine is another program's. Another machine is taken at its word:
+/// a proxy there may pass on only some paths, or want its own login.
+pub fn server_answers() -> anyhow::Result<bool> {
+    if !server_alive() {
+        return Ok(false);
+    }
+    if connects_over_loopback() {
+        check_answer(&server(), ANSWER_TIMEOUT)?;
+    }
+    Ok(true)
+}
+
+/// Both llmman, since its first `serve`, and Ollama answer `/api/version`
+/// with a `version`, or llmman with its own 401 without a key.
+fn check_answer(origin: &str, timeout: Duration) -> anyhow::Result<()> {
+    let client = client_builder()?.timeout(Some(timeout)).build()?;
+    let ask = || -> reqwest::Result<(reqwest::StatusCode, String)> {
+        let resp = client.get(format!("{origin}/api/version")).send()?;
+        Ok((resp.status(), resp.text()?))
+    };
+    let why = match ask() {
+        Ok((status, body)) => {
+            let known = if status == reqwest::StatusCode::UNAUTHORIZED {
+                api_error(&body).is_some()
+            } else {
+                status.is_success()
+                    && serde_json::from_str::<DaemonIdentity>(&body)
+                        .is_ok_and(|identity| identity.version().is_some())
+            };
+            if known {
+                return Ok(());
+            }
+            format!("GET /api/version: {status}, without a llmman version")
+        }
+        Err(e) if e.is_timeout() => format!("no answer within {timeout:?}"),
+        // It has just gone, or its certificate is refused: the request that
+        // follows says which.
+        Err(e) if e.is_connect() => return Ok(()),
+        Err(_) if origin.starts_with("http://") => {
+            "no HTTP answer; a llmman with TLS needs https:// in LLMMAN_HOST".to_string()
+        }
+        Err(_) => "no HTTP answer".to_string(),
+    };
+    anyhow::bail!(
+        "{origin} is taken by another program, not llmman ({why}). Stop that program, or choose \
+         another address with LLMMAN_HOST=<host>:<port>"
+    )
+}
+
 /// The daemon's self-identity from GET /api/version, which tells a llmman
 /// daemon from another server such as Ollama.
 #[derive(Deserialize)]
@@ -586,7 +640,7 @@ pub fn check_server_identity() -> anyhow::Result<()> {
 /// Whether the configured host is this machine — a remote one's PID
 /// belongs to another machine, so spawning/killing based on it must be
 /// skipped.
-fn host_is_local() -> bool {
+pub(crate) fn host_is_local() -> bool {
     let (_, host, _) = parsed_host();
     is_local_host(host)
 }
@@ -733,8 +787,16 @@ fn taskkill(pid: u32, force: bool) {
 /// With `LLMMAN_NO_AUTOSTART` set, a server that does not answer is an error
 /// instead of a spawn: whoever manages the daemon (sbx) must never get a
 /// second one with this process's environment.
+///
+/// Off Linux the daemon sets up its engine while the model is pulled. On
+/// Linux that may be an image pull, whose progress is shown first.
 pub fn ensure_server(preload_model: &str) -> anyhow::Result<()> {
-    ensure_server_with(preload_model, &[])
+    let args: &[&str] = if cfg!(target_os = "linux") {
+        &[]
+    } else {
+        &["--defer-runtime"]
+    };
+    ensure_server_with(preload_model, args)
 }
 
 /// [`ensure_server`] for clients that run no model (`pull`, `push`): a daemon
@@ -746,7 +808,7 @@ pub fn ensure_data_server() -> anyhow::Result<()> {
 
 fn ensure_server_with(preload_model: &str, serve_args: &[&str]) -> anyhow::Result<()> {
     if crate::env_flag_set(NO_AUTOSTART_VAR) {
-        let alive = server_alive();
+        let alive = server_answers()?;
         if !alive {
             check_legacy_port_record()?;
         }
@@ -772,11 +834,12 @@ fn require_server(alive: bool, server: &str) -> anyhow::Result<()> {
 /// spawning a new daemon. The caller must not pass `--detach` back to the child.
 ///
 /// Whatever answers at `LLMMAN_HOST` is reused as is, a llmman daemon or an
-/// Ollama alike: this never judges, stops or replaces a running server.
+/// Ollama alike: this never stops or replaces a running server. Another
+/// program there is an error (see [`server_answers`]).
 /// Nothing answering on a remote host is an error, since a daemon cannot be
 /// started there.
 pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyhow::Result<()> {
-    if server_alive() {
+    if server_answers()? {
         return Ok(());
     }
     check_legacy_port_record()?;
@@ -864,8 +927,8 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     detach(&mut cmd);
     let mut child = cmd.spawn().context("spawn llmman serve")?;
 
-    // On its first start the daemon fetches its backends (llama.cpp; uv
-    // and mlx-lm on macOS) before it binds, which can run well
+    // On its first start the daemon may fetch its backend (llama.cpp)
+    // before it binds, which can run well
     // past STARTUP_BUDGET. While a fetch is visibly live, keep waiting
     // and show what it is doing: stopping the daemon would discard the
     // partial work. The budget is the time spent neither listening nor
@@ -922,7 +985,7 @@ pub fn ensure_server_with_args(preload_model: &str, serve_args: &[&str]) -> anyh
     if crate::llama_release::download_in_progress() {
         anyhow::bail!(
             "llmman serve did not start within {}s: startup is still fetching an inference \
-             backend (llama.cpp, or mlx-lm on macOS). The daemon was left running \
+             backend (llama.cpp). The daemon was left running \
              so it can finish; retry this command once it does{}",
             STARTUP_BUDGET.as_secs(),
             log_tail(log_path.as_deref())
@@ -1153,7 +1216,7 @@ impl Drop for PullRelay {
 
 /// The user-facing line for a daemon-side fetch reporting `status`, which
 /// already names the backend ("downloading llama-…", "installing mlx-lm").
-fn fetch_message(status: &str) -> String {
+pub(crate) fn fetch_message(status: &str) -> String {
     const PREFIX: &str = "first run: setting up the llmman daemon's inference backends (one-time)";
     match status.trim() {
         "" => PREFIX.to_string(),
@@ -1603,20 +1666,33 @@ fn new_pull_bar(total: u64, reference: &str, target: ProgressDrawTarget) -> Prog
 /// instead is both more honest (no bytes are moving) and reads instantly
 /// as "done", not "stuck".
 ///
+/// `for_run` asks a pull to fail before it downloads a model that no engine
+/// there can run. An older daemon and an Ollama ignore it.
+///
 /// Returns an error if the stream reports one, or if it ends without ever
 /// reporting "success".
 pub fn stream_progress(
     path: &str,
     reference: &str,
     hf_token: Option<&crate::hf::RequestToken>,
+    for_run: bool,
 ) -> anyhow::Result<StreamEnd> {
     let mut body = serde_json::json!({"model": reference});
+    if for_run {
+        body["for_run"] = true.into();
+    }
     if let Some(token) = hf_token {
         body["hf_token"] = token.as_str().into();
     }
     // `reference` may carry a tracker passkey or URL credentials: the request
     // needs them, nothing printed may show them.
     let shown = crate::sources::torrent::reference::redact(reference);
+
+    let terminal = std::io::stderr().is_terminal();
+    // Ollama ends a pull with its client. Asked only for a user to tell: a
+    // script's pull sends nothing else. Before the pull, which a Ctrl-C while
+    // it is asked would leave without the note.
+    let goes_on = terminal && path == "/api/pull" && !server_is_foreign();
 
     let client = progress_client(hf_token.is_some() || shown != reference)?;
     let resp = client
@@ -1635,16 +1711,100 @@ pub fn stream_progress(
         );
     }
 
-    let progress = PullProgress::new(
-        &shown,
-        ProgressDrawTarget::stderr,
-        std::io::stderr().is_terminal(),
-    );
+    let _note = goes_on.then(InterruptedPullNote::install);
+    let progress = PullProgress::new(&shown, ProgressDrawTarget::stderr, terminal);
     progress.follow(
         std::io::BufReader::new(resp),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
+}
+
+/// What a Ctrl-C during a pull leaves behind. Starts a new line: the progress
+/// bar's has no end.
+const INTERRUPTED_PULL: &str = "\n[llmman] the download continues in the background; run the \
+     same command again to follow it\n";
+
+/// While held, a Ctrl-C prints [`INTERRUPTED_PULL`] before it ends the command
+/// as it always does.
+struct InterruptedPullNote {
+    #[cfg(unix)]
+    previous: libc::sigaction,
+}
+
+#[cfg(unix)]
+impl InterruptedPullNote {
+    fn install() -> Self {
+        extern "C" fn interrupted(signal: libc::c_int) {
+            // SAFETY: write(2) and raise(3) are async-signal-safe. The handler
+            // is reset by now, so the raised signal ends the process.
+            unsafe {
+                libc::write(2, INTERRUPTED_PULL.as_ptr().cast(), INTERRUPTED_PULL.len());
+                libc::raise(signal);
+            }
+        }
+        // SAFETY: both structs are plain data, valid when zeroed, and the
+        // handler only makes async-signal-safe calls. The Go runtime in this
+        // process needs SA_ONSTACK of every handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_ONSTACK | libc::SA_RESETHAND;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &action, &mut previous);
+            // Ignored, as under a shell's `&`: it stays so.
+            if previous.sa_sigaction == libc::SIG_IGN {
+                libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
+            }
+            Self { previous }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InterruptedPullNote {
+    fn drop(&mut self) {
+        // SAFETY: `previous` is what sigaction(2) returned.
+        unsafe { libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(windows)]
+mod console {
+    const CTRL_C_EVENT: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(super) fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    /// Returns 0, "not handled", so the next handler ends the process.
+    pub(super) unsafe extern "system" fn interrupted(event: u32) -> i32 {
+        if event == CTRL_C_EVENT {
+            eprint!("{}", super::INTERRUPTED_PULL);
+        }
+        0
+    }
+}
+
+#[cfg(windows)]
+impl InterruptedPullNote {
+    fn install() -> Self {
+        // SAFETY: the handler is a function of this program, never unloaded.
+        unsafe { console::SetConsoleCtrlHandler(Some(console::interrupted), 1) };
+        Self {}
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InterruptedPullNote {
+    fn drop(&mut self) {
+        // SAFETY: as in `install`.
+        unsafe { console::SetConsoleCtrlHandler(Some(console::interrupted), 0) };
+    }
 }
 
 /// The error for a pull/push stream that ended before its "success" line.
@@ -2042,16 +2202,18 @@ pub fn show(reference: &str) -> anyhow::Result<Option<ShowResponse>> {
 /// Mirrors ollama's `showOrPullModel`: Show, Pull on a 404, Show again —
 /// so a bad reference fails before the prompt loop.
 ///
-/// `hf_token` is asked only when a pull is needed.
+/// `hf_token` is asked only when a pull is needed; `for_run` as in
+/// [`stream_progress`].
 pub fn ensure_model_pulled(
     reference: &str,
+    for_run: bool,
     hf_token: impl FnOnce() -> anyhow::Result<Option<crate::hf::RequestToken>>,
 ) -> anyhow::Result<ShowResponse> {
     if let Some(info) = show(reference)? {
         return Ok(info);
     }
     let pull = crate::sources::torrent::reference::pull_reference(reference);
-    stream_progress("/api/pull", &pull, hf_token()?.as_ref())?;
+    stream_progress("/api/pull", &pull, hf_token()?.as_ref(), for_run)?;
     show(reference)?.ok_or_else(|| anyhow::anyhow!("{reference}: not found after pull"))
 }
 
@@ -2062,7 +2224,7 @@ pub fn ensure_model_pulled(
 /// `cmd::serve::ollama`'s `push_impl` for why a caller-supplied key path
 /// is not something an unauthenticated loopback endpoint may accept.
 pub fn push(reference: &str) -> anyhow::Result<Option<String>> {
-    stream_progress("/api/push", reference, None).map(|end| end.digest)
+    stream_progress("/api/push", reference, None, false).map(|end| end.digest)
 }
 
 /// POSTs the Ollama unload sentinel (`{"model": reference, "keep_alive":
@@ -2112,9 +2274,16 @@ pub fn unload(reference: &str) -> anyhow::Result<bool> {
 /// during that load, which is exactly the value a caller needs to read
 /// back rather than predict.
 pub fn loaded_context_length(reference: &str) -> anyhow::Result<Option<u64>> {
-    Ok(load_at(&server(), reference)?
-        .then(|| running_context_length(reference))
-        .flatten())
+    let origin = server();
+    let was_loaded = running_model(&origin, reference).is_some();
+    if !load_at(&origin, reference)? {
+        return Ok(None);
+    }
+    let model = running_model(&origin, reference);
+    if let Some(note) = model.as_ref().filter(|_| !was_loaded).and_then(no_gpu_note) {
+        eprintln!("{note}");
+    }
+    Ok(model.and_then(|m| m.context_length))
 }
 
 /// Loads `reference` at the daemon at `origin`: whether it did, or the
@@ -2150,8 +2319,37 @@ fn load_at(origin: &str, reference: &str) -> anyhow::Result<bool> {
 /// `reference`'s window from `/api/ps`, without loading it: `None` when it
 /// is not loaded, or the daemon reports no window or cannot be asked.
 pub fn running_context_length(reference: &str) -> Option<u64> {
-    let ps: PsWindows = get_json("/api/ps").ok()?;
-    ps_window(ps.models, reference)
+    running_model(&server(), reference)?.context_length
+}
+
+/// `reference`'s row in `/api/ps` of the daemon at `origin`, if it is loaded.
+fn running_model(origin: &str, reference: &str) -> Option<ModelWindow> {
+    let ps: PsWindows = get_json_at(origin, "/api/ps").ok()?;
+    ps_row(ps.models, reference)
+}
+
+/// [`running_model`] with an async client.
+pub(crate) async fn running_model_async(
+    client: &reqwest::Client,
+    reference: &str,
+) -> Option<ModelWindow> {
+    let request = client.get(format!("{}/api/ps", server()));
+    let resp = request.timeout(Duration::from_secs(2)).send().await;
+    let ps: PsWindows = resp.ok()?.json().await.ok()?;
+    ps_row(ps.models, reference)
+}
+
+/// The line for a model whose engine reported its memory and none of it on a
+/// GPU. Not from `size_vram`, which is 0 also for an engine that reports
+/// nothing.
+pub(crate) fn no_gpu_note(model: &ModelWindow) -> Option<String> {
+    model.processor.ends_with(", 0% GPU").then(|| {
+        format!(
+            "[llmman] {}: no GPU memory in use, so it runs on the CPU as far as llmman can tell; \
+             a long prompt can take minutes",
+            model.name
+        )
+    })
 }
 
 /// `reference`'s `context_length` in its `/v1/models` row, from
@@ -2202,15 +2400,14 @@ pub(crate) fn model_path(reference: &str) -> String {
 /// `default_tag` first, while a caller's own spelling is untagged
 /// (`resolve` leaves `gemma4` as `docker.io/ai/gemma4`). An
 /// exact match therefore finds nothing and reports no window at all.
-fn ps_window(models: Vec<ModelWindow>, reference: &str) -> Option<u64> {
+fn ps_row(models: Vec<ModelWindow>, reference: &str) -> Option<ModelWindow> {
     let local = crate::storage::default_tag(crate::hybrid::local_half(reference));
     models
         .into_iter()
         .find(|m| crate::storage::default_tag(&m.name) == local)
-        .and_then(|m| m.context_length)
 }
 
-/// The two `/api/ps` fields [`loaded_context_length`] needs; the CLI's
+/// The `/api/ps` fields [`loaded_context_length`] needs; the CLI's
 /// own `cmd::ps` parses the rest for display.
 #[derive(serde::Deserialize)]
 struct PsWindows {
@@ -2223,10 +2420,13 @@ struct ListedModels {
 }
 
 #[derive(serde::Deserialize)]
-struct ModelWindow {
+pub(crate) struct ModelWindow {
     #[serde(alias = "id")]
     name: String,
     context_length: Option<u64>,
+    /// Only in `/api/ps`, and only a llmman daemon's.
+    #[serde(default)]
+    processor: String,
 }
 
 #[cfg(test)]
@@ -2235,6 +2435,7 @@ impl ModelWindow {
         Self {
             name: name.to_string(),
             context_length,
+            processor: String::new(),
         }
     }
 }
@@ -3168,6 +3369,62 @@ mod tests {
         assert!(err.contains(&format!("{NAME}-53097.port")), "{err}");
     }
 
+    /// Serves one connection with `reply`, or keeps it open and silent.
+    fn listener_answering(reply: Option<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            match reply {
+                Some(reply) => drop(stream.write_all(reply.as_bytes())),
+                // Until the client gives up.
+                None => drop(stream.read_to_end(&mut Vec::new())),
+            }
+        });
+        origin
+    }
+
+    #[test]
+    fn only_llmman_of_any_version_and_ollama_count_as_a_server() {
+        let http = |status: &str, body: &str| {
+            let length = body.len();
+            Some(format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            ))
+        };
+        for reply in [
+            http(
+                "200 OK",
+                r#"{"version":"0.1.981","exe":"/bin/llmman","pid":42}"#,
+            ),
+            // From before `exe` and `pid`, as an Ollama.
+            http("200 OK", r#"{"version":"0.1.0"}"#),
+            http("401 Unauthorized", r#"{"error":"missing API key"}"#),
+        ] {
+            let origin = listener_answering(reply.clone());
+            check_answer(&origin, Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("{reply:?}: {e}"));
+        }
+        for (reply, timeout, why) in [
+            (http("200 OK", "<html></html>"), 10_000, "200 OK"),
+            (http("404 Not Found", "{}"), 10_000, "404 Not Found"),
+            (http("401 Unauthorized", "login"), 10_000, "401"),
+            (Some("SSH-2.0-x\r\n".into()), 10_000, "no HTTP answer"),
+            (None, 100, "no answer within 100ms"),
+        ] {
+            let origin = listener_answering(reply);
+            let err = check_answer(&origin, Duration::from_millis(timeout)).unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.starts_with(&format!("{origin} is taken by another program")),
+                "{err}"
+            );
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
     #[test]
     fn daemon_identity_requires_llmman_fields() {
         let mut identity: DaemonIdentity =
@@ -3342,6 +3599,114 @@ mod tests {
         assert_eq!(err, "m does not load: unknown projector 'p'");
         assert!(!load().unwrap());
         assert!(load().unwrap());
+    }
+
+    /// This test binary, to run its ignored test `child` against the daemon at
+    /// `origin`.
+    fn child_test(child: &str, origin: &str) -> std::process::Command {
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--ignored", "--exact", "--nocapture"])
+            .arg(format!("{module}::{child}"))
+            .env("LLMMAN_HOST", origin);
+        run
+    }
+
+    #[test]
+    #[ignore = "entered by the test below, not a test of its own"]
+    fn load_child() {
+        assert_eq!(loaded_context_length("ai/m").unwrap(), Some(4096));
+    }
+
+    /// Said for a load this command caused, and only on the engine's word.
+    #[test]
+    fn a_first_load_without_a_gpu_is_said_once() {
+        let row = |processor: &str| {
+            serde_json::json!({ "models": [
+                { "name": "ai/m:latest", "context_length": 4096, "processor": processor },
+            ] })
+        };
+        let none = serde_json::json!({ "models": [] });
+        let cpu = row("llama-server (local), 0% GPU");
+        for (before, after, notes) in [
+            (&none, &cpu, 1),
+            (&cpu, &cpu, 0),
+            (&none, &row("llama-server (local), 40% GPU"), 0),
+            (&none, &row("llama-server (local), 100% GPU"), 0),
+            // It did not say.
+            (&none, &row("vllm (local)"), 0),
+        ] {
+            let daemon = crate::testserver::server();
+            let replies = vec![(200, before.clone()), (200, after.clone())];
+            daemon.fake.on("/api/ps", replies);
+            let done = serde_json::json!({ "done": true });
+            daemon.fake.on("/api/generate", vec![(200, done)]);
+            let out = child_test("load_child", &daemon.origin).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let said = stderr.matches("runs on the CPU").count();
+            assert_eq!(said, notes, "{after}: {stderr}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "entered by the test below, not a test of its own"]
+    fn pull_child() {
+        let _ = stream_progress("/api/pull", "ai/m", None, false);
+    }
+
+    /// A Ctrl-C in the middle of a pull still ends the command by its signal.
+    /// Ollama stops the pull with it, so nothing is said there.
+    #[cfg(unix)]
+    #[test]
+    fn a_ctrl_c_during_a_pull_says_that_the_download_continues() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::process::ExitStatusExt;
+        let llmman = r#"{"version":"1","exe":"/llmman","pid":7}"#;
+        for (version, notes) in [(llmman, 1), (r#"{"version":"1"}"#, 0)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let mut open = Vec::new();
+                for mut stream in listener.incoming().flatten() {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let request = &request[..read];
+                    if request.starts_with(b"POST /api/pull ") {
+                        // Without a length, it lasts as long as the connection.
+                        let line = r#"{"status":"pulling","total":1000,"completed":10}"#;
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{line}\n");
+                        open.push(stream);
+                        continue;
+                    }
+                    let (status, body) = match request.starts_with(b"GET /api/version ") {
+                        true => ("200 OK", version),
+                        false => ("404 Not Found", ""),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            let (mut screen, terminal) = crate::testserver::terminal();
+            let mut child = child_test("pull_child", &origin)
+                .env("TERM", "xterm")
+                .stdout(std::process::Stdio::null())
+                .stderr(terminal)
+                .spawn()
+                .unwrap();
+            let shown = screen.until("B/1000 B");
+            assert!(shown.contains("B/1000 B"), "{shown}");
+            // SAFETY: the child was spawned here and is not reaped yet.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+            let said = screen.rest();
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+            let line = "[llmman] the download continues in the background";
+            assert_eq!(said.matches(line).count(), notes, "{said}");
+        }
     }
 
     /// Unset/blank `LLMMAN_HOST` — the common case — resolves to the
@@ -3775,6 +4140,7 @@ mod tests {
                 ModelWindow::new("docker.io/ai/gemma4:latest", Some(32_768)),
             ]
         };
+        let ps_window = |models, reference| ps_row(models, reference)?.context_length;
         assert_eq!(ps_window(loaded(), "docker.io/ai/gemma4"), Some(32_768));
         assert_eq!(
             ps_window(loaded(), "docker.io/ai/gemma4:latest"),
@@ -3951,11 +4317,11 @@ mod tests {
                 pb.set_position(16 * MIB);
 
                 let frame = written.lock().unwrap().clone();
-                let frame = console::strip_ansi_codes(&frame);
+                let frame = ::console::strip_ansi_codes(&frame);
                 let line = frame.trim_end();
                 assert!(!line.contains('\n'), "{reference} at {width}: {line:?}");
                 assert_eq!(
-                    console::measure_text_width(line),
+                    ::console::measure_text_width(line),
                     usize::from(width),
                     "{reference} at {width}: {line:?}"
                 );

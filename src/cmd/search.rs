@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::fmt::{
     columns, human_count, paint, relative_time_rfc3339, stdout_color, GREEN, RED, YELLOW,
 };
+use crate::hf::client::name_unreachable;
 use crate::{hf, hostgpu};
 
 /// Docker Hub's website search API; not part of the OCI registry
@@ -162,8 +163,12 @@ pub async fn search(query: &str, limit: u32, registry: Option<Registry>) -> Resu
     }
     let client = hf::api_client()?;
     match registry {
-        Some(Registry::Docker) => search_docker_hub(&client, query, limit).await,
-        Some(Registry::Hf) => search_hugging_face(&client, query, limit).await,
+        Some(Registry::Docker) => search_docker_hub(&client, query, limit)
+            .await
+            .map_err(name_unreachable),
+        Some(Registry::Hf) => search_hugging_face(&client, query, limit)
+            .await
+            .map_err(name_unreachable),
         None => {
             let (docker, hugging_face) = tokio::join!(
                 search_docker_hub(&client, query, limit),
@@ -245,16 +250,20 @@ fn both(docker: Result<Vec<Hit>>, hugging_face: Result<Vec<Hit>>) -> Result<Vec<
             Ok(hits)
         }
         (Ok(hits), Err(e)) => {
+            let e = name_unreachable(e);
             eprintln!("[llmman] Hugging Face search failed, showing Docker Hub only: {e:#}");
             Ok(hits)
         }
         (Err(e), Ok(hits)) => {
+            let e = name_unreachable(e);
             eprintln!("[llmman] Docker Hub search failed, showing Hugging Face only: {e:#}");
             Ok(hits)
         }
-        (Err(docker), Err(hugging_face)) => Err(docker
-            .context(format!("Hugging Face: {hugging_face:#}"))
-            .context("search failed on both registries")),
+        (Err(docker), Err(hugging_face)) => Err(name_unreachable(
+            docker
+                .context(format!("Hugging Face: {hugging_face:#}"))
+                .context("search failed on both registries"),
+        )),
     }
 }
 
@@ -963,6 +972,26 @@ fn render_json(hits: &[Hit]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_search_without_a_network_starts_with_what_to_check() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let refused = || async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            drop(listener);
+            let sent = client.get(url).send().await;
+            Err(anyhow::Error::new(sent.unwrap_err()).context("Docker Hub model search"))
+        };
+        let err = format!("{:#}", both(refused().await, refused().await).unwrap_err());
+        assert!(
+            err.starts_with(
+                "cannot reach 127.0.0.1; check the network: search failed on both registries: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Docker Hub model search: "), "{err}");
+    }
 
     #[test]
     fn mlx_tags_are_found_by_word() {

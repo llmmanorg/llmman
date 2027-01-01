@@ -13,7 +13,7 @@ pub struct StopArgs {
 /// `/api/generate` — the exact sentinel `cmd::serve::ollama::handle_ollama_generate`
 /// already reads as an immediate-unload request. See `daemon::unload`.
 pub fn run(args: &StopArgs) -> anyhow::Result<()> {
-    if !crate::daemon::server_alive() {
+    if !crate::daemon::server_answers()? {
         anyhow::bail!("llmman serve is not running (nothing is loaded) — nothing to stop");
     }
 

@@ -851,6 +851,27 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The partial layer a broken pull leaves is kept for the next one to
+    /// resume, and swept like any unreferenced blob after that.
+    #[test]
+    #[cfg(unix)]
+    fn prune_blobs_removes_an_abandoned_partial_layer() {
+        let root = temp_dir("prune-part");
+        let blobs = root.join("blobs").join("sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let (fresh, stale) = (blobs.join("aaaa.part"), blobs.join("bbbb.part"));
+        std::fs::write(&fresh, b"half").unwrap();
+        std::fs::write(&stale, b"half").unwrap();
+        let old = SystemTime::now() - GC_GRACE_PERIOD - Duration::from_secs(60);
+        filetime_set(&stale, old);
+
+        prune_blobs(&root, &HashSet::new(), GC_GRACE_PERIOD).unwrap();
+        assert!(fresh.exists());
+        assert!(!stale.exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The concurrent-pull safety property: an unreferenced blob younger
     /// than the grace window is left alone (it may be a layer an in-flight
     /// pull has already written but not yet tagged), while an equally
