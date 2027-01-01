@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { Platform } from "react-native";
 
 import { ConnectForm } from "../ConnectForm";
 import { checkServer, redeemCode } from "@/lib/connect";
@@ -62,6 +63,28 @@ async function pairWith(address: string, code: string) {
   await fireEvent.changeText(screen.getByLabelText("Pairing code"), code);
   await fireEvent.press(screen.getByRole("button", { name: "Pair" }));
 }
+
+describe("where to find a pairing code", () => {
+  const hint =
+    "On the computer, run llmman pair, or open the web UI's Settings and choose Connect a phone. Then scan the code it shows.";
+
+  it("shows the instruction next to the scan button on a phone", async () => {
+    await render(<ConnectForm onConnected={onConnected} />);
+    expect(screen.getByText(hint)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Scan QR code" })).toBeTruthy();
+  });
+
+  it("shows no instruction on the web, which has no scan button", async () => {
+    const os = jest.replaceProperty(Platform, "OS", "web");
+    try {
+      await render(<ConnectForm onConnected={onConnected} />);
+      expect(screen.queryByText(hint)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Scan QR code" })).toBeNull();
+    } finally {
+      os.restore();
+    }
+  });
+});
 
 describe("pairing codes", () => {
   it("pairs with a typed code and saves the token", async () => {

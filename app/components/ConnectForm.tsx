@@ -139,6 +139,10 @@ export function ConnectForm({
             accessibilityHint="Opens the camera to scan a pairing code from llmman"
             icon={<Icon name={{ ios: "qrcode.viewfinder", android: "qr_code_scanner" }} color={c.text} />}
           />
+          <Text style={[styles.pairHint, { color: c.textMuted }]}>
+            On the computer, run llmman pair, or open the web UI&apos;s Settings and choose Connect a phone.
+            Then scan the code it shows.
+          </Text>
           <Text style={[styles.or, { color: c.textMuted }]}>or enter it by hand</Text>
         </>
       ) : null}
@@ -265,6 +269,7 @@ function titleFor(f: Failure, triedKey: boolean): string {
 const styles = StyleSheet.create({
   root: { gap: spacing.lg },
   or: { textAlign: "center", fontSize: font.small },
+  pairHint: { textAlign: "center", fontSize: font.small },
   row: { flexDirection: "row", gap: spacing.sm },
   flex: { flex: 1 },
 });
