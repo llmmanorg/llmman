@@ -804,11 +804,12 @@ such as one models.dev does not list yet, takes any effort level.
 | `grok` | `--effort` | all |
 | `qwen` | its model entry | all but `minimal` |
 | `dsh` | its route | all |
+| `vibe` | its model entry | all but `minimal` |
 | `muse` | `--reasoning-effort` | all but `none` |
 
 `thinking` goes to all but opencode as `medium`, which llmman serves as
 thinking on. `kimi`, `openclaw`, `gemini`, `agy`, `goose`,
-`goose-desktop`, `docker-agent`, `vibe` and `pool` cannot carry a variant here, so they
+`goose-desktop`, `docker-agent` and `pool` cannot carry a variant here, so they
 refuse one.
 
 ## Wire formats
