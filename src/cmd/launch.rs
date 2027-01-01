@@ -273,14 +273,101 @@ fn prompt_as_provider(
     let prompt = provider.filter(|p| p.contains(char::is_whitespace) && !configured(p))?;
     let name = args.integration.as_deref()?;
     let model = match args.model.as_deref().map(str::trim) {
-        Some(model) if !model.is_empty() => format!(" --model {model}"),
+        Some(model) if !model.is_empty() => format!(" --model {}", model_word(model)),
         _ => String::new(),
+    };
+    let prompt_args = PROMPT_ARGS
+        .iter()
+        .find(|(id, _, _)| id.eq_ignore_ascii_case(name))
+        .map(|&(_, before, after)| (before, after));
+    let (how, rest) = match prompt_args {
+        Some(("-p", _)) => (
+            format!("To pass -p to {name}, put it after --, and keep other flags before it"),
+            format!("-p {}", prompt_word(prompt)),
+        ),
+        Some((before, after)) => (
+            format!("To give {name} a prompt, put it after --, and keep other flags before it"),
+            prompt_with(before, prompt, after),
+        ),
+        None => (
+            format!("Put what is meant for {name} after --, and keep other flags before it"),
+            "<arguments>".to_string(),
+        ),
     };
     Some(format!(
         "\"{prompt}\" is not a provider. Before --, -p means --provider.\n\
-         To pass -p to {name}, put it after --, and keep other flags before it:\n  \
-         llmman launch {name}{model} -- -p \"{prompt}\""
+         {how}:\n  \
+         llmman launch {name}{model} -- {rest}"
     ))
+}
+
+/// What each integration takes a prompt with: the words before and after the
+/// prompt. One that is not here has a `-p` of another meaning or none, or is
+/// not known to take a prompt; goose-desktop is a GUI.
+const PROMPT_ARGS: &[(&str, &str, &str)] = &[
+    ("claude", "-p", ""),
+    ("opencode", "run", ""),
+    // `-p` is codex's `--profile`.
+    ("codex", "exec", ""),
+    ("pi", "-p", ""),
+    ("omp", "-p", ""),
+    // `-p` is cline's `--plan`; the prompt is positional.
+    ("cline", "--json", ""),
+    ("aider", "--message", ""),
+    ("copilot", "-p", ""),
+    ("droid", "exec", ""),
+    ("kimi", "-p", ""),
+    ("gemini", "-p", ""),
+    ("agy", "-p", ""),
+    ("hermes", "-z", ""),
+    ("openclaw", "agent --local --message", "--agent main"),
+    // Positional prompt; `-p` is deprecated in Qwen Code.
+    ("qwen", "", ""),
+    ("dsh", "--profile headless", ""),
+    ("goose", "run -t", ""),
+    ("grok", "-p", ""),
+    ("docker-agent", "--exec", ""),
+    ("vibe", "-p", ""),
+    ("muse", "exec", ""),
+    ("pool", "exec -p", ""),
+];
+
+/// `before`, then `prompt` quoted for a shell, then `after`; empty parts are
+/// left out.
+fn prompt_with(before: &str, prompt: &str, after: &str) -> String {
+    let prompt = prompt_word(prompt);
+    let mut out = String::new();
+    for part in [before, prompt.as_str(), after] {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// `prompt` in double quotes, or as [`quote`](crate::tk::shell::quote) has it
+/// where a shell would act on something inside double quotes.
+fn prompt_word(prompt: &str) -> String {
+    if prompt.contains(['"', '$', '`', '\\', '!']) {
+        crate::tk::shell::quote(prompt)
+    } else {
+        format!("\"{prompt}\"")
+    }
+}
+
+/// `model` as it is, or quoted where it holds more than a model reference
+/// does.
+fn model_word(model: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_.:/@+".contains(c);
+    if model.chars().all(plain) {
+        model.to_string()
+    } else {
+        crate::tk::shell::quote(model)
+    }
 }
 
 /// `args` with `[launch.<name>]` from llmman.conf filled in for the flags
@@ -2267,10 +2354,85 @@ mod tests {
         assert!(hint(&["claude", "-p", "say hi"])
             .unwrap()
             .ends_with("llmman launch claude -- -p \"say hi\""));
+        // A `-p` of another meaning, or none: use the integration's prompt syntax.
+        assert_eq!(
+            hint(&["codex", "-p", "say hi"]).unwrap(),
+            "\"say hi\" is not a provider. Before --, -p means --provider.\n\
+             To give codex a prompt, put it after --, and keep other flags before it:\n  \
+             llmman launch codex -- exec \"say hi\""
+        );
+        for (integration, tail) in [
+            ("droid", "droid -- exec \"say hi\""),
+            ("opencode", "opencode -- run \"say hi\""),
+            ("qwen", "qwen -- \"say hi\""),
+            ("cline", "cline -- --json \"say hi\""),
+            ("aider", "aider -- --message \"say hi\""),
+            ("docker-agent", "docker-agent -- --exec \"say hi\""),
+            ("hermes", "hermes -- -z \"say hi\""),
+            ("dsh", "dsh -- --profile headless \"say hi\""),
+            ("goose", "goose -- run -t \"say hi\""),
+            ("pool", "pool -- exec -p \"say hi\""),
+            ("muse", "muse -- exec \"say hi\""),
+            (
+                "openclaw",
+                "openclaw -- agent --local --message \"say hi\" --agent main",
+            ),
+            ("grok", "grok -- -p \"say hi\""),
+            ("vibe", "vibe -- -p \"say hi\""),
+            ("pi", "pi -- -p \"say hi\""),
+        ] {
+            let got = hint(&[integration, "-p", "say hi"]).unwrap();
+            assert!(
+                got.ends_with(&format!("llmman launch {tail}")),
+                "{integration}: {got}"
+            );
+        }
+        assert_eq!(
+            hint(&["goose-desktop", "-p", "say hi"]).unwrap(),
+            "\"say hi\" is not a provider. Before --, -p means --provider.\n\
+             Put what is meant for goose-desktop after --, and keep other flags before it:\n  \
+             llmman launch goose-desktop -- <arguments>"
+        );
+        // Shell-active characters, and a single quote, are quoted safely.
+        for (prompt, word) in [
+            ("what is $HOME", "'what is $HOME'"),
+            ("say \"hi\"", "'say \"hi\"'"),
+            ("run `ls`", "'run `ls`'"),
+            (r"a \ b", r"'a \ b'"),
+            ("don't use $x", r"'don'\''t use $x'"),
+            ("don't stop", "\"don't stop\""),
+            ("say hi!", "'say hi!'"),
+        ] {
+            let got = hint(&["claude", "-p", prompt]).unwrap();
+            assert!(got.ends_with(&format!(" -- -p {word}")), "{got}");
+        }
+        assert!(
+            hint(&["claude", "--model", "/my models/a.gguf", "-p", "say hi"])
+                .unwrap()
+                .contains(" --model '/my models/a.gguf' -- ")
+        );
+        assert!(hint(&["claude", "--model", "qwen3.8", "-p", "say hi"])
+            .unwrap()
+            .contains(" --model qwen3.8 -- "));
         assert_eq!(hint(&["claude", "-p", "openai"]), None);
         assert_eq!(hint(&["claude", "-p", "my provider"]), None);
         assert_eq!(hint(&["claude", "--", "-p", "say hi"]), None);
         assert_eq!(hint(&["claude"]), None);
+    }
+
+    #[test]
+    fn every_prompt_argument_entry_names_a_known_integration_once() {
+        for (id, before, after) in PROMPT_ARGS {
+            assert_eq!(canonical_integration(id), Some(*id), "{id}");
+            assert!(
+                *before != "-p" || after.is_empty(),
+                "{id}: -p takes no trailing words"
+            );
+        }
+        let mut ids: Vec<_> = PROMPT_ARGS.iter().map(|(id, _, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), PROMPT_ARGS.len());
     }
 
     #[test]
