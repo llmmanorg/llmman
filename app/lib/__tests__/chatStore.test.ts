@@ -14,6 +14,7 @@ import {
   historyFor,
   openConversation,
   retry,
+  retrySave,
   send,
   setEffort,
   setModel,
@@ -22,7 +23,12 @@ import {
   stop,
 } from "../chatStore";
 import { storage } from "../chatStorage";
-import { loadConversation, newConversation } from "../conversations";
+import {
+  listConversations,
+  loadConversation,
+  newConversation,
+  onConversationsChanged,
+} from "../conversations";
 import { getDraft, setDraft } from "../drafts";
 import { adoptTemporary, endTemporary } from "../temporaryChat";
 
@@ -95,6 +101,76 @@ it("keeps the reply and warns only this chat until a later save succeeds", async
   expect(await loadConversation(id)).toEqual(state(id).conv);
 });
 
+it("retries saving the reply without sending a message or touching the draft", async () => {
+  const { fetch, calls } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const write = jest.spyOn(storage, "setChat").mockRejectedValue(new Error("Disk full"));
+  await send(new ApiClient({ url: URL }, fetch), id, "hello");
+  const chat = state(id).conv;
+  setDraft(id, { text: "next question" });
+  expect(state(id).saveError).toBe("Disk full");
+
+  write.mockRejectedValueOnce(new Error("Still full"));
+  await retrySave(id);
+  expect(state(id).saveError).toBe("Still full");
+  expect(await loadConversation(id)).toBeNull();
+
+  write.mockRestore();
+  await retrySave(id);
+  expect(state(id).saveError).toBeUndefined();
+  expect(await loadConversation(id)).toEqual(chat);
+  expect(state(id).conv!.messages.map((m) => m.content)).toEqual(["hello", "Hello!"]);
+  expect(getDraft(id)?.text).toBe("next question");
+  expect(calls).toHaveLength(1);
+});
+
+it("retries just the list if the chat is already saved", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  const index = jest.spyOn(storage, "setIndex").mockRejectedValue(new Error("Index busy"));
+  await send(new ApiClient({ url: URL }, fetch), id, "hello");
+  expect(await listConversations(URL)).toEqual([]);
+  index.mockRestore();
+  jest.spyOn(storage, "setChat").mockRejectedValue(new Error("No space to rewrite the chat"));
+  jest.spyOn(storage, "getChat").mockRejectedValueOnce(new Error("Read busy"));
+
+  await retrySave(id);
+  expect(state(id).indexError).toBe("Read busy");
+  expect(state(id).saveError).toBeUndefined();
+  expect(await listConversations(URL)).toEqual([]);
+
+  await retrySave(id);
+  expect(state(id).indexError).toBeUndefined();
+  expect(state(id).saveError).toBeUndefined();
+  expect(await listConversations(URL)).toMatchObject([{ id, preview: "Hello!" }]);
+});
+
+it("retries removing a deleted chat's stale summary without touching other chats", async () => {
+  const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const client = new ApiClient({ url: URL }, fetch);
+  const other = await fresh();
+  const id = await fresh();
+  await send(client, other, "keep");
+  await send(client, id, "remove");
+  const index = jest.spyOn(storage, "setIndex").mockRejectedValue(new Error("Index busy"));
+  await expect(setPinned(id, true)).rejects.toThrow("Index busy");
+  await storage.removeChats([id]);
+
+  const changed = jest.fn();
+  const unsubscribe = onConversationsChanged(changed);
+  await retrySave(id);
+  expect(state(id).indexError).toBe("Index busy");
+  expect(changed).not.toHaveBeenCalled();
+  index.mockRestore();
+  await retrySave(id);
+  unsubscribe();
+
+  expect(state(id).indexError).toBeUndefined();
+  expect(await loadConversation(id)).toBeNull();
+  expect(await listConversations(URL)).toMatchObject([{ id: other }]);
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
 it("distinguishes a failed list update from a lost reply and clears it on recovery", async () => {
   const { fetch } = fakeFetch(() => response(fixture("chat-smollm.sse")));
   const id = await fresh();
@@ -123,6 +199,24 @@ async function startSavingReply(id: string) {
   await started.promise;
   return { sending, write, pending };
 }
+
+it("ignores repeated taps until the save finishes", async () => {
+  const id = await fresh();
+  const { sending, write, pending } = await startSavingReply(id);
+  pending.reject(new Error("Disk full"));
+  await sending;
+
+  const again = Promise.withResolvers<void>();
+  write.mockImplementationOnce(() => again.promise);
+  const saving = retrySave(id);
+  await retrySave(id);
+  expect(state(id).saving).toBe(true);
+  expect(state(id).saveError).toBe("Disk full");
+  again.reject(new Error("Blocked"));
+  await saving;
+  expect(state(id).saving).toBeFalsy();
+  expect(state(id).saveError).toBe("Blocked");
+});
 
 it.each([true, false])("handles a pin while the reply is saving (pin succeeds: %s)", async (succeeds) => {
   const id = await fresh();
@@ -156,6 +250,9 @@ it.each([true, false])(
     pending.reject(new Error("Disk full"));
     await sending;
     const warning = state(id).saveError;
+    // A retry during the new turn must not save an unfinished reply.
+    await retrySave(id);
+    expect(state(id).saveError).toBe(warning);
     reply.resolve();
     await next;
 
@@ -164,14 +261,38 @@ it.each([true, false])(
   },
 );
 
-it("does not let an older success clear a newer failure", async () => {
+it("keeps Retry disabled until an older write settles without clearing the newer error", async () => {
   const id = await fresh();
   const { sending, write, pending } = await startSavingReply(id);
   write.mockRejectedValueOnce(new Error("Pin failed"));
   await expect(setPinned(id, true)).rejects.toThrow("Pin failed");
+  expect(state(id).saving).toBe(true);
+  await retrySave(id);
+  expect(await loadConversation(id)).toBeNull();
+
   pending.resolve();
   await sending;
+  expect(state(id).saving).toBe(false);
   expect(state(id).saveError).toBe("Pin failed");
+  await retrySave(id);
+  expect((await loadConversation(id))?.pinned).toBe(true);
+  expect(state(id).saveError).toBeUndefined();
+});
+
+it("retries a failed removal after editing away the last message", async () => {
+  const { fetch, calls } = fakeFetch(() => response(fixture("chat-smollm.sse")));
+  const id = await fresh();
+  await send(new ApiClient({ url: URL }, fetch), id, "only");
+  jest.spyOn(storage, "removeChats").mockRejectedValueOnce(new Error("Storage busy"));
+  await editFrom(id, 0);
+  expect(state(id).saveError).toBe("Storage busy");
+  expect(await loadConversation(id)).not.toBeNull();
+
+  await retrySave(id);
+  expect(await loadConversation(id)).toBeNull();
+  expect(await listConversations(URL)).toEqual([]);
+  expect(state(id).saveError).toBeUndefined();
+  expect(calls).toHaveLength(1);
 });
 
 it("ignores a late failure after editing away the last message", async () => {

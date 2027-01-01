@@ -13,6 +13,7 @@ import {
   ChatIndexError,
   deleteConversation,
   loadConversation,
+  retryConversationIndex,
   saveConversation,
   titleFrom,
   type Conversation,
@@ -51,6 +52,8 @@ export interface ConversationState {
   generation?: Generation;
   saveError?: string;
   indexError?: string;
+  /** Another save is in progress while the warning is visible. */
+  saving?: boolean;
 }
 
 const states = new Map<string, ConversationState>();
@@ -68,34 +71,56 @@ function set(id: string, next: Partial<ConversationState>) {
 }
 
 // A new turn can start before the previous reply finishes saving. Only
-// a newer completed write can supersede the result of an earlier one.
-const saves = new Map<string, { started: number; settled: number }>();
+// a newer completed write can supersede the result of an earlier one,
+// but Retry must wait for every outstanding write to this chat.
+const saves = new Map<string, { started: number; settled: number; pending: number }>();
 
-async function save(conv: Conversation | null | undefined, { rethrow = false, removeEmpty = false } = {}) {
+async function save(
+  conv: Conversation | null | undefined,
+  { rethrow = false, removeEmpty = false, indexOnly = false } = {},
+) {
   if (!conv || conv.temporary || (!conv.messages.length && !removeEmpty)) return;
   const { id } = conv;
-  const order = saves.get(id) ?? { started: 0, settled: 0 };
+  const order = saves.get(id) ?? { started: 0, settled: 0, pending: 0 };
   saves.set(id, order);
   const attempt = ++order.started;
+  order.pending++;
+  const previous = states.get(id);
+  if (previous?.saveError || previous?.indexError) set(id, { saving: true });
   let saveError: string | undefined;
   let indexError: string | undefined;
   try {
-    if (conv.messages.length) await saveConversation(conv);
+    if (indexOnly) await retryConversationIndex(id);
+    else if (conv.messages.length) await saveConversation(conv);
     else await deleteConversation(id);
   } catch (e) {
     const reason = errorText(e ?? "") || "Storage unavailable.";
-    if (e instanceof ChatIndexError) indexError = reason;
+    if (indexOnly || e instanceof ChatIndexError) indexError = reason;
     else saveError = reason;
     if (rethrow) throw e;
   } finally {
-    if (saves.get(id) === order && attempt > order.settled) {
-      order.settled = attempt;
-      const current = states.get(id);
-      if (current && (current.saveError !== saveError || current.indexError !== indexError)) {
-        set(id, { saveError, indexError });
+    order.pending--;
+    const current = states.get(id);
+    if (current && saves.get(id) === order) {
+      if (attempt > order.settled) order.settled = attempt;
+      else ({ saveError, indexError } = current);
+      const saving = order.pending > 0 && !!(saveError || indexError);
+      if (
+        current.saveError !== saveError ||
+        current.indexError !== indexError ||
+        !!current.saving !== saving
+      ) {
+        set(id, { saveError, indexError, saving });
       }
     }
   }
+}
+
+/** Retries the failed write without asking the model for another reply. */
+export async function retrySave(id: string): Promise<void> {
+  const state = states.get(id);
+  if ((!state?.saveError && !state?.indexError) || state.saving || running.has(id)) return;
+  await save(state.conv, { removeEmpty: true, indexOnly: !!state.indexError });
 }
 
 /** Calls `fn` after any change to any conversation; returns an unsubscribe. */

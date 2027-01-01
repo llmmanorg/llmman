@@ -37,6 +37,7 @@ import {
   editFrom,
   openConversation,
   retry,
+  retrySave,
   send,
   setMediaOptions,
   setModel,
@@ -97,7 +98,7 @@ export function ChatScreen({
   const server = active ? { name: active.name, url: active.url } : undefined;
   const models = useModels();
   const prefs = usePrefs();
-  const { conv, phase, generation, saveError, indexError } = useConversation(id);
+  const { conv, phase, generation, saveError, indexError, saving } = useConversation(id);
   const focused = useIsFocused();
   const readAloud = useReadAloud();
   // A chat goes only to the server it was had with. Opened from a link
@@ -393,6 +394,7 @@ export function ChatScreen({
   }
 
   const messages = conv?.messages ?? [];
+  const removalFailed = !!saveError && messages.length === 0;
   const lastIndex = messages.length - 1;
   // Newest first: the list is inverted so it stays pinned to the bottom.
   const reversed = [...messages].reverse();
@@ -579,16 +581,45 @@ export function ChatScreen({
             </View>
           ) : null}
           {(saveError || indexError) && !conv?.temporary ? (
-            <Text
-              accessibilityLiveRegion="polite"
-              accessibilityRole="alert"
-              style={{ color: c.danger, fontSize: font.small + 1, marginBottom: spacing.xs }}
-            >
-              {indexError
-                ? "This chat was saved, but the chat list could not be updated."
-                : "This chat could not be saved and will be lost when you close llmman."}{" "}
-              {indexError ?? saveError}
-            </Text>
+            <View style={styles.gone}>
+              <Text
+                accessibilityLiveRegion="polite"
+                accessibilityRole="alert"
+                style={{ color: c.danger, fontSize: font.small + 1, flexShrink: 1 }}
+              >
+                {removalFailed
+                  ? "This empty chat could not be removed from storage."
+                  : indexError
+                    ? "This chat was saved, but the chat list could not be updated."
+                    : "This chat could not be saved and will be lost when you close llmman."}{" "}
+                {indexError ?? saveError}
+              </Text>
+              <Pressable
+                onPress={() => void retrySave(id)}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  removalFailed
+                    ? "Retry removing empty chat"
+                    : indexError
+                      ? "Retry updating chat list"
+                      : "Retry saving chat"
+                }
+                disabled={busy || saving}
+                accessibilityState={{ disabled: busy || saving, busy: saving }}
+                hitSlop={8}
+                style={[styles.goneButton, { borderColor: c.border }]}
+              >
+                <Text
+                  style={{
+                    color: busy || saving ? c.textMuted : c.text,
+                    fontSize: font.small,
+                    fontWeight: "600",
+                  }}
+                >
+                  {removalFailed ? (saving ? "Removing…" : "Retry removal") : saving ? "Saving…" : "Retry"}
+                </Text>
+              </Pressable>
+            </View>
           ) : null}
           <Composer
             draft={draft}

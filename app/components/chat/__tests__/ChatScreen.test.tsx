@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { FlatList, Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
-import { editFrom, openConversation } from "@/lib/chatStore";
+import { editFrom, openConversation, retrySave } from "@/lib/chatStore";
 import { pickImages } from "@/lib/attachments";
 import type { Phase } from "@/lib/chatStore";
 import { importJson } from "@/lib/conversations";
@@ -49,6 +49,7 @@ jest.mock("@/lib/voice/useReadAloud", () => ({ useReadAloud: () => ({ reading: n
 
 const mockSend = jest.fn(async () => {});
 let mockPhase: Phase = "idle";
+let mockSaving = false;
 let mockSaveError: string | undefined;
 let mockIndexError: string | undefined;
 let mockConv: { id: string; server: string; model: string; messages: unknown[]; temporary?: boolean };
@@ -56,6 +57,7 @@ jest.mock("@/lib/chatStore", () => ({
   editFrom: jest.fn(),
   openConversation: jest.fn(async () => ({})),
   retry: jest.fn(),
+  retrySave: jest.fn(),
   send: (...a: unknown[]) => (mockSend as (...x: unknown[]) => Promise<void>)(...a),
   setMediaOptions: jest.fn(),
   setModel: jest.fn(),
@@ -64,6 +66,7 @@ jest.mock("@/lib/chatStore", () => ({
     conv: mockConv,
     phase: mockPhase,
     saveError: mockSaveError,
+    saving: mockSaving,
     indexError: mockIndexError,
   }),
 }));
@@ -129,6 +132,7 @@ beforeEach(() => {
   mockActive = mockServer;
   mockFocused = true;
   mockPhase = "idle";
+  mockSaving = false;
   mockSaveError = undefined;
   mockIndexError = undefined;
   mockTaskCount = 0;
@@ -370,6 +374,10 @@ describe("keeping the phone awake", () => {
 });
 
 describe("save failures", () => {
+  beforeEach(() => {
+    mockConv.messages = [{ role: "user", content: "hello", at: 1 }];
+  });
+
   const warning = "This chat could not be saved and will be lost when you close llmman.";
 
   it("shows one warning with the reason until saving succeeds", async () => {
@@ -377,9 +385,42 @@ describe("save failures", () => {
     const { rerender } = await render(<ChatScreen id="a" />);
     expect(screen.getByText(`${warning} ${mockSaveError}`)).toBeTruthy();
 
+    await fireEvent.press(screen.getByRole("button", { name: "Retry saving chat" }));
+    expect(retrySave).toHaveBeenCalledWith("a");
+    expect(mockSend).not.toHaveBeenCalled();
+
+    mockSaving = true;
+    await rerender(<ChatScreen id="a" />);
+    expect(screen.getByRole("button", { name: "Retry saving chat" }).props.accessibilityState).toMatchObject({
+      disabled: true,
+      busy: true,
+    });
+
+    mockSaving = false;
     mockSaveError = undefined;
     await rerender(<ChatScreen id="a" />);
+    expect(screen.queryByRole("button", { name: "Retry saving chat" })).toBeNull();
     expect(screen.queryByText(/This chat could not be saved|Disk full/)).toBeNull();
+  });
+
+  it("offers to retry removing an empty chat after an edit", async () => {
+    mockConv.messages = [];
+    mockSaveError = "Storage busy";
+    await render(<ChatScreen id="a" />);
+    await fireEvent.press(screen.getByRole("button", { name: "Retry removing empty chat" }));
+    expect(retrySave).toHaveBeenCalledWith("a");
+    expect(screen.getByText(/could not be removed.*Storage busy/)).toBeTruthy();
+    expect(screen.queryByText(/will be lost/)).toBeNull();
+  });
+
+  it("disables save retry while the reply is streaming", async () => {
+    mockSaveError = "Disk full";
+    mockPhase = "streaming";
+    await render(<ChatScreen id="a" />);
+    const button = screen.getByRole("button", { name: "Retry saving chat" });
+    expect(button.props.accessibilityState.disabled).toBe(true);
+    await fireEvent.press(button);
+    expect(retrySave).not.toHaveBeenCalled();
   });
 
   it("warns about the list without saying the saved chat will be lost", async () => {
@@ -387,6 +428,8 @@ describe("save failures", () => {
     await render(<ChatScreen id="a" />);
     expect(screen.getByText(/chat list could not be updated.*Index busy/)).toBeTruthy();
     expect(screen.queryByText(/will be lost/)).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "Retry updating chat list" }));
+    expect(retrySave).toHaveBeenCalledWith("a");
   });
 
   it("keeps the temporary chat notice without a save warning", async () => {
@@ -395,6 +438,7 @@ describe("save failures", () => {
     await render(<ChatScreen id="a" />);
     expect(screen.getByText(/Temporary chat: not saved/)).toBeTruthy();
     expect(screen.queryByText(warning, { exact: false })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry saving chat" })).toBeNull();
   });
 });
 
