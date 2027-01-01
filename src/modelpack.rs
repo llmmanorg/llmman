@@ -1517,6 +1517,20 @@ pub fn with_projector_caps(
     caps
 }
 
+/// What a stored model can do, as `/api/show` and `llmman show` list it: what
+/// its manifest says ([`capabilities`]), corrected by the headers of its
+/// projector and weights and by its chat template.
+pub fn stored_capabilities(
+    store: &OciStore,
+    manifest: &crate::storage::oci::Manifest,
+    projector: Option<&crate::gguf::Info>,
+    gguf: Option<&crate::gguf::Info>,
+    template: Option<&str>,
+) -> Vec<String> {
+    let caps = with_projector_caps(capabilities(store, manifest), projector);
+    model_capabilities(caps, gguf, template)
+}
+
 /// Whether the manifest holds a companion mmproj layer, extracted or not.
 pub fn has_projector_layer(manifest: &crate::storage::oci::Manifest) -> bool {
     gguf_layers(manifest).is_some_and(|(_, mmproj)| mmproj.is_some())
