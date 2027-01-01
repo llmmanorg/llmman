@@ -75,6 +75,7 @@ export const MessageView = memo(function MessageView({
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
   const [hover, setHover] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [details, setDetails] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [modifyOpen, setModifyOpen] = useState(false);
@@ -85,10 +86,14 @@ export const MessageView = memo(function MessageView({
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
-  // The web shows a message's actions on hover.
+  // The web shows a message's actions on hover or while one has focus.
   const hoverProps = web
     ? { onPointerEnter: () => setHover(true), onPointerLeave: () => setHover(false) }
     : {};
+  // Hidden buttons take no taps: a touch screen has no hover to show them first.
+  const reveal = (visible: boolean) =>
+    ({ opacity: visible ? 1 : 0, pointerEvents: visible ? "auto" : "none" }) as const;
+  const focusProps = { onFocus: () => setFocused(true), onBlur: () => setFocused(false) };
 
   if (message.role === "user") {
     const userActions: SheetAction[] = [
@@ -173,12 +178,13 @@ export const MessageView = memo(function MessageView({
           </Pressable>
         ) : null}
         {web ? (
-          // Kept in the layout, shown on hover, so the list does not jump.
-          <View style={[styles.userActions, { opacity: hover || copied ? 1 : 0 }]}>
+          // Kept in the layout, shown on hover or focus, so the list does not jump.
+          <View style={[styles.userActions, reveal(hover || focused || copied)]}>
             <Action
               label={copied ? "Copied" : "Copy"}
               icon={{ ios: "doc.on.doc", android: "content_copy" }}
               onPress={() => void copy()}
+              {...focusProps}
               done={copied}
             />
             {onEdit ? (
@@ -186,6 +192,7 @@ export const MessageView = memo(function MessageView({
                 label="Edit"
                 icon={{ ios: "square.and.pencil", android: "edit_square" }}
                 onPress={onEdit}
+                {...focusProps}
               />
             ) : null}
           </View>
@@ -222,7 +229,9 @@ export const MessageView = memo(function MessageView({
 
   const status = live && phase === "loading-model" ? `Loading ${modelName || "the model"}…` : null;
   const thinking = live && phase === "thinking" && !message.reasoning;
-  const shown = !live && (last || hover);
+  const shown = !live && (last || hover || focused);
+  const footer =
+    !live && (message.stopped || message.finishReason === "length" || (!message.error && (web || shown)));
   const replyActions: SheetAction[] = [
     ...(message.content
       ? [
@@ -345,7 +354,7 @@ export const MessageView = memo(function MessageView({
           ) : null}
         </View>
       ) : null}
-      {(shown && !message.error) || (!live && (message.stopped || message.finishReason === "length")) ? (
+      {footer ? (
         <View style={styles.footer}>
           {message.stopped ? (
             <Text style={[styles.note, styles.shrink, { color: c.textMuted }]}>
@@ -360,60 +369,70 @@ export const MessageView = memo(function MessageView({
               {onContinue && !live ? <TextButton label="Continue" onPress={onContinue} /> : null}
             </>
           ) : null}
-          {message.content && shown ? (
-            <Action
-              label={copied ? "Copied" : "Copy reply"}
-              icon={{ ios: "doc.on.doc", android: "content_copy" }}
-              onPress={() => void copy()}
-              done={copied}
-            />
-          ) : null}
-          {media && shown ? (
-            saved ? (
-              <Text style={[styles.note, { color: c.textMuted }]}>{saved}</Text>
-            ) : (
-              <Action
-                label={web ? "Download" : "Save"}
-                icon={
-                  web
-                    ? { ios: "arrow.down.to.line", android: "download" }
-                    : { ios: "square.and.arrow.down", android: "download" }
-                }
-                onPress={save}
-              />
-            )
-          ) : null}
-          {message.content && onRead && shown ? (
-            <Action
-              label={reading ? "Stop reading" : "Read aloud"}
-              icon={
-                reading
-                  ? { ios: "speaker.slash", android: "volume_off" }
-                  : { ios: "speaker.wave.2", android: "volume_up" }
-              }
-              onPress={onRead}
-            />
-          ) : null}
-          {message.content && onShare && shown ? (
-            <Action
-              label="Share"
-              icon={{ ios: "square.and.arrow.up", android: "ios_share" }}
-              onPress={onShare}
-            />
-          ) : null}
-          {onRetry && shown ? (
-            <Action
-              label="Regenerate"
-              icon={{ ios: "arrow.clockwise", android: "refresh" }}
-              onPress={onRetry}
-            />
-          ) : null}
-          {message.content && onModify && shown ? (
-            <Action
-              label="Modify response"
-              icon={{ ios: "slider.horizontal.3", android: "tune" }}
-              onPress={() => setModifyOpen(true)}
-            />
+          {!message.error && (web || shown) ? (
+            <View testID="reply-actions" style={[styles.footerActions, reveal(shown)]}>
+              {message.content ? (
+                <Action
+                  label={copied ? "Copied" : "Copy reply"}
+                  icon={{ ios: "doc.on.doc", android: "content_copy" }}
+                  onPress={() => void copy()}
+                  {...focusProps}
+                  done={copied}
+                />
+              ) : null}
+              {media ? (
+                saved ? (
+                  <Text style={[styles.note, { color: c.textMuted }]}>{saved}</Text>
+                ) : (
+                  <Action
+                    label={web ? "Download" : "Save"}
+                    icon={
+                      web
+                        ? { ios: "arrow.down.to.line", android: "download" }
+                        : { ios: "square.and.arrow.down", android: "download" }
+                    }
+                    onPress={save}
+                    {...focusProps}
+                  />
+                )
+              ) : null}
+              {message.content && onRead ? (
+                <Action
+                  label={reading ? "Stop reading" : "Read aloud"}
+                  icon={
+                    reading
+                      ? { ios: "speaker.slash", android: "volume_off" }
+                      : { ios: "speaker.wave.2", android: "volume_up" }
+                  }
+                  onPress={onRead}
+                  {...focusProps}
+                />
+              ) : null}
+              {message.content && onShare ? (
+                <Action
+                  label="Share"
+                  icon={{ ios: "square.and.arrow.up", android: "ios_share" }}
+                  onPress={onShare}
+                  {...focusProps}
+                />
+              ) : null}
+              {onRetry ? (
+                <Action
+                  label="Regenerate"
+                  icon={{ ios: "arrow.clockwise", android: "refresh" }}
+                  onPress={onRetry}
+                  {...focusProps}
+                />
+              ) : null}
+              {message.content && onModify ? (
+                <Action
+                  label="Modify response"
+                  icon={{ ios: "slider.horizontal.3", android: "tune" }}
+                  onPress={() => setModifyOpen(true)}
+                  {...focusProps}
+                />
+              ) : null}
+            </View>
           ) : null}
           {label && shown ? (
             <Text style={[styles.note, styles.shrink, { color: c.textMuted }]} numberOfLines={1}>
@@ -431,17 +450,23 @@ function Action({
   label,
   icon,
   onPress,
+  onFocus,
+  onBlur,
   done = false,
 }: {
   label: string;
   icon: IconName;
   onPress: () => void;
+  onFocus: () => void;
+  onBlur: () => void;
   done?: boolean;
 }) {
   const c = useTheme();
   return (
     <Pressable
       onPress={onPress}
+      onFocus={onFocus}
+      onBlur={onBlur}
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={8}
@@ -628,6 +653,7 @@ const styles = StyleSheet.create({
     marginLeft: -6,
   },
   action: { width: 30, height: 30, borderRadius: 8, alignItems: "center", justifyContent: "center" },
+  footerActions: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
   userActions: { flexDirection: "row", gap: spacing.xs, marginRight: -6 },
   note: { fontSize: font.small },
   shrink: { flexShrink: 1 },
