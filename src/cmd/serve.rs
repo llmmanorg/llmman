@@ -438,7 +438,7 @@ struct ModelManager {
     pending_loads: usize,
 }
 
-/// A pooling GGUF scores documents or produces vectors. Neither mode generates text.
+/// A pooling model scores documents or produces vectors. Neither mode generates text.
 #[derive(Clone, Copy)]
 enum Pooling {
     Embed,
@@ -509,7 +509,7 @@ struct RunningModel {
     context_window: Option<u32>,
     /// A decision model: refuses what [`Task::refuse_decision`] says.
     decision: bool,
-    /// A GGUF with a pooling type (see [`Task::refuse_embedding`]).
+    /// An embedding model or reranker (see [`Task::refuse_embedding`]).
     pooling: Option<Pooling>,
     /// `minimal` and `low` get a thinking budget (`openai::apply_effort_budget`):
     /// llama-server, the model's own template, which thinks without levels,
@@ -3039,28 +3039,60 @@ async fn resolve_target(
     };
     let digest = desc.digest;
 
-    if mounted.is_none() {
+    let (model_path, safetensors) = if let Some(m) = mounted {
+        let path = m.resolve()?;
+        let kind = match &path {
+            ModelPath::SafeTensors(dir) => Some(crate::modelpack::dir_safetensors_capability(dir)),
+            _ => None,
+        };
+        (path, kind)
+    } else {
+        use crate::modelpack::ModelFormat;
+
         let store_path = state.0.store_path.clone();
-        let load_ref_owned = load_ref.clone();
-        let stored_fmt = tokio::task::spawn_blocking(move || {
-            crate::modelpack::stored_format(&store_path, &load_ref_owned)
+        let cache_path = state.0.cache_path.clone();
+        let digest = digest.clone();
+        let (format, resolved) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let store = OciStore::open(&store_path)?;
+            let manifest = store.read_manifest(&digest)?;
+            let format = crate::modelpack::stored_manifest_format(&store, &manifest);
+            // Listing reads only a bounded prefix of compressed layers. Serving
+            // needs the whole tree anyway, so inspect exactly the files placed.
+            let resolved = if format == Some(ModelFormat::SafeTensors) {
+                let tree = crate::modelpack::extract_safetensors_dir(
+                    store.root(),
+                    &cache_path,
+                    &digest,
+                    &manifest,
+                )?;
+                let kind = tree.capability();
+                Some((ModelPath::SafeTensors(tree.dir), Some(kind)))
+            } else {
+                None
+            };
+            Ok((format, resolved))
         })
         .await
-        .context("format probe task panicked")?;
-        if matches!(stored_fmt, Ok(crate::modelpack::ModelFormat::OpenVino)) {
+        .context("format probe task panicked")?
+        .with_context(|| format!("resolve model {model_ref}"))?;
+        if format == Some(ModelFormat::OpenVino) {
             return Err(openvino_refusal(task, model_ref));
         }
-    }
-    let model_path = match mounted {
-        Some(m) => m.resolve()?,
-        None => resolve_model(&state.0.store_path, &state.0.cache_path, &load_ref)
-            .with_context(|| format!("resolve model {model_ref}"))?,
+        match resolved {
+            Some(model) => model,
+            None => (
+                resolve_model(&state.0.store_path, &state.0.cache_path, &load_ref)
+                    .with_context(|| format!("resolve model {model_ref}"))?,
+                None,
+            ),
+        }
     };
     if let ModelPath::OpenVino(_) = &model_path {
         return Err(openvino_refusal(task, model_ref));
     }
-    // Only llama-server serves `/infill`, and only a GGUF goes to it.
-    if task == Task::Infill && !matches!(model_path, ModelPath::Gguf(..)) {
+    // Give a pooling model the same refusal cold as when already loaded.
+    let embeds = safetensors == Some(crate::modelpack::CAPABILITY_EMBEDDING);
+    if task == Task::Infill && !embeds && !matches!(model_path, ModelPath::Gguf(..)) {
         return Err(openai::infill_unsupported(model_ref));
     }
     // Before anything is evicted or spawned.
@@ -3075,21 +3107,18 @@ async fn resolve_target(
         _ => None,
     };
     let trained_ctx = gguf_info.as_ref().and_then(gguf_trained_ctx);
-    // `Some` marks an embedding model; see embedding_model_ctx.
+    // Only GGUF uses llama-server embedding flags and context.
     let embedding_ctx = gguf_info.as_ref().and_then(embedding_model_ctx);
     let reranker = gguf_info.as_ref().is_some_and(|info| info.is_reranker());
-    let pooling = embedding_ctx.map(|_| {
-        if reranker {
-            Pooling::Rerank
-        } else {
-            Pooling::Embed
-        }
-    });
-    // Both refused before anything is evicted or spawned.
-    let decision = match &model_path {
-        ModelPath::SafeTensors(dir) => crate::modelpack::dir_is_decision(dir),
-        _ => gguf_info.as_ref().is_some_and(|info| info.is_decision()),
+    let pooling = if reranker {
+        Some(Pooling::Rerank)
+    } else if embeds || embedding_ctx.is_some() {
+        Some(Pooling::Embed)
+    } else {
+        None
     };
+    let decision = safetensors == Some(crate::modelpack::CAPABILITY_DECISION)
+        || gguf_info.as_ref().is_some_and(|info| info.is_decision());
     // a speech-LM decoder (Nemotron Transcribe) is only known by the audio encoder stored beside it
     let speech_lm = match (&model_path, mounted) {
         (ModelPath::Gguf(..), None) => crate::modelpack::resolve_audio_encoder(
