@@ -10,10 +10,15 @@ export function useScreenReader(): boolean {
     // The web has no long press menu, and isScreenReaderEnabled() always says yes there.
     if (Platform.OS === "web") return;
     let mounted = true;
+    let changed = false;
     void AccessibilityInfo.isScreenReaderEnabled().then((enabled) => {
+      // A change event may arrive while the initial query is in flight; its value is newer.
+      if (mounted && !changed) setOn(enabled);
+    });
+    const sub = AccessibilityInfo.addEventListener("screenReaderChanged", (enabled) => {
+      changed = true;
       if (mounted) setOn(enabled);
     });
-    const sub = AccessibilityInfo.addEventListener("screenReaderChanged", setOn);
     return () => {
       mounted = false;
       sub.remove();

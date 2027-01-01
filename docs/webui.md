@@ -45,8 +45,9 @@ start another chat or open another page.
   _truncated_ note. Under a reply: Copy, Read aloud, Share, Regenerate and
   _Modify response_ (Shorter, Longer, Simpler, More professional, More casual,
   sent as a follow-up, so the earlier reply stays). On a phone the newest
-  reply shows these buttons; an earlier reply keeps them in its long press
-  menu, with a _More actions_ button when a screen reader is on.
+  reply shows these buttons; an earlier reply keeps only the actions available
+  for that reply, without _Modify response_, in its long press menu, with a
+  _More actions_ button when a screen reader is on.
 
   HTTP and HTTPS addresses in replies become links. Balanced parentheses
   stay in the address, and Markdown links like `<https://example.com>`
