@@ -89,6 +89,33 @@ Send a few requests to a model and wait ~30–45 seconds (Prometheus scrapes eve
   known only for `llama-server` (absent when no positive slot count is known or
   on other engines).
 
+## Alert rules
+
+`alerts.yml` defines five example Prometheus alert rules (loaded via
+`rule_files` in `prometheus.yml`):
+
+- **`LlmmanTargetDown`:** target unreachable for 1 minute.
+- **`LlmmanDeadBackend`:** a loaded model's backend process exited while
+  still marked loaded (`llmman_model_up == 0` for 30 seconds).
+- **`LlmmanHighFailedRequestShare`:** more than 5% of inference requests failed
+  or were rejected over 5 minutes (for 2 minutes).
+- **`LlmmanModelLoadOomRetries`:** `llmman_model_load_oom_retries_total`
+  increased in the last 15 minutes (for example `ctx_shrink`, which loads the
+  model with a smaller context than configured).
+- **`LlmmanSchedulingQueueFull`:** requests rejected with `503` because
+  `LLMMAN_MAX_QUEUE` was full in the last 5 minutes.
+
+View active rules and alerts in Prometheus at `http://127.0.0.1:9090/rules`
+and `http://127.0.0.1:9090/alerts`. No Alertmanager container is included; add
+an `alerting:` section to `prometheus.yml` to route notifications externally.
+
+Validate rule syntax locally with:
+
+```sh
+docker run --rm -v "$PWD/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+  --entrypoint promtool prom/prometheus:v3.17.0 check rules /etc/prometheus/alerts.yml
+```
+
 ## Stop and clean up
 
 ```sh

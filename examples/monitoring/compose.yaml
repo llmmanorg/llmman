@@ -11,6 +11,7 @@ services:
       - "--storage.tsdb.path=/prometheus"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
       # Uncomment for authenticated HTTPS scrapes (keep secrets outside git):
       # - /path/to/llmman_api_key:/etc/prometheus/llmman_api_key:ro
       # - /path/to/ca.pem:/etc/prometheus/ca.pem:ro

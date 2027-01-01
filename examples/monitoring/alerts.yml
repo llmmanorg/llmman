@@ -1,0 +1,48 @@
+groups:
+  - name: llmman
+    rules:
+      - alert: LlmmanTargetDown
+        expr: up{job="llmman"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "llmman target {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} (job={{ $labels.job }}) for more than 1 minute."
+
+      - alert: LlmmanDeadBackend
+        expr: llmman_model_up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dead backend for {{ $labels.model }}"
+          description: "The {{ $labels.engine }} backend process for {{ $labels.model }} on {{ $labels.instance }} exited while still marked loaded."
+
+      - alert: LlmmanHighFailedRequestShare
+        expr: >-
+          sum by (instance) (rate(llmman_inference_requests_total{outcome=~"failed|rejected"}[5m]))
+          / sum by (instance) (rate(llmman_inference_requests_total[5m]))
+          > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High failed request share on {{ $labels.instance }}"
+          description: "{{ $value | humanizePercentage }} of inference requests on {{ $labels.instance }} failed or were rejected over the last 5 minutes."
+
+      - alert: LlmmanModelLoadOomRetries
+        expr: increase(llmman_model_load_oom_retries_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Out-of-memory retries for {{ $labels.model }}"
+          description: "{{ $labels.model }} retried loading after an out-of-memory failure (strategy={{ $labels.strategy }}, instance={{ $labels.instance }}) in the last 15 minutes."
+
+      - alert: LlmmanSchedulingQueueFull
+        expr: increase(llmman_scheduling_rejections_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scheduling queue rejecting requests on {{ $labels.instance }}"
+          description: "llmman on {{ $labels.instance }} returned 503 due to a full scheduling queue (LLMMAN_MAX_QUEUE) in the last 5 minutes."
