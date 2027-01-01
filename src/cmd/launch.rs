@@ -156,6 +156,13 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
         None => args,
     };
     let provider = providers::provider_flag(args.provider.as_deref())?;
+    if let Some(hint) = prompt_as_provider(args, provider, |id| {
+        crate::config::configured_providers()
+            .iter()
+            .any(|p| p.id == id)
+    }) {
+        anyhow::bail!(hint);
+    }
     let overflow = crate::hybrid::overflow_flags(
         args.overflow_provider.as_deref(),
         args.overflow_model.as_deref(),
@@ -253,6 +260,27 @@ pub fn run(args: &LaunchArgs) -> anyhow::Result<()> {
     hdrm::stop();
     models::finish();
     launched
+}
+
+/// What to type instead, when `provider` is a prompt: `-p "a prompt"` before
+/// `--`, where `-p` is llmman's `--provider`. Only a name llmman.conf defines
+/// (`configured`) can hold a space.
+fn prompt_as_provider(
+    args: &LaunchArgs,
+    provider: Option<&str>,
+    configured: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let prompt = provider.filter(|p| p.contains(char::is_whitespace) && !configured(p))?;
+    let name = args.integration.as_deref()?;
+    let model = match args.model.as_deref().map(str::trim) {
+        Some(model) if !model.is_empty() => format!(" --model {model}"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "\"{prompt}\" is not a provider. Before --, -p means --provider.\n\
+         To pass -p to {name}, put it after --, and keep other flags before it:\n  \
+         llmman launch {name}{model} -- -p \"{prompt}\""
+    ))
 }
 
 /// `args` with `[launch.<name>]` from llmman.conf filled in for the flags
@@ -2215,6 +2243,34 @@ mod tests {
         assert!(check(Some(&none), "low")
             .unwrap_err()
             .contains("does not think"));
+    }
+
+    #[test]
+    fn a_prompt_given_as_the_provider_is_explained() {
+        let hint = |argv: &[&str]| {
+            let args = launch_args(argv);
+            prompt_as_provider(&args, args.provider.as_deref(), |id| id == "my provider")
+        };
+        assert_eq!(
+            hint(&[
+                "claude",
+                "--model",
+                "qwen3.8",
+                "-p",
+                "Explain this repository"
+            ])
+            .unwrap(),
+            "\"Explain this repository\" is not a provider. Before --, -p means --provider.\n\
+             To pass -p to claude, put it after --, and keep other flags before it:\n  \
+             llmman launch claude --model qwen3.8 -- -p \"Explain this repository\""
+        );
+        assert!(hint(&["claude", "-p", "say hi"])
+            .unwrap()
+            .ends_with("llmman launch claude -- -p \"say hi\""));
+        assert_eq!(hint(&["claude", "-p", "openai"]), None);
+        assert_eq!(hint(&["claude", "-p", "my provider"]), None);
+        assert_eq!(hint(&["claude", "--", "-p", "say hi"]), None);
+        assert_eq!(hint(&["claude"]), None);
     }
 
     #[test]
