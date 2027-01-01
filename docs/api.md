@@ -709,6 +709,10 @@ route, and any other provider is a `501`: a generation there could cost money.
 A hybrid pair is counted on its local half unless the request is pinned to the
 hosted one.
 
+Gemini's `countTokens` answers `{"totalTokens": 123}`. A llama-server with that
+route counts it the same way; any other backend, a provider included, generates
+one token to report the count. A hybrid pair is routed as for a generation.
+
 ## llmman's own API
 
 `/llmman/...` is llmman's own API, not a compatibility surface: no

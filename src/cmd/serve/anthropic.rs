@@ -13,23 +13,20 @@
 use anyhow::{anyhow, Context};
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use reqwest::Client;
 
 use super::apierror::Checked;
 use super::hybrid::{request_pin, send_with_hybrid_fallback};
-use super::openai::{apply_default_repeat_penalty, local_engine};
-use super::relay::{
-    convert_upstream, relay_rewriting_model, relay_stream_rewriting_model, send_proxied,
-};
+use super::openai::apply_default_repeat_penalty;
+use super::relay::{convert_upstream, relay_rewriting_model, relay_stream_rewriting_model};
 use super::sched::{begin_activity, ActivityGuard};
 use super::websearch::{self, Searching};
 use super::{
-    aggregation, backend_wire_model, chat_body, ensure_model_for, repeat_penalty_applies,
-    send_chat_completion, token_count, AppError, AppState, ChatUpstream, Engine, LoadOptions,
-    Target, Task, CHAT_INPUT_TOKENS_ROUTE,
+    aggregation, backend_wire_model, chat_body, count_on_route, engine_count, ensure_model_for,
+    repeat_penalty_applies, send_chat_completion, token_count, AppError, AppState, LoadOptions,
+    Target, Task,
 };
 use crate::hybrid::{split_ref, Reply, Side};
 use crate::wire::anthropic::{COUNT_TOKENS_ROUTE, MESSAGES_ROUTE};
@@ -166,29 +163,19 @@ pub(super) async fn count_tokens_on(
         .map_err(|e| AppError(e, StatusCode::BAD_REQUEST))?;
     let count = |tokens: u64| axum::Json(serde_json::json!({ "input_tokens": tokens }));
 
-    let own_route = if matches!(target, Target::Peer(_)) {
+    let own = if matches!(target, Target::Peer(_)) {
         counted["model"] = wire_model.clone().into();
         // The search offered is this node's, as for the message itself.
         if let Some(serde_json::Value::Array(tools)) = counted.get_mut("tools") {
             tools.retain(|tool| tool.get("input_schema").is_some());
         }
-        Some((COUNT_TOKENS_ROUTE, &counted))
-    } else if local_engine(state, &target).await == Some(Engine::LlamaServer) {
-        Some((CHAT_INPUT_TOKENS_ROUTE, &chat_req))
+        count_on_route(client, &target, COUNT_TOKENS_ROUTE, &counted).await?
     } else {
-        None
+        engine_count(state, &target, &chat_req).await?
     };
-    if let Some((route, request)) = own_route {
-        let body = serde_json::to_vec(request).context("serialize count request")?;
-        let json =
-            HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
-        let resp = send_proxied(client, &target, route, &json, body.into()).await?;
-        if resp.status() != StatusCode::NOT_FOUND {
-            let body = chat_body(&target, ChatUpstream::relay(resp)).await?;
-            let tokens = token_count(&target, body, "/input_tokens").await?;
-            drop(activity);
-            return Ok(count(tokens).into_response());
-        }
+    if let Some(tokens) = own {
+        drop(activity);
+        return Ok(count(tokens).into_response());
     }
 
     chat_req["max_tokens"] = 1.into();

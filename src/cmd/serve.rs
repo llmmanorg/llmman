@@ -4112,6 +4112,41 @@ async fn token_count(target: &Target, body: ChatBody, pointer: &str) -> Result<u
         })
 }
 
+/// The `input_tokens` of `target`'s own count `route` for `request`; `None`
+/// if it has no such route.
+async fn count_on_route<T: Serialize + ?Sized>(
+    client: &Client,
+    target: &Target,
+    route: &str,
+    request: &T,
+) -> Result<Option<u64>, AppError> {
+    let body = serde_json::to_vec(request).context("serialize count request")?;
+    let json = HeaderMap::from_iter([(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    )]);
+    let resp = relay::send_proxied(client, target, route, &json, body.into()).await?;
+    if resp.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body = chat_body(target, ChatUpstream::relay(resp)).await?;
+    token_count(target, body, "/input_tokens").await.map(Some)
+}
+
+/// The prompt tokens of a chat completion, counted by llama-server without
+/// generating anything; `None` for any other target, or a llama-server too
+/// old to have the route.
+async fn engine_count<T: Serialize + ?Sized>(
+    state: &AppState,
+    target: &Target,
+    chat_req: &T,
+) -> Result<Option<u64>, AppError> {
+    if openai::local_engine(state, target).await != Some(Engine::LlamaServer) {
+        return Ok(None);
+    }
+    count_on_route(&state.0.client, target, CHAT_INPUT_TOKENS_ROUTE, chat_req).await
+}
+
 /// POSTs one OpenAI chat-completion request to `target` in the wire it
 /// speaks and returns the answer OpenAI-shaped.
 ///
@@ -4287,8 +4322,8 @@ async fn retry_merging_roles<T: Serialize + ?Sized>(
 /// POSTs oai_req to url and returns the still-streaming, OpenAI-shaped
 /// body, converting a non-2xx status into an AppError carrying the
 /// backend's error body.
-/// The *only* function that actually sends an `OAIChatRequest` to
-/// llama-server — every caller (`collect_completion` and `stream_ollama`)
+/// The *only* function that has llama-server answer an `OAIChatRequest`
+/// ([`engine_count`] only counts one) — every caller (`collect_completion` and `stream_ollama`)
 /// goes through this one function, which is what lets
 /// `apply_default_repeat_penalty_typed` above resolve `repeat_penalty`
 /// exactly once instead of at every construction site.
