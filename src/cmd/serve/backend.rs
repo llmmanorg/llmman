@@ -266,6 +266,11 @@ pub(super) struct Tail {
     relays: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Told when llama-server says that not everything fits in memory.
     short_of_memory: tokio::sync::Notify,
+    /// Set once any line the engine wrote reads as an out-of-memory error.
+    /// Kept past the tail's last lines on purpose: vLLM prints its refusal
+    /// and then a long traceback, so the line that says it scrolls away
+    /// before the error is built (issue #1180).
+    oom: std::sync::atomic::AtomicBool,
 }
 
 /// Starts what llama-server logs before it moves layers to the CPU or cuts
@@ -311,10 +316,21 @@ impl Tail {
         if line.contains(LLAMA_DOES_NOT_FIT) {
             self.short_of_memory.notify_one();
         }
+        // Checked per line, not from the kept tail: an engine's OOM line can
+        // be long gone by the time the load fails (issue #1180).
+        if super::config::looks_like_oom(line) {
+            self.oom.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if MemoryReport::reads(line) {
             let mut report = self.memory.lock().unwrap_or_else(|e| e.into_inner());
             report.read(line);
         }
+    }
+
+    /// Whether the engine ever said it ran out of memory, even when that
+    /// line has since scrolled past the kept tail.
+    pub(super) fn saw_oom(&self) -> bool {
+        self.oom.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The memory the engine said it took, if it said so.
@@ -1681,6 +1697,13 @@ pub(super) fn failed_for_memory(e: &anyhow::Error) -> bool {
     !e.is::<LoadTimedOut>() && super::config::looks_like_oom(&e.to_string())
 }
 
+/// [`failed_for_memory`], or the engine said so in a line that is no longer
+/// among the last ones the error quotes: vLLM prints a long traceback after
+/// its refusal. A load that was only slow is neither.
+pub(super) fn ran_out_of_memory(e: &anyhow::Error, tail: Option<&OutputTail>) -> bool {
+    failed_for_memory(e) || (!e.is::<LoadTimedOut>() && tail.is_some_and(|t| t.saw_oom()))
+}
+
 /// The last `max` lines of `tail` on one line, `None` when there are none.
 fn last_output(tail: Option<&OutputTail>, max: usize) -> Option<String> {
     let tail = tail?;
@@ -2133,6 +2156,21 @@ sched_reserve:      CUDA0 compute buffer size =    20.00 MiB";
         assert!(failed_for_memory(&anyhow!(line)));
         let slow = LoadTimedOut::new(1, Duration::from_secs(1200), Some(line));
         assert!(!failed_for_memory(&slow.into()));
+    }
+
+    #[test]
+    fn an_out_of_memory_line_counts_after_it_left_the_tail_but_not_for_a_slow_load() {
+        let tail = OutputTail::default();
+        let died = anyhow!("inference server exited");
+        assert!(!ran_out_of_memory(&died, Some(&tail)));
+        tail.push("torch.OutOfMemoryError: CUDA out of memory.".into());
+        for n in 0..1000 {
+            tail.push(format!("  File \"engine.py\", line {n}"));
+        }
+        assert!(!last_output(Some(&tail), 1000).unwrap().contains("memory"));
+        assert!(ran_out_of_memory(&died, Some(&tail)));
+        let slow = LoadTimedOut::new(1, Duration::from_secs(1200), None);
+        assert!(!ran_out_of_memory(&slow.into(), Some(&tail)));
     }
 
     #[test]

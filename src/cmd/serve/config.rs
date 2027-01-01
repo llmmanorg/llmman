@@ -584,10 +584,10 @@ pub(super) fn next_ctx_size_after_oom(current: u32) -> Option<u32> {
 
 /// True if `detail` (a failed load's stderr tail, or an error message)
 /// looks like a memory-allocation failure rather than some other startup
-/// error. Matched against known ggml/llama.cpp allocator log phrasings —
-/// deliberately specific rather than one broad substring, since
-/// misclassifying an unrelated failure as OOM would burn several slow
-/// retries before surfacing the real error.
+/// error. Matched against known allocator log phrasings — ggml/llama.cpp
+/// and vLLM's startup refusal — deliberately specific rather than one broad
+/// substring, since misclassifying an unrelated failure as OOM would burn
+/// several slow retries before surfacing the real error.
 pub(super) fn looks_like_oom(detail: &str) -> bool {
     let d = detail.to_ascii_lowercase();
     [
@@ -597,6 +597,11 @@ pub(super) fn looks_like_oom(detail: &str) -> bool {
         "insufficient memory",
         "cudamalloc failed",
         "std::bad_alloc",
+        // vLLM refuses to start rather than fitting: "Free memory on device
+        // cuda:0 (…/… GiB) on startup is less than desired GPU memory
+        // utilization (…)". Its traceback scrolls past the kept tail, so the
+        // per-line check in the tail relay relies on this too.
+        "is less than desired gpu memory utilization",
     ]
     .iter()
     .any(|needle| d.contains(needle))
@@ -1012,6 +1017,8 @@ mod tests {
             "CUDA error: out of memory",
             "terminate called after throwing an instance of 'std::bad_alloc'",
             "cudaMalloc failed: out of memory",
+            // vLLM's startup refusal, as docs/backends.md quotes it.
+            "ValueError: Free memory on device cuda:0 (111.64/121.89 GiB) on startup is less than desired GPU memory utilization (0.92, 112.14 GiB)",
         ] {
             assert!(looks_like_oom(msg), "expected OOM match for {msg:?}");
         }
