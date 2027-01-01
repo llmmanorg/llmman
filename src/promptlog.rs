@@ -536,6 +536,7 @@ mod tests {
             "/v1/embeddings",
             "/api/pull",
             "/v1/responses/input_tokens",
+            "/v1/messages/count_tokens",
         ] {
             assert!(!is_generation_route(r), "{r}");
         }

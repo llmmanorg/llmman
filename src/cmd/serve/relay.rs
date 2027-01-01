@@ -33,7 +33,7 @@ use crate::wire::LineConverter;
 /// POSTs `body` to `route` on `target` with the caller's `content-type`;
 /// the request half of every `proxy*` helper. A local chat template that
 /// refuses adjacent same-role messages is asked again with them merged.
-async fn send_proxied(
+pub(super) async fn send_proxied(
     client: &Client,
     target: &Target,
     route: &str,

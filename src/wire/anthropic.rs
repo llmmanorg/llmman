@@ -17,6 +17,9 @@ use crate::reasoning::{
 /// The generating Messages route, appended to a provider's base URL.
 pub const MESSAGES_ROUTE: &str = "/v1/messages";
 
+/// The token count of a Messages request, which generates nothing.
+pub const COUNT_TOKENS_ROUTE: &str = "/v1/messages/count_tokens";
+
 /// The API version every request declares. Features arrive as
 /// `anthropic-beta` headers, which a `/v1/messages` caller sends itself.
 pub const VERSION: &str = "2023-06-01";

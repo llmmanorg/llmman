@@ -1063,6 +1063,7 @@ mod tests {
 
     use super::super::test_support::{mock_peer, node as named, running_model_fixture, test_inner};
     use super::super::Inner;
+    use super::super::{anthropic::handle_anthropic_count_tokens, apierror::Checked};
 
     const M: &str = "docker.io/ai/m:latest";
 
@@ -1505,6 +1506,16 @@ mod tests {
         tokio::time::timeout(limit, over)
             .await
             .expect("the start ends");
+    }
+
+    #[tokio::test]
+    async fn a_busy_pairs_token_count_is_not_sent_to_a_peer() {
+        let (state, seen) = full_beside(busy_node(0, Some(4), Some(4096)), 2).await;
+        let pair = format!("llmman.hybrid/{M},anthropic/m");
+        let body = serde_json::json!({ "model": pair, "messages": [] }).to_string();
+        let (state, body) = (axum::extract::State(state), Checked(body.into()));
+        let _ = handle_anthropic_count_tokens(state, HeaderMap::new(), body).await;
+        assert!(seen.lock().await.is_empty(), "the count left this node");
     }
 
     #[tokio::test]
