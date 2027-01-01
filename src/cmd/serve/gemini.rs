@@ -14,8 +14,8 @@ use super::sched::{begin_activity, ActivityGuard};
 use super::stream::bytes_to_lines;
 use super::types::OAIChatRequest;
 use super::{
-    aggregation, backend_wire_model, post_chat, token_count, AppError, AppState, LoadOptions,
-    Target,
+    aggregation, backend_wire_model, engine_count, post_chat, token_count, AppError, AppState,
+    LoadOptions, Target,
 };
 use crate::hybrid::Reply;
 use crate::wire::gemini::{
@@ -148,10 +148,9 @@ async fn answer_gemini(
 }
 
 /// One backend chat completion for any Gemini method. The backend always
-/// streams; `generateContent` folds that into one object, and
-/// `countTokens` asks for one unstreamed token and reports the backend's
-/// own `prompt_tokens` (exact for its tokenizer and template; the prefill
-/// stays in llama-server's prompt cache for the generation that follows).
+/// streams; `generateContent` folds that into one object. `countTokens` is
+/// [`engine_count`]; a backend without that is asked for one unstreamed
+/// token, and its own `prompt_tokens` is the count.
 async fn gemini_request_to(
     state: &AppState,
     req: &GeminiRequest,
@@ -167,6 +166,11 @@ async fn gemini_request_to(
     if method == GeminiMethod::CountTokens {
         oai.stream = false;
         oai.stream_options = None;
+        oai.max_tokens = None;
+        if let Some(total) = engine_count(state, &target, &oai).await? {
+            drop(activity);
+            return Ok(total_tokens(total));
+        }
         oai.max_tokens = Some(1);
     }
     let resp = post_chat(&state.0.client, &target, &mut oai).await?;
@@ -209,9 +213,14 @@ async fn gemini_request_to(
         GeminiMethod::CountTokens => {
             let total = token_count(&target, resp, "/usage/prompt_tokens").await?;
             drop(activity);
-            Ok(Json(serde_json::json!({"totalTokens": total})).into_response())
+            Ok(total_tokens(total))
         }
     }
+}
+
+/// The answer of `countTokens`.
+fn total_tokens(total: u64) -> Response {
+    Json(serde_json::json!({"totalTokens": total})).into_response()
 }
 
 /// Server-sent events as the elements of one JSON array.
@@ -255,7 +264,7 @@ mod tests {
         headers_with, ledger_of, remote_target, running_model_fixture, serve_router, test_inner,
         test_state, HOSTED, PAIR,
     };
-    use super::super::ContextOverflow;
+    use super::super::{ContextOverflow, CHAT_INPUT_TOKENS_ROUTE};
     use super::*;
     use crate::wire::gemini::gemini_sse_line;
     use axum::{response::IntoResponse, routing::post, Router};
@@ -395,7 +404,14 @@ mod tests {
         seen: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
         sse: &'static str,
     ) -> u16 {
-        let app = Router::new().route(
+        serve_app(mock_app(seen, sse)).await
+    }
+
+    fn mock_app(
+        seen: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        sse: &'static str,
+    ) -> Router {
+        Router::new().route(
             "/v1/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| {
                 let seen = seen.clone();
@@ -412,7 +428,10 @@ mod tests {
                     ([("content-type", "text/event-stream")], sse).into_response()
                 }
             }),
-        );
+        )
+    }
+
+    async fn serve_app(app: Router) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -485,6 +504,61 @@ mod tests {
         assert_eq!(requests[0]["stream"], false);
         assert_eq!(requests[0]["max_tokens"], 1);
         assert!(requests[0].get("stream_options").is_none());
+    }
+
+    /// llama-server counts on a route of its own; one without it, and only
+    /// that, is asked for one token.
+    #[tokio::test]
+    async fn count_tokens_generates_only_where_llama_server_has_no_count_route() {
+        for (status, body, answer) in [
+            (StatusCode::OK, r#"{"input_tokens":23}"#, StatusCode::OK),
+            (StatusCode::OK, "{}", StatusCode::BAD_GATEWAY),
+            (StatusCode::BAD_REQUEST, "{}", StatusCode::BAD_REQUEST),
+            (StatusCode::NOT_FOUND, "{}", StatusCode::OK),
+        ] {
+            let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let counted = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let record = counted.clone();
+            let app = mock_app(seen.clone(), PONG_SSE).route(
+                CHAT_INPUT_TOKENS_ROUTE,
+                post(move |Json(sent): Json<serde_json::Value>| async move {
+                    record.lock().await.push(sent);
+                    (status, body)
+                }),
+            );
+            let mut loaded = running_model_fixture(None, std::time::Duration::ZERO, 0);
+            loaded.port = serve_app(app).await;
+            let state = test_state();
+            let key = running_key(&state, "gemma4");
+            state.0.manager.lock().await.running.insert(key, loaded);
+            let reply = reqwest::Client::new()
+                .post(format!(
+                    "{}/v1beta/models/gemma4:countTokens",
+                    serve_router(state).await
+                ))
+                .json(&serde_json::json!({
+                    "systemInstruction": {"parts": [{"text": "be brief"}]},
+                    "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+                    "generationConfig": {"maxOutputTokens": 4096}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), answer, "{status} {body}");
+
+            let counted = counted.lock().await;
+            assert_eq!(counted.len(), 1, "{status} {body}");
+            assert_eq!(counted[0]["messages"][0]["content"], "be brief");
+            assert_eq!(counted[0]["messages"][1]["content"], "ping");
+            assert!(counted[0].get("max_tokens").is_none(), "{}", counted[0]);
+            let generated = usize::from(status == StatusCode::NOT_FOUND);
+            assert_eq!(seen.lock().await.len(), generated, "{status} {body}");
+            if answer == StatusCode::OK {
+                let total = if generated == 1 { 42 } else { 23 };
+                let reply: serde_json::Value = reply.json().await.unwrap();
+                assert_eq!(reply, serde_json::json!({"totalTokens": total}));
+            }
+        }
     }
 
     #[tokio::test]
