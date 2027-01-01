@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use llmman::bench::workload::{read_sessions, Source, Synthetic};
@@ -253,6 +254,11 @@ fn run(args: &Args) -> anyhow::Result<()> {
         );
     }
 
+    let mut environment = Environment::now();
+    if args.url.is_none() {
+        environment.server_version = server_version();
+    }
+
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
 
     let mut prompt_results = Vec::new();
@@ -321,11 +327,11 @@ fn run(args: &Args) -> anyhow::Result<()> {
     match (&agent, args.format.as_str()) {
         (None, "markdown") => print_markdown(&mut out, &prompt_rows(&prompt_results)),
         (None, "csv") => print_csv(&mut out, &prompt_results),
-        (None, "json") => print_json(&mut out, &prompt_json(&prompt_results)),
+        (None, "json") => print_json(&mut out, &prompt_json(&environment, &prompt_results)),
         (None, _) => print_table(&mut out, &prompt_results),
         (Some(_), "markdown") => print_markdown(&mut out, &agent_rows(&agent_results)),
         (Some(_), "csv") => print_agent_csv(&mut out, &agent_results),
-        (Some(agent), "json") => print_json(&mut out, &agent.json(&agent_results)),
+        (Some(agent), "json") => print_json(&mut out, &agent.json(&environment, &agent_results)),
         (Some(_), _) => print_agent_table(&mut out, &agent_results),
     }
     .context("write results")?;
@@ -485,13 +491,14 @@ impl Agent {
         levels
     }
 
-    fn json(&self, results: &[(String, Vec<Level>)]) -> Value {
+    fn json(&self, environment: &Environment, results: &[(String, Vec<Level>)]) -> Value {
         let source = match &self.source {
             Source::Synthetic(synthetic) => json!({"synthetic": synthetic}),
             Source::Recorded(sessions) => json!({"recorded": {"sessions": sessions.len()}}),
         };
         json!({
             "workload": "agent",
+            "environment": environment,
             "source": source,
             "assistant": self.assistant,
             "generation": self.generation,
@@ -801,8 +808,41 @@ fn print_json(w: &mut dyn Write, value: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// When and on what a run was made, for the JSON output. Results get shared,
+/// so nothing in it names the computer, its user or the server's address.
+#[derive(Debug, Serialize)]
+struct Environment {
+    /// Before the first request, in UTC.
+    started_at: String,
+    bench_version: &'static str,
+    /// Absent with `--url`, or when the server does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_version: Option<String>,
+    /// Of the machine the benchmark runs on.
+    os: &'static str,
+    arch: &'static str,
+}
+
+impl Environment {
+    fn now() -> Self {
+        Self {
+            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            bench_version: env!("LLMMAN_VERSION"),
+            server_version: None,
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+        }
+    }
+}
+
+/// What the llmman daemon says its version is.
+fn server_version() -> Option<String> {
+    let identity: Value = daemon::get_json("/api/version").ok()?;
+    identity["version"].as_str().map(str::to_string)
+}
+
 /// The CSV's columns, under the same names.
-fn prompt_json(results: &[(String, Sample)]) -> Value {
+fn prompt_json(environment: &Environment, results: &[(String, Sample)]) -> Value {
     let rows: Vec<Value> = results
         .iter()
         .map(|(model, s)| {
@@ -817,7 +857,7 @@ fn prompt_json(results: &[(String, Sample)]) -> Value {
             })
         })
         .collect();
-    json!({"workload": "prompt", "results": rows})
+    json!({"workload": "prompt", "environment": environment, "results": rows})
 }
 
 /// `>=` when only some requests reported a count.
@@ -929,6 +969,16 @@ mod tests {
             "--epochs",
             &epochs,
         ])
+    }
+
+    fn environment(server_version: Option<&str>) -> Environment {
+        Environment {
+            started_at: "2027-01-01T12:00:00Z".into(),
+            bench_version: "1.2.3",
+            server_version: server_version.map(str::to_string),
+            os: "linux",
+            arch: "x86_64",
+        }
     }
 
     fn level() -> Level {
@@ -1060,13 +1110,34 @@ mod tests {
             cached_prompt_tokens: None,
             ..level()
         };
-        let value = agent.json(&[("m".to_string(), vec![unknown])]);
+        let value = agent.json(&environment(None), &[("m".to_string(), vec![unknown])]);
+        assert_eq!(
+            value["environment"],
+            json!({
+                "started_at": "2027-01-01T12:00:00Z",
+                "bench_version": "1.2.3",
+                "os": "linux",
+                "arch": "x86_64",
+            })
+        );
         assert_eq!(value["source"]["synthetic"]["turns"], 8);
         assert_eq!(value["assistant"], "recorded");
         assert_eq!(value["generation"]["ignore_eos"], true);
         let row = &value["results"][0]["levels"][0];
         assert_eq!(row["ttft_p95_ms"], 1500.0);
         assert!(row["cached_prompt_tokens"].is_null());
+    }
+
+    #[test]
+    fn prompt_json_carries_the_environment_and_every_model() {
+        let value = prompt_json(
+            &environment(Some("1.2.4")),
+            &[("m".to_string(), Sample::mean(&[]))],
+        );
+        assert_eq!(value["workload"], "prompt");
+        assert_eq!(value["environment"]["started_at"], "2027-01-01T12:00:00Z");
+        assert_eq!(value["environment"]["server_version"], "1.2.4");
+        assert_eq!(value["results"][0]["model"], "m");
     }
 
     #[test]
