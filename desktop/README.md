@@ -29,6 +29,8 @@ Windows installs only signed packages; the bundle is signed when the
 repository has the `AZURE_*` secrets (see Building). Otherwise it is
 unsigned and installs only with `Add-AppxPackage -AllowUnsigned` (Windows 11,
 as administrator).
+To start llmman when you sign in, open it once, then turn it on in Task
+Manager under **Startup apps** (**Startup** on Windows 10).
 
 **macOS** (Apple Silicon): `brew install --cask llmmanorg/tap/llmman-desktop`, or open
 [`llmman-desktop-aarch64-apple-darwin.dmg`](https://github.com/llmmanorg/llmman/releases/latest/download/llmman-desktop-aarch64-apple-darwin.dmg)
