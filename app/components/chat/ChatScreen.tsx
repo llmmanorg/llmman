@@ -31,6 +31,7 @@ import { MessageView } from "@/components/chat/MessageView";
 import { Icon } from "@/components/Icon";
 import { ModelTitle, usePageSides, useWide } from "@/components/shell/Header";
 import { alert } from "@/lib/alert";
+import { useAssistants } from "@/lib/assistants/store";
 import { MAX_IMAGES, pickImages, prepareImage } from "@/lib/attachments";
 import { exportName } from "@/lib/chatExport";
 import {
@@ -97,7 +98,9 @@ export function ChatScreen({
   const server = active ? { name: active.name, url: active.url } : undefined;
   const models = useModels();
   const prefs = usePrefs();
+  const assistants = useAssistants();
   const { conv, phase, generation, saveError, indexError } = useConversation(id);
+  const assistant = conv?.assistant ? assistants.find((a) => a.id === conv.assistant) : undefined;
   const focused = useIsFocused();
   const readAloud = useReadAloud();
   // A chat goes only to the server it was had with. Opened from a link
@@ -410,6 +413,23 @@ export function ChatScreen({
       {/* The keyboard offset is where this screen starts on screen, measured:
         the header height is short of the drawn header in Android landscape. */}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding" keyboardVerticalOffset={top}>
+        {assistant ? (
+          <View style={[styles.assistant, sides, { backgroundColor: c.surface }]}>
+            <Icon name={{ ios: "sparkles", android: "auto_awesome" }} color={c.accent} size={16} />
+            <Text style={{ color: c.text, fontSize: font.small + 1, flexShrink: 1 }}>
+              Assistant · {assistant.name}
+            </Text>
+            <Pressable
+              onPress={() => router.push({ pathname: "/assistants/[id]", params: { id: assistant.id } })}
+              accessibilityRole="button"
+              accessibilityLabel={`View assistant ${assistant.name}`}
+              hitSlop={8}
+              style={[styles.goneButton, { borderColor: c.border }]}
+            >
+              <Text style={{ color: c.text, fontSize: font.small, fontWeight: "600" }}>View</Text>
+            </Pressable>
+          </View>
+        ) : null}
         {conv?.temporary ? (
           <View
             style={[styles.temporary, sides, { backgroundColor: c.surface }]}
@@ -675,6 +695,13 @@ const JUMP_THRESHOLD = 300;
 const styles = StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
   temporary: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+    paddingVertical: spacing.xs + 2,
+  },
+  assistant: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",

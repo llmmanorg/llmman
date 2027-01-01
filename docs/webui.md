@@ -101,6 +101,14 @@ start another chat or open another page.
     the screen awake, and stops when the app leaves the screen.
   - Settings → Voice also has the language hint (`en`, `fr-CA`), whether Live
     speaks, and _Try it_.
+- **Assistants** (`/assistants`) — local profiles kept on this device:
+  a name, standing instructions, notes (with their size shown) and a preferred
+  chat model. Starting a chat from an assistant copies its instructions and
+  notes, after any server default system prompt, into the chat's own system
+  prompt at that moment; later edits to the profile do not change existing
+  chats. A chat started with an assistant shows its name in the chat, and
+  deleting the assistant leaves its chats in place. No daemon storage or
+  endpoint is involved.
 - **Tasks** (`/tasks`) - a prompt that runs later with any
   model: once at a date and time, daily at a time, or weekly on chosen days.
   Each run is a normal chat titled "<task> · <date>". The page shows each

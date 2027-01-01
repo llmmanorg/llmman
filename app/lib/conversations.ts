@@ -67,6 +67,8 @@ export interface Conversation {
   temporary?: boolean;
   /** A task's run: the chat holds its result. */
   task?: string;
+  /** The assistant this chat was started with; its prompt was copied into `settings` then. */
+  assistant?: string;
   createdAt: number;
   updatedAt: number;
   messages: Message[];
@@ -78,7 +80,7 @@ export function newConversation(
   server: string,
   model: string,
   settings?: ChatSettings,
-  extra: Partial<Pick<Conversation, "temporary" | "task" | "title">> = {},
+  extra: Partial<Pick<Conversation, "temporary" | "task" | "assistant" | "title">> = {},
 ): Conversation {
   const now = Date.now();
   return {
