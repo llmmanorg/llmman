@@ -151,13 +151,14 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
   const current = data?.server === server ? data : null;
   const selectedRef = selected?.server === server ? selected.ref : "";
 
-  // A list that arrives after the user switched servers is dropped, and only
-  // the latest refresh ends `loading`.
-  const activeUrl = useRef(server);
-  useEffect(() => {
-    activeUrl.current = server;
-  }, [server]);
+  // Only the latest refresh lands: an older one, from this server or the one before a switch,
+  // is dropped. A switch counts as a refresh, so the old server's answer can't end `loading`
+  // before the new server's client is ready.
   const refreshes = useRef(0);
+  useEffect(() => {
+    refreshes.current++;
+    setLoading(Boolean(server));
+  }, [server]);
 
   const refresh = useCallback(async () => {
     if (!client) return;
@@ -167,7 +168,7 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     try {
       const { local, providers } = await fetchModels(client, caps.current.get(url)!);
-      if (url !== activeUrl.current) return;
+      if (refreshNo !== refreshes.current) return;
       setData((prev) => ({
         server: url,
         local,
@@ -180,7 +181,7 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
         at: Date.now(),
       }));
     } catch (e) {
-      if (url !== activeUrl.current) return;
+      if (refreshNo !== refreshes.current) return;
       setData((prev) => ({
         server: url,
         local: prev?.server === url ? prev.local : [],

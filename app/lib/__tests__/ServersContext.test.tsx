@@ -42,7 +42,7 @@ it("a save before the stored list is read builds on that list", async () => {
   expect(store).toHaveBeenCalledWith(stored, { url: "http://b:2", key: "llmd_x" }, undefined);
 });
 
-it("renaming the active server keeps its client", async () => {
+it("renaming the active server keeps its client, and a new key replaces it", async () => {
   const stored: ServerList = { servers: [{ id: "a", url: "http://a:1", addedAt: 1 }], active: "http://a:1" };
   load.mockResolvedValue(stored);
   rename.mockImplementation(async (l, url, name) => ({
@@ -67,5 +67,16 @@ it("renaming the active server keeps its client", async () => {
   clients.length = 0;
   await act(async () => api!.rename("http://a:1", "Laptop"));
   expect(api!.active?.name).toBe("Laptop");
+  // Settings saves the name with the key it already had.
+  store.mockImplementation(async (l, e) => ({
+    ...l,
+    servers: l.servers.map((s) => (s.url === e.url ? { ...s, ...(e.name ? { name: e.name } : {}) } : s)),
+  }));
+  await act(async () => api!.save({ url: "http://a:1", name: "Desk" }, { activate: false }));
+  expect(api!.active?.name).toBe("Desk");
   expect(clients.every((c) => c === before)).toBe(true);
+
+  await act(async () => api!.save({ url: "http://a:1", name: "Desk", key: "llmd_new" }, { activate: false }));
+  expect(api!.client).not.toBeNull();
+  expect(api!.client).not.toBe(before);
 });
