@@ -130,8 +130,31 @@ async function readIndex(): Promise<ConversationSummary[]> {
 
 const indexListeners = new Set<() => void>();
 
+// Other tabs of the web UI share this storage. They are told only that the
+// list changed, never what a chat contains.
+let conversationChannel: BroadcastChannel | undefined;
+
+function getConversationChannel(): BroadcastChannel | undefined {
+  if (!conversationChannel && typeof BroadcastChannel !== "undefined") {
+    conversationChannel = new BroadcastChannel("llmman-conversations");
+    // Node keeps its process alive for an open channel; browsers have no unref.
+    (conversationChannel as BroadcastChannel & { unref?: () => void }).unref?.();
+    conversationChannel.onmessage = () => {
+      // Only local listeners: posting again would send it back and forth forever.
+      for (const l of indexListeners) l();
+    };
+  }
+  return conversationChannel;
+}
+
+function conversationsChanged() {
+  for (const l of indexListeners) l();
+  getConversationChannel()?.postMessage(null);
+}
+
 /** Calls `fn` after the conversation list changes (the drawer's list); returns an unsubscribe. */
 export function onConversationsChanged(fn: () => void): () => void {
+  getConversationChannel();
   indexListeners.add(fn);
   return () => indexListeners.delete(fn);
 }
@@ -143,7 +166,7 @@ let indexQueue: Promise<unknown> = Promise.resolve();
 function updateIndex(fn: (index: ConversationSummary[]) => ConversationSummary[]): Promise<void> {
   const next = indexQueue.then(async () => {
     await storage.setIndex(fn(await readIndexStrict()));
-    for (const l of indexListeners) l();
+    conversationsChanged();
   });
   indexQueue = next.catch(() => {});
   return next;
@@ -228,7 +251,7 @@ export function importWebUiChats(server: string): Promise<number> {
   // In the index queue: a chat saved meanwhile must not drop an import.
   const next = indexQueue.then(async () => {
     const added = await importFromWebUi(server);
-    if (added) for (const l of indexListeners) l();
+    if (added) conversationsChanged();
     return added;
   });
   indexQueue = next.catch(() => {});
