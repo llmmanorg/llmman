@@ -27,6 +27,9 @@ scrape_configs:
       - targets: ["127.0.0.1:17434"]
 ```
 
+For a ready-to-run Prometheus and Grafana Compose stack with a prebuilt
+dashboard, see [examples/monitoring/](../examples/monitoring/).
+
 ## Metric families
 
 llmman's own:
