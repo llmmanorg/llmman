@@ -115,6 +115,8 @@ cargo install llmman    # build from source; needs Go 1.27.3+ (and LLVM on Windo
 
 **Upgrading:** an upgrade leaves a running daemon alone; it keeps its build
 until it is restarted, on reboot or by you, and the CLI works with any version.
+See [The background server](docs/server.md) for how to check, stop, restart and
+upgrade it.
 
 [Uninstall llmman](docs/uninstall.md) to remove the program and optionally its models.
 
@@ -708,6 +710,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/kubernetes.md](docs/kubernetes.md) | The CSI driver that mounts ModelPack models into pods, and its Helm chart |
 | [docs/air-gapped.md](docs/air-gapped.md) | Running llmman on a machine with no internet |
 | [docs/configuration.md](docs/configuration.md) | `llmman.conf`, `llmman config`, registry mirrors, environment variables, store layout |
+| [docs/server.md](docs/server.md) | The background server: checking its version, stopping, restarting, upgrading and logs |
 | [docs/providers.md](docs/providers.md) | Hosted providers, API keys, and which integrations can use them |
 | [docs/editors/vscode.md](docs/editors/vscode.md) | Pointing VS Code's own chat and agent at `llmman serve` |
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |
