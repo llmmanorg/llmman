@@ -134,9 +134,10 @@ fn gpu_gate(
     Ok(())
 }
 
-/// The message for a failed `<cli> info` probe: include the useful stderr
-/// line and point Docker's permission error at the docker group setup.
-fn info_failure(cli: &str, stderr: &str) -> String {
+/// Pick the most useful line from a failed container CLI's stderr (permission
+/// denied first, then an `error`-prefixed line, then the first non-empty
+/// line), and report whether it was a permission error.
+fn stderr_detail(stderr: &str) -> (Option<&str>, bool) {
     let mut lines = stderr.lines().map(str::trim);
     let denied = lines
         .clone()
@@ -144,16 +145,49 @@ fn info_failure(cli: &str, stderr: &str) -> String {
     let detail = denied
         .or_else(|| lines.clone().find(|line| starts_with_error(line)))
         .or_else(|| lines.find(|line| !line.is_empty()));
-    let mut message = match detail {
-        Some(line) => format!("{cli} info failed (is its daemon running?): {line}"),
-        None => format!("{cli} info failed (is its daemon running?)"),
-    };
-    if denied.is_some() && cli == "docker" {
+    (detail, denied.is_some())
+}
+
+fn append_docker_group_hint(message: &mut String, cli: &str, denied: bool) {
+    if denied && cli == "docker" {
         message.push_str(
             "; you may need to join the docker group (see \
              https://docs.docker.com/engine/install/linux-postinstall/)",
         );
     }
+}
+
+/// The message for a failed `<cli> info` probe: include the useful stderr
+/// line and point Docker's permission error at the docker group setup.
+fn info_failure(cli: &str, stderr: &str) -> String {
+    let (detail, denied) = stderr_detail(stderr);
+    let mut message = match detail {
+        Some(line) => format!("{cli} info failed (is its daemon running?): {line}"),
+        None => format!("{cli} info failed (is its daemon running?)"),
+    };
+    append_docker_group_hint(&mut message, cli, denied);
+    message
+}
+
+/// Whether a failed `<cli> image inspect` stderr means the image simply is
+/// not present locally (rather than a daemon or permission error).
+fn is_missing_image(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such image")
+        || lower.contains("no such object")
+        || lower.contains("image not known")
+        || lower.contains("image not found")
+}
+
+/// The message for a failed `<cli> image inspect` call that was not simply a
+/// missing image.
+fn inspect_failure(cli: &str, image: &str, stderr: &str) -> String {
+    let (detail, denied) = stderr_detail(stderr);
+    let mut message = match detail {
+        Some(line) => format!("{cli} image inspect {image} failed: {line}"),
+        None => format!("{cli} image inspect {image} failed"),
+    };
+    append_docker_group_hint(&mut message, cli, denied);
     message
 }
 
@@ -624,21 +658,30 @@ fn image_id(cli: &str, image: &str) -> Result<Option<String>> {
     cmd.args(["image", "inspect", "--format", "{{.Id}}", image])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     let context = || format!("run {cli} image inspect");
     let mut child = crate::childproc::spawn(&mut cmd).with_context(context)?;
+    // Start reading before waiting: a CLI that fills stderr must not block.
+    let stderr = child.stderr.take().map(crate::tk::Reader::spawn);
     let status = wait_with_timeout(&mut child, PROBE_TIMEOUT)?;
     let Some(status) = status else {
         bail!("{cli} image inspect did not answer within {PROBE_TIMEOUT:?}");
     };
+    if !status.success() {
+        let deadline = Instant::now() + crate::tk::PIPE_GRACE;
+        let (stderr, _) = stderr.map_or_else(|| (String::new(), true), |r| r.finish(deadline));
+        if is_missing_image(&stderr) {
+            return Ok(None);
+        }
+        bail!("{}", inspect_failure(cli, image, &stderr));
+    }
     // Read at the end: an ID always fits in the pipe.
     let mut id = String::new();
     if let Some(mut stdout) = child.stdout.take() {
         stdout.read_to_string(&mut id).with_context(context)?;
     }
     let id = id.trim();
-    let found = status.success() && !id.is_empty();
-    Ok(found.then(|| id.to_string()))
+    Ok((!id.is_empty()).then(|| id.to_string()))
 }
 
 /// [`pull_image`], unless the image is here.
@@ -4829,5 +4872,88 @@ mod tests {
             assert!(!gone);
             assert!(started.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_id_returns_none_when_missing_and_drains_stderr_on_failure() {
+        let missing = script_cli(
+            "inspect-missing",
+            "echo 'Error response from daemon: No such image: img:latest' >&2\nexit 1",
+        );
+        assert_eq!(image_id(&missing, "img:latest").unwrap(), None);
+
+        let denied = script_cli(
+            "inspect-denied",
+            "yes noise | head -c 200000 >&2\n\
+             echo 'permission denied while trying to connect to the daemon' >&2\n\
+             exit 1",
+        );
+        let err = image_id(&denied, "img:latest").unwrap_err().to_string();
+        assert!(err.contains("permission denied"), "{err}");
+
+        let ok = script_cli("inspect-ok", "echo 'sha256:abc123'");
+        assert_eq!(
+            image_id(&ok, "img:latest").unwrap().as_deref(),
+            Some("sha256:abc123")
+        );
+    }
+
+    #[test]
+    fn image_inspect_recognizes_missing_images() {
+        for stderr in [
+            "Error response from daemon: No such image: vllm/vllm-openai:v1",
+            "Error: No such object: ghcr.io/ggml-org/llama.cpp:server",
+            "Error: ghcr.io/ggml-org/llama.cpp:server: image not known",
+            "image not found",
+        ] {
+            assert!(is_missing_image(stderr), "{stderr}");
+        }
+        for stderr in [
+            "permission denied while trying to connect to the Docker daemon socket",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+            "dial unix /var/run/docker.sock: connect: no such file or directory",
+            "",
+        ] {
+            assert!(!is_missing_image(stderr), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn inspect_failure_includes_stderr_and_docker_group_hint_only_for_docker() {
+        let down = inspect_failure(
+            "docker",
+            "img:latest",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+        );
+        assert!(
+            down.contains("docker image inspect img:latest failed:"),
+            "{down}"
+        );
+        assert!(down.contains("Cannot connect"), "{down}");
+        assert!(!down.contains("docker group"), "{down}");
+
+        let docker_denied = inspect_failure(
+            "docker",
+            "img:latest",
+            "permission denied while trying to connect",
+        );
+        assert!(
+            docker_denied.contains("permission denied"),
+            "{docker_denied}"
+        );
+        assert!(docker_denied.contains("docker group"), "{docker_denied}");
+
+        let podman_denied = inspect_failure("podman", "img:latest", "permission denied");
+        assert!(
+            podman_denied.contains("permission denied"),
+            "{podman_denied}"
+        );
+        assert!(!podman_denied.contains("docker group"), "{podman_denied}");
+
+        assert_eq!(
+            inspect_failure("docker", "img:latest", "   \n"),
+            "docker image inspect img:latest failed"
+        );
     }
 }
