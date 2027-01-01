@@ -762,8 +762,10 @@ attached: `default` (the wire's own), `bearer`, `x-api-key`, `header` or
 A provider [defined in `llmman.conf`](providers.md#your-own-endpoints)
 appears alongside the catalog ones with `key_optional: true`, no
 `key_env` unless the file names one, and — on `/llmman/providers/{id}`
-— for the `openai` wire, whatever model ids its own `GET /models`
-reports, unpriced.
+— for the `openai` wire, whatever models its own `GET /models` reports,
+unpriced, with the window, output limit and image input where it states them.
+[`docker`](providers.md#docker-ai-models) is listed the same way once signed
+in, with `key_optional: false`.
 
 `PUT /llmman/providers/{id}/key` with `{"api_key": "..."}` stores a
 provider's key the way `llmman config set providers.<id>.api_key` does

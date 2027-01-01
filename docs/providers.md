@@ -166,6 +166,7 @@ from the next request, refreshing it as it expires.
 llmman login --provider openai-chatgpt                  # ChatGPT/Codex subscription, device code
 llmman login --provider github-copilot                  # GitHub Copilot, device code
 llmman login --provider xai-supergrok                   # SuperGrok subscription, device code
+llmman login --provider docker                          # Docker AI Models, device code
 llmman login --provider openrouter                      # browser sign-in; stores the API key it returns
 llmman login --provider anthropic --method setup-token  # paste what `claude setup-token` prints
 llmman login --provider anthropic --method import-claude   # reuse Claude Code's login
@@ -203,6 +204,7 @@ credential in the `KEY` column — `set (oauth)`, `set (command)`,
 | | `import-codex` | Reuses `~/.codex/auth.json` (`$CODEX_HOME`). |
 | `github-copilot` | `device` (default) | GitHub device flow with `read:user`. The GitHub token is the credential (it does not expire); `copilot_internal/user` names the API host. Also read from `COPILOT_GITHUB_TOKEN`. |
 | `xai-supergrok` | `device` (default) | SuperGrok subscription via xAI's device flow. Refreshes. |
+| `docker` | `device` (default) | [Docker AI Models](#docker-ai-models) with a Docker account, via `docker login`'s device flow. Refreshes. |
 | `openrouter` | `oauth` (default) | PKCE in the browser, returning to `http://localhost:3000/openrouter-oauth/callback`; OpenRouter answers with an API key, which is what is stored. |
 | `anthropic` | `setup-token` (default) | Paste the `sk-ant-oat01-…` token from `claude setup-token`. |
 | | `import-claude` | Reuses `~/.claude/.credentials.json` (`$CLAUDE_CONFIG_DIR`). Not the macOS Keychain. |
@@ -252,6 +254,23 @@ rejects. It sends the editor headers Copilot expects. There is no second,
 Copilot-specific token: OpenClaw's `runtime-auth.ts` records that the old
 `/v2/token` exchange was retired, and that the GitHub token is sent as is.
 
+### Docker AI Models
+
+`docker` is Docker's hosted inference gateway, `inference.docker.com`. It bills
+the prepaid inference balance of the Docker account you sign in with:
+
+```sh
+llmman login --provider docker
+llmman list --provider docker
+llmman run --provider docker zai-org/glm-5.3
+llmman launch opencode --provider docker --model zai-org/glm-5.3
+```
+
+It takes that login only: a Docker personal access token, or what `docker
+login` stored, is refused. models.dev does not list it, so the daemon asks the
+gateway for its models, windows and image input once you are signed in. The
+gateway states no prices, so `llmman usage` counts tokens without a cost.
+
 ### Importing another CLI's login
 
 Claude Code and Codex rotate their refresh tokens when they use them. A
@@ -292,7 +311,8 @@ sensitive, and the daemon's API reports only kind and state
 ### What a login may be sent to
 
 A subscription login is only sent to its own https host: ChatGPT's to
-`chatgpt.com`, SuperGrok's to `cli-chat-proxy.grok.com`, Copilot's to
+`chatgpt.com`, SuperGrok's to `cli-chat-proxy.grok.com`, Docker's to
+`inference.docker.com`, Copilot's to
 `*.githubcopilot.com` (the host `copilot_internal/user` named at login,
 checked again on every request), Anthropic's to `api.anthropic.com`,
 Chutes' to `llm.chutes.ai`, GitLab's to the instance it was made on (or

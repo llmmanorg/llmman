@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use base64::Engine as _;
 // `HttpBody` is axum's re-export of the `http_body::Body` trait, in
 // scope only for `size_hint` in `track_metrics`.
@@ -4692,30 +4692,24 @@ struct ProviderModelResponse {
     released: Option<String>,
 }
 
-impl ProviderModelResponse {
-    /// A model of a provider defined in `llmman.conf`, known by its id alone.
-    fn bare(id: String) -> Self {
-        let caps = crate::providers::Caps::of_id(&id);
-        Self::of(id, None, None, None, caps)
-    }
-
-    fn of(
-        id: String,
-        thinking: Option<Vec<String>>,
-        context: Option<u64>,
-        output: Option<u32>,
-        caps: crate::providers::Caps,
-    ) -> Self {
+impl From<&crate::providers::Model> for ProviderModelResponse {
+    fn from(m: &crate::providers::Model) -> Self {
         Self {
-            id,
-            cost: None,
-            thinking,
-            context,
-            output,
-            chat: caps.chat,
-            vision: caps.vision,
-            tools: caps.tools,
-            released: None,
+            id: m.id.clone(),
+            cost: m.cost.as_ref().map(|c| ProviderCostResponse {
+                input: c.input,
+                output: c.output,
+                cache_read: c.cache_read,
+                cache_write: c.cache_write,
+                reasoning: c.reasoning,
+            }),
+            thinking: m.thinking.clone(),
+            context: m.max_context,
+            output: m.max_output,
+            chat: m.caps.chat,
+            vision: m.caps.vision,
+            tools: m.caps.tools,
+            released: m.released.clone(),
         }
     }
 }
@@ -4747,27 +4741,7 @@ impl ProviderResponse {
             key_optional: p.key_optional,
             credential: p.credential_report(),
             auth: p.auth.scheme.as_str(),
-            models: p
-                .models
-                .iter()
-                .map(|m| ProviderModelResponse {
-                    cost: m.cost.as_ref().map(|c| ProviderCostResponse {
-                        input: c.input,
-                        output: c.output,
-                        cache_read: c.cache_read,
-                        cache_write: c.cache_write,
-                        reasoning: c.reasoning,
-                    }),
-                    released: m.released.clone(),
-                    ..ProviderModelResponse::of(
-                        m.id.clone(),
-                        m.thinking.clone(),
-                        m.max_context,
-                        m.max_output,
-                        m.caps,
-                    )
-                })
-                .collect(),
+            models: p.models.iter().map(ProviderModelResponse::from).collect(),
         }
     }
 }
@@ -4807,8 +4781,8 @@ async fn handle_llmman_providers(
 /// `GET /llmman/providers/:id` — one provider, or a 404 naming
 /// near-matches (see [`crate::providers::unknown_provider_error`]).
 ///
-/// A configured provider's models come from its endpoint instead
-/// ([`configured_provider_models`]).
+/// A configured provider's models, and Docker's, come from the endpoint
+/// instead ([`configured_provider_models`]).
 async fn handle_llmman_provider(
     State(state): State<AppState>,
     Checked(UrlPath(id)): Checked<UrlPath<String>>,
@@ -4825,14 +4799,11 @@ async fn handle_llmman_provider(
         )
     })?;
     let mut response = ProviderResponse::new(&state, provider);
-    if provider.key_optional && provider.models.is_empty() {
-        // A provider defined in llmman.conf: its models come from the
-        // endpoint's own /v1/models, which names no window and no output
-        // ceiling.
+    if asks_endpoint(&state, provider) {
         response.models = configured_provider_models(&state, provider)
             .await
-            .into_iter()
-            .map(ProviderModelResponse::bare)
+            .iter()
+            .map(ProviderModelResponse::from)
             .collect();
     }
     Ok(Json(response))
@@ -4872,7 +4843,7 @@ async fn models_answer(
     let configured: Vec<(usize, &crate::providers::Provider)> = catalog
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.key_optional && p.models.is_empty())
+        .filter(|(_, p)| asks_endpoint(state, p))
         .collect();
     let listed = futures::future::join_all(
         configured
@@ -4880,10 +4851,16 @@ async fn models_answer(
             .map(|(_, provider)| configured_models_cached(state, provider)),
     )
     .await;
-    for ((i, _), ids) in configured.into_iter().zip(listed) {
-        providers[i].models = ids.into_iter().map(ProviderModelResponse::bare).collect();
+    for ((i, _), models) in configured.into_iter().zip(listed) {
+        providers[i].models = models.iter().map(ProviderModelResponse::from).collect();
     }
     Ok(Json(ModelsResponse { local, providers }))
+}
+
+/// Whether `provider`'s models are to be asked of its endpoint. One that
+/// needs a credential is left alone until this daemon has one to spend.
+fn asks_endpoint(state: &AppState, provider: &crate::providers::Provider) -> bool {
+    provider.lists_models_itself() && (provider.key_optional || daemon_key_usable(state, provider))
 }
 
 /// How long a configured provider's model list is reused: a launch should
@@ -4896,40 +4873,40 @@ const CONFIGURED_MODELS_RETRY: Duration = Duration::from_secs(60);
 static CONFIGURED_MODELS: LazyLock<StdMutex<ConfiguredModels>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// The ids found for each provider, and when.
-type ConfiguredModels = HashMap<String, (Instant, Vec<String>)>;
+/// The models found for each provider, and when.
+type ConfiguredModels = HashMap<String, (Instant, Vec<crate::providers::Model>)>;
 
 /// [`configured_provider_models`], not asked again within
 /// [`CONFIGURED_MODELS_TTL`] (an empty answer, [`CONFIGURED_MODELS_RETRY`]).
 async fn configured_models_cached(
     state: &AppState,
     provider: &crate::providers::Provider,
-) -> Vec<String> {
-    let fresh = |at: Instant, ids: &[String]| {
-        let ttl = if ids.is_empty() {
+) -> Vec<crate::providers::Model> {
+    let fresh = |at: Instant, models: &[crate::providers::Model]| {
+        let ttl = if models.is_empty() {
             CONFIGURED_MODELS_RETRY
         } else {
             CONFIGURED_MODELS_TTL
         };
         at.elapsed() < ttl
     };
-    if let Some((at, ids)) = CONFIGURED_MODELS.lock().unwrap().get(&provider.id) {
-        if fresh(*at, ids) {
-            return ids.clone();
+    if let Some((at, models)) = CONFIGURED_MODELS.lock().unwrap().get(&provider.id) {
+        if fresh(*at, models) {
+            return models.clone();
         }
     }
     let asked = Instant::now();
-    let ids = configured_provider_models(state, provider).await;
-    remember_configured_models(&provider.id, asked, &ids);
-    ids
+    let models = configured_provider_models(state, provider).await;
+    remember_configured_models(&provider.id, asked, &models);
+    models
 }
 
-/// Keeps `ids`, found by a fetch begun at `asked`, unless a fetch begun
+/// Keeps `models`, found by a fetch begun at `asked`, unless a fetch begun
 /// later already stored its own: a slower, older one must not replace it.
-fn remember_configured_models(provider: &str, asked: Instant, ids: &[String]) {
+fn remember_configured_models(provider: &str, asked: Instant, models: &[crate::providers::Model]) {
     let mut held = CONFIGURED_MODELS.lock().unwrap();
     if held.get(provider).is_none_or(|(at, _)| *at < asked) {
-        held.insert(provider.to_string(), (asked, ids.to_vec()));
+        held.insert(provider.to_string(), (asked, models.to_vec()));
     }
 }
 
@@ -5098,25 +5075,20 @@ fn provider_key_write_refusal(state: &AppState, headers: &HeaderMap) -> Option<&
 /// this sits in front of `llmman launch`, and a box that is down should
 /// cost a moment, not a hang.
 const CONFIGURED_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest `GET /models` reply read.
+const CONFIGURED_MODELS_MAX_BYTES: usize = 8 << 20;
 
-/// The model ids an OpenAI-wire configured provider reports at
-/// `GET {base_url}/models`, or none when it cannot or does not: the
-/// listing is a convenience, and an endpoint without it still takes
-/// requests. The daemon's own key is sent under the same bind rule as
-/// for a request (`daemon_key_usable`).
+/// The models an OpenAI-wire provider reports at `GET {base_url}/models`,
+/// with the limits and image input it states, sorted by id, or none when it
+/// cannot or does not: the listing is a convenience, and an endpoint without
+/// it still takes requests. The daemon's own key is sent under the same bind
+/// rule as for a request (`daemon_key_usable`).
 async fn configured_provider_models(
     state: &AppState,
     provider: &crate::providers::Provider,
-) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct ModelsResponse {
-        #[serde(default)]
-        data: Vec<ModelEntry>,
-    }
-    #[derive(Deserialize)]
-    struct ModelEntry {
-        id: String,
-    }
+) -> Vec<crate::providers::Model> {
+    use crate::providers::listing;
+    use crate::websearch::fetch::read_capped;
 
     if provider.wire != Wire::OpenAi {
         return Vec::new();
@@ -5136,20 +5108,26 @@ async fn configured_provider_models(
     };
     let req = auth.apply(provider.wire, req, credential.as_ref());
     let signer = credential.as_ref().and_then(|c| c.signer.clone());
-    let listed: anyhow::Result<ModelsResponse> = async {
+    let listed: anyhow::Result<listing::Listing> = async {
         let resp = crate::authscheme::send(req, signer.as_deref())
             .await?
             .error_for_status()
             .map_err(reqwest::Error::without_url)?;
-        Ok(resp.json::<ModelsResponse>().await?)
+        let (body, whole) = read_capped(resp, CONFIGURED_MODELS_MAX_BYTES).await?;
+        if !whole {
+            bail!("the model list is over {CONFIGURED_MODELS_MAX_BYTES} bytes");
+        }
+        listing::decode(&body, listing::limits_entry)
+            .map_err(|e| anyhow!("not a model list ({e:?})"))
     }
     .await;
     match listed {
-        Ok(models) => {
-            let mut ids: Vec<String> = models.data.into_iter().map(|m| m.id).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
+        Ok(listing) => {
+            let mut models: Vec<crate::providers::Model> =
+                listing.models.into_iter().map(Into::into).collect();
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models.dedup_by(|a, b| a.id == b.id);
+            models
         }
         Err(e) => {
             crate::debug_log!("provider {}: GET {url} failed: {e}", provider.id);

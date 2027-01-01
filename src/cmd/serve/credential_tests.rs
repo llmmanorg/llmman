@@ -734,7 +734,13 @@ async fn a_configured_providers_models_are_listed_with_its_headers_and_key() {
             ..Auth::default()
         },
     );
+    let state = keyed_state(&["k"]);
+    // One that needs a credential is not asked while there is none.
+    provider.id = crate::logins::FLOW_DOCKER.into();
+    assert!(provider.lists_models_itself() && !asks_endpoint(&state, &provider));
+    provider.id = "box".into();
     provider.key_optional = true;
+    assert!(asks_endpoint(&state, &provider));
     fx.creds
         .store
         .put(
@@ -745,8 +751,8 @@ async fn a_configured_providers_models_are_listed_with_its_headers_and_key() {
             },
         )
         .unwrap();
-    let models = configured_provider_models(&keyed_state(&["k"]), &provider).await;
-    assert_eq!(models, vec!["only".to_string()]);
+    let models = configured_provider_models(&state, &provider).await;
+    assert_eq!(models, [crate::providers::Model::new("only")]);
     let seen = seen.lock().await;
     assert_eq!(seen[0].0["api-key"], "sk-box");
     assert_eq!(seen[0].1, "api-version=v9");

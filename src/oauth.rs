@@ -30,8 +30,8 @@ const TENANT: &str = "login.docker.com";
 /// OAuth client id `docker/cli` registers all its device-flow requests
 /// under. Hardcoded in docker/cli itself, not a secret — the equivalent of
 /// a public OAuth client id for a native/CLI application.
-const CLIENT_ID: &str = "L4v0dmlNBpYUjGGab0C2JtgTgXr1Qz4d";
-const AUDIENCE: &str = "https://hub.docker.com";
+pub(crate) const CLIENT_ID: &str = "L4v0dmlNBpYUjGGab0C2JtgTgXr1Qz4d";
+pub(crate) const AUDIENCE: &str = "https://hub.docker.com";
 
 fn tenant_url() -> String {
     format!("https://{TENANT}")

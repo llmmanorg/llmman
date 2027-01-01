@@ -268,7 +268,7 @@ fn unreachable(url: &Url, e: reqwest::Error) -> Failure {
 }
 
 /// Up to `max` bytes of a reply's body, and whether that was all of it.
-pub(super) async fn read_capped(
+pub(crate) async fn read_capped(
     mut reply: reqwest::Response,
     max: usize,
 ) -> reqwest::Result<(Vec<u8>, bool)> {
