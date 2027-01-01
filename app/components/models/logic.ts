@@ -379,9 +379,7 @@ export function readmeMarkdown(text: string, page: string): string {
 /** A line that opens an HTML block (CommonMark: a tag after at most three spaces). */
 const HTML_BLOCK = /^ {0,3}<\/?[a-z]/i;
 
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", nbsp: " " };
-
-/** HTML in `s` reduced to the Markdown it says; see readmeMarkdown. */
+/** HTML in `s` reduced to the Markdown it says; the renderer decodes the entities. See readmeMarkdown. */
 function reduceHtml(s: string, page: string): string {
   const flat = (t: string) =>
     t
@@ -400,7 +398,6 @@ function reduceHtml(s: string, page: string): string {
   );
   s = s.replace(/<\/?(p|div|center|table|thead|tbody|tr|details|summary|ul|ol|li)\b[^>]*>/gi, "\n");
   s = s.replace(/<\/?[a-z][^>\n]*>/gi, "");
-  s = s.replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, e: string) => ENTITIES[e] ?? "");
   if (page) {
     s = s.replace(
       /\]\((?!https?:|mailto:|#)([^)\s]+)\)/g,

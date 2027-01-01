@@ -313,13 +313,19 @@ function matchAutolink(text: string, wrapped: boolean): string | null {
   }
   // Angle brackets delimit the entire address, including any final punctuation.
   if (wrapped) return text[end] === ">" ? text.slice(0, end) : null;
-  while (end > prefix[0].length && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
+  while (end > prefix[0].length) {
+    const last = FINAL.exec(text.slice(Math.max(prefix[0].length, end - 6), end));
+    if (!last) break;
+    end -= last[0].length;
+  }
   return end > prefix[0].length ? text.slice(0, end) : null;
 }
 
 // The only HTML a reply can use. The result is text or a line break, never markup.
 const BREAK = /<br(?: ?\/)?>/iy;
 const ENTITY = /&(?:nbsp|amp|lt|gt|quot|#39);/y;
+// What ends the sentence rather than the address before it; at most 6 characters.
+const FINAL = /(?:&(?:amp|quot|#39);|[.,;:!?'"])$/;
 const SEPARATOR = /&(?:nbsp|lt|gt);/y;
 const ENTITIES: Record<string, string> = {
   "&nbsp;": "\u00a0",
@@ -334,6 +340,11 @@ const ENTITIES: Record<string, string> = {
 function matchAt(pattern: RegExp, text: string, at: number): string {
   pattern.lastIndex = at;
   return pattern.exec(text)?.[0] ?? "";
+}
+
+/** `text` with each entity as the character it stands for, decoded once. */
+function decodeEntities(text: string): string {
+  return text.replace(new RegExp(ENTITY.source, "g"), (entity) => ENTITIES[entity]!);
 }
 
 /** Whether the app may open `url` (http, https, mailto). */
@@ -424,7 +435,7 @@ export function parseInline(text: string): Inline[] {
       const link = matchLink(text, i + 1);
       if (link) {
         flush();
-        pushLink(out, link, `Image: ${link.label || link.url}`);
+        pushLink(out, link, `Image: ${decodeEntities(link.label) || link.url}`);
         i = link.end;
         continue;
       }
@@ -443,8 +454,9 @@ export function parseInline(text: string): Inline[] {
     const wrapped = c === "<";
     if (wrapped || ((c === "h" || c === "H") && (i === lineStart || /[\s(<]/.test(text[i - 1]!)))) {
       const start = wrapped ? i + 1 : i;
-      const url = matchAutolink(text.slice(start), wrapped);
-      if (url) {
+      const written = matchAutolink(text.slice(start), wrapped);
+      if (written) {
+        const url = decodeEntities(written);
         flush();
         out.push({
           type: "link",
@@ -453,7 +465,7 @@ export function parseInline(text: string): Inline[] {
           children: [{ type: "text", text: url }],
           image: false,
         });
-        i = start + url.length + (wrapped ? 1 : 0);
+        i = start + written.length + (wrapped ? 1 : 0);
         continue;
       }
     }
@@ -553,7 +565,7 @@ function matchLink(text: string, start: number): LinkMatch | null {
   }
   url = url.trim();
   if (url.startsWith("<") && url.endsWith(">")) url = url.slice(1, -1);
-  return { label, url, title, end: j + 1 };
+  return { label, url: decodeEntities(url), title: decodeEntities(title), end: j + 1 };
 }
 
 /** Emphasis at `start`, or null. */

@@ -197,6 +197,43 @@ describe("inline", () => {
     ]);
   });
 
+  it("decodes entities in an address, its title and an image's label", () => {
+    const url = "https://e.com/?a=1&b=2";
+    for (const src of [
+      "https://e.com/?a=1&amp;b=2",
+      "<https://e.com/?a=1&amp;b=2>",
+      "[x](https://e.com/?a=1&amp;b=2)",
+      "[x](<https://e.com/?a=1&amp;b=2>)",
+      "![x](https://e.com/?a=1&amp;b=2)",
+    ]) {
+      expect(parseInline(src)).toEqual([expect.objectContaining({ type: "link", url })]);
+    }
+    expect(parseInline("https://e.com/?a=1&amp;b=2")).toEqual([
+      expect.objectContaining({ children: [{ type: "text", text: url }] }),
+    ]);
+    expect(parseInline('![R&amp;D](https://e.com "a &quot;b&quot;")')).toEqual([
+      expect.objectContaining({ title: 'a "b"', children: [{ type: "text", text: "Image: R&D" }] }),
+    ]);
+    // Once only, and never into an address the app may not open.
+    expect(parseInline("[x](https://e.com/?a=&amp;lt;)")).toEqual([
+      expect.objectContaining({ url: "https://e.com/?a=&lt;" }),
+    ]);
+    expect(parseInline("[x](data:text/html,&lt;b&gt;)")).toEqual([{ type: "text", text: "x" }]);
+  });
+
+  it("leaves an entity after an address to the sentence", () => {
+    for (const [src, rest] of [
+      ["https://e.com/a&quot;", '"'],
+      ["https://e.com/a&#39;.", "'."],
+      ["https://e.com/a&amp; b", "& b"],
+    ] as const) {
+      expect(parseInline(src)).toEqual([
+        expect.objectContaining({ type: "link", url: "https://e.com/a" }),
+        { type: "text", text: rest },
+      ]);
+    }
+  });
+
   it("leaves other HTML and code as written", () => {
     for (const src of ["<b>x</b>", "<br", "<brx>", "<br class=x>", "&copy; &amp", "R&D"]) {
       expect(parseInline(src)).toEqual([{ type: "text", text: src }]);
