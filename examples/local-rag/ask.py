@@ -6,7 +6,11 @@ import numpy as np
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-BASE_URL = "http://127.0.0.1:17434/v1"
+BASE_URL = os.getenv(
+    "LLMMAN_BASE_URL",
+    "http://127.0.0.1:17434/v1",
+)
+API_KEY = os.getenv("LLMMAN_API_KEY", "unused")
 
 
 def main():
@@ -40,12 +44,13 @@ def main():
 
     embeddings = OpenAIEmbeddings(
         model=os.getenv(
-            "LLMMAN_EMBED_MODEL",
+            "LLMMAN_EMBEDDING_MODEL",
             "docker.io/ai/embeddinggemma:latest",
         ),
         base_url=BASE_URL,
-        api_key="unused",
+        api_key=API_KEY,
         check_embedding_ctx_length=False,
+        chunk_size=16,
     )
 
     vectors = np.array(
@@ -74,7 +79,7 @@ def main():
             "LLMMAN_MODEL", "docker.io/ai/qwen3.5:0.8b"
         ),
         base_url=BASE_URL,
-        api_key="unused",
+        api_key=API_KEY,
         temperature=0,
         max_tokens=512,
         reasoning_effort="none",
