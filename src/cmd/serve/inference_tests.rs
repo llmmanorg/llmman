@@ -774,3 +774,87 @@ async fn the_default_scrape_endpoint_answers_loopback_names_only() {
     let page = get("localhost:17434", Some("http://localhost:3000")).await;
     assert!(!page.headers().contains_key("access-control-allow-origin"));
 }
+
+#[tokio::test]
+async fn ollama_requests_without_keep_alive_preserve_the_loaded_models_keep_alive() {
+    let daemon = Daemon::new().await;
+    let client = Client::new();
+    let model = "docker.io/ai/keep-alive-omitted:latest";
+    daemon.load(model).await;
+    let key = running_key(&daemon.state, model);
+
+    let cases = [
+        (
+            "/api/chat",
+            json!({ "model": model, "messages": [{ "role": "user", "content": "hi" }], "stream": false }),
+        ),
+        (
+            "/api/generate",
+            json!({ "model": model, "prompt": "hi", "stream": false }),
+        ),
+        ("/api/chat", json!({ "model": model, "messages": [] })),
+        ("/api/generate", json!({ "model": model, "prompt": "" })),
+        ("/api/embed", json!({ "model": model, "input": "hi" })),
+    ];
+    for (route, body) in cases {
+        for initial in [None, Some(Duration::from_secs(3600))] {
+            daemon
+                .state
+                .0
+                .manager
+                .lock()
+                .await
+                .running
+                .get_mut(&key)
+                .unwrap()
+                .keep_alive = initial;
+            let reply = client
+                .post(format!("{}{route}", daemon.base))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = reply.status();
+            let text = reply.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{route} {body}: {text}");
+            for _ in 0..100 {
+                if daemon.state.0.manager.lock().await.running[&key].in_flight == 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                daemon.state.0.manager.lock().await.running[&key].keep_alive,
+                initial,
+                "{route} {body}"
+            );
+        }
+
+        for (explicit, expected) in [
+            (json!(30), Some(Duration::from_secs(30))),
+            (json!(-1), None),
+        ] {
+            let mut body = body.clone();
+            body["keep_alive"] = explicit;
+            let reply = client
+                .post(format!("{}{route}", daemon.base))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK, "{route} {body}");
+            reply.bytes().await.unwrap();
+            for _ in 0..100 {
+                if daemon.state.0.manager.lock().await.running[&key].in_flight == 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                daemon.state.0.manager.lock().await.running[&key].keep_alive,
+                expected,
+                "{route} {body}"
+            );
+        }
+    }
+}
