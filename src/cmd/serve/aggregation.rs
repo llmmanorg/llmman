@@ -35,7 +35,7 @@ use super::{AppError, AppState, LoadOptions, PeerTarget, StatusCode, Target, Tas
 use crate::hf::pull::is_stale_stored_model;
 use crate::metrics::{self, ForwardReason};
 use crate::storage::{default_tag, split_ref_revision, OciStore};
-use crate::wire::{agents, Dialect};
+use crate::wire::{agents, history, Dialect};
 
 /// Marks a request forwarded by a peer: answer for this node alone.
 pub(super) const HOP: &str = "x-llmman-hop";
@@ -653,18 +653,17 @@ pub(super) fn body_session(
     dialect: Option<Dialect>,
     body: &Value,
 ) -> Option<u64> {
-    let messages = [&body["messages"], &body["input"]]
-        .into_iter()
-        .find_map(Value::as_array);
-    let opening = messages.into_iter().flatten().find(|m| {
-        let role = m["role"].as_str();
-        role.is_some_and(|r| r != "system" && r != "developer")
+    // A chat completion and a Messages body keep their messages alike; an
+    // `input` list beside a `messages` one is not read.
+    let dialects = if body["messages"].is_array() && body["input"].is_array() {
+        &[Dialect::OpenAi][..]
+    } else {
+        &[Dialect::OpenAi, Dialect::Responses]
+    };
+    let content = body.as_object().and_then(|body| {
+        let mut openers = dialects.iter().filter_map(|d| history::opener(body, *d));
+        openers.next()?.content()
     });
-    // A Responses `input` can be the message itself.
-    let content = opening
-        .map(|m| &m["content"])
-        .or(Some(&body["input"]).filter(|i| i.is_string()))
-        .filter(|c| !c.is_null());
     let cache_key = body["prompt_cache_key"].as_str();
     session(state, headers, dialect, cache_key, content)
 }

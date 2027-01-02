@@ -15,6 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::wire::{history, Dialect};
+
 pub const FILE: &str = "prompts.jsonl";
 
 /// A logged prompt's [`Entry::id`], left in the request's extensions for
@@ -114,23 +116,18 @@ fn prompt_of(req: &serde_json::Value) -> String {
         let code = [part("input_prefix"), part("prompt"), part("input_suffix")].concat();
         return code.trim().to_string();
     }
-    if let Some(messages) = req["messages"]
-        .as_array()
-        .or_else(|| req["input"].as_array())
-    {
-        return messages
-            .iter()
-            .rev()
-            .find(|m| m["role"] == "user")
-            .map(|m| text_of(&m["content"]))
-            .unwrap_or_default();
-    }
-    if let Some(contents) = req["contents"].as_array() {
-        return contents
-            .iter()
-            .rev()
-            .find(|content| content["role"].as_str().unwrap_or("user") == "user")
-            .map(|content| text_of(&content["parts"]))
+    // The chat dialects keep their messages alike, so the field tells enough.
+    let listed = [
+        ("messages", Dialect::OpenAi),
+        ("input", Dialect::Responses),
+        ("contents", Dialect::Gemini),
+    ]
+    .into_iter()
+    .find(|(field, _)| req[*field].is_array());
+    if let (Some((_, dialect)), Some(body)) = (listed, req.as_object()) {
+        return history::last_user(body, dialect)
+            .and_then(|m| m.content())
+            .map(text_of)
             .unwrap_or_default();
     }
     let prompt = if req["prompt"].is_null() {
