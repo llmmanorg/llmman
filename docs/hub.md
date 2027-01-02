@@ -819,6 +819,9 @@ llmman hub copy SRC DST [--token TOKEN] [--source-user USER --source-password PA
   `hub push` and `hub pull` refuse a token when the transfer takes the plain OCI
   path: to a registry without the hub protocol, with `--no-hub-protocol`, or for
   an image index. Leave it unset there; the configured registry credentials apply.
+  To pull an image index from a hub that refuses anonymous pulls, also pass
+  `--no-hub-protocol`: without it, the manifest request is sent without
+  credentials and the hub rejects it.
   `hub copy` also accepts source registry credentials via `--source-user` with
   `LLMMAN_COPY_SOURCE_PASSWORD` or `--source-password` (falling back to the
   Docker config file when omitted). Prefer `LLMMAN_HUB_TOKEN` and
