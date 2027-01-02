@@ -709,6 +709,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/compose.md](docs/compose.md) | Compose deployment behind a gateway, with persistent model storage |
 | [docs/kubernetes.md](docs/kubernetes.md) | The CSI driver that mounts ModelPack models into pods, and its Helm chart |
 | [docs/air-gapped.md](docs/air-gapped.md) | Running llmman on a machine with no internet |
+| [docs/proxy.md](docs/proxy.md) | Running llmman behind a company proxy: settings, certificate, hosts to allow |
 | [docs/configuration.md](docs/configuration.md) | `llmman.conf`, `llmman config`, registry mirrors, environment variables, store layout |
 | [docs/server.md](docs/server.md) | The background server: checking its version, stopping, restarting, upgrading and logs |
 | [docs/providers.md](docs/providers.md) | Hosted providers, API keys, and which integrations can use them |
