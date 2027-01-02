@@ -86,7 +86,11 @@ Responses requests are not read.
 
 `--format markdown` prints the same table as Markdown, for pasting into an
 issue or chat. `--format csv` and `--format json` have the same numbers, and JSON the time to
-the end of a reply (`reply_p50_ms`, `reply_p95_ms`). The exit status is 1
+the end of a reply (`reply_p50_ms`, `reply_p95_ms`) and an `environment` object: when the run
+started (`started_at`), the versions of `llmman-bench` (`bench_version`) and of the llmman
+server (`server_version`, left out with `--url` or when the server does not answer), and the
+benchmarking machine's system (`os`) and architecture (`arch`). Nothing in it names the
+computer, its user or the server's address. The exit status is 1
 when a request failed: the level then had less load than it says.
 
 With several models, the first one that fails ends the run. The results of the
