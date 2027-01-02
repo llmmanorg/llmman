@@ -822,6 +822,9 @@ llmman hub copy SRC DST [--token TOKEN] [--source-user USER --source-password PA
   To pull an image index from a hub that refuses anonymous pulls, also pass
   `--no-hub-protocol`: without it, the manifest request is sent without
   credentials and the hub rejects it.
+  Outside `podman` builds this stores only the index, not the images it names.
+  To get one image, pull its manifest by digest (`HOST/REPO@sha256:...`), which
+  accepts the hub token.
   `hub copy` also accepts source registry credentials via `--source-user` with
   `LLMMAN_COPY_SOURCE_PASSWORD` or `--source-password` (falling back to the
   Docker config file when omitted). Prefer `LLMMAN_HUB_TOKEN` and
