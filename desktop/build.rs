@@ -1,5 +1,5 @@
-//! Downloads the tray icons into OUT_DIR, pinned by sha256. No binaries live
-//! in git; desktop/generate-assets.py makes the files and prints the pins.
+//! Downloads the manatee mark into OUT_DIR, pinned by sha256: no binaries live
+//! in git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,24 +11,16 @@ use sha2::{Digest, Sha256};
 
 const BASE: &str = "https://github.com/llmmanorg/llmman/releases/download/docs-assets/";
 
-/// (release asset, sha256); saved without the `llmman-desktop-` prefix.
-const TRAY_ICONS: [(&str, &str); 2] = [
-    (
-        "llmman-desktop-tray-32.png",
-        "ad4161792b4686f7c096b7a72248de14d9f33986cdae3c77d0365644a66c5b22",
-    ),
-    (
-        "llmman-desktop-tray-64.png",
-        "7568991c7efcca5d70ce9d5b88884f6550c362f16998e58f52799798d27b4969",
-    ),
-];
+/// (release asset, sha256)
+const MARK: (&str, &str) = (
+    "llmman-mark.png",
+    "c6036711a349dc8f8b2b4405be90b342b477dbcf4a7d95eb7d05b42702a241d5",
+);
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    for (asset, sha256) in TRAY_ICONS {
-        fetch(asset, sha256, &out_dir);
-    }
+    fetch(MARK.0, MARK.1, &out_dir);
 }
 
 /// Fails the build on a download error or a hash mismatch: a tray icon that
@@ -36,7 +28,7 @@ fn main() {
 /// `--retry` skips dropped connections and `--retry-all-errors` needs curl
 /// 7.71 (RHEL 8 has 7.61), so the retry is here.
 fn fetch(asset: &str, sha256: &str, out_dir: &Path) {
-    let dst = out_dir.join(asset.trim_start_matches("llmman-desktop-"));
+    let dst = out_dir.join(asset);
     let hash_ok = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == sha256;
     if fs::read(&dst).is_ok_and(|b| hash_ok(&b)) {
         return;

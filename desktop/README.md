@@ -4,16 +4,19 @@ A tray icon (Windows notification area, macOS menu bar, Linux
 StatusNotifier tray) showing llmman's manatee. No window, no settings:
 
 - **Left click** opens the web UI, <http://127.0.0.1:17434/>, in your browser.
-- **Right click** shows **Open llmman**, the same as a left click, **Show log**
-  and **Quit**.
+  GNOME's AppIndicator extension shows the menu on a single click instead and
+  opens the web UI on a double click.
+- **Right click** shows **Open**, the same as a left click, and **Quit**.
+- The manatee swims while the daemon starts. Otherwise it sits still and now and
+  then blinks, flaps its tail, waves, sways or rolls over.
 - It keeps `llmman serve` running: it uses a daemon already answering on
   `127.0.0.1:17434`, else starts the `llmman` next to the app (or on `PATH`).
   **Quit** stops only a daemon it started. A click while the daemon starts
   (the first run fetches llama.cpp) opens the browser once it answers.
 - If a daemon it started exits, it starts it again, after 1 second at first and
   up to 30 seconds when that fails.
-- If the daemon cannot start, the tooltip says so. **Show log** opens
-  `llmman-desktop-<user>-serve.log` in the temp directory; the next click retries.
+- If the daemon cannot start, the tooltip says so, and the next click tries
+  again. Its log is `llmman-desktop-<user>-serve.log` in the temp directory.
 - Only one instance runs.
 - `llmman-desktop --version` prints the version.
 
@@ -72,8 +75,9 @@ without them the package is marked unsigned.
 A debug build reads `LLMMAN_DESKTOP_TEST_HOST` (for example `127.0.0.1:18467`)
 in place of `127.0.0.1:17434`; release builds ignore it.
 
-The icons are not kept in git. `build.rs` downloads the tray icons, and
-`packaging/desktop-dmg.sh` and `packaging/desktop-msix.ps1` the app icon and
-logos, from the `docs-assets` release, each pinned by sha256; building
-therefore needs network access and `curl`. `generate-assets.py` (needs Pillow)
-makes the files and prints the `gh release upload` command and the new pins.
+The icons are not kept in git. `build.rs` downloads the manatee that the tray
+icon is drawn from, and `packaging/desktop-dmg.sh` and
+`packaging/desktop-msix.ps1` the app icon and logos, from the `docs-assets`
+release, each pinned by sha256; building therefore needs network access and
+`curl`. `generate-assets.py` (needs Pillow) makes the app icon and logos and
+prints the `gh release upload` command and the new pins.

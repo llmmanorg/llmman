@@ -16,7 +16,7 @@ publish = false
 open = "5.4.5"
 png = "0.18.1"
 
-# build.rs downloads and verifies the tray icons.
+# build.rs downloads and verifies the manatee mark.
 [build-dependencies]
 sha2 = "0.10"
 hex = "0.4"
