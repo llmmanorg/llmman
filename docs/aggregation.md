@@ -223,27 +223,30 @@ empty: `LLMMAN_PEERS` overrides `[aggregation]` in `llmman.conf`, and an
 empty `LLMMAN_PEERS` clears the list rather than falling back to the file.
 
 **Can you reach it?** From the first machine, ask the second what it knows.
-The second node accepts the keys it serves with — the shared pool key from
-[Authentication](#authentication), or a separate `LLMMAN_PEER_API_KEY` /
-`[aggregation] api_key` if you set one. Supply that key here; curl sending an
-empty one reads as a genuine mismatch:
+The second node accepts its own `LLMMAN_API_KEYS` / `[auth] api_keys`; the
+first node sends its outgoing peer key — `LLMMAN_PEER_API_KEY` or
+`[aggregation] api_key`, defaulting to `LLMMAN_API_KEY`, then its first server
+key (see [Authentication](#authentication)). Replace `<peer-key>` with that
+outgoing key and `<peer-url>` with the URL from `aggregation peers:`
+(for TLS peers using `LLMMAN_TLS_CA`, pass `--cacert <ca.pem>`; if the
+second node runs with `LLMMAN_AUTH=off`, omit `-H`):
 
 ```sh
-key=${LLMMAN_PEER_API_KEY:-${LLMMAN_API_KEY:?export this to a key the second node accepts}}
-curl -H "Authorization: Bearer $key" http://spark:17434/llmman/node
+curl -H "Authorization: Bearer <peer-key>" <peer-url>/llmman/node
 ```
 
-| What comes back                   | What it means                                                                                          |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `curl: (7) … Could not connect`   | Not running, or listening on loopback only: set `LLMMAN_HOST` to an address the other machine can reach. |
-| No answer at all                  | A firewall between them, or the machine is asleep.                                                       |
-| `401`, "requires an API key"      | The key differs: give both nodes the same key set.                                                       |
-| JSON (`memory`, `loaded`, `stored`) | It works; the models are missing for some other reason.                                                  |
+| What comes back                   | What it means                                                                                                                          |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `curl: (7) … Could not connect`   | Not running, listening on loopback only (set `LLMMAN_HOST`), or a firewall is rejecting the port (open `17434/tcp`).                    |
+| No answer at all                  | A firewall is dropping packets between them, or the machine is asleep.                                                                 |
+| `401`, "requires an API key"      | The second node does not accept the first node's outgoing peer key: match `LLMMAN_API_KEYS` / `[auth] api_keys` and the outgoing key. |
+| JSON (`memory`, `loaded`, `stored`) | It works; the models are missing for some other reason.                                                                                |
 
-**See the reason in the log.** Start the first machine with `LLMMAN_DEBUG=1`:
-it logs what went wrong with each peer — a refusal, a timeout — though not a
-peer's successful answer. For a peer that answers, use the `curl` above, or
-the NODE column of `llmman ps`.
+**See the reason in the log.** Start the first machine with `LLMMAN_DEBUG=1`
+and send a request that queries peers (such as `llmman run`): it logs what
+went wrong with each peer — a refusal, a timeout — though not a peer's
+successful answer. For a peer that answers, use the `curl` above (idle
+peers have no row in `llmman ps`, which shows `NODE` only for loaded models).
 
 **It works, but requests stay local.** See the [Load](#load) rules for how
 slot availability, queue length, context windows, and conversation caches
