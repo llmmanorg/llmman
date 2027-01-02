@@ -31,8 +31,7 @@ pub(super) fn launch_agy(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin =
-        common::find_on_path_or_local_bin("agy").ok_or_else(|| super::not_installed("agy"))?;
+    let bin = common::find_on_path_or_local_bin("agy").ok_or(super::CommandNotFound("agy"))?;
     anyhow::ensure!(
         !extra_args
             .iter()

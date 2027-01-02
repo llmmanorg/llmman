@@ -97,6 +97,7 @@ steps or after 30 seconds of updates. Zero-byte blobs use the final summary.
 * `rm` exits `1` if any removal fails, even if it removed other models.
 * `ps` and `stop` exit `1` if the server is not running.
 * `stop` exits `1` if any model could not be stopped, even if it stopped others.
+* `launch` exits `127` if the program it has to run is not found.
 * `launch` exits `1` if setup fails, for example during OpenClaw onboarding. Once the main
   agent starts, `launch` passes through its exit code and stderr. The agent can exit `1`
   without printing `Error:` or use `2` for its own errors.

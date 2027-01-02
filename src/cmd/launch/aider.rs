@@ -114,8 +114,7 @@ pub(super) fn launch_aider(
     };
     let args = aider_args(model, &base_url, metadata.as_deref(), extra_args);
 
-    let bin =
-        common::find_on_path_or_local_bin("aider").ok_or_else(|| super::not_installed("aider"))?;
+    let bin = common::find_on_path_or_local_bin("aider").ok_or(super::CommandNotFound("aider"))?;
 
     let mut env = vec![
         ("OPENAI_API_KEY", api_key.to_string()),

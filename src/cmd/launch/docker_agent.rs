@@ -39,7 +39,7 @@ pub(super) fn launch_docker_agent(
     // `run` has already rejected these arguments before starting the
     // daemon; repeated so a direct call to `launch` rejects them too.
     check_docker_agent_args(extra_args)?;
-    let bin = find_docker_agent().ok_or_else(|| super::not_installed("docker-agent"))?;
+    let bin = find_docker_agent().ok_or(super::CommandNotFound("docker-agent"))?;
 
     let document = docker_agent_document(models, &format!("{}/v1", server()))?;
     let path = models::write_transient(&docker_agent_config_dir()?, "agent", "yaml", &document)?;

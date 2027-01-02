@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 use anyhow::Context;
 use clap::ValueEnum;
 
+use super::CommandNotFound;
 use crate::container::identity::{docker_is_rootless, Identity};
 
 /// Where `--sandbox` runs the integration.
@@ -81,20 +82,6 @@ impl Sandbox {
             Sandbox::Microsandbox => "msb",
             Sandbox::Openshell => "openshell",
             Sandbox::Nvx => "nvx",
-        }
-    }
-
-    /// Where its program is installed from; seatbelt's comes with macOS.
-    fn install_page(self) -> Option<&'static str> {
-        match self {
-            Sandbox::Sbx => Some("https://docs.docker.com/sandboxes-cli/install/"),
-            Sandbox::Seatbelt => None,
-            Sandbox::Docker => Some("https://docs.docker.com/get-started/get-docker/"),
-            Sandbox::Podman => Some("https://podman.io/docs/installation"),
-            Sandbox::AppleContainer => Some("https://github.com/apple/container"),
-            Sandbox::Microsandbox => Some("https://github.com/superradcompany/microsandbox"),
-            Sandbox::Openshell => Some("https://github.com/NVIDIA/OpenShell"),
-            Sandbox::Nvx => Some("https://github.com/microsoft/nvx"),
         }
     }
 
@@ -406,42 +393,12 @@ pub fn run_sbx(
     // sbx mounts the current directory, which must not contain the home directory
     let (cwd, home) = cwd_and_home()?;
     workspace(&cwd, &home)?;
-    let sbx = crate::find_on_path("sbx").with_context(|| {
-        sbx_missing(
-            integration,
-            crate::find_on_path("docker").is_some(),
-            cfg!(windows),
-        )
-    })?;
+    let sbx = crate::find_on_path("sbx").ok_or(CommandNotFound("sbx"))?;
     let mut cmd = Command::new(sbx);
     cmd.args(sbx_args(
         agent, model, provider, overflow, variant, extra_args,
     ));
     std::process::exit(status_code(cmd, "sbx")?);
-}
-
-/// Says what sbx is, which `--sandbox` alone runs without naming it, and
-/// that docker will do where it can (see [`prepare`]).
-fn sbx_missing(integration: &str, docker: bool, windows: bool) -> String {
-    let docker = docker && !windows && has_default_image(integration);
-    let or = docker.then_some("\nor use --sandbox docker, which is already installed.");
-    not_installed(Sandbox::Sbx) + or.unwrap_or_default() + SANDBOX_DOC
-}
-
-/// Ends the message about a missing program.
-const SANDBOX_DOC: &str = "\nEvery sandbox is listed in docs/sandbox.md.";
-
-fn not_installed(sandbox: Sandbox) -> String {
-    let (cli, name) = (sandbox.cli(), sandbox.name());
-    let mut message = match sandbox {
-        Sandbox::Sbx => "sbx (Docker Sandboxes) is not installed".to_string(),
-        _ => format!("{cli} is not installed"),
-    };
-    message.push_str(&format!("; --sandbox {name} runs the integration with it."));
-    if let Some(page) = sandbox.install_page() {
-        message.push_str(&format!("\nInstall it: {page}"));
-    }
-    message
 }
 
 /// Only sbx runs on Windows, and not every integration.
@@ -518,7 +475,7 @@ fn check_host(sandbox: Sandbox, daemon: &str) -> anyhow::Result<()> {
             anyhow::ensure!(cfg!(target_os = "macos"), "--sandbox seatbelt needs macOS");
             anyhow::ensure!(
                 Path::new(SANDBOX_EXEC).is_file(),
-                "--sandbox seatbelt needs {SANDBOX_EXEC}, which is missing"
+                CommandNotFound(SANDBOX_EXEC)
             );
             return Ok(());
         }
@@ -539,10 +496,7 @@ fn check_host(sandbox: Sandbox, daemon: &str) -> anyhow::Result<()> {
         _ => {}
     }
     let cli = sandbox.cli();
-    anyhow::ensure!(
-        crate::find_on_path(cli).is_some(),
-        not_installed(sandbox) + SANDBOX_DOC
-    );
+    anyhow::ensure!(crate::find_on_path(cli).is_some(), CommandNotFound(cli));
     let daemon_local = reqwest::Url::parse(daemon).is_ok_and(|u| is_loopback(&u));
     match sandbox {
         // Its host network is RootlessKit's, without the host's loopback.
@@ -2122,37 +2076,6 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn a_missing_sbx_is_explained_and_docker_offered_where_it_will_do() {
-        let plain = sbx_missing("claude", false, false);
-        assert!(plain.contains("Docker Sandboxes"), "{plain}");
-        assert!(
-            plain.contains("https://docs.docker.com/sandboxes-cli/install/"),
-            "{plain}"
-        );
-        assert!(plain.contains("docs/sandbox.md"), "{plain}");
-        assert!(!plain.contains("--sandbox docker"), "{plain}");
-        let offers = |name, windows| sbx_missing(name, true, windows).contains("--sandbox docker");
-        assert!(offers("claude", false));
-        assert!(offers("Claude", false));
-        assert!(!offers("claude", true));
-        // Has no default image.
-        assert!(!offers("qwen", false));
-    }
-
-    #[test]
-    fn a_missing_program_comes_with_its_install_page() {
-        for sandbox in <Sandbox as clap::ValueEnum>::value_variants() {
-            let message = not_installed(*sandbox);
-            assert!(message.contains(sandbox.name()), "{message}");
-            assert_eq!(
-                message.contains("https://"),
-                *sandbox != Sandbox::Seatbelt,
-                "{message}"
-            );
-        }
     }
 
     #[test]

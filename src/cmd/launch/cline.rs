@@ -22,7 +22,7 @@ pub(super) fn launch_cline(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("cline").ok_or_else(|| super::not_installed("cline"))?;
+    let bin = find_on_path("cline").ok_or(super::CommandNotFound("cline"))?;
     write_cline_settings(model, models)?;
     exec_with_env(&bin, extra_args, &[])
 }

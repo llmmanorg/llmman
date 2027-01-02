@@ -1,4 +1,5 @@
 use clap::{CommandFactory, Parser, Subcommand};
+use llmman::cmd::launch::CommandNotFound;
 use llmman::{cmd, daemon, ffi, hostgpu};
 
 // ---------------------------------------------------------------------------
@@ -206,6 +207,9 @@ fn add_tip(err: &mut clap::Error, tip: String) {
 }
 
 fn command_exit_code(command: &Commands, error: &anyhow::Error) -> i32 {
+    if error.is::<CommandNotFound>() {
+        return 127;
+    }
     // A registry request can also fail with a connection reset. Only an ssh
     // transfer should report that as a lost link (exit 6).
     let remote = |reference: &str| matches!(cmd::sshxfer::remote_of(reference), Ok(Some(_)));
@@ -309,7 +313,10 @@ fn main() {
         Commands::GpuDiscover(a) => cmd::gpu_discover::run(a),
     };
     if let Err(e) = result {
-        eprintln!("Error: {:#}", e);
+        match e.downcast_ref::<CommandNotFound>() {
+            Some(missing) => eprintln!("llmman: {missing}"),
+            None => eprintln!("Error: {:#}", e),
+        }
         std::process::exit(command_exit_code(command, &e));
     }
 }
@@ -358,6 +365,14 @@ mod tests {
             let command = Cli::try_parse_from(argv).unwrap().command.unwrap();
             assert_eq!(command_exit_code(&command, &reset), expected, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_program_exits_as_in_a_shell_even_under_context() {
+        let missing = anyhow::Error::new(CommandNotFound("claude")).context("launch");
+        let command = Cli::try_parse_from(["llmman", "launch", "claude"]);
+        let command = command.unwrap().command.unwrap();
+        assert_eq!(command_exit_code(&command, &missing), 127);
     }
 
     #[test]

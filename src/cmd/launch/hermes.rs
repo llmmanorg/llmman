@@ -20,8 +20,8 @@ pub(super) fn launch_hermes(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = common::find_on_path_or_local_bin("hermes")
-        .ok_or_else(|| super::not_installed("hermes"))?;
+    let bin =
+        common::find_on_path_or_local_bin("hermes").ok_or(super::CommandNotFound("hermes"))?;
     let models = &models.for_slow_start("hermes");
     write_hermes_config(
         if model.is_empty() { "default" } else { model },

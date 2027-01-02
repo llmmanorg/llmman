@@ -30,7 +30,7 @@ pub(super) fn launch_omp(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_omp().ok_or_else(|| super::not_installed("omp"))?;
+    let bin = find_omp().ok_or(super::CommandNotFound("omp"))?;
     let server = server();
     write_omp_config(models, &server)?;
     exec_with_env(

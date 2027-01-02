@@ -47,8 +47,7 @@ pub(super) fn launch_codex(
     // @openai/codex` installs a "codex.cmd" shim on Windows, not a
     // "codex.exe", every real Windows codex launch failed with "program
     // not found" — a real E2E-verified failure, not a theoretical one.
-    let bin =
-        common::find_on_path_or_local_bin("codex").ok_or_else(|| super::not_installed("codex"))?;
+    let bin = common::find_on_path_or_local_bin("codex").ok_or(super::CommandNotFound("codex"))?;
 
     let args = codex_args(
         model,

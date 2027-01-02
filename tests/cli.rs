@@ -364,8 +364,14 @@ fn launch_finds_fresh_installs_outside_path() {
     }
 }
 
-/// A missing agent is reported in one line: no command, link or question.
-/// Not dsh, which runs under npx.
+/// The one line and the status a shell gives for a missing program.
+#[track_caller]
+fn assert_command_not_found(out: &std::process::Output, name: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr, format!("llmman: {name}: command not found\n"));
+    assert_eq!(out.status.code(), Some(127));
+}
+
 #[test]
 fn launch_reports_every_missing_agent_in_one_line() {
     let listing = launch_with_empty_path_at("launch-list", "127.0.0.1:9", &[]);
@@ -375,23 +381,21 @@ fn launch_reports_every_missing_agent_in_one_line() {
         .lines()
         .filter(|line| line.ends_with(" (not installed)"))
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|name| *name != "dsh")
         .collect();
     // Looked up on PATH alone, so missing everywhere.
     assert!(missing.contains(&"cline"), "{listing}");
     for name in missing {
-        let (ok, stderr) = launch_with_empty_path("launch-missing", &[name]);
-        assert!(!ok, "{name} stderr: {stderr}");
-        assert_eq!(stderr.trim_end(), format!("Error: {name} is not installed"));
+        let out = launch_with_empty_path_at("launch-missing", "127.0.0.1:9", &[name]);
+        assert_command_not_found(&out, name);
     }
 }
 
-/// A launch whose agent is not installed, with npm or otherwise, fails on
-/// that before it asks a daemon for anything.
+/// A launch whose agent, sandbox or optimizer is missing fails on that
+/// before it asks a daemon for anything.
 #[test]
-fn launch_reports_a_missing_agent_before_starting_or_pulling_anything() {
+fn launch_reports_a_missing_program_before_starting_or_pulling_anything() {
     let (addr, seen) = fake_ollama();
-    for (agent, name) in [
+    let mut cases = vec![
         ("claude", "claude"),
         ("cline", "cline"),
         ("codex", "codex"),
@@ -399,11 +403,18 @@ fn launch_reports_a_missing_agent_before_starting_or_pulling_anything() {
         ("gemini", "gemini"),
         ("pi", "pi"),
         ("qwen", "qwen"),
-    ] {
-        let out = launch_with_empty_path_at("launch", &addr, &[agent, "--model", "ai/smollm2"]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{agent} stderr: {stderr}");
-        assert_eq!(stderr.trim_end(), format!("Error: {name} is not installed"));
+        ("claude --sandbox", "sbx"),
+        ("claude --optimizer hdrm", "headroom"),
+    ];
+    // Windows refuses these two before looking for them.
+    if cfg!(unix) {
+        cases.push(("claude --sandbox docker", "docker"));
+        cases.push(("claude --sandbox podman", "podman"));
+    }
+    for (launch, name) in cases {
+        let args: Vec<_> = launch.split(' ').chain(["--model", "ai/smollm2"]).collect();
+        let out = launch_with_empty_path_at("launch", &addr, &args);
+        assert_command_not_found(&out, name);
     }
     assert!(seen.lock().unwrap().is_empty(), "{seen:?}");
 }

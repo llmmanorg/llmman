@@ -34,8 +34,7 @@ pub(super) fn launch_copilot(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin =
-        find_on_path_or_local_bin("copilot").ok_or_else(|| super::not_installed("copilot"))?;
+    let bin = find_on_path_or_local_bin("copilot").ok_or(super::CommandNotFound("copilot"))?;
     let base_url = format!("{}/v1", server());
     let models = models.clone().with_model(model);
     if model.is_empty() || sandbox::runs_from_image() {
