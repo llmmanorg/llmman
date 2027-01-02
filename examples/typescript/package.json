@@ -1,0 +1,22 @@
+{
+  "name": "llmman-typescript-examples",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=24"
+  },
+  "scripts": {
+    "chat": "node chat.ts",
+    "extract": "node extract.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.112",
+    "ai": "^7.1.23",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/json-schema": "^7.0.15",
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2"
+  }
+}
