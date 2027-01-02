@@ -188,8 +188,8 @@ fn add_model_hint(err: &mut clap::Error, args: &[std::ffi::OsString]) {
             "try `llmman {command} qwen3.8`; `llmman list` shows the models you have, \
              `llmman search <words>` finds more"
         ),
-        Some("show" | "rm") => "`llmman list` shows the models you have".into(),
-        Some("stop") => "`llmman ps` shows the models that are running".into(),
+        Some("show" | "rm") => cmd::LIST_HINT.into(),
+        Some("stop") => "`llmman ps` shows the models that are running.".into(),
         _ => return,
     };
     add_tip(err, tip);
