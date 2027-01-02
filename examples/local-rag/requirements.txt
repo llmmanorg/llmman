@@ -1,0 +1,4 @@
+langchain
+langchain-openai
+langchain-text-splitters
+numpy

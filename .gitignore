@@ -51,3 +51,7 @@ vllm-plugin/build
 webui/**/*.png
 webui/**/*.jpg
 webui/**/*.gif
+
+# Python virtual environments and cache
+.venv/
+__pycache__/

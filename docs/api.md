@@ -410,7 +410,9 @@ that started one is one any web page could send.
 ## OpenAI API notes
 
 The [Python examples](../examples/python/) show how to stream a reply,
-call a function and find the closest sentence with embeddings.
+call a function and find the closest sentence with embeddings. The
+[local RAG example](../examples/local-rag/) demonstrates document retrieval
+and question answering with local embedding and chat models.
 
 `/v1/responses` implements the OpenAI Responses API (the dialect
 [OpenAI Codex](https://github.com/openai/codex) requires), including
