@@ -15,10 +15,13 @@ pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 /// Merges `system` and `developer` messages before the first `assistant` turn
 /// into one leading `system` message, joined by a blank line, since strict
 /// chat templates refuse one anywhere but index 0. Any `system` or `developer`
-/// message after the first `assistant` turn stays in place with role `"user"`
+/// message after the first `assistant` turn stays in place as a `"user"` turn
 /// (dropping empty ones) so late reminders do not invalidate the prompt prefix
-/// cache. Callers pass local targets only; a provider gets the array as
-/// written.
+/// cache. Late reminders are kept out of assistant-tool-call -> tool-reply
+/// sequences and folded into an adjacent plain `user` turn when one is present
+/// so strict alternating-role templates and endpoints do not receive
+/// consecutive `user` turns. Callers pass local targets only; a provider gets
+/// the array as written.
 pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
     fn role(message: &serde_json::Value) -> &str {
         message.get("role").and_then(|v| v.as_str()).unwrap_or("")
@@ -26,10 +29,46 @@ pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
     fn leads(message: &serde_json::Value) -> bool {
         matches!(role(message), "system" | "developer")
     }
+    fn is_plain_user(message: &serde_json::Value) -> bool {
+        message.as_object().is_some_and(|m| {
+            m.get("role").and_then(|v| v.as_str()) == Some("user")
+                && m.keys().all(|k| k == "role" || k == "content")
+        })
+    }
     fn has_content(message: &serde_json::Value) -> bool {
         let mut check = MergedInstructions::default();
         check.push(message.get("content").unwrap_or(&serde_json::Value::Null));
         check.finish().is_some()
+    }
+    fn flush_pending(messages: &mut Vec<serde_json::Value>, pending: &mut Vec<serde_json::Value>) {
+        if pending.is_empty() {
+            return;
+        }
+        if messages.last().is_some_and(is_plain_user) {
+            let mut merged = MergedInstructions::default();
+            if let Some(existing) = messages.last().and_then(|m| m.get("content")) {
+                merged.push(existing);
+            }
+            for content in pending.drain(..) {
+                merged.push(&content);
+            }
+            if let (Some(content), Some(obj)) = (
+                merged.finish(),
+                messages
+                    .last_mut()
+                    .and_then(serde_json::Value::as_object_mut),
+            ) {
+                obj.insert("content".to_string(), content);
+            }
+            return;
+        }
+        let mut merged = MergedInstructions::default();
+        for content in pending.drain(..) {
+            merged.push(&content);
+        }
+        if let Some(content) = merged.finish() {
+            messages.push(serde_json::json!({ "role": "user", "content": content }));
+        }
     }
 
     let Some(messages) = req.get_mut("messages").and_then(|v| v.as_array_mut()) else {
@@ -67,17 +106,40 @@ pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
         }
     }
 
+    let mut pending: Vec<serde_json::Value> = Vec::new();
     for mut message in tail {
         if leads(&message) {
-            if !has_content(&message) {
-                continue;
+            if has_content(&message) {
+                pending.push(
+                    message
+                        .get("content")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                );
             }
-            if let Some(obj) = message.as_object_mut() {
-                obj.insert("role".to_string(), serde_json::json!("user"));
-            }
+            continue;
         }
+        if role(&message) == "tool" {
+            // Keep tool replies contiguous with their assistant tool call.
+            messages.push(message);
+            continue;
+        }
+        if !pending.is_empty() && is_plain_user(&message) {
+            let mut merged = MergedInstructions::default();
+            for content in pending.drain(..) {
+                merged.push(&content);
+            }
+            merged.push(message.get("content").unwrap_or(&serde_json::Value::Null));
+            if let (Some(content), Some(obj)) = (merged.finish(), message.as_object_mut()) {
+                obj.insert("content".to_string(), content);
+            }
+            messages.push(message);
+            continue;
+        }
+        flush_pending(messages, &mut pending);
         messages.push(message);
     }
+    flush_pending(messages, &mut pending);
 }
 
 /// Merges each run of adjacent `user` messages, and of `assistant` ones, into
@@ -847,8 +909,9 @@ mod tests {
     }
 
     /// A system or developer message injected after the first assistant answer
-    /// stays in place as a user turn so the leading system prompt (and KV
-    /// prefix cache) is untouched.
+    /// stays in place (merged into an adjacent user turn so strict alternating
+    /// templates do not see consecutive user turns), leaving the leading system
+    /// prompt and KV prefix cache untouched.
     #[test]
     fn consolidate_chat_system_messages_keeps_post_assistant_turns_in_place_as_user() {
         let mut req = serde_json::json!({
@@ -877,9 +940,91 @@ mod tests {
                 ]},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": "permissions changed"},
-                {"role": "user", "content": "cwd changed"},
-                {"role": "user", "content": "next"}
+                {"role": "user", "content": "permissions changed\n\ncwd changed\n\nnext"}
+            ])
+        );
+    }
+
+    /// A late system turn between an assistant tool call and its tool reply
+    /// does not break tool-call adjacency, and folds into the user turn that
+    /// follows (or emits a standalone user turn if none follows).
+    #[test]
+    fn consolidate_chat_system_messages_preserves_tool_reply_adjacency() {
+        let mut with_user = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+                ]},
+                {"role": "system", "content": "reminder"},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                {"role": "user", "content": "thanks"}
+            ]
+        });
+        consolidate_chat_system_messages(&mut with_user);
+        assert_eq!(
+            with_user["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                {"role": "user", "content": "reminder\n\nthanks"}
+            ])
+        );
+
+        let mut without_user = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+                ]},
+                {"role": "developer", "content": "reminder"},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                {"role": "assistant", "content": "done"}
+            ]
+        });
+        consolidate_chat_system_messages(&mut without_user);
+        assert_eq!(
+            without_user["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                {"role": "user", "content": "reminder"},
+                {"role": "assistant", "content": "done"}
+            ])
+        );
+    }
+
+    /// A late system turn after a user turn (with no following user turn) folds
+    /// into that preceding user turn rather than emitting two user turns in a row.
+    #[test]
+    fn consolidate_chat_system_messages_merges_trailing_system_into_preceding_user() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next"},
+                {"role": "system", "content": "reminder"}
+            ]
+        });
+        consolidate_chat_system_messages(&mut req);
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next\n\nreminder"}
             ])
         );
     }

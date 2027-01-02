@@ -62,6 +62,7 @@ pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(V
         push_system_text(&mut system, s);
     }
     let mut out_messages = Vec::new();
+    let mut pending_system: Vec<String> = Vec::new();
     let mut seen_assistant = false;
     for message in messages {
         let role = message
@@ -76,21 +77,36 @@ pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(V
             "system" if !seen_assistant => push_system_text(&mut system, content),
             "system" => {
                 // Keep late system reminders in place as user turns so strict
-                // templates accept them without invalidating the prefix cache.
+                // templates accept them without invalidating the prefix cache,
+                // deferring past tool replies and folding into an adjacent user
+                // turn when present.
                 let text = content_text(content);
                 if !text.is_empty() {
-                    out_messages.push(json!({ "role": "user", "content": text }));
+                    pending_system.push(text);
                 }
             }
-            "user" | "assistant" => {
-                if role == "assistant" {
-                    seen_assistant = true;
+            "user" => {
+                let start = out_messages.len();
+                convert_message(role, content, &mut names, &mut taken, &mut out_messages)?;
+                if !pending_system.is_empty()
+                    && out_messages.len() > start
+                    && out_messages.last().is_some_and(is_plain_user)
+                {
+                    let prefix = std::mem::take(&mut pending_system).join("\n\n");
+                    if let Some(last) = out_messages.last_mut() {
+                        prepend_user_text(last, &prefix);
+                    }
                 }
+            }
+            "assistant" => {
+                flush_pending_system(&mut out_messages, &mut pending_system);
+                seen_assistant = true;
                 convert_message(role, content, &mut names, &mut taken, &mut out_messages)?;
             }
             other => return Err(anyhow!("parse Anthropic request: unknown role {other:?}")),
         }
     }
+    flush_pending_system(&mut out_messages, &mut pending_system);
     if !system.is_empty() {
         out_messages.insert(
             0,
@@ -170,6 +186,91 @@ fn push_system_text(system: &mut Vec<String>, content: &Value) {
     let text = content_text(content);
     if !text.is_empty() {
         system.push(text);
+    }
+}
+
+fn is_plain_user(message: &Value) -> bool {
+    message.as_object().is_some_and(|m| {
+        m.get("role").and_then(Value::as_str) == Some("user")
+            && m.keys().all(|k| k == "role" || k == "content")
+    })
+}
+
+fn prepend_user_text(message: &mut Value, prefix: &str) {
+    match message.get_mut("content") {
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                *s = prefix.to_string();
+            } else {
+                *s = format!("{prefix}\n\n{s}");
+            }
+        }
+        Some(Value::Array(parts)) => {
+            if let Some(first_text) = parts
+                .first()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                let combined = if first_text.is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}\n\n{first_text}")
+                };
+                parts[0]["text"] = Value::String(combined);
+            } else {
+                parts.insert(0, json!({ "type": "text", "text": prefix }));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn append_user_text(message: &mut Value, suffix: &str) {
+    match message.get_mut("content") {
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                *s = suffix.to_string();
+            } else {
+                *s = format!("{s}\n\n{suffix}");
+            }
+        }
+        Some(Value::Array(parts)) => {
+            if let Some(last_text) = parts
+                .last()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                let combined = if last_text.is_empty() {
+                    suffix.to_string()
+                } else {
+                    format!("{last_text}\n\n{suffix}")
+                };
+                if let Some(last) = parts.last_mut() {
+                    last["text"] = Value::String(combined);
+                }
+            } else {
+                parts.push(json!({ "type": "text", "text": suffix }));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flush_pending_system(out_messages: &mut Vec<Value>, pending_system: &mut Vec<String>) {
+    if pending_system.is_empty() {
+        return;
+    }
+    let text = std::mem::take(pending_system).join("\n\n");
+    if out_messages.last().is_some_and(is_plain_user) {
+        if let Some(last) = out_messages.last_mut() {
+            append_user_text(last, &text);
+        }
+    } else {
+        out_messages.push(json!({ "role": "user", "content": text }));
     }
 }
 
@@ -1094,13 +1195,65 @@ mod tests {
                 {"role": "system", "content": "leading system prompt\n\npre-answer instruction"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": "a mid-conversation reminder"},
-                {"role": "user", "content": "bye"},
+                {"role": "user", "content": "a mid-conversation reminder\n\nbye"},
             ])
         );
         assert_eq!(chat["model"], "m");
         assert_eq!(chat["stream"], true);
         assert_eq!(chat["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn mid_conversation_system_preserves_tool_result_adjacency_and_alternation() {
+        let chat = request(json!({
+            "model": "qwen",
+            "system": "base",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "ls", "input": {}}
+                ]},
+                {"role": "system", "content": "reminder"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "a.txt"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        }));
+        assert_eq!(
+            chat["messages"],
+            json!([
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "tu_1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "tu_1", "content": "a.txt"},
+                {"role": "user", "content": "reminder\n\nnext"},
+            ])
+        );
+
+        let chat_before_assistant = request(json!({
+            "model": "qwen",
+            "system": "base",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next"},
+                {"role": "system", "content": "reminder"},
+                {"role": "assistant", "content": "ok"}
+            ]
+        }));
+        assert_eq!(
+            chat_before_assistant["messages"],
+            json!([
+                {"role": "system", "content": "base"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next\n\nreminder"},
+                {"role": "assistant", "content": "ok"},
+            ])
+        );
     }
 
     #[test]
