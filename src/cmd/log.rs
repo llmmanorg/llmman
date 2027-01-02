@@ -177,7 +177,7 @@ fn follow(path: &Path, args: &LogArgs, matches: impl Fn(&Entry) -> bool) -> anyh
         if !write_follow(&out)? {
             return Ok(());
         }
-        let interrupt = tokio::signal::ctrl_c();
+        let interrupt = crate::signals::ctrl_c();
         tokio::pin!(interrupt);
         loop {
             tokio::select! {

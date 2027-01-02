@@ -1496,7 +1496,7 @@ fn outlive_interrupts() {
         (libc::SIGTERM, pass_terminate_on),
     ] {
         // SAFETY: the handlers only touch atomics and call kill(2).
-        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+        unsafe { crate::signals::handle(signal, handler) };
     }
 }
 

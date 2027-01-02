@@ -149,6 +149,16 @@ impl rustyline::Helper for Blocks {}
 impl rustyline::highlight::Highlighter for Blocks {}
 impl rustyline::hint::Hinter for Blocks {
     type Hint = String;
+
+    /// Gives no hint. Every prompt installs its own handlers, and this is the
+    /// first it calls after that, before it reads a key.
+    fn hint(&self, _: &str, _: usize, _: &rustyline::Context<'_>) -> Option<String> {
+        #[cfg(unix)]
+        for signal in [libc::SIGINT, libc::SIGWINCH] {
+            crate::signals::use_alt_stack(signal);
+        }
+        None
+    }
 }
 impl rustyline::completion::Completer for Blocks {
     type Candidate = String;
@@ -243,5 +253,114 @@ mod tests {
             Input::Message("a\n\nb")
         );
         assert_eq!(parse("\"\"\"\n\"\"\"", false), Input::Nothing);
+    }
+
+    /// Prompts on a terminal of its own, so in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_handlers_of_every_prompt_are_off_gos_stacks() {
+        const IN_TERMINAL: &str = "LLMMAN_TEST_IN_TERMINAL";
+        if std::env::var_os(IN_TERMINAL).is_some() {
+            return prompt_twice_on_a_terminal();
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::the_handlers_of_every_prompt_are_off_gos_stacks");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(IN_TERMINAL, "1")
+            .env("LLMMAN_NOHISTORY", "1")
+            .env("TERM", "xterm")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {stderr}", out.status);
+        assert!(stderr.contains("prompted twice"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    fn prompt_twice_on_a_terminal() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd as _;
+        use std::sync::mpsc;
+
+        const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGWINCH];
+        fn actions() -> [(libc::sighandler_t, bool); 2] {
+            SIGNALS.map(|signal| {
+                let action = crate::signals::tests::action(signal);
+                (action.sa_sigaction, action.sa_flags & libc::SA_ONSTACK != 0)
+            })
+        }
+
+        /// Between two prompts the earlier actions are back.
+        struct Between {
+            before: [(libc::sighandler_t, bool); 2],
+            submitted: mpsc::Sender<()>,
+            count: usize,
+        }
+        impl Turns for Between {
+            fn multimodal(&self) -> bool {
+                false
+            }
+            fn submit(&mut self, _: String) -> anyhow::Result<()> {
+                assert_eq!(actions(), self.before);
+                self.count += 1;
+                Ok(self.submitted.send(())?)
+            }
+            fn clear(&mut self) {}
+            fn settings(&mut self) -> Option<&mut super::super::Settings> {
+                None
+            }
+        }
+
+        let (mut master, mut slave) = (-1, -1);
+        let null = std::ptr::null_mut();
+        // SAFETY: the pointers are valid or null, and nothing else owns `master`.
+        let mut keys = unsafe {
+            let opened = libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast());
+            assert_eq!(opened, 0);
+            for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+                assert_eq!(libc::dup2(slave, fd), fd);
+            }
+            std::fs::File::from_raw_fd(master)
+        };
+        let mut screen = keys.try_clone().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let _interrupt =
+            crate::signals::listen(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+        let before = actions();
+        assert!(before[0].1);
+
+        let (submitted, next) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in ["one\r", "two\r", "/bye\r"] {
+                let start = std::time::Instant::now();
+                let ready = |now: [(libc::sighandler_t, bool); 2]| {
+                    (0..2).all(|i| now[i].0 != before[i].0 && now[i].1)
+                };
+                while !ready(actions()) {
+                    if start.elapsed().as_secs() > 60 {
+                        eprintln!("before {before:x?}, at the prompt {:x?}", actions());
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                keys.write_all(line.as_bytes()).unwrap();
+                next.recv().ok();
+            }
+            // Keeps the terminal until the process ends.
+            std::mem::forget(keys);
+        });
+        let mut between = Between {
+            before,
+            submitted,
+            count: 0,
+        };
+        run("m", &mut between).unwrap();
+        assert_eq!(between.count, 2);
+        assert_eq!(actions(), before);
+        eprintln!("prompted twice");
     }
 }

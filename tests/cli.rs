@@ -523,6 +523,39 @@ fn serve_until_shell_line(
     (daemon, log.join("\n"), rx)
 }
 
+/// Ctrl-C and SIGTERM stop `serve` in order; where nothing handles Ctrl-C it
+/// keeps its default action, also while Go waits for a registry.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_and_sigterm_keep_their_actions() {
+    use std::os::unix::process::ExitStatusExt as _;
+    // SAFETY: signals a child this test started and has not reaped.
+    let signal = |child: &Daemon, signal| unsafe { libc::kill(child.0.id() as i32, signal) };
+
+    let home = tempfile::tempdir().unwrap();
+    for stop in [libc::SIGINT, libc::SIGTERM] {
+        let (mut daemon, _, _log) = serve_until_shell_line(home.path(), "127.0.0.1:0", None);
+        assert_eq!(signal(&daemon, stop), 0);
+        let status = wait_for("serve to stop", || daemon.0.try_wait().unwrap());
+        assert!(status.success(), "{status}");
+    }
+
+    let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    registry.set_nonblocking(true).unwrap();
+    let model = format!("{}/a/b:c", registry.local_addr().unwrap());
+    let mut transfer = Daemon(
+        llmman_with_store(home.path(), &home.path().join("store"))
+            .args(["transfer", &model, &format!("{model}-copy")])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let _never_answered = wait_for("the transfer to connect", || registry.accept().ok());
+    assert_eq!(signal(&transfer, libc::SIGINT), 0);
+    let status = wait_for("the transfer to end", || transfer.0.try_wait().unwrap());
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+}
+
 /// A stand-in `docker` whose `pull` sleeps in a child of its own, as a real
 /// pull does for minutes. Returns the file that gets the sleep's pid.
 #[cfg(target_os = "linux")]
@@ -570,7 +603,7 @@ impl Drop for KillSleeper {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
@@ -2695,7 +2728,9 @@ struct Terminal {
     output: std::sync::mpsc::Receiver<Vec<u8>>,
     /// What it printed since the last text waited for.
     unread: String,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
+    /// Kept open; only a Linux test uses it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
 #[cfg(unix)]
@@ -2734,7 +2769,7 @@ impl Terminal {
             keys: pty.master.take_writer().unwrap(),
             output,
             unread: String::new(),
-            _master: pty.master,
+            master: pty.master,
         };
         terminal.until("> ");
         terminal
@@ -2778,6 +2813,62 @@ fn chat_bodies(seen: &Seen) -> Vec<serde_json::Value> {
         .filter_map(|request| request.strip_prefix("POST /api/chat "))
         .map(|body| serde_json::from_str(body).unwrap())
         .collect()
+}
+
+/// Waits until the main thread of `pid` sleeps.
+#[cfg(target_os = "linux")]
+fn wait_until_asleep(pid: u32) {
+    wait_for("the main thread to sleep", || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        // The state follows the name, which is in brackets.
+        stat.rsplit_once(") ")?.1.starts_with('S').then_some(())
+    });
+}
+
+/// Linux only: it gives a signal to the main thread, the one that reads, and
+/// tells when that waits. The prompt notices a signal only in the read.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_prompt_takes_an_interrupt_and_a_new_window_size() {
+    let home = tempfile::tempdir().unwrap();
+    let (addr, seen) = fake_ollama();
+    let mut chat = Terminal::run(&addr, home.path(), "1");
+    let line = "longer than a row of twenty";
+    let pid = chat.child.process_id().unwrap();
+    let type_and_wait = |chat: &mut Terminal, keys: &str| {
+        chat.keys.write_all(keys.as_bytes()).unwrap();
+        chat.until(keys);
+        wait_until_asleep(pid);
+    };
+    // Each prompt installs its handlers anew.
+    for _ in 0..2 {
+        type_and_wait(&mut chat, "not sent");
+        // SAFETY: signals a child this test started and has not reaped.
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGINT) }, 0);
+        chat.until("\x1b[?2004h");
+        chat.until("> ");
+
+        type_and_wait(&mut chat, line);
+        for cols in [20, 80] {
+            let size = portable_pty::PtySize {
+                cols,
+                ..Default::default()
+            };
+            chat.master.resize(size).unwrap();
+            // Drawn again.
+            chat.until("> ");
+            chat.until("twenty");
+            wait_until_asleep(pid);
+        }
+        chat.press("\r", "hi\r\n\r\n");
+    }
+    chat.leave();
+    let bodies = chat_bodies(&seen);
+    assert_eq!(bodies.len(), 2);
+    for body in bodies {
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], line);
+    }
 }
 
 #[cfg(unix)]

@@ -179,6 +179,8 @@ pub mod reasoning;
 pub mod scan;
 #[cfg(feature = "daemon")]
 pub mod shortnames;
+#[cfg(feature = "daemon")]
+pub(crate) mod signals;
 #[cfg(feature = "sigv4")]
 pub mod sigv4;
 #[cfg(feature = "daemon")]
