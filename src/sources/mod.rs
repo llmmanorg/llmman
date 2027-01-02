@@ -876,6 +876,7 @@ async fn fetch_one(
         eprintln!("Cached   {}", path.rsplit('/').next().unwrap_or(path));
         progress::add_total(target.progress_key, size);
         progress::add_completed(target.progress_key, size);
+        progress::add_skipped(target.progress_key, size);
         return Ok(PackFile::already_stored(path, hex, size));
     }
     let request = || request(file);

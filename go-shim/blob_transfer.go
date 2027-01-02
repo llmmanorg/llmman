@@ -39,7 +39,7 @@ func moveBlobWithRetry(
 		})
 		if err != nil {
 			if bar != nil {
-				progressRollback(key, bar.Current(), size)
+				progressRollback(key, bar.Current(), size, 0)
 			}
 			return err
 		}

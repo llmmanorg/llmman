@@ -637,7 +637,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 	var mu sync.Mutex
 	var tally blobTally
 	// Credited to progressKey by this attempt; rolled back on failure (see progressRollback).
-	var credited struct{ total, completed atomic.Int64 }
+	var credited struct{ total, completed, skipped atomic.Int64 }
 	addTotal := func(n int64) {
 		credited.total.Add(n)
 		progressAddTotal(progressKey, n)
@@ -645,6 +645,10 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 	addCompleted := func(n int64) {
 		credited.completed.Add(n)
 		progressAddCompleted(progressKey, n)
+	}
+	addSkipped := func(n int64) {
+		credited.skipped.Add(n)
+		progressAddSkipped(progressKey, n)
 	}
 	callStart := time.Now()
 	// Last-event time for each artifact copy.Image has told us about via
@@ -784,6 +788,10 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 				// transfer that finished the moment it started.
 				addTotal(p.Artifact.Size)
 				addCompleted(p.Artifact.Size)
+				// No bytes moved for this layer: keep it out of the
+				// client's speed and time-left estimate even when the
+				// skip lands mid-transfer after a real download began.
+				addSkipped(p.Artifact.Size)
 				tally.add(p.Artifact.Size, true)
 				if changed != nil {
 					*changed = true
@@ -917,7 +925,7 @@ func copyImageAttempt(ctx context.Context, pctx *signature.PolicyContext, dst, s
 	stalled := stalledArtifact
 	mu.Unlock()
 	if err != nil {
-		progressRollback(progressKey, credited.completed.Load(), credited.total.Load())
+		progressRollback(progressKey, credited.completed.Load(), credited.total.Load(), credited.skipped.Load())
 	}
 	if err != nil && stalled != "" {
 		return nil, fmt.Errorf("stalled: artifact %s made no progress for over %v: %w", stalled, dlStallTimeout, err)

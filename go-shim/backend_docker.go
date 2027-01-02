@@ -1007,6 +1007,9 @@ func fetchToLayout(ctx context.Context, ref, layoutDir string, done func(string,
 							partOffset = fi.Size()
 							bar.IncrInt64(partOffset)
 							progressAddCompleted(progressKey, partOffset)
+							// Kept from an earlier pull: not this
+							// connection's speed.
+							progressAddSkipped(progressKey, partOffset)
 						}
 					}
 				}

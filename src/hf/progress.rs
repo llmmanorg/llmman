@@ -17,6 +17,10 @@ struct Entry {
     status: String,
     total: i64,
     completed: i64,
+    /// The part of `completed` credited without transferring bytes
+    /// (a cached file, a blob already in the store); kept out of the
+    /// client's speed and time-left estimate.
+    skipped: i64,
     /// For the client; drained by [`take_notices`].
     notices: Vec<String>,
     last_notice: Option<Instant>,
@@ -44,6 +48,7 @@ pub struct Snapshot {
     pub status: String,
     pub total: i64,
     pub completed: i64,
+    pub skipped: i64,
 }
 
 /// Clears any leftover total/completed from a previous pull of the same
@@ -101,6 +106,20 @@ pub fn add_completed(key: &str, delta: i64) {
         .entry(key.to_string())
         .or_default()
         .completed += delta;
+}
+
+/// Marks delta of key's completed bytes as already stored rather than
+/// downloaded, so the client's speed and time-left estimate ignore them.
+pub fn add_skipped(key: &str, delta: i64) {
+    if key.is_empty() || delta <= 0 {
+        return;
+    }
+    STATE
+        .lock()
+        .unwrap()
+        .entry(key.to_string())
+        .or_default()
+        .skipped += delta;
 }
 
 /// Runs `fut` with `key` as the pull [`rate_limited`] reports to, and whether
@@ -213,6 +232,7 @@ pub fn poll(key: &str) -> Snapshot {
             status: e.status.clone(),
             total: e.total,
             completed: e.completed,
+            skipped: e.skipped,
         },
         None => Snapshot::default(),
     }
@@ -239,10 +259,12 @@ mod tests {
         reset(key, "pulling");
         add_total(key, 100);
         add_completed(key, 40);
+        add_skipped(key, 15);
         let snap = poll(key);
         assert_eq!(snap.status, "pulling");
         assert_eq!(snap.total, 100);
         assert_eq!(snap.completed, 40);
+        assert_eq!(snap.skipped, 15);
         done(key);
     }
 
@@ -366,9 +388,11 @@ mod tests {
         reset("", "x");
         add_total("", 10);
         add_completed("", 10);
+        add_skipped("", 10);
         set_status("", "y");
         // No panic, and nothing under "" ever gets created.
         assert_eq!(poll("").total, 0);
+        assert_eq!(poll("").skipped, 0);
         done("");
     }
 
