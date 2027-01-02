@@ -186,8 +186,9 @@ Mac restarts. Run the command again after a restart.
   limits a run to 64 workload arguments, 256 environment variables and 4096
   bytes for each (64 KiB total), and refuses whitespace, quotes, backslashes,
   or `=` in a mounted guest target. SQLite WAL databases hang on `nvx`'s `virtio-fs` mounts,
-  so llmman sets `OPENCODE_DB=/tmp/opencode.db` for `opencode` (unless already
-  set in the guest env); session history ends with the VM. Other agents with
+  so llmman sets `OPENCODE_DB=/tmp/opencode.db` for `opencode` and
+  `KILO_DB=/tmp/kilo.db` for `kilo` (unless already set in the guest env);
+  session history ends with the VM. Other agents with
   SQLite WAL databases in mounted directories can still hang. Environment variables are passed through a private `0600` JSON file
   (`--environment-file`) rather than on the command line.
 - **openshell** creates the sandbox with OpenShell's default filesystem

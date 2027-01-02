@@ -43,6 +43,7 @@ mod grok;
 mod hdrm;
 mod hermes;
 mod keys;
+mod kilo;
 mod kimi;
 mod models;
 mod muse;
@@ -473,6 +474,7 @@ fn declares_context_window(integration: &str) -> bool {
         integration.to_lowercase().as_str(),
         "claude"
             | "opencode"
+            | "kilo"
             | "codex"
             | "pi"
             | "omp"
@@ -612,6 +614,11 @@ const INTEGRATIONS: &[Integration] = &[
         name: "opencode",
         description: "OpenCode",
         binary: "opencode",
+    },
+    Integration {
+        name: "kilo",
+        description: "Kilo CLI",
+        binary: "kilo",
     },
     Integration {
         name: "codex",
@@ -858,6 +865,7 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
         "kimi" => kimi::find_kimi(),
         "pool" => pool::find_pool(),
         "opencode" => opencode::find_opencode(),
+        "kilo" => kilo::find_kilo(),
         "omp" => omp::find_omp(),
         "qwen" => qwen::find_qwen(),
         "dsh" => dsh::find_dsh().map(|(bin, _)| bin),
@@ -918,6 +926,7 @@ fn accepts_prompt(answer: &str) -> bool {
 
 /// Integrations that cannot carry a `--variant` to llmman, and why.
 const VARIANT_UNSUPPORTED: &[(&str, &str)] = &[
+    ("kilo", "pick a variant inside Kilo"),
     ("kimi", "llmman does not set its thinking yet"),
     ("openclaw", "llmman does not set its thinking yet"),
     (
@@ -1115,6 +1124,16 @@ fn launch(
             extra_args,
             optimizer,
         ),
+        "kilo" => kilo::launch_kilo(
+            model,
+            api_key,
+            thinking,
+            vision,
+            context_window,
+            max_output,
+            models,
+            extra_args,
+        ),
         "codex" => codex::launch_codex(model, api_key, models, extra_args, optimizer),
         "pi" => pi::launch_pi(model, reasons, vision, models, extra_args),
         "omp" => omp::launch_omp(model, reasons, vision, models, extra_args),
@@ -1235,6 +1254,14 @@ fn sandbox_state(name: &str) -> anyhow::Result<Vec<sandbox::State>> {
             Dir(data.join("opencode")),
             Dir(opencode::opencode_state_dir()?),
             Dir(xdg("XDG_CACHE_HOME", ".cache").join("opencode")),
+        ],
+        "kilo" => vec![
+            Dir(config.join("kilo")),
+            Dir(data.join("kilo")),
+            Dir(state.join("kilo")),
+            // Each session's sandbox setting, which Kilo keeps beside its state.
+            Dir(state.join("kilo-sandbox-policy")),
+            Dir(xdg("XDG_CACHE_HOME", ".cache").join("kilo")),
         ],
         "codex" => codex::codex_state(codex::codex_dir()?, codex::codex_home()?),
         "pi" => vec![Dir(pi::pi_agent_dir()?)],
@@ -2006,6 +2033,7 @@ mod tests {
     #[test]
     fn the_integrations_that_declare_a_window_are_the_ones_that_take_one() {
         assert!(declares_context_window("opencode"));
+        assert!(declares_context_window("kilo"));
         assert!(declares_context_window("codex"));
         assert!(declares_context_window("OpenCode"), "matched case-blind");
         // pi, omp and muse write a window into their own model entries

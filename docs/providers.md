@@ -58,7 +58,8 @@ Rows an earlier launch wrote into a shared configuration (Droid, Pi, OMP) and
 that are no longer offered are taken out again; rows you added stay. A Droid
 entry's place is part of its id, so an old llmman entry that stands before one
 of yours stays. With `OPENCODE_CONFIG` set, opencode gets your file and the
-list as one config written for the launch (yours is never changed).
+list as one config written for the launch (yours is never changed); so does
+Kilo with `KILO_CONFIG`.
 
 The list is thousands of rows, so it travels in a file in the agent's own
 state directory (mode 0600, no secret in it, removed when the agent exits),
@@ -731,6 +732,7 @@ installed:
 |------|-------------|--------------|
 | `claude` | Claude Code | yes |
 | `opencode` | OpenCode (`--standalone` where it has it, since its background service keeps the config of the launch that started it; `--model` too, unless you pass one) | yes |
+| `kilo` | Kilo CLI (`--model` too, unless you pass one) | yes |
 | `codex` | OpenAI Codex CLI | yes (below) |
 | `pi` | Pi coding agent | yes, but the daemon holds the key (below) |
 | `aider` | Aider | yes |
@@ -841,7 +843,7 @@ such as one models.dev does not list yet, takes any effort level.
 
 `thinking` goes to all but opencode as `medium`, which llmman serves as
 thinking on. `kimi`, `openclaw`, `gemini`, `agy`, `goose`,
-`goose-desktop`, `docker-agent` and `pool` cannot carry a variant here, so they
+`goose-desktop`, `docker-agent`, `pool` and `kilo` cannot carry a variant here, so they
 refuse one.
 
 ## Wire formats

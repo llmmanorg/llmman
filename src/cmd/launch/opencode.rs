@@ -56,19 +56,41 @@ pub(super) fn launch_opencode(
     if let Some(notice) = optimizer.notice("opencode") {
         eprintln!("{notice}");
     }
-    let mut env = vec![("OPENCODE_CONFIG_CONTENT", config.as_str())];
-    let catalog = catalog_file(models)?;
+    run_with_config(
+        &bin,
+        "opencode",
+        &[("OPENCODE_CONFIG_CONTENT", &config)],
+        "OPENCODE_CONFIG",
+        effective_model,
+        models,
+        extra_args,
+    )
+}
+
+/// Runs `name` (opencode, or Kilo, which is built on it) on `model` with
+/// `env`, and the model list in the file that `catalog_var` names.
+pub(super) fn run_with_config(
+    bin: &Path,
+    name: &str,
+    env: &[(&str, &str)],
+    catalog_var: &str,
+    model: &str,
+    models: &ModelList,
+    extra_args: &[String],
+) -> anyhow::Result<()> {
+    let mut env = env.to_vec();
+    let catalog = catalog_file(name, catalog_var, models)?;
     if let Some(path) = &catalog {
-        env.push(("OPENCODE_CONFIG", path));
+        env.push((catalog_var, path));
     }
-    let help = std::process::Command::new(&bin).arg("--help").output().ok();
+    let help = std::process::Command::new(bin).arg("--help").output().ok();
     let offers = |flags: &[&str]| {
         help.as_ref()
             .is_some_and(|out| help_lists(&out.stdout, &out.stderr, flags))
     };
-    let model_flag = offers(&["--model", "-m"]).then(|| opencode_model_ref(effective_model));
+    let model_flag = offers(&["--model", "-m"]).then(|| opencode_model_ref(model));
     let args = opencode_args(offers(&["--standalone"]), model_flag.as_deref(), extra_args);
-    exec_with_env(&bin, &args, &env)
+    exec_with_env(bin, &args, &env)
 }
 
 /// Whether `opencode --help`, on either stream, lists any of `flags`.
@@ -109,39 +131,39 @@ fn opencode_args(standalone: bool, model: Option<&str>, extra_args: &[String]) -
 
 /// What opencode shows for the model the launch starts on: its row's name in the list, as the
 /// picker shows it, else the model as given.
-fn start_name(models: &ModelList, model: &str) -> String {
+pub(super) fn start_name(models: &ModelList, model: &str) -> String {
     match models.start() {
         Some(start) if start.reference == model => models.display_names().swap_remove(0),
         _ => model.to_string(),
     }
 }
 
-/// Writes [`opencode_catalog`] where opencode reads `OPENCODE_CONFIG` from, for a launch with
+/// Writes [`opencode_catalog`] where `name` reads the file `var` names from, for a launch with
 /// something to switch to; returns the path for the environment (the list is far past what a
 /// variable holds).
 ///
-/// opencode reads one file there, so a caller's own becomes the base of the file llmman writes
+/// It reads one file there, so a caller's own becomes the base of the file llmman writes
 /// ([`with_users_config`]) and theirs is never touched. One that cannot be used that way is left in
 /// place and the list is not offered.
-fn catalog_file(models: &ModelList) -> anyhow::Result<Option<String>> {
+fn catalog_file(name: &str, var: &str, models: &ModelList) -> anyhow::Result<Option<String>> {
     if !models.offers_choice() {
         return Ok(None);
     }
     let catalog = opencode_catalog(models);
-    let text = match std::env::var_os("OPENCODE_CONFIG").filter(|v| !v.is_empty()) {
+    let text = match std::env::var_os(var).filter(|v| !v.is_empty()) {
         None => catalog,
         Some(theirs) => match with_users_config(Path::new(&theirs), &catalog) {
             Ok(text) => text,
             Err(why) => {
                 eprintln!(
-                    "[llmman] opencode: OPENCODE_CONFIG {why}, so the model list is not \
-                     offered; fix or unset it to switch models inside opencode"
+                    "[llmman] {name}: {var} {why}, so the model list is not \
+                     offered; fix or unset it to switch models inside {name}"
                 );
                 return Ok(None);
             }
         },
     };
-    let dir = super::models::state_dir("opencode")?;
+    let dir = super::models::state_dir(name)?;
     let path = write_transient(&dir, "models", "json", &text)?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -350,17 +372,23 @@ pub(super) fn opencode_variants(thinking: Option<&Thinking>) -> Vec<(&str, serde
 /// check finds a fresh install that this process's `PATH` doesn't include
 /// yet.
 pub(super) fn find_opencode() -> Option<PathBuf> {
-    find_on_path("opencode").or_else(|| opencode_fallback_paths().into_iter().find(|p| p.is_file()))
+    find_opencode_or_fork("opencode")
 }
 
-/// Where opencode's installers put it: `~/.opencode/bin` (install script)
+/// [`find_opencode`] for `name`, which is opencode or Kilo.
+pub(super) fn find_opencode_or_fork(name: &str) -> Option<PathBuf> {
+    find_on_path(name).or_else(|| fallback_paths(name).into_iter().find(|p| p.is_file()))
+}
+
+/// Where the installers put `name`: `~/.<name>/bin` (install script)
 /// and, on Windows, `%APPDATA%\npm` (`npm install -g`).
-fn opencode_fallback_paths() -> Vec<PathBuf> {
+fn fallback_paths(name: &str) -> Vec<PathBuf> {
+    let dir = format!(".{name}");
     let home = dirs::home_dir();
     if cfg!(windows) {
         let mut paths: Vec<PathBuf> = home
             .iter()
-            .map(|h| h.join(".opencode").join("bin").join("opencode.exe"))
+            .map(|h| h.join(&dir).join("bin").join(format!("{name}.exe")))
             .collect();
         // Treat an empty APPDATA as unset.
         let roaming = std::env::var_os("APPDATA")
@@ -371,13 +399,13 @@ fn opencode_fallback_paths() -> Vec<PathBuf> {
             paths.extend(
                 WINDOWS_PATH_EXTS
                     .iter()
-                    .map(|ext| npm.join(format!("opencode.{ext}"))),
+                    .map(|ext| npm.join(format!("{name}.{ext}"))),
             );
         }
         return paths;
     }
     home.iter()
-        .map(|h| h.join(".opencode").join("bin").join("opencode"))
+        .map(|h| h.join(&dir).join("bin").join(name))
         .collect()
 }
 
@@ -504,7 +532,7 @@ impl<'a> Model<'a> {
 /// (the row's, not the routed reference, which opencode would otherwise show in its status line
 /// and recent list). No variants leaves the key out.
 #[allow(clippy::too_many_arguments)]
-fn opencode_config(
+pub(super) fn opencode_config(
     server: &str,
     model: &str,
     name: &str,
@@ -594,6 +622,13 @@ mod tests {
     use super::super::PORTABLE_THINKING_LEVELS;
     use super::*;
     use crate::chat_template::ThinkingControls;
+
+    #[test]
+    fn kilo_is_looked_for_where_its_own_installer_puts_it() {
+        let file = if cfg!(windows) { "kilo.exe" } else { "kilo" };
+        let installed = Path::new(".kilo").join("bin").join(file);
+        assert!(fallback_paths("kilo")[0].ends_with(installed));
+    }
 
     /// A caller's `OPENCODE_CONFIG` stays theirs: the file llmman writes is
     /// theirs with the list in it, and theirs is not changed.
