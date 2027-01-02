@@ -37,6 +37,8 @@ fn parsed_host() -> &'static (String, String, u16) {
 /// `http://`/`https://` scheme shifts the default port to 80/443 when no
 /// port is given; anything else keeps `DEFAULT_PORT`. A missing/
 /// unparseable host or port falls back to its own default, independently.
+/// An IPv4-mapped IPv6 host (`::ffff:127.0.0.2`) is kept as its IPv4 form: the
+/// same address, in the spelling that `NO_PROXY` and our own checks cover.
 fn parse_host(value: Option<&str>) -> (String, String, u16) {
     let raw = value.unwrap_or("");
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -63,6 +65,11 @@ fn parse_host(value: Option<&str>) -> (String, String, u16) {
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(default_port);
     let host = host.unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let mapped = host.parse::<std::net::Ipv6Addr>().ok();
+    let host = match mapped.and_then(|ip| ip.to_ipv4_mapped()) {
+        Some(ip) => ip.to_string(),
+        None => host,
+    };
     (scheme, host, port)
 }
 
@@ -3480,6 +3487,27 @@ mod tests {
         assert_eq!(
             parse_host(Some("::1")),
             ("http".to_string(), "::1".to_string(), 17434)
+        );
+    }
+
+    #[test]
+    fn parse_host_keeps_an_ipv4_mapped_host_as_ipv4() {
+        for (value, host, port) in [
+            ("[::ffff:127.0.0.1]:8080", "127.0.0.1", 8080),
+            ("::ffff:127.0.0.2", "127.0.0.2", 17434),
+            ("[::FFFF:7f00:2]", "127.0.0.2", 17434),
+            ("[0:0:0:0:0:ffff:10.0.0.5]:0", "10.0.0.5", 0),
+            ("[::ffff:0.0.0.0]", "0.0.0.0", 17434),
+            // Neither is mapped.
+            ("[::127.0.0.1]", "::127.0.0.1", 17434),
+            ("[::]", "::", 17434),
+        ] {
+            let want = ("http".to_string(), host.to_string(), port);
+            assert_eq!(parse_host(Some(value)), want, "{value}");
+        }
+        assert_eq!(
+            peer_url("https://[::ffff:10.0.0.5]:17434"),
+            "https://10.0.0.5:17434"
         );
     }
 
