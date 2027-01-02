@@ -206,6 +206,52 @@ sent other nodes' overflow.
 `llmman_requests_forwarded_total` counts what this node sent its peers,
 by reason (see [metrics.md](metrics.md)).
 
+## When a node does not show up
+
+Two machines to share models take three commands, and when it does not
+work nothing obvious happens: the other machine's models are just missing.
+Work through this list.
+
+**Is it listed?** `llmman serve` prints its peers at startup:
+
+```console
+[llmman] aggregation peers: http://spark:17434 (this node: 6.2 GB of model memory)
+```
+
+No such line means either the setting was never read or the list came out
+empty: `LLMMAN_PEERS` overrides `[aggregation]` in `llmman.conf`, and an
+empty `LLMMAN_PEERS` clears the list rather than falling back to the file.
+
+**Can you reach it?** From the first machine, ask the second what it knows.
+The second node accepts the keys it serves with — the shared pool key from
+[Authentication](#authentication), or a separate `LLMMAN_PEER_API_KEY` /
+`[aggregation] api_key` if you set one. Supply that key here; curl sending an
+empty one reads as a genuine mismatch:
+
+```sh
+key=${LLMMAN_PEER_API_KEY:-${LLMMAN_API_KEY:?export this to a key the second node accepts}}
+curl -H "Authorization: Bearer $key" http://spark:17434/llmman/node
+```
+
+| What comes back                   | What it means                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `curl: (7) … Could not connect`   | Not running, or listening on loopback only: set `LLMMAN_HOST` to an address the other machine can reach. |
+| No answer at all                  | A firewall between them, or the machine is asleep.                                                       |
+| `401`, "requires an API key"      | The key differs: give both nodes the same key set.                                                       |
+| JSON (`memory`, `loaded`, `stored`) | It works; the models are missing for some other reason.                                                  |
+
+**See the reason in the log.** Start the first machine with `LLMMAN_DEBUG=1`:
+it logs what went wrong with each peer — a refusal, a timeout — though not a
+peer's successful answer. For a peer that answers, use the `curl` above, or
+the NODE column of `llmman ps`.
+
+**It works, but requests stay local.** That is the [Load](#load) rules: a
+copy goes to a peer only with free slots and a window at least as large, and
+a conversation stays where its cache is.
+
+**Only one side sees the other.** That is normal: your machine appears in a
+peer's list only if that peer lists yours.
+
 ## What it is not
 
 This routes whole requests to whole models. It does not split one model
