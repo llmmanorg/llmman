@@ -180,16 +180,10 @@ pub(super) fn node(memory: u64, loaded: &[&str], stored: &[&str]) -> aggregation
 /// branches elsewhere in this module), so it's spawned differently per
 /// platform rather than assuming a Unix-only test environment.
 ///
-/// Its own process group (matching `spawn_vllm_server`'s own real
-/// spawn — see its doc comment), not just the bare default: a
-/// fixture backing an `Engine::Vllm` `RunningModel` hits
-/// `ModelProcess::Drop`'s process-group-SIGKILL arm, which needs
-/// this to actually *be* one, or that kill fails and prints a
-/// spurious "SIGKILL to vllm process group ... failed" warning on
-/// every test run that uses one — confirmed live via CodeRabbit
-/// review on this repo's own git history.
+/// Lead a process group as `spawn_vllm_server` does so tests can
+/// exercise the same group cleanup on stop and drop.
 #[cfg(unix)]
-fn spawn_placeholder_process() -> tokio::process::Child {
+pub(super) fn spawn_placeholder_process() -> tokio::process::Child {
     tokio::process::Command::new("sleep")
         .arg("60")
         .process_group(0)

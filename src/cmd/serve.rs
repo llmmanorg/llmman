@@ -704,9 +704,8 @@ enum ModelProcess {
     // `child.id()` at drop time: `is_alive`'s `try_wait` reaps the child
     // once it exits, after which `child.id()` returns `None` — losing the
     // only pid needed to SIGKILL an `Engine::Vllm` group in Drop below.
-    // Only ever read there, so it is genuinely dead on Windows, which has
-    // no process group to signal; carrying it on every platform beats
-    // cfg-ing the variant's shape at all ten construction/match sites.
+    // An explicit stop clears it once the group has been signalled or
+    // is already gone. Windows has no process group to signal.
     Local(
         Engine,
         tokio::process::Child,
@@ -736,15 +735,11 @@ impl Drop for ModelProcess {
                 _,
                 pid,
             ) => {
-                if let Some(pid) = pid {
-                    let result = unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
-                    if result != 0 {
-                        let err = std::io::Error::last_os_error();
-                        eprintln!(
-                            "[llmman] warning: SIGKILL to {} process group {pid} failed: {err}",
-                            engine.label()
-                        );
-                    }
+                if let Err((pid, err)) = Self::stop_worker_group(pid) {
+                    eprintln!(
+                        "[llmman] warning: SIGKILL to {} process group {pid} failed: {err}",
+                        engine.label()
+                    );
                 }
             }
             #[cfg(not(unix))]
@@ -807,6 +802,20 @@ impl ModelProcess {
         }
     }
 
+    /// Clear the saved ID after a successful stop. If signalling fails,
+    /// Drop can still retry and report a persistent error.
+    #[cfg(unix)]
+    fn stop_worker_group(group: &mut Option<u32>) -> Result<(), (u32, std::io::Error)> {
+        let Some(pid) = *group else { return Ok(()) };
+        if let Err(err) = crate::daemon::try_kill_group(pid, libc::SIGKILL) {
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err((pid, err));
+            }
+        }
+        *group = None;
+        Ok(())
+    }
+
     /// Stops this process and waits for it to actually exit, unlike this
     /// same cleanup on `Drop` above: `kill_on_drop`/a bare SIGTERM signal
     /// is fire-and-forget and doesn't wait for the OS to reap the
@@ -824,9 +833,7 @@ impl ModelProcess {
             }
             #[cfg(unix)]
             ModelProcess::Local(Engine::Vllm | Engine::VllmOmni | Engine::Sglang, _, pid) => {
-                if let Some(pid) = pid {
-                    unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
-                }
+                let _ = Self::stop_worker_group(pid);
             }
             ModelProcess::Local(_, _, _) => {}
         }
