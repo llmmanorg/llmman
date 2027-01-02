@@ -16,8 +16,9 @@
 //! [`ollama`] and [`openai`]; [`anthropic`] is the Messages upstream,
 //! [`websearch`] is web search for a model that has none, [`sse`] reads a
 //! chat-completions stream, [`milestones`] times the first
-//! generated token of a reply read by a client and [`fields`] reads the
-//! `model` and `stream` of a native request.
+//! generated token of a reply read by a client, [`relabel`] puts the client's
+//! model name into a provider's reply and [`fields`] reads the `model` and
+//! `stream` of a native request.
 //!
 //! ```
 //! use llmman::providers::Wire;
@@ -54,6 +55,7 @@ pub mod messages;
 pub mod milestones;
 pub mod ollama;
 pub mod openai;
+pub mod relabel;
 pub mod responses;
 pub mod sse;
 pub mod types;
