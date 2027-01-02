@@ -207,6 +207,60 @@ sent other nodes' overflow.
 `llmman_requests_forwarded_total` counts what this node sent its peers,
 by reason (see [metrics.md](metrics.md)).
 
+## When a node does not show up
+
+Work through these on the machine that does not see the other's models.
+
+1. **Is it listed?** With peers set, `llmman serve` prints them at startup:
+
+   ```
+   [llmman] aggregation peers: http://spark:17434 (this node: 103.1 GB of model memory)
+   ```
+
+   No such line in [the log](troubleshooting.md#where-is-the-log) means the
+   setting was not read. `LLMMAN_PEERS` overrides the file, even when it is
+   empty, and a change needs a
+   [restart](troubleshooting.md#restart-the-server-with-a-setting).
+
+2. **Can you reach it?** Ask it what this node asks it:
+
+   ```sh
+   curl -H "Authorization: Bearer $LLMMAN_PEER_API_KEY" http://spark:17434/llmman/node
+   ```
+
+   If you never set a [peer key](#authentication), put this node's own first
+   API key there: that is the default.
+
+   | `curl` prints | Meaning |
+   |---|---|
+   | `Connection refused` or `Couldn't connect to server`, at once | llmman is not running there, or listens on loopback only: start it with `LLMMAN_HOST=0.0.0.0`. A firewall that rejects can look the same |
+   | Nothing, until it times out | A firewall drops the connection, or the machine is asleep |
+   | `{"error":"this llmman serve requires an API key: ...` (a `401`) | It does not accept this key: see [Authentication](#authentication) |
+   | `{"memory":103079215104,"loaded":{},...` | It works |
+
+3. **See the reason in the log.** Listing models logs a peer's failure only
+   with `LLMMAN_DEBUG=1`. Start this node with it, run
+   `curl http://127.0.0.1:17434/api/tags` (with a key, if it has any), and
+   look for the peer:
+
+   ```
+   [llmman] [debug] peer http://spark:17434/api/tags: HTTP status client error (401 Unauthorized) for url (http://spark:17434/api/tags)
+   ```
+
+   A request for a model not loaded here logs the reason without it:
+
+   ```
+   [llmman] peer http://spark:17434 does not answer: connection refused
+   [llmman] peer http://spark:17434 did not answer in time
+   [llmman] peer http://spark:17434 refused this node's key (401); see LLMMAN_PEER_API_KEY
+   ```
+
+4. **It works, but requests stay local.** [What each node does](#what-each-node-does)
+   and [Load](#load) explain how a machine is chosen.
+
+5. **Only one side sees the other.** That is normal when only one side lists
+   the other. To see both ways, list each on the other.
+
 ## What it is not
 
 This routes whole requests to whole models. It does not split one model
