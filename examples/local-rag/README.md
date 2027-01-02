@@ -45,6 +45,14 @@ python ask.py --docs ./notes --min-score 0.55 "What did we decide about backups?
 
 The default threshold is a heuristic and may need adjustment for different documents or embedding models.
 
+### Run with the included sample documents
+
+From the `examples/local-rag/` directory:
+
+```bash
+python ask.py --docs ./sample-notes "What did we decide about backups?"
+python ask.py --docs ./sample-notes "What database software did we choose?"
+
 ## Models
 
 The default models are:
