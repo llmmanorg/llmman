@@ -2,7 +2,17 @@
 
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from "react-native";
+import {
+  AppState,
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  View,
+} from "react-native";
 
 import { Icon } from "@/components/Icon";
 import { Button, Notice } from "@/components/ui";
@@ -19,7 +29,8 @@ import {
 } from "@/lib/tasks/notify";
 import { runTaskNow, isRunning } from "@/lib/tasks/runner";
 import { describeNext, describeSchedule, toggled, type Task } from "@/lib/tasks/schedule";
-import { updateTask, updateTasks, useTasks } from "@/lib/tasks/store";
+import { getTasks, updateTask, updateTasks, useTasks } from "@/lib/tasks/store";
+import { scheduleNotifications } from "@/lib/tasks/useTaskLifecycle";
 import { font, radius, readable, spacing, useTheme, useTextSizeKey } from "@/lib/theme";
 
 export default function Tasks() {
@@ -33,14 +44,26 @@ export default function Tasks() {
   const [running, setRunning] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    if (notificationsAvailable) void notificationAccess().then(setAccess);
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!notificationsAvailable) return;
+    const check = () =>
+      void notificationAccess()
+        .then(setAccess)
+        .catch(() => {});
+    check();
+    // Back from Settings, where notifications may have been allowed meanwhile.
+    const sub = AppState.addEventListener("change", (s) => s === "active" && check());
+    return () => sub.remove();
   }, []);
 
   const allow = async () => {
     const result = await requestNotificationAccess();
     setAccess(result);
+    if (result === "granted") scheduleNotifications(getTasks());
     if (result === "denied" && Platform.OS !== "web") void Linking.openSettings().catch(() => {});
   };
 
