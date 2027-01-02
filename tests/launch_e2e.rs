@@ -2445,7 +2445,7 @@ fn cline_json_reply_requires_the_final_result_to_be_exactly_pong() {
     ));
     assert!(!cline_nonzero_is_a_malformed_tool_call(
         "{\"type\":\"error\",\"message\":\"Cline tried to use ask_followup_question without value for required parameter 'question'. Retrying...\"}\n",
-        "Error: cline is not installed\n"
+        "llmman: cline: command not found\n"
     ));
     assert!(!cline_nonzero_is_a_malformed_tool_call(
         "{\"type\":\"say\",\"say\":\"text\",\"text\":\"Cline tried to use x without value for required parameter 'y'\"}\n",
@@ -3676,7 +3676,7 @@ fn launch_qwen_without_a_model_goes_on_to_the_daemon() {
     );
     assert!(!stderr.contains("needs a model"), "{stderr}");
     assert!(
-        stderr.contains("exited during startup") || stderr.contains("qwen is not installed"),
+        stderr.contains("exited during startup") || stderr.contains("qwen: command not found"),
         "{stderr}"
     );
     // 30s, like the dead-daemon test: a runner busy with the model tests

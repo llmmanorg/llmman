@@ -30,7 +30,7 @@ pub(super) fn launch_opencode(
     extra_args: &[String],
     optimizer: Optimizer,
 ) -> anyhow::Result<()> {
-    let bin = find_opencode().ok_or_else(|| super::not_installed("opencode"))?;
+    let bin = find_opencode().ok_or(super::CommandNotFound("opencode"))?;
     let added = optimizer.addition("opencode")?;
 
     let effective_model = if model.is_empty() { "default" } else { model };
@@ -252,7 +252,7 @@ fn with_added_config(config: &str, added: Option<&serde_json::Value>) -> String 
 
 /// Refuses an opencode before 2, which has not the plugins `tk` adds.
 pub(super) fn ensure_plugins() -> anyhow::Result<()> {
-    let bin = find_opencode().ok_or_else(|| super::not_installed("opencode"))?;
+    let bin = find_opencode().ok_or(super::CommandNotFound("opencode"))?;
     let out = std::process::Command::new(&bin)
         .arg("--version")
         .output()

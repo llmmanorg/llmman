@@ -71,7 +71,7 @@ pub(super) fn launch_kimi(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_kimi().ok_or_else(|| super::not_installed("kimi"))?;
+    let bin = find_kimi().ok_or(super::CommandNotFound("kimi"))?;
     let server = server();
     let base_url = format!("{server}/v1");
     if model.is_empty() || models.is_empty() {
@@ -138,8 +138,7 @@ fn legacy_takes(model: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !providers::is_remote_ref(model),
         "a hosted model does not work with the Python kimi-cli: {LEGACY_STORED_ONLY}.\n\
-         Install Kimi Code (https://code.kimi.com/kimi-code/install.sh), or start on a pulled \
-         model with --model."
+         Start on a pulled model with --model."
     );
     Ok(())
 }
@@ -484,7 +483,7 @@ pub(super) fn check_kimi_args(model: Option<&str>, extra_args: &[String]) -> any
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let bin = find_kimi().ok_or_else(|| super::not_installed("kimi"))?;
+    let bin = find_kimi().ok_or(super::CommandNotFound("kimi"))?;
     check_args(kimi_cli(&bin)?, model, extra_args)
 }
 
@@ -549,7 +548,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("Kimi Code") && err.contains("end of life"),
+            err.contains("with --model") && err.contains("end of life"),
             "{err}"
         );
     }

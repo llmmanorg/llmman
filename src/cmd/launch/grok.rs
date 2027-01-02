@@ -37,7 +37,7 @@ pub(super) fn launch_grok(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_grok().ok_or_else(|| super::not_installed("grok"))?;
+    let bin = find_grok().ok_or(super::CommandNotFound("grok"))?;
     let effective_model = common::forwarded_model(extra_args).unwrap_or(model);
     let base_url = format!("{}/v1", server());
     let models_url = format!("{base_url}/models");

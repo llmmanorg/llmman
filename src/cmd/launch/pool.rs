@@ -56,7 +56,7 @@ pub(super) fn launch_pool(
     _models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_pool().ok_or_else(|| super::not_installed("pool"))?;
+    let bin = find_pool().ok_or(super::CommandNotFound("pool"))?;
     let server = server();
     let forwarded = forwarded_model(extra_args);
     // A forwarded model clears the variable whatever the list says: skip the fetch.

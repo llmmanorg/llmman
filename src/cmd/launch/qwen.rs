@@ -36,7 +36,7 @@ pub(super) fn launch_qwen(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_qwen().ok_or_else(|| super::not_installed("qwen"))?;
+    let bin = find_qwen().ok_or(super::CommandNotFound("qwen"))?;
     let model = qwen_model(model, models, extra_args);
     // After the lookup, so nothing is written for an integration that is
     // not there; the plan has made sure there is a model.

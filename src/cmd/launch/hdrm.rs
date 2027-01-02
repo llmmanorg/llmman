@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
-use super::find_on_path;
+use super::{find_on_path, CommandNotFound};
 
 /// The proxy's executable.
 const PROXY: &str = "headroom";
@@ -19,13 +19,8 @@ const STARTUP_BUDGET: Duration = Duration::from_secs(120);
 
 static RUNNING: Mutex<Option<Child>> = Mutex::new(None);
 
-pub(super) fn ensure_installed() -> anyhow::Result<PathBuf> {
-    find_on_path(PROXY).ok_or_else(|| {
-        anyhow::anyhow!(
-            "--optimizer hdrm needs hdrm, which is not installed.\n\
-             Install it, or launch without --optimizer."
-        )
-    })
+pub(super) fn ensure_installed() -> Result<PathBuf, CommandNotFound> {
+    find_on_path(PROXY).ok_or(CommandNotFound(PROXY))
 }
 
 /// The proxy on loopback `port`, forwarding to `upstream`.

@@ -12,9 +12,6 @@ use super::{exec_with_env, find_on_path, has_flag, server, Effort};
 /// key value is ever written to disk (same role as `qwen::QWEN_ENV_KEY`).
 const DSH_API_KEY_ENV: &str = "LLMMAN_API_KEY";
 
-pub(super) const DSH_MISSING: &str =
-    "dsh is not installed, and there is no npx on PATH to run it with";
-
 /// dsh: unlike qwen, hermes and codex, nothing here merges into a file
 /// dsh reads by default. dsh's own `--patch` overlay mechanism lets both
 /// files live under llmman's own config dir and be rewritten in full on
@@ -46,7 +43,7 @@ pub(super) fn launch_dsh(
     // `run` has already rejected these arguments before starting the
     // daemon; repeated so a direct call to `launch` rejects them too.
     check_dsh_args(extra_args)?;
-    let (bin, prefix) = find_dsh().ok_or_else(|| anyhow::anyhow!("{DSH_MISSING}"))?;
+    let (bin, prefix) = find_dsh().ok_or(super::CommandNotFound("dsh"))?;
 
     let dir = dsh_config_dir()?;
     let settings_path = dir.join("settings.yaml");
@@ -479,7 +476,7 @@ mod tests {
             Some((npx, vec!["--yes".to_string(), DSH_NPM_PACKAGE.to_string()]))
         );
         assert!(DSH_NPM_PACKAGE.starts_with("@deepseek-ai/dsh@"));
-        // Neither: "dsh is not installed", not an npm error.
+        // Neither: dsh is what is missing, not npx.
         assert_eq!(dsh_command(None, || None), None);
     }
 

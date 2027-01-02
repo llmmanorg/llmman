@@ -62,7 +62,7 @@ pub(super) fn launch_goose_desktop(
     models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_goose_desktop().ok_or_else(|| super::not_installed("goose-desktop"))?;
+    let bin = find_goose_desktop().ok_or(super::CommandNotFound("goose-desktop"))?;
     // Before the launch, because afterwards there is nothing to tell a
     // handover from an ordinary quick exit: both are an exit 0.
     //

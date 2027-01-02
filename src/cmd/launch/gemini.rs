@@ -24,7 +24,7 @@ pub(super) fn launch_gemini(
     _models: &ModelList,
     extra_args: &[String],
 ) -> anyhow::Result<()> {
-    let bin = find_on_path("gemini").ok_or_else(|| super::not_installed("gemini"))?;
+    let bin = find_on_path("gemini").ok_or(super::CommandNotFound("gemini"))?;
     let home = gemini_home()?;
     write_gemini_settings_at(&home)?;
 

@@ -869,11 +869,17 @@ fn find_integration_binary(i: &Integration) -> Option<PathBuf> {
     }
 }
 
-/// The whole message for a missing agent: how to install one is up to the
-/// user.
-pub(super) fn not_installed(name: &str) -> anyhow::Error {
-    anyhow::anyhow!("{name} is not installed")
+/// The program to run is missing. `main` reports it as a shell does.
+#[derive(Debug)]
+pub struct CommandNotFound(pub &'static str);
+
+impl std::fmt::Display for CommandNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: command not found", self.0)
+    }
 }
+
+impl std::error::Error for CommandNotFound {}
 
 /// Fails, before anything is started or pulled, when `name` is no
 /// integration or its program is not there to run, looked up as its
@@ -883,13 +889,8 @@ fn check_installed(name: &str) -> anyhow::Result<()> {
     let Some(i) = integration(name) else {
         return Err(unknown_integration(name));
     };
-    if find_integration_binary(i).is_some() {
-        return Ok(());
-    }
-    match i.name {
-        "dsh" => anyhow::bail!("{}", dsh::DSH_MISSING),
-        _ => Err(not_installed(i.name)),
-    }
+    find_integration_binary(i).ok_or(CommandNotFound(i.binary))?;
+    Ok(())
 }
 
 /// Refuses the arguments after `--` that `name`'s launcher cannot take.
