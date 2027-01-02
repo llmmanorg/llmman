@@ -749,6 +749,7 @@ installed:
 | `cline` | Cline | yes |
 | `kimi` | Kimi Code CLI (the end-of-life Python kimi-cli takes pulled models only) | yes |
 | `copilot` | GitHub Copilot CLI (`copilot`, BYOK; up to 256 models in `/model`, below) | yes: it holds a session token, never a provider key |
+| `droid` | Factory Droid CLI (`customModels` entry in `~/.factory/settings.json` with `provider: "generic-chat-completion-api"`, `baseUrl` at `llmman serve`'s `/v1`, `apiKey: "${LLMMAN_API_KEY}"` expanded from the environment, plus `model` and `displayName`; model chosen via `sessionDefaultSettings.model` interactively or `--model` for `droid exec`) | yes |
 | `openclaw` | OpenClaw (offered the first 300 models: it reads its list at every start) | yes, but the daemon holds the key (below) |
 | `omp` | OMP coding agent (pulled models only) | no: it stops at startup on a model id that names two vendors, such as `llmman.provider/amazon-bedrock/openai.gpt-5.4` |
 
@@ -840,9 +841,9 @@ such as one models.dev does not list yet, takes any effort level.
 | `muse` | `--reasoning-effort` | all but `none` |
 
 `thinking` goes to all but opencode as `medium`, which llmman serves as
-thinking on. `kimi`, `openclaw`, `gemini`, `agy`, `goose`,
+thinking on. `kimi`, `openclaw`, `droid`, `gemini`, `agy`, `goose`,
 `goose-desktop`, `docker-agent` and `pool` cannot carry a variant here, so they
-refuse one.
+refuse one (`droid` does not support reasoning effort for custom models).
 
 ## Wire formats
 
