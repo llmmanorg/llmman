@@ -324,6 +324,9 @@ export interface ChatOptions {
 
 export interface ChatResult {
   finishReason: string | null;
+  /** Write speed the engine reported, in tokens per second; absent when it
+   * reported none, rather than a guess (issue #1216). */
+  tokensPerSecond?: number;
 }
 
 /** Whether a secret may be sent to `url`: https, or http to this machine. A relative `url` is the page's own origin. */
@@ -667,8 +670,9 @@ export class ApiClient {
   /**
    * `POST /v1/chat/completions`, streaming. `onDelta` gets `{content,
    * reasoning}` per chunk (backends spell the reasoning field three ways).
-   * Resolves with `{finishReason}`; a stream that ends without `[DONE]` or
-   * a finish reason is truncated and rejects, as the daemon itself treats it.
+   * Resolves with `{finishReason, tokensPerSecond}` — the latter only when
+   * the engine reported timings; a stream that ends without `[DONE]` or a
+   * finish reason is truncated and rejects, as the daemon itself treats it.
    */
   async chat({
     model,
@@ -686,6 +690,7 @@ export class ApiClient {
 
     const r = await this.postJson("v1/chat/completions", body, { signal });
     let finishReason: string | null = null;
+    let tokensPerSecond: number | undefined;
     let done = false;
     for await (const line of lines(r.body, signal)) {
       if (!line.startsWith("data:")) continue;
@@ -713,11 +718,17 @@ export class ApiClient {
         }
         if (choice.finish_reason) finishReason = choice.finish_reason;
       }
+      // Read next to the choices loop, not inside it: the timings can ride
+      // the final chunk, which carries no choices (issue #1216).
+      const timings = chunk.timings;
+      if (timings && (timings.predicted_n ?? 0) > 0 && (timings.predicted_ms ?? 0) > 0) {
+        tokensPerSecond = ((timings.predicted_n as number) * 1000) / (timings.predicted_ms as number);
+      }
     }
     if (!done && !finishReason) {
       throw new ApiError("the reply ended before the model finished", 200, "protocol");
     }
-    return { finishReason };
+    return { finishReason, tokensPerSecond };
   }
 }
 
@@ -727,6 +738,8 @@ interface ChatChunk {
     delta?: { content?: string; reasoning_content?: string; reasoning?: string; thinking?: string };
     finish_reason?: string | null;
   }[];
+  /** llama-server's write speed, on the last chunk(s) of a streamed reply. */
+  timings?: { predicted_n?: number; predicted_ms?: number };
 }
 
 /**

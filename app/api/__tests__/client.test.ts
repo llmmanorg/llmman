@@ -478,6 +478,40 @@ describe("chat", () => {
     });
   });
 
+  it("reports tokens per second from the timings chunk", async () => {
+    const body = [
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+      'data: {"choices":[],"timings":{"predicted_n":5,"predicted_ms":100}}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    const { fetch } = fakeFetch(() => response(body));
+    const result = await new ApiClient({ url: URL }, fetch).chat({ model: "m", messages });
+    expect(result.tokensPerSecond).toBe(50);
+  });
+
+  it("reads timings on the chunk that carries the finish reason", async () => {
+    const body = [
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"timings":{"predicted_n":5,"predicted_ms":100}}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    const { fetch } = fakeFetch(() => response(body));
+    const result = await new ApiClient({ url: URL }, fetch).chat({ model: "m", messages });
+    expect(result.tokensPerSecond).toBe(50);
+  });
+
+  it("leaves tokens per second absent without timings", async () => {
+    const body = [
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    const { fetch } = fakeFetch(() => response(body));
+    const result = await new ApiClient({ url: URL }, fetch).chat({ model: "m", messages });
+    expect(result.tokensPerSecond).toBeUndefined();
+  });
+
   it("separates reasoning_content from content", async () => {
     const { fetch } = fakeFetch(() => response(fixture("chat-qwen-reasoning.sse"), { chunk: 13 }));
     let content = "";

@@ -297,7 +297,12 @@ export const MessageView = memo(function MessageView({
     message.durationMs !== undefined && !message.error && !message.stopped
       ? `${(message.durationMs / 1000).toFixed(1)}s`
       : "";
-  const label = [modelName, timing].filter(Boolean).join(" · ");
+  // Only what the engine reported, never an estimate (issue #1216).
+  const speed =
+    message.tokensPerSecond !== undefined && !message.error && !message.stopped
+      ? `${Math.round(message.tokensPerSecond)} tok/s`
+      : "";
+  const label = [modelName, timing, speed].filter(Boolean).join(" · ");
 
   return (
     <Pressable

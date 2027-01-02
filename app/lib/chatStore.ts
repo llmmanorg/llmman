@@ -451,7 +451,7 @@ async function chatTurn(
       },
     });
     flush();
-    write({ finishReason: result.finishReason });
+    write({ finishReason: result.finishReason, tokensPerSecond: result.tokensPerSecond });
   } catch (e) {
     flush();
     if (isAbort(e)) write({ stopped: true });
