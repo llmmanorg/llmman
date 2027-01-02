@@ -1,5 +1,6 @@
 import type { PullProgress } from "@/api/client";
 import type { ModelCard, SearchHit, Variant } from "@/api/search";
+import { parseInline } from "@/lib/markdown";
 import { fixture } from "@/test/fakeFetch";
 
 import {
@@ -426,13 +427,20 @@ describe("card text", () => {
         "",
         "See [the usage](https://huggingface.co/o/r/blob/main/docs/USAGE.md) and [abs](https://e.com) and [rel](https://huggingface.co/o/r/blob/main/a.md).",
         "Line",
-        "break & <tag>",
+        // The renderer decodes the entities, outside code only.
+        "break &amp; &lt;tag&gt;",
         "```html",
         "<b>kept</b> &amp;",
         "```",
       ].join("\n"),
     );
     expect(readmeMarkdown("[rel](a.md)", "")).toBe("[rel](a.md)");
+    const link = '<a href="https://e.com/?a=1&amp;b=2">R&amp;D</a>, `&lt;s&gt;`';
+    expect(parseInline(readmeMarkdown(link, ""))).toEqual([
+      expect.objectContaining({ url: "https://e.com/?a=1&b=2", children: [{ type: "text", text: "R&D" }] }),
+      { type: "text", text: ", " },
+      { type: "code", text: "&lt;s&gt;" },
+    ]);
   });
 
   it("handles the fixtures' READMEs", () => {

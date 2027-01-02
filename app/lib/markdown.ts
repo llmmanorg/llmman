@@ -313,13 +313,19 @@ function matchAutolink(text: string, wrapped: boolean): string | null {
   }
   // Angle brackets delimit the entire address, including any final punctuation.
   if (wrapped) return text[end] === ">" ? text.slice(0, end) : null;
-  while (end > prefix[0].length && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
+  while (end > prefix[0].length) {
+    const last = FINAL.exec(text.slice(Math.max(prefix[0].length, end - 6), end));
+    if (!last) break;
+    end -= last[0].length;
+  }
   return end > prefix[0].length ? text.slice(0, end) : null;
 }
 
 // The only HTML a reply can use. The result is text or a line break, never markup.
 const BREAK = /<br(?: ?\/)?>/iy;
 const ENTITY = /&(?:nbsp|amp|lt|gt|quot|#39);/y;
+// What ends the sentence rather than the address before it; at most 6 characters.
+const FINAL = /(?:&(?:amp|quot|#39);|[.,;:!?'"])$/;
 const SEPARATOR = /&(?:nbsp|lt|gt);/y;
 const ENTITIES: Record<string, string> = {
   "&nbsp;": "\u00a0",
@@ -336,6 +342,16 @@ function matchAt(pattern: RegExp, text: string, at: number): string {
   return pattern.exec(text)?.[0] ?? "";
 }
 
+/**
+ * `text` with each entity as the character it stands for, decoded once. With
+ * `escapes`, one after a backslash is kept as written.
+ */
+function decodeEntities(text: string, escapes = false): string {
+  return text.replace(new RegExp(ENTITY.source, "g"), (entity, at: number) =>
+    escapes && text[at - 1] === "\\" ? entity : ENTITIES[entity]!,
+  );
+}
+
 /** Whether the app may open `url` (http, https, mailto). */
 export function isSafeUrl(url: string): boolean {
   return SAFE_URL.test(url);
@@ -346,8 +362,8 @@ export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
   let i = 0;
   let buf = "";
-  // Where the text starts after the last `<br>`: an address can start there.
-  let lineStart = 0;
+  // After the last `<br>`, or entity for a space or `<`: an address can start there.
+  let addressStart = 0;
   // No `]` past here means no link can start here: skips the quadratic
   // rescans a reply full of stray `[` would otherwise cause.
   const lastClose = text.lastIndexOf("]");
@@ -388,7 +404,7 @@ export function parseInline(text: string): Inline[] {
         flush();
         out.push({ type: "br" });
         i += br.length;
-        lineStart = i;
+        addressStart = i;
         continue;
       }
     }
@@ -397,6 +413,7 @@ export function parseInline(text: string): Inline[] {
       if (entity) {
         buf += ENTITIES[entity];
         i += entity.length;
+        if (/[\s<]/.test(ENTITIES[entity]!)) addressStart = i;
         continue;
       }
     }
@@ -424,7 +441,7 @@ export function parseInline(text: string): Inline[] {
       const link = matchLink(text, i + 1);
       if (link) {
         flush();
-        pushLink(out, link, `Image: ${link.label || link.url}`);
+        pushLink(out, link, `Image: ${decodeEntities(link.label, true) || link.url}`);
         i = link.end;
         continue;
       }
@@ -441,10 +458,12 @@ export function parseInline(text: string): Inline[] {
 
     // Autolinks.
     const wrapped = c === "<";
-    if (wrapped || ((c === "h" || c === "H") && (i === lineStart || /[\s(<]/.test(text[i - 1]!)))) {
+    if (wrapped || ((c === "h" || c === "H") && (i === addressStart || /[\s(<]/.test(text[i - 1]!)))) {
       const start = wrapped ? i + 1 : i;
-      const url = matchAutolink(text.slice(start), wrapped);
-      if (url) {
+      const written = matchAutolink(text.slice(start), wrapped);
+      if (written) {
+        // Between angle brackets a backslash escapes nothing.
+        const url = decodeEntities(written, !wrapped);
         flush();
         out.push({
           type: "link",
@@ -453,7 +472,7 @@ export function parseInline(text: string): Inline[] {
           children: [{ type: "text", text: url }],
           image: false,
         });
-        i = start + url.length + (wrapped ? 1 : 0);
+        i = start + written.length + (wrapped ? 1 : 0);
         continue;
       }
     }
@@ -533,8 +552,14 @@ function matchLink(text: string, start: number): LinkMatch | null {
   for (; j < urlLimit; j++) {
     const ch = text[j]!;
     if (ch === "\\" && j + 1 < text.length) {
-      url += text[j + 1];
+      url += text[j + 1] === "&" ? "&amp;" : text[j + 1];
       j++;
+      continue;
+    }
+    // An `&` that is escaped or starts no entity as written is decoded to
+    // itself below, also when a dropped backslash leaves an entity behind.
+    if (ch === "&" && !matchAt(ENTITY, text, j)) {
+      url += "&amp;";
       continue;
     }
     if (ch === "(") paren++;
@@ -553,7 +578,7 @@ function matchLink(text: string, start: number): LinkMatch | null {
   }
   url = url.trim();
   if (url.startsWith("<") && url.endsWith(">")) url = url.slice(1, -1);
-  return { label, url, title, end: j + 1 };
+  return { label, url: decodeEntities(url), title: decodeEntities(title), end: j + 1 };
 }
 
 /** Emphasis at `start`, or null. */
