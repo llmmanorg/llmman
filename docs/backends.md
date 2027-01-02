@@ -365,6 +365,35 @@ the `vllm serve` command line, local or in a container; llmman's own
 A model whose `config.json` has `"is_causal": false` gets
 `--no-enable-chunked-prefill`: it reads its prompt in one step.
 
+### Several requests at once
+
+For a text model with an 8,192-token context, this lets vLLM schedule
+up to eight sequences per iteration.
+
+```sh
+LLMMAN_SAFETENSORS_ENGINE=vllm LLMMAN_CONTEXT_LENGTH=8192 \
+LLMMAN_VLLM_ARGS='--max-num-seqs 8 --enable-prompt-tokens-details' llmman serve
+```
+
+`--max-num-seqs` caps the batch. `LLMMAN_CONTEXT_LENGTH` limits the
+prompt and reply together for each request. A smaller limit can leave
+room for more requests. `LLMMAN_NUM_PARALLEL` applies only to llama-server.
+
+Set `--gpu-memory-utilization` in `LLMMAN_VLLM_ARGS` to limit this
+instance's share of GPU memory (see [free memory at startup](#vllm-fails-with-free-memory-on-device--is-less-than-desired-gpu-memory-utilization)).
+If you also set `--kv-cache-memory-bytes`, that value takes precedence
+when vLLM sizes the KV cache.
+
+vLLM reuses common prompt prefixes by default. To leave earlier hits out
+of the count, run `start=$(date -u +%Y-%m-%dT%H:%M:%SZ)` on the daemon
+host. Send the same long prompt twice to the same loaded model, then run
+`llmman usage --since "$start"` in that shell. Check that the model's row
+shows `2` under `REQUESTS`.
+
+`--enable-prompt-tokens-details` only reports hits. Without it, `CACHED`
+can show zero even on a hit. If prefix caching is disabled, the two
+requests add no cached tokens even with reporting on.
+
 ### In a container
 
 On Linux, `--runtime docker` (or `podman`) runs `vllm serve` from a vLLM
@@ -742,6 +771,26 @@ Apple Silicon. `llmman ps` shows `sglang (local)`.
 `LLMMAN_SAFETENSORS_ENGINE=vllm` is the other explicit choice — `vllm`
 even where `mlx_lm.server` would otherwise be preferred; unset leaves
 the choice to llmman as before.
+
+### Several requests at once
+
+To let SGLang run up to eight requests at once, set
+`--max-running-requests` in `LLMMAN_SGLANG_ARGS`.
+
+```sh
+LLMMAN_SAFETENSORS_ENGINE=sglang LLMMAN_CONTEXT_LENGTH=8192 \
+LLMMAN_SGLANG_ARGS='--max-running-requests 8 --enable-cache-report' llmman serve
+```
+
+Each request has up to 8,192 tokens for the prompt and reply combined.
+A smaller `LLMMAN_CONTEXT_LENGTH` can leave room for more requests.
+`LLMMAN_NUM_PARALLEL` applies only to llama-server.
+
+`--mem-fraction-static` sets the share of GPU memory SGLang reserves for
+model weights and the KV cache. Lower it to leave room for computation.
+
+SGLang reuses common prompt prefixes by default. `--enable-cache-report`
+lets `llmman usage` show those tokens in `CACHED`.
 
 ### In a container
 
