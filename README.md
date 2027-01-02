@@ -489,6 +489,8 @@ To stop retyping flags, set them once, e.g. `llmman config set
 launch.opencode.model claude-sonnet-5-5` (also `.provider`, `.variant`);
 flags you type still win. See [launch defaults](docs/configuration.md#launch-defaults).
 
+How to install each integration: [docs/agents.md](docs/agents.md).
+
 `--optimizer tk` (`claude`, `opencode`) compacts the output of the shell commands the agent
 runs (`git status`, `cargo test`, ...) before the agent reads it, preserving
 exit codes and keeping error text; `--optimizer cvmn` (`claude`, `codex`,
