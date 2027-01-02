@@ -2163,6 +2163,9 @@ impl std::fmt::Debug for PeerTarget {
 struct RemoteTarget {
     /// models.dev provider id, for diagnostics.
     provider: String,
+    /// Whose way of counting thinking its replies follow
+    /// ([`crate::providers::counts_as`]).
+    counts_as: String,
     /// Base URL the wire's route is appended to, without a trailing slash.
     base_url: String,
     /// What is spoken at `base_url`: route, credential header, and
@@ -2233,6 +2236,14 @@ impl std::fmt::Debug for RemoteTarget {
 }
 
 impl Target {
+    /// [`RemoteTarget::counts_as`] of the provider that answers, if one does.
+    fn counts_as(&self) -> Option<&str> {
+        match self {
+            Target::Remote(remote) => Some(&remote.counts_as),
+            Target::Local(_) | Target::Peer(_) => None,
+        }
+    }
+
     /// The absolute URL an OpenAI route maps to for this target.
     ///
     /// `route` is llmman's own internal path (`/v1/chat/completions`);
@@ -2587,11 +2598,13 @@ async fn resolve_remote_target(
 
     let listed = provider.models.iter().find(|m| m.id == model);
     inference::note_listed(listed.is_some());
+    let base_url = credential
+        .as_ref()
+        .map_or_else(|| provider.base_url.clone(), |c| provider.base_url_for(c));
     let mut target = RemoteTarget {
+        counts_as: crate::providers::counts_as(&provider_id, &base_url).to_string(),
         provider: provider_id,
-        base_url: credential
-            .as_ref()
-            .map_or_else(|| provider.base_url.clone(), |c| provider.base_url_for(c)),
+        base_url,
         wire: provider.wire,
         max_output: listed.and_then(|m| m.max_output),
         cost: listed.and_then(|m| m.cost.clone()),
@@ -4220,7 +4233,7 @@ async fn send_chat_completion<T: Serialize + ?Sized>(
     response_model: &str,
 ) -> Result<ChatUpstream, AppError> {
     let upstream = send_chat_to(client, target, req, response_model).await?;
-    Ok(inference::watch_chat(upstream))
+    Ok(inference::watch_chat(upstream, target.counts_as()))
 }
 
 /// [`send_chat_completion`], before the metrics watch the answer.
@@ -4251,7 +4264,7 @@ async fn send_chat_to<T: Serialize + ?Sized>(
             .with_context(|| format!("send to {}", target.describe()))?;
         let mut upstream = ChatUpstream::relay(resp);
         upstream.body = usage::read_reply(
-            &remote.provider,
+            remote,
             crate::usage::Dialect::OpenAi,
             &upstream.headers,
             upstream.body,
@@ -4283,7 +4296,7 @@ async fn send_chat_to<T: Serialize + ?Sized>(
     };
     let headers = ChatUpstream::translated(&resp, content_type);
     let body = usage::read_reply(
-        &remote.provider,
+        remote,
         crate::usage::Dialect::Anthropic,
         &resp.headers().clone(),
         resp.bytes_stream().boxed(),

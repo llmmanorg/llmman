@@ -315,6 +315,27 @@ pub fn builtin_endpoint(id: &str) -> Option<BuiltinEndpoint> {
         })
 }
 
+/// Whose way of counting thinking a reply of provider `id` at `base_url`
+/// follows: that of the built-in provider at the same host, if it leaves
+/// thinking out of its output count, else that of `id`.
+#[cfg(feature = "daemon")]
+pub(crate) fn counts_as<'a>(id: &'a str, base_url: &str) -> &'a str {
+    builtin_at(base_url)
+        .filter(|at| crate::wire::openai::leaves_thinking_out(at))
+        .unwrap_or(id)
+}
+
+/// The id of the provider whose built-in endpoint has the host of `url`.
+#[cfg(feature = "daemon")]
+fn builtin_at(url: &str) -> Option<&'static str> {
+    let host = |url: &str| Some(url::Url::parse(url).ok()?.host_str()?.to_string());
+    let wanted = host(url)?;
+    BUILTIN_ENDPOINTS
+        .iter()
+        .find(|builtin| host(builtin.base_url).as_ref() == Some(&wanted))
+        .map(|builtin| builtin.id)
+}
+
 // ---------------------------------------------------------------------------
 // Remote model references
 // ---------------------------------------------------------------------------

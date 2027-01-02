@@ -76,13 +76,14 @@ pub(super) async fn stream_ollama<T: Serialize + Send + 'static>(
 ) -> Result<Response, AppError> {
     oai_req.stream_options = Some(serde_json::json!({ "include_usage": true }));
     let resp = post_chat(&client, &target, &mut oai_req).await?;
+    let decoder =
+        OllamaLineDecoder::new(started.into_std(), load_duration).provider(target.counts_as());
 
     // `stream: false` answers with the one JSON object Ollama returns.
     // llama-server is still asked to stream either way: a non-streaming
     // upstream sends nothing until generation ends, risking a read timeout.
     if !streaming {
         let _activity = activity;
-        let decoder = OllamaLineDecoder::new(started.into_std(), load_duration);
         let mut fold = OllamaFold::default();
         let mut lines = Box::pin(bytes_to_lines(resp));
         while let Some(line) = lines.next().await {
@@ -110,7 +111,6 @@ pub(super) async fn stream_ollama<T: Serialize + Send + 'static>(
         return Ok(Json(build_chunk(fold.into_delta())).into_response());
     }
 
-    let decoder = OllamaLineDecoder::new(started.into_std(), load_duration);
     let mut error_sent = false;
     // A trailing `None` closes a stream the backend ended without `[DONE]`.
     let stream = bytes_to_lines(resp)

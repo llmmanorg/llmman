@@ -98,6 +98,18 @@ for `Decoder::evidence`:
   A Responses stream completes at its closing event, a Messages stream at
   `message_stop`, a chat stream when the chunk with usage finishes every choice
   (`Decoder::choices` says how many), a whole reply always.
+- `Decoder::provider` names the provider whose reply it is. Google and xAI
+  leave thinking out of the output count, so for them what the total has beyond
+  input and output is read as thinking. For any other reply it is only if the
+  reply itemises exactly as much. It goes by the id, not the endpoint: name
+  `google` for a provider of your own at Google's endpoint. Naming `xai` also
+  takes the charge in the reply for the cost.
+- `Decoder::unexplained`: how many tokens of the total are in none of the
+  counts. They are not in `Evidence::tokens`, so a caller that bills should look
+  into them. Google's OpenAI-compatible API does not itemise the prompts of
+  tools Google runs itself: for a request with such tools the reply alone cannot
+  tell them from thinking. Read it without `Decoder::provider` to have the whole
+  rest here. An embeddings reply never gets output from its total.
 - A metered decoder counts only what the upstream stood behind: not a Responses
   stream's interim reports nor the placeholder output of `message_start`. The
   OpenAI dialects take either spelling of the counts and one count alone.
@@ -294,6 +306,10 @@ off by default.
   `Unsupported`, `Limit`, `Malformed`) is safe to log and whose `detail` may
   quote the stream and is not.
 
+`ReplyContext::provider` is set by `translate_request` from `Target::provider`.
+Without it a translated Google reply does not count thinking that only the total
+has as output.
+
 `wire::responses::unsupported` names the first thing in a request that
 translating would drop or cannot carry, for a caller that would rather answer
 `400`. `wire::responses::references_state` says whether a request refers to
@@ -348,7 +364,8 @@ chat completion in between.
    `reasoning::Request` (add a `from_*` reader for a new spelling) and write it
    with `Request::write_chat`.
 3. Write a `StreamConverter` with `line`, `finish`, `failed` and `fold`, and add
-   it to the `line_converter!` list in `wire/mod.rs`.
+   it to the `line_converter!` list in `wire/mod.rs`. If it reports tokens, give
+   it a `provider` as the others have.
 4. Add the arm to `wire::translate_request` and to `Transcoder::new`.
 5. In `usage`, add the dialect to `Dialect::of_route` and to the `Decoder`'s
    markers and counters, if it reports tokens.

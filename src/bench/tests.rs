@@ -126,6 +126,33 @@ async fn a_reply_is_read_for_text_tokens_and_cache() {
     }
 }
 
+/// Google and xAI leave thinking out of the output count: 18 tokens here.
+#[tokio::test]
+async fn the_host_of_the_url_names_the_provider() {
+    let server = server();
+    let mut usage = usage(11, 4, None);
+    usage["total_tokens"] = json!(33);
+    server.fake.on_text(PATH, vec![(200, stream("hi", usage))]);
+    let addr = server.origin.strip_prefix("http://").unwrap();
+    let addr: std::net::SocketAddr = addr.parse().unwrap();
+    for (host, output) in [
+        ("generativelanguage.googleapis.com", 22),
+        ("api.x.ai", 22),
+        ("api.openai.com", 4),
+        ("api.x.ai.example.com", 4),
+        ("not-api.x.ai", 4),
+        ("x.ai", 4),
+    ] {
+        let client = reqwest::Client::builder().no_proxy().resolve(host, addr);
+        let url = format!("http://{host}:{}/v1", addr.port());
+        let endpoint = Endpoint::new(client, &url, Duration::from_secs(60)).unwrap();
+        let reply = chat(&endpoint, "m", &[], &[], &GENERATION, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.sample.completion_tokens, output, "{host}");
+    }
+}
+
 #[tokio::test]
 async fn llama_server_timings_give_the_cache_count_that_usage_leaves_out() {
     let timings = json!({"prompt_n": 20, "cache_n": 80, "predicted_n": 7});

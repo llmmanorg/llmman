@@ -455,7 +455,9 @@ async fn attempt(
     let out_type = transcoder.content_type();
     let relay = Relay {
         upstream: Box::pin(upstream.bytes_stream()),
-        decoder: Decoder::new(upstream_dialect, content_type.as_deref(), strip).metered(),
+        decoder: Decoder::new(upstream_dialect, content_type.as_deref(), strip)
+            .metered()
+            .provider(&provider.id),
         transcoder,
         cost: model.cost.clone(),
         label: format!("{}/{}", provider.id, choice.model),

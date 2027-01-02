@@ -19,8 +19,8 @@ use super::{
 };
 use crate::hybrid::Reply;
 use crate::wire::gemini::{
-    fold_gemini_stream, gemini_method, gemini_oai_request as translate_gemini_request,
-    GeminiMethod, GeminiRequest, StreamConverter,
+    gemini_method, gemini_oai_request as translate_gemini_request, GeminiMethod, GeminiRequest,
+    StreamConverter,
 };
 use crate::wire::sse::data_payload;
 use crate::wire::Dialect;
@@ -175,10 +175,10 @@ async fn gemini_request_to(
         oai.max_tokens = Some(1);
     }
     let resp = post_chat(&state.0.client, &target, &mut oai).await?;
+    let mut converter = StreamConverter::new().provider(target.counts_as());
 
     match method {
         GeminiMethod::Stream => {
-            let mut converter = StreamConverter::new();
             let mut array = JsonArray::default();
             let end = futures::stream::once(async { None });
             let stream = bytes_to_lines(resp).map(Some).chain(end).map(move |line| {
@@ -206,10 +206,13 @@ async fn gemini_request_to(
         GeminiMethod::Generate => {
             let lines: Vec<String> = bytes_to_lines(resp).collect().await;
             drop(activity);
-            Ok(match fold_gemini_stream(lines) {
-                Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-                Err(error) => (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
-            })
+            let response = converter.fold(lines);
+            let status = if converter.failed() {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            };
+            Ok((status, Json(response)).into_response())
         }
         GeminiMethod::CountTokens => {
             let total = token_count(&target, resp, "/usage/prompt_tokens").await?;

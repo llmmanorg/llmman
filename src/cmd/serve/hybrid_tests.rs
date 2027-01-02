@@ -195,15 +195,15 @@ fn answer(text: &str, usage: bool) -> Response {
     Json(body).into_response()
 }
 
-/// As Google answers, streamed or not: 900 tokens of thinking that only the
-/// total has.
+/// As xAI answers, streamed or not: 900 tokens of thinking beside the output.
 fn thought(stream: bool) -> Response {
     let text = serde_json::json!({ "role": "assistant", "content": "hosted" });
     let part = if stream { "delta" } else { "message" };
     let reply = serde_json::json!({
         "id": "x", "object": "chat.completion", "created": 0, "model": "priced",
         "choices": [{ "index": 0, "finish_reason": "stop", part: text }],
-        "usage": { "prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 2000 },
+        "usage": { "prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 2000,
+                   "completion_tokens_details": { "reasoning_tokens": 900 } },
     });
     if !stream {
         return Json(reply).into_response();

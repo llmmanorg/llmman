@@ -3,6 +3,8 @@
 //! providers document. The prices and the expected dollars are from the
 //! providers' price pages, not from a catalog.
 
+use super::inference_tests::{finished, value};
+use super::spend::Spend;
 use super::test_support::{ledger_of, rendered_registry, serve_router_with, test_inner};
 use super::*;
 use crate::usage::{Decoder, Dialect, Entry};
@@ -428,6 +430,17 @@ fn cases() -> Vec<Case> {
             0.007_688,
             (1_000, 474),
         ),
+        // A charge in xAI's words is xAI's alone.
+        openai(
+            "G08-charge",
+            CARBON,
+            with(
+                chat(11, 0, 4, 33, None),
+                json!({ "cost_in_usd_ticks": 6_730_000 }),
+            ),
+            0.000_484,
+            (11, 22),
+        ),
         openai(
             "X01-charge",
             GROK,
@@ -587,6 +600,52 @@ async fn provider(uri: axum::http::Uri, Json(request): Json<Value>) -> Response 
     ([("content-type", "text/event-stream")], sse).into_response()
 }
 
+/// The route and body of a request to `model` for the case `name`.
+fn request(dialect: Dialect, model: &str, name: &str, stream: bool) -> (String, Value) {
+    let text = format!("CASE={name}");
+    let chat = json!([{ "role": "user", "content": text }]);
+    match dialect {
+        Dialect::OpenAi => (
+            "/v1/chat/completions".to_string(),
+            json!({ "model": model, "messages": chat, "stream": stream,
+                    "stream_options": stream.then(|| json!({ "include_usage": true })) }),
+        ),
+        Dialect::Anthropic => (
+            "/v1/messages".to_string(),
+            json!({ "model": model, "messages": chat, "stream": stream, "max_tokens": 9 }),
+        ),
+        Dialect::Responses => (
+            "/v1/responses".to_string(),
+            json!({ "model": model, "input": text, "stream": stream }),
+        ),
+        Dialect::Ollama => (
+            "/api/chat".to_string(),
+            json!({ "model": model, "messages": chat, "stream": stream }),
+        ),
+        Dialect::Gemini => {
+            let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model);
+            let method = if stream {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            };
+            (
+                format!("/gemini/{model}/v1beta/models/x:{method}"),
+                json!({ "contents": [{ "role": "user", "parts": [{ "text": text }] }] }),
+            )
+        }
+    }
+}
+
+/// Serves [`provider`].
+async fn serve_provider() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(axum::routing::post(provider));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
 /// The catalog of the process, held until this drops.
 pub(super) struct HeldCatalog {
     _keys: std::sync::MutexGuard<'static, ()>,
@@ -595,14 +654,18 @@ pub(super) struct HeldCatalog {
 impl HeldCatalog {
     /// [`catalog`], with every provider at `upstream`.
     pub(super) fn at(upstream: &str) -> Self {
-        let keys = crate::config::PROVIDER_KEYS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut providers: Vec<_> = catalog().iter().cloned().collect();
         assert_eq!(providers.len(), 8);
         for provider in &mut providers {
             provider.base_url = upstream.to_string();
         }
+        Self::of(providers)
+    }
+
+    fn of(providers: Vec<crate::providers::Provider>) -> Self {
+        let keys = crate::config::PROVIDER_KEYS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::providers::hold_providers_for_tests(providers);
         Self { _keys: keys }
     }
@@ -627,11 +690,7 @@ fn hosted_total(family: &str, outcome: &str) -> u64 {
 /// told the tokens it is billed, and the metrics add up to them.
 #[tokio::test]
 async fn every_provider_reply_costs_its_list_price_on_every_route() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
-    let app = Router::new().fallback(axum::routing::post(provider));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let _held = HeldCatalog::at(&upstream);
+    let _held = HeldCatalog::at(&format!("http://{}/v1", serve_provider().await));
 
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join(crate::usage::FILE);
@@ -661,39 +720,7 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
             }
             for stream in [false, true] {
                 let model = format!("llmman.provider/{}", case.model);
-                let text = format!("CASE={}", case.name);
-                let chat = json!([{ "role": "user", "content": text }]);
-                let (path, body) = match dialect {
-                    Dialect::OpenAi => (
-                        "/v1/chat/completions".to_string(),
-                        json!({ "model": model, "messages": chat, "stream": stream,
-                                "stream_options": stream.then(|| json!({ "include_usage": true })) }),
-                    ),
-                    Dialect::Anthropic => (
-                        "/v1/messages".to_string(),
-                        json!({ "model": model, "messages": chat, "stream": stream, "max_tokens": 9 }),
-                    ),
-                    Dialect::Responses => (
-                        "/v1/responses".to_string(),
-                        json!({ "model": model, "input": text, "stream": stream }),
-                    ),
-                    Dialect::Ollama => (
-                        "/api/chat".to_string(),
-                        json!({ "model": model, "messages": chat, "stream": stream }),
-                    ),
-                    Dialect::Gemini => {
-                        let model = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&model);
-                        let method = if stream {
-                            "streamGenerateContent"
-                        } else {
-                            "generateContent"
-                        };
-                        (
-                            format!("/gemini/{model}/v1beta/models/x:{method}"),
-                            json!({ "contents": [{ "role": "user", "parts": [{ "text": text }] }] }),
-                        )
-                    }
-                };
+                let (path, body) = request(dialect, &model, case.name, stream);
                 let label = format!("{} {dialect:?} stream={stream}", case.name);
                 let reply = client
                     .post(format!("{base}{path}"))
@@ -709,7 +736,12 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
                     .unwrap()
                     .to_string();
                 let reply = reply.bytes().await.unwrap();
-                let told = Decoder::new(dialect, Some(&kind), false)
+                let mut told = Decoder::new(dialect, Some(&kind), false);
+                if dialect == native {
+                    // Relayed as its provider sent it.
+                    told = told.provider(case.model.split_once('/').unwrap().0);
+                }
+                let told = told
                     .read_all(&reply)
                     .unwrap_or_else(|| panic!("{label}: no usage"));
                 // A client of another API has nowhere to be told of more
@@ -757,6 +789,108 @@ async fn every_provider_reply_costs_its_list_price_on_every_route() {
         // A rate is there exactly when it explains the cost.
         if let (Some(rate), Some(cost)) = (entry.rate, entry.cost) {
             assert!((rate.cost(&entry.tokens) - cost).abs() < 1e-12, "{label}");
+        }
+    }
+}
+
+/// A provider with an id of its own at the host of Google or xAI counts
+/// thinking as they do, for the client, the ledger, the metrics and the cap.
+/// Its id and its price stay its own, and what it says it charged is not read.
+#[tokio::test]
+async fn the_host_of_a_provider_says_how_it_counts_thinking() {
+    const MODEL: &str = "llmman.provider/byhand/thinker";
+    const DIALECTS: [Dialect; 5] = [
+        Dialect::OpenAi,
+        Dialect::Anthropic,
+        Dialect::Responses,
+        Dialect::Ollama,
+        Dialect::Gemini,
+    ];
+    let upstream = serve_provider().await;
+    let builtin = |id: &str| {
+        let url = crate::providers::builtin_endpoint(id).unwrap().base_url;
+        let url = url::Url::parse(url).unwrap();
+        url.host_str().unwrap().to_string()
+    };
+    for (host, output) in [
+        (builtin("google"), 22),
+        (builtin("xai"), 22),
+        ("byhand.example".to_string(), 4),
+    ] {
+        // $1,000 a million tokens.
+        let mut thinker = crate::providers::Model::new("thinker");
+        thinker.cost = Some(crate::providers::Cost::flat(1000.0, 1000.0));
+        let url = format!("http://{host}:{}/v1", upstream.port());
+        let mut byhand = crate::providers::Provider::new("byhand", &url, Wire::OpenAi);
+        byhand.models = vec![thinker];
+        let _held = HeldCatalog::of(vec![byhand]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::usage::FILE);
+        let mut inner = test_inner(dir.path().to_path_buf());
+        inner.usage_log = Some(log.clone());
+        inner.client = Client::builder()
+            .no_proxy()
+            .resolve(&host, upstream)
+            .build()
+            .unwrap();
+        let today = || chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let spend = Spend::load_with(u64::MAX, &log, today).unwrap();
+        inner.hybrid.spend = Some(spend.clone());
+        let base = serve_router_with(AppState(Arc::new(inner)), true).await;
+
+        let generated = || value(MODEL, "hosted", "generated_tokens_total", "");
+        let requests = value(MODEL, "hosted", "inference_requests_total", "ok");
+        let before = generated();
+        let mut sent = 0;
+        for dialect in DIALECTS {
+            for stream in [false, true] {
+                let label = format!("{host} {dialect:?} stream={stream}");
+                let pair = "llmman.hybrid/gemma4,byhand/thinker";
+                let (path, body) = request(dialect, pair, "G08-charge", stream);
+                let reply = Client::new()
+                    .post(format!("{base}{path}"))
+                    .bearer_auth("sk-caller")
+                    .header("x-llmman-route", "cloud")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), StatusCode::OK, "{label}");
+                let kind = reply.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let reply = reply.bytes().await.unwrap();
+                let told = Decoder::new(dialect, Some(&kind), false).read_all(&reply);
+                // A chat client gets the reply as its provider sent it.
+                let want = if dialect == Dialect::OpenAi {
+                    4
+                } else {
+                    output
+                };
+                assert_eq!(told.unwrap().output, want, "{label}");
+
+                sent += 1;
+                let entries = ledger_of(&log, sent).await;
+                assert_eq!(entries.len(), sent, "{label}");
+                let entry = entries.last().unwrap();
+                let tokens = (entry.tokens.input, entry.tokens.output);
+                assert_eq!(tokens, (11, output), "{label}");
+                assert_eq!(entry.provider.as_deref(), Some("byhand"), "{label}");
+                let cost = (11 + output) as f64 / 1000.0;
+                assert!((entry.cost.unwrap() - cost).abs() < 1e-9, "{label}");
+
+                finished(MODEL, "hosted", "ok", requests + sent as f64).await;
+                assert_eq!(
+                    generated() - before,
+                    (sent as u64 * output) as f64,
+                    "{label}"
+                );
+                // In billionths of a dollar.
+                let spent = sent as u64 * (11 + output) * 1_000_000;
+                assert_eq!(spend.total(), spent, "{label}");
+            }
         }
     }
 }

@@ -209,7 +209,10 @@ pub async fn chat(
     let mut stream = resp.bytes_stream();
     let mut lines = LineBuffer::with_limit(LINE_LIMIT);
     let mut first = Observer::new(Dialect::OpenAi, LINE_LIMIT).expect("chat streams are observed");
-    let mut usage = Decoder::stream(Dialect::OpenAi);
+    // Named by the model through a daemon, or by the host of `--url`.
+    let provider = crate::providers::split_remote_ref(model).map_or("", |(provider, _)| provider);
+    let mut usage = Decoder::stream(Dialect::OpenAi)
+        .counts_as(crate::providers::counts_as(provider, &endpoint.chat_url));
     let mut ttft = None;
     // llama-server's own count, for a `usage` without one.
     let mut timings_cached = None;

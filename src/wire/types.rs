@@ -406,16 +406,15 @@ pub struct OAIUsage {
 }
 
 impl OAIUsage {
-    /// The output billed and the thinking among it
-    /// ([`super::openai::billed_output`]).
-    pub(super) fn output(&self) -> (u64, u64) {
-        let (output, reasoning) = super::openai::billed_output(
+    /// What it bills as output ([`super::openai::billed_output`]).
+    pub(super) fn output(&self, thinking_apart: bool) -> super::openai::Billed {
+        super::openai::billed_output(
             self.prompt_tokens,
             self.completion_tokens,
             self.completion_tokens_details.reasoning_tokens,
             self.total_tokens,
-        );
-        (output, reasoning.unwrap_or(0))
+            thinking_apart,
+        )
     }
 }
 

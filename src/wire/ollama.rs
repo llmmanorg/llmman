@@ -36,6 +36,9 @@ pub struct OllamaLineDecoder {
     /// For `total_duration` and `load_duration`.
     pub started: Instant,
     pub load_duration: Duration,
+    /// The provider counts thinking in the total alone
+    /// ([`OllamaLineDecoder::provider`]).
+    pub thinking_apart: bool,
 }
 
 impl OllamaLineDecoder {
@@ -50,7 +53,15 @@ impl OllamaLineDecoder {
             error: std::cell::RefCell::new(None),
             started,
             load_duration,
+            thinking_apart: false,
         }
+    }
+
+    /// The provider whose reply this is, if known: some count thinking in
+    /// the total alone ([`super::ReplyContext::provider`]).
+    pub fn provider(mut self, provider: Option<&str>) -> Self {
+        self.thinking_apart = provider.is_some_and(super::openai::leaves_thinking_out);
+        self
     }
 
     /// Error message reported by the upstream, if any.
@@ -170,7 +181,7 @@ impl OllamaLineDecoder {
             prompt_eval_duration: timings.map(|t| ns(t.prompt_ms)),
             eval_count: timings
                 .map(|t| t.predicted_n)
-                .or(usage.map(|u| u.output().0)),
+                .or(usage.map(|u| u.output(self.thinking_apart).output)),
             // Only the backend can time generation apart from the prompt.
             eval_duration: timings.map(|t| ns(t.predicted_ms)),
         }
@@ -307,6 +318,12 @@ impl StreamConverter {
     /// The request's `top_logprobs`, for [`reply_logprobs`].
     pub fn top_logprobs(mut self, top_logprobs: Option<i64>) -> Self {
         self.top_logprobs = top_logprobs;
+        self
+    }
+
+    /// The provider whose reply this is ([`OllamaLineDecoder::provider`]).
+    pub fn provider(mut self, provider: Option<&str>) -> Self {
+        self.decoder = self.decoder.provider(provider);
         self
     }
 

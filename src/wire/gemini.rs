@@ -487,7 +487,11 @@ pub fn gemini_sse_line(
     calls: &std::cell::RefCell<std::collections::BTreeMap<usize, ToolCallAccumulator>>,
     finished: &std::cell::Cell<bool>,
 ) -> String {
-    gemini_sse_event(payload, calls, finished)
+    sse_line(gemini_sse_event(payload, calls, finished))
+}
+
+fn sse_line(event: Option<serde_json::Value>) -> String {
+    event
         .map(|event| format!("data: {event}\n\n"))
         .unwrap_or_default()
 }
@@ -500,13 +504,22 @@ pub fn gemini_sse_event(
     calls: &std::cell::RefCell<std::collections::BTreeMap<usize, ToolCallAccumulator>>,
     finished: &std::cell::Cell<bool>,
 ) -> Option<serde_json::Value> {
+    sse_event(payload, calls, finished, false)
+}
+
+fn sse_event(
+    payload: &str,
+    calls: &std::cell::RefCell<std::collections::BTreeMap<usize, ToolCallAccumulator>>,
+    finished: &std::cell::Cell<bool>,
+    thinking_apart: bool,
+) -> Option<serde_json::Value> {
     if let Ok(event) = serde_json::from_str::<serde_json::Value>(payload) {
         if event.get("error").is_some_and(|error| !error.is_null()) {
             return Some(event);
         }
     }
     accumulate_tool_call_deltas(payload, calls);
-    let usage = gemini_usage_metadata(payload);
+    let usage = usage_metadata(payload, thinking_apart);
     let Some((content, thinking, done)) = oai_chunk_to_content(payload) else {
         return usage.map(|usage| serde_json::json!({"usageMetadata": usage}));
     };
@@ -613,6 +626,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    fold_stream(lines, false)
+}
+
+fn fold_stream<I, S>(lines: I, thinking_apart: bool) -> Result<serde_json::Value, serde_json::Value>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let calls = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let finished = std::cell::Cell::new(false);
     let mut thought = String::new();
@@ -624,7 +645,7 @@ where
         let Some(payload) = data_payload(line.as_ref()) else {
             continue;
         };
-        let Some(event) = gemini_sse_event(payload, &calls, &finished) else {
+        let Some(event) = sse_event(payload, &calls, &finished, thinking_apart) else {
             continue;
         };
         if event.get("error").is_some() {
@@ -677,6 +698,7 @@ pub struct StreamConverter {
     calls: std::cell::RefCell<std::collections::BTreeMap<usize, ToolCallAccumulator>>,
     finished: std::cell::Cell<bool>,
     failed: bool,
+    thinking_apart: bool,
 }
 
 impl StreamConverter {
@@ -684,11 +706,23 @@ impl StreamConverter {
         Self::default()
     }
 
+    /// The provider whose reply this is, if known: some count thinking in
+    /// the total alone ([`super::ReplyContext::provider`]).
+    pub fn provider(mut self, provider: Option<&str>) -> Self {
+        self.thinking_apart = provider.is_some_and(super::openai::leaves_thinking_out);
+        self
+    }
+
     /// Translates one upstream SSE line, line ending already stripped; a line
     /// that is not a `data: ` payload translates to nothing.
     pub fn line(&mut self, line: &str) -> String {
         data_payload(line).map_or_else(String::new, |payload| {
-            gemini_sse_line(payload, &self.calls, &self.finished)
+            sse_line(sse_event(
+                payload,
+                &self.calls,
+                &self.finished,
+                self.thinking_apart,
+            ))
         })
     }
 
@@ -711,7 +745,7 @@ impl StreamConverter {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        match fold_gemini_stream(lines) {
+        match fold_stream(lines, self.thinking_apart) {
             Ok(response) => response,
             Err(error) => {
                 self.failed = true;
@@ -724,10 +758,16 @@ impl StreamConverter {
 /// Extracts OpenAI token usage into Gemini's usage metadata field names.
 /// A cached prefix is `cachedContentTokenCount`, inside `promptTokenCount`;
 /// reasoning is `thoughtsTokenCount`, outside `candidatesTokenCount`.
+/// What the total has beyond those is in `totalTokenCount` alone.
 pub fn gemini_usage_metadata(payload: &str) -> Option<serde_json::Value> {
+    usage_metadata(payload, false)
+}
+
+fn usage_metadata(payload: &str, thinking_apart: bool) -> Option<serde_json::Value> {
     let usage = serde_json::from_str::<OAIChunk>(payload).ok()?.usage?;
-    let (output, thoughts) = usage.output();
-    let thoughts = thoughts.min(output);
+    let billed = usage.output(thinking_apart);
+    let output = billed.output;
+    let thoughts = billed.reasoning.unwrap_or(0).min(output);
     let mut metadata = serde_json::json!({
         "promptTokenCount": usage.prompt_tokens,
         "candidatesTokenCount": output - thoughts,

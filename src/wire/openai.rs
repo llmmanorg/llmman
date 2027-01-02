@@ -227,40 +227,68 @@ pub fn strip_llama_fields(req: &mut serde_json::Value) {
     }
 }
 
-/// The output tokens a `usage` object bills, and the thinking among them.
+/// Whether `provider` leaves thinking out of its output count, so that it
+/// shows only in the total. Not here: `google-vertex` and `amazon-bedrock`,
+/// which serve models of several makers and itemise what one leaves out.
+pub(crate) fn leaves_thinking_out(provider: &str) -> bool {
+    match provider {
+        // The total is prompt, tool-use prompt, thoughts and candidates:
+        // https://aistudio.google.com/api-reference/generate-content
+        "google" => true,
+        // The reasoning is beside the output in the example replies:
+        // https://docs.grok.com/docs/api-reference
+        "xai" | "xai-supergrok" => true,
+        _ => false,
+    }
+}
+
+/// What a `usage` object bills as output ([`billed_output`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Billed {
+    pub output: u64,
+    /// The thinking in `output`, if it was itemised or is known.
+    pub reasoning: Option<u64>,
+    /// The tokens of the total that are in neither the input nor `output`.
+    pub unexplained: u64,
+}
+
+/// The output tokens a `usage` object bills.
 ///
-/// Google and xAI leave thinking out of the output count, so it shows only in
-/// the total (xAI also itemises it); everyone else counts it in, and their
-/// total is input plus output. Itemised thinking is added only when the total
-/// has room for all of it, so it is never counted twice.
+/// What its total has beyond input and output is thinking only if as much is
+/// itemised, or if the provider [`leaves_thinking_out`] (`thinking_apart`).
+/// Itemised thinking is then added at most once, where there is room for it.
+/// Anything else, such as the prompts of a provider's own tools, stays
+/// unexplained.
 pub(crate) fn billed_output(
     input: u64,
     output: u64,
     reasoning: Option<u64>,
     total: u64,
-) -> (u64, Option<u64>) {
-    let unexplained = total.saturating_sub(input).saturating_sub(output);
+    thinking_apart: bool,
+) -> Billed {
+    let rest = total.saturating_sub(input).saturating_sub(output);
     let outside = match reasoning {
-        Some(reasoning) if reasoning > unexplained => 0,
-        Some(reasoning) => reasoning,
-        None => unexplained,
+        Some(reasoning) if reasoning == rest || (thinking_apart && reasoning < rest) => reasoning,
+        None if thinking_apart => rest,
+        _ => 0,
     };
-    (
-        output.saturating_add(outside),
-        reasoning.or((outside > 0).then_some(outside)),
-    )
+    Billed {
+        output: output.saturating_add(outside),
+        reasoning: reasoning.or((outside > 0).then_some(outside)),
+        unexplained: rest - outside,
+    }
 }
 
 /// [`billed_output`] of a chat completion's `usage`.
-pub(super) fn chat_output(usage: &Value) -> (u64, u64) {
+pub(super) fn chat_output(usage: &Value, thinking_apart: bool) -> Billed {
     let n = |ptr: &str| usage.pointer(ptr).and_then(Value::as_u64);
-    let (output, reasoning) = billed_output(
+    billed_output(
         n("/prompt_tokens").unwrap_or(0),
         n("/completion_tokens").unwrap_or(0),
         n("/completion_tokens_details/reasoning_tokens"),
         n("/total_tokens").unwrap_or(0),
-    );
-    (output, reasoning.unwrap_or(0))
+        thinking_apart,
+    )
 }
 
 /// The field a provider takes the output limit in: `max_completion_tokens` for
@@ -387,29 +415,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thinking_is_counted_once_wherever_it_is_reported() {
-        for (input, output, reasoning, total, want) in [
+    fn only_known_thinking_is_taken_out_of_a_total() {
+        // Input, output, itemised thinking and total; then output, thinking
+        // and unexplained, for any provider and for one that leaves thinking
+        // out of its output.
+        for (reported, any, apart) in [
             // Inside the output: OpenAI, DeepSeek, Groq, Kimi.
-            (1_000, 5_000, Some(4_500), 6_000, (5_000, Some(4_500))),
+            (
+                (1_000, 5_000, Some(4_500), 6_000),
+                (5_000, Some(4_500), 0),
+                (5_000, Some(4_500), 0),
+            ),
             // Beside it: Google by the total alone, Vertex and xAI itemised.
-            (11, 4, None, 33, (22, Some(18))),
-            (1_000, 43, Some(431), 1_474, (474, Some(431))),
-            (32, 9, Some(94), 135, (103, Some(94))),
-            // A total with room for a part of the itemised thinking has
-            // something else in it.
-            (100, 50, Some(40), 170, (50, Some(40))),
-            (100, 50, Some(0), 170, (50, Some(0))),
+            ((11, 4, None, 33), (4, None, 18), (22, Some(18), 0)),
+            (
+                (1_000, 43, Some(431), 1_474),
+                (474, Some(431), 0),
+                (474, Some(431), 0),
+            ),
+            // The rest is one short, and one over.
+            ((32, 9, Some(94), 134), (9, Some(94), 93), (9, Some(94), 93)),
+            (
+                (32, 9, Some(94), 136),
+                (9, Some(94), 95),
+                (103, Some(94), 1),
+            ),
+            // Room for far more.
+            (
+                (1_000, 1_100, Some(500), 12_100),
+                (1_100, Some(500), 10_000),
+                (1_600, Some(500), 9_500),
+            ),
+            (
+                (100, 50, Some(0), 170),
+                (50, Some(0), 20),
+                (50, Some(0), 20),
+            ),
             // No total, or one below its parts.
-            (100, 50, Some(40), 0, (50, Some(40))),
-            (100, 50, None, 90, (50, None)),
-            (100, 50, None, 150, (50, None)),
-            (0, 1, None, u64::MAX, (u64::MAX, Some(u64::MAX - 1))),
+            ((100, 50, Some(40), 0), (50, Some(40), 0), (50, Some(40), 0)),
+            ((100, 50, None, 90), (50, None, 0), (50, None, 0)),
+            ((100, 50, None, 150), (50, None, 0), (50, None, 0)),
+            (
+                (0, 1, None, u64::MAX),
+                (1, None, u64::MAX - 1),
+                (u64::MAX, Some(u64::MAX - 1), 0),
+            ),
         ] {
-            assert_eq!(
-                billed_output(input, output, reasoning, total),
-                want,
-                "{input}/{output}/{reasoning:?}/{total}"
-            );
+            let (input, output, reasoning, total) = reported;
+            for (thinking_apart, want) in [(false, any), (true, apart)] {
+                let billed = billed_output(input, output, reasoning, total, thinking_apart);
+                assert_eq!(
+                    (billed.output, billed.reasoning, billed.unexplained),
+                    want,
+                    "{reported:?} {thinking_apart}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_providers_that_leave_thinking_out_are_known_ones() {
+        for provider in ["google", "xai", "xai-supergrok"] {
+            assert!(leaves_thinking_out(provider), "{provider}");
+        }
+        for provider in ["openai", "google-vertex", "amazon-bedrock", "Google", ""] {
+            assert!(!leaves_thinking_out(provider), "{provider}");
         }
     }
 

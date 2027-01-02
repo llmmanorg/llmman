@@ -120,14 +120,19 @@ impl Notes {
 }
 
 /// `upstream` read on its way to the routes that translate it, which may
-/// hold its first token back and drop the engine's own timing.
-pub(super) fn watch_chat(mut upstream: ChatUpstream) -> ChatUpstream {
+/// hold its first token back and drop the engine's own timing. `counts_as` is
+/// the target's.
+pub(super) fn watch_chat(mut upstream: ChatUpstream, counts_as: Option<&str>) -> ChatUpstream {
     let mut metered = None;
     with_capture_handle(|capture| {
         let mut held = lock(capture);
         if held.metered && upstream.status.is_success() {
             let content_type = super::usage::content_type(&upstream.headers);
             let streamed = crate::usage::is_stream(content_type);
+            let mut reply = Decoder::new(Dialect::OpenAi, content_type, false);
+            if let Some(counts_as) = counts_as {
+                reply = reply.counts_as(counts_as);
+            }
             held.notes.watched = streamed;
             held.notes.replies += 1;
             metered = Some(Watch {
@@ -137,7 +142,7 @@ pub(super) fn watch_chat(mut upstream: ChatUpstream) -> ChatUpstream {
                     true => FirstToken::new("/v1/chat/completions", Dialect::OpenAi),
                     false => FirstToken::Done,
                 },
-                reply: Decoder::new(Dialect::OpenAi, content_type, false),
+                reply,
             });
         }
     });

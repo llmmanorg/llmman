@@ -229,10 +229,12 @@ pub(super) async fn relay_translated(
     }
 
     // A translated reply can stop partway through a tool's arguments.
-    let converter = StreamConverter::new(&canonical_model, req).options(Options {
-        report_tool_truncation: true,
-        ..Options::default()
-    });
+    let converter = StreamConverter::new(&canonical_model, req)
+        .options(Options {
+            report_tool_truncation: true,
+            ..Options::default()
+        })
+        .provider(target.counts_as());
     let Some(searching) = searching else {
         return Ok(convert_upstream(upstream.body, activity, converter, streaming).await);
     };
