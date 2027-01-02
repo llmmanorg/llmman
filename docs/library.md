@@ -23,6 +23,7 @@ their members were added in too, and `Map::remove` moves the last one up.
 | Translation | `wire`: five client dialects, two upstream wires, stream transcoder | the serve handlers that call it (`cmd::serve`) |
 | Native requests | `wire::fields`: `model_of`, `stream_of`, `first_u64`, `has_part`, the readers of the fields most requests share | |
 | Model names | `wire::relabel`: `relabel_body`, `Relabeler`, the client's name for a model in a provider's reply, whole or streamed | |
+| Agents | `wire::agents`: `identify`, `Agent`, `AgentSession`, which coding agent sent a request and its conversation | keeping a conversation on one node |
 | Timing | `wire::milestones`: `Observer`, the first generated token and first answer token of a client's event stream | |
 | Thinking | `reasoning`: request to upstream parameters, offered levels | |
 | Catalog | `providers`: types, built-in endpoints, models.dev parsing, layers, subscription and cloud providers read from environment variables | the models.dev download and its cache, key lookup from the store, `llmman.conf` |
@@ -179,6 +180,30 @@ non-boolean is "stream must be a boolean", `true` for an API with no stream is
 "this API cannot be streamed"), `first_u64` (the first of several field names
 that holds an unsigned integer) and `has_part` (whether any content part has
 one of the given `type`s).
+
+## Recognising the agent and its conversation
+
+`wire::agents::identify(headers, dialect)` names the coding agent that sent a
+request (Codex, Claude Code, OpenCode or Pi) and the session id it gave, from
+the headers alone. `dialect` is `None` for a request in no `Dialect` (legacy
+Completions, embeddings), and `Dialect::OpenAi` is for chat completions alone.
+When several agents have a usable id the answer is `None`, not a guess.
+`Agent::matches` is the claim without the id, and `Agent::headers` lists what
+each rule reads.
+
+```rust
+use http::HeaderMap;
+use llmman::wire::{agents::{identify, Agent}, Dialect};
+
+let mut headers = HeaderMap::new();
+headers.insert("x-claude-code-session-id", "5f0c".parse().unwrap());
+let session = identify(&headers, Some(Dialect::Anthropic)).unwrap();
+assert_eq!((session.agent, session.id), (Agent::ClaudeCode, "5f0c"));
+```
+
+The id is the client's own claim and authenticates nobody. Scope it to a caller
+the program has authenticated before using it as a key, and do not log it as it
+is.
 
 ## Placing a credential
 

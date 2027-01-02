@@ -17,8 +17,9 @@
 //! [`websearch`] is web search for a model that has none, [`sse`] reads a
 //! chat-completions stream, [`milestones`] times the first
 //! generated token of a reply read by a client, [`relabel`] puts the client's
-//! model name into a provider's reply and [`fields`] reads the `model` and
-//! `stream` of a native request.
+//! model name into a provider's reply, [`fields`] reads the `model` and
+//! `stream` of a native request and [`agents`] says which coding agent sent
+//! it.
 //!
 //! ```
 //! use llmman::providers::Wire;
@@ -47,6 +48,7 @@ use serde_json::{json, Value};
 use crate::providers::Wire;
 use crate::reasoning::Facts;
 
+pub mod agents;
 pub mod anthropic;
 pub mod fields;
 pub mod gemini;

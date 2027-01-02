@@ -49,7 +49,7 @@ pub(super) async fn handle_anthropic_messages(
     // No `request_threads`: the Anthropic Messages API has no Ollama
     // options blob, so there is no num_thread to forward.
     let opts = LoadOptions {
-        session: aggregation::body_session(&state, &headers, &raw),
+        session: aggregation::body_session(&state, &headers, Some(Dialect::Anthropic), &raw),
         ..LoadOptions::default()
     };
     send_with_hybrid_fallback(
@@ -83,7 +83,7 @@ pub(super) async fn handle_anthropic_count_tokens(
     let asked = raw["model"].as_str().unwrap_or("");
     let model_ref = counted_ref(asked, &headers)?;
     let opts = LoadOptions {
-        session: aggregation::body_session(&state, &headers, &raw),
+        session: aggregation::body_session(&state, &headers, Some(Dialect::Anthropic), &raw),
         // A loaded pair's half is not passed on when busy, as for a message.
         stays: model_ref != asked,
         ..LoadOptions::default()

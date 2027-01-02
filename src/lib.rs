@@ -26,8 +26,9 @@
 //!   [`wire::Transcoder`]).
 //!   [`wire::milestones`] times the first generated token of a client's event
 //!   stream, [`wire::relabel`] puts the model name a client asked for into a
-//!   provider's reply and [`wire::fields`] reads the `model` and `stream` of a
-//!   native request.
+//!   provider's reply, [`wire::fields`] reads the `model` and `stream` of a
+//!   native request and [`wire::agents`] names the coding agent that sent it
+//!   and its conversation.
 //! - [`reasoning`]: a thinking request to the parameters a provider and model
 //!   take, from [`reasoning::Facts`] (a caller adds its own with [`reasoning::Overrides`]).
 //! - [`providers`]: the catalog of providers (base URL, wire, auth scheme) and
