@@ -228,6 +228,15 @@ describe("inline", () => {
     expect(parseInline('[x](https://e.com/\\&amp;q?a=1\\&b=2 "\\&lt;")')).toEqual([
       expect.objectContaining({ url: "https://e.com/&amp;q?a=1&b=2", title: "&lt;" }),
     ]);
+    for (const [src, url] of [
+      ["[x](https://e.com/?q=&amp\\;b=2)", "https://e.com/?q=&amp;b=2"],
+      ["[x](https://e.com/?q=&\\#39;)", "https://e.com/?q=&#39;"],
+      ["[x](https://e.com/?q=1&b=2&copy;)", "https://e.com/?q=1&b=2&copy;"],
+      ["https://e.com/?a=1\\&amp;b=2", "https://e.com/?a=1\\&amp;b=2"],
+      ["<https://e.com/?a=1\\&amp;b=2>", "https://e.com/?a=1\\&b=2"],
+    ] as const) {
+      expect(parseInline(src)).toEqual([expect.objectContaining({ type: "link", url })]);
+    }
     expect(parseInline('![R&amp;D](https://e.com "a &quot;b&quot;")')).toEqual([
       expect.objectContaining({ title: 'a "b"', children: [{ type: "text", text: "Image: R&D" }] }),
     ]);

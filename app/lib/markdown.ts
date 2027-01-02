@@ -342,9 +342,14 @@ function matchAt(pattern: RegExp, text: string, at: number): string {
   return pattern.exec(text)?.[0] ?? "";
 }
 
-/** `text` with each entity as the character it stands for, decoded once. */
-function decodeEntities(text: string): string {
-  return text.replace(new RegExp(ENTITY.source, "g"), (entity) => ENTITIES[entity]!);
+/**
+ * `text` with each entity as the character it stands for, decoded once. With
+ * `escapes`, one after a backslash is kept as written.
+ */
+function decodeEntities(text: string, escapes = false): string {
+  return text.replace(new RegExp(ENTITY.source, "g"), (entity, at: number) =>
+    escapes && text[at - 1] === "\\" ? entity : ENTITIES[entity]!,
+  );
 }
 
 /** Whether the app may open `url` (http, https, mailto). */
@@ -436,7 +441,7 @@ export function parseInline(text: string): Inline[] {
       const link = matchLink(text, i + 1);
       if (link) {
         flush();
-        pushLink(out, link, `Image: ${decodeEntities(link.label) || link.url}`);
+        pushLink(out, link, `Image: ${decodeEntities(link.label, true) || link.url}`);
         i = link.end;
         continue;
       }
@@ -457,7 +462,8 @@ export function parseInline(text: string): Inline[] {
       const start = wrapped ? i + 1 : i;
       const written = matchAutolink(text.slice(start), wrapped);
       if (written) {
-        const url = decodeEntities(written);
+        // Between angle brackets a backslash escapes nothing.
+        const url = decodeEntities(written, !wrapped);
         flush();
         out.push({
           type: "link",
@@ -546,9 +552,14 @@ function matchLink(text: string, start: number): LinkMatch | null {
   for (; j < urlLimit; j++) {
     const ch = text[j]!;
     if (ch === "\\" && j + 1 < text.length) {
-      // An escaped `&` starts no entity: it is decoded to itself below.
       url += text[j + 1] === "&" ? "&amp;" : text[j + 1];
       j++;
+      continue;
+    }
+    // An `&` that is escaped or starts no entity as written is decoded to
+    // itself below, also when a dropped backslash leaves an entity behind.
+    if (ch === "&" && !matchAt(ENTITY, text, j)) {
+      url += "&amp;";
       continue;
     }
     if (ch === "(") paren++;
