@@ -245,9 +245,9 @@ it logs what went wrong with each peer — a refusal, a timeout — though not a
 peer's successful answer. For a peer that answers, use the `curl` above, or
 the NODE column of `llmman ps`.
 
-**It works, but requests stay local.** That is the [Load](#load) rules: a
-copy goes to a peer only with free slots and a window at least as large, and
-a conversation stays where its cache is.
+**It works, but requests stay local.** See the [Load](#load) rules for how
+slot availability, queue length, context windows, and conversation caches
+affect where requests go.
 
 **Only one side sees the other.** That is normal: your machine appears in a
 peer's list only if that peer lists yours.
