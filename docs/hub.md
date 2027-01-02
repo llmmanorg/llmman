@@ -486,7 +486,9 @@ credentials come from the Docker config file (including credential helpers), or 
 requires authentication, pass a bearer token with `LLMMAN_HUB_TOKEN` or `--token`.
 Prefer the environment variables (`LLMMAN_COPY_SOURCE_PASSWORD` and `LLMMAN_HUB_TOKEN`)
 over `--source-password` and `--token`: a secret passed as a CLI argument is visible in
-`ps` and in shell history, whereas an environment variable is not.
+`ps`. A value typed literally is in shell history either way, so read it in first
+(`read -rs LLMMAN_HUB_TOKEN && export LLMMAN_HUB_TOKEN`) or take it from a secret store.
+The environment of a running process can still be read by the same user and root.
 Every platform of an index is copied. By default a layer is stored as an uncompressed
 tar (the media type `application/vnd.oci.image.layer.v1.tar`) and the manifests are
 rewritten as OCI, so the copy has new digests; the config blob is unchanged, because a
@@ -814,12 +816,15 @@ llmman hub copy SRC DST [--token TOKEN] [--source-user USER --source-password PA
   file the registry is read-only; `--open` makes it open and says so in its log.
 * **Client authentication.** `hub push`, `hub pull` and `hub copy` (for the
   destination hub) accept a bearer token via `LLMMAN_HUB_TOKEN` or `--token`.
+  `hub push` and `hub pull` refuse a token when the transfer takes the plain OCI
+  path: to a registry without the hub protocol, with `--no-hub-protocol`, or for
+  an image index. Leave it unset there; the configured registry credentials apply.
   `hub copy` also accepts source registry credentials via `--source-user` with
   `LLMMAN_COPY_SOURCE_PASSWORD` or `--source-password` (falling back to the
   Docker config file when omitted). Prefer `LLMMAN_HUB_TOKEN` and
   `LLMMAN_COPY_SOURCE_PASSWORD` over the CLI flags: a secret passed on the
-  command line is visible in `ps` and in shell history, whereas an environment
-  variable is not.
+  command line is visible in `ps`. See [`llmman hub copy`](#llmman-hub-copy) for
+  keeping it out of shell history.
 * **Metrics and logs.** `GET /metrics` is Prometheus text (requests by protocol,
   route and status, request seconds, bytes ingested and served, whole-blob and
   chunk dedup, bytes cloned and lost to alignment, scans); `GET /healthz`. Logs are
