@@ -31,6 +31,9 @@ export interface Message {
   durationMs?: number;
   at: number;
   finishReason?: string | null;
+  /** Write speed the engine reported, in tokens per second; absent when it
+   * reported none (issue #1216). */
+  tokensPerSecond?: number;
   /** Set when the reply failed: a plain headline (api/errors.ts explain). */
   error?: string;
   /** The raw error under the headline, shown small. */

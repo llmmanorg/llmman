@@ -159,7 +159,15 @@ describe("importJson", () => {
 
   it("brings back every exported chat as it was, without omitted images and media", async () => {
     const file = { name: "a.md", text: "# A", bytes: 3, truncated: false };
-    const reply = { role: "assistant", content: "half", at: 2, reasoning: "hm", thoughtMs: 0, model: "m2" };
+    const reply = {
+      role: "assistant",
+      content: "half",
+      at: 2,
+      reasoning: "hm",
+      thoughtMs: 0,
+      model: "m2",
+      tokensPerSecond: 42,
+    };
     const request = { kind: "image", steps: 4 };
     const cat = { role: "assistant", content: "", at: 4, prompt: "a cat", request };
     const full = {

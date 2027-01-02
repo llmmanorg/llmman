@@ -42,7 +42,7 @@ function messageFrom(raw: unknown): Message | null {
     const v = str(raw[k]);
     if (v) m[k] = v;
   }
-  for (const k of ["thoughtMs", "durationMs"] as const) {
+  for (const k of ["thoughtMs", "durationMs", "tokensPerSecond"] as const) {
     const v = num(raw[k]);
     if (v !== undefined) m[k] = v;
   }
