@@ -90,6 +90,45 @@ impl Backend {
         self.weight_buft
     }
 
+    /// Where the matrix `ty`, `ne` of a product must live for the CPU to run
+    /// its faster kernels, which want the rows interleaved; `None` if it has
+    /// none for it.
+    pub fn packed_buft(&self, ty: u32, ne: &[i64]) -> Option<GgmlBackendBuft> {
+        type Bufts = unsafe extern "C" fn(ffi::GgmlBackendDev) -> *const GgmlBackendBuft;
+        let (api, supports) = (self.api, self.api.ggml_backend_supports_op?);
+        let &[n, _] = ne else { return None };
+        unsafe {
+            let dev = (api.ggml_backend_get_device)(self.cpu);
+            let reg = (api.ggml_backend_dev_backend_reg)(dev);
+            let name = c"ggml_backend_dev_get_extra_bufts".as_ptr();
+            let bufts = (api.ggml_backend_reg_get_proc_address)(reg, name);
+            if bufts.is_null() {
+                return None;
+            }
+            // A list that ends with null.
+            let mut buft = std::mem::transmute::<*mut std::ffi::c_void, Bufts>(bufts)(dev);
+            while !(*buft).is_null() {
+                let (weight, graph) = (
+                    Ctx::new(api, 4096, true).ok()?,
+                    Ctx::new(api, 4096, true).ok()?,
+                );
+                let w = weight.new_tensor(ty, ne);
+                let x = graph.new_tensor(ffi::ty::F32, &[n, 8]);
+                let y = (api.ggml_mul_mat)(graph.raw, w.as_ptr(), x.as_ptr());
+                let buf = (api.ggml_backend_alloc_ctx_tensors_from_buft)(weight.raw, *buft);
+                if !buf.is_null() {
+                    let found = supports(self.cpu, y);
+                    (api.ggml_backend_buffer_free)(buf);
+                    if found {
+                        return Some(*buft);
+                    }
+                }
+                buft = buft.add(1);
+            }
+        }
+        None
+    }
+
     /// Nodes plus leafs the scheduler can take in one graph.
     pub fn max_nodes(&self) -> usize {
         self.max_nodes
@@ -238,6 +277,74 @@ unsafe extern "C" fn abort_requested(data: *mut std::ffi::c_void) -> bool {
     (*(data as *const AtomicBool)).load(Ordering::Relaxed)
 }
 
+/// A function of rows of numbers, for [`Graph::map_rows`]. It must not panic.
+pub trait RowOp: Sync {
+    fn run(&self, x: &[f32], out: &mut [f32]);
+}
+
+/// The [`ffi::CustomOp`] behind [`Graph::map_rows`]: each thread has its rows.
+unsafe extern "C" fn map_rows<O: RowOp>(
+    out: ffi::TensorPtr,
+    x: *const ffi::GgmlTensor,
+    thread: c_int,
+    threads: c_int,
+    op: *mut std::ffi::c_void,
+) {
+    let (out, x) = (&*out, &*x);
+    let (width, rows) = (x.ne[0] as usize, x.ne[1..].iter().product::<i64>() as usize);
+    let (thread, threads) = (thread as usize, threads as usize);
+    let (from, to) = (rows * thread / threads, rows * (thread + 1) / threads);
+    let (at, len) = (from * width, (to - from) * width);
+    let x = std::slice::from_raw_parts((x.data as *const f32).add(at), len);
+    let out = std::slice::from_raw_parts_mut((out.data as *mut f32).add(at), len);
+    (*(op as *const O)).run(x, out);
+}
+
+/// The [`ffi::CustomOp2`] behind [`Graph::depthwise`]: each thread has its rows.
+unsafe extern "C" fn depthwise(
+    out: ffi::TensorPtr,
+    x: *const ffi::GgmlTensor,
+    kernel: *const ffi::GgmlTensor,
+    thread: c_int,
+    threads: c_int,
+    before: *mut std::ffi::c_void,
+) {
+    let values = |t: &ffi::GgmlTensor| {
+        let n = t.ne.iter().product::<i64>() as usize;
+        std::slice::from_raw_parts(t.data as *const f32, n)
+    };
+    let [c, w, t] = [0, 1, 2].map(|i| (*x).ne[i] as usize);
+    let [kw, kt] = [1, 2].map(|i| (*kernel).ne[i] as usize);
+    let (x, kernel) = (values(&*x), values(&*kernel));
+    let (thread, threads) = (thread as usize, threads as usize);
+    let mut taps = Vec::with_capacity(kw * kt);
+    for row in w * t * thread / threads..w * t * (thread + 1) / threads {
+        let (at_w, at_t) = (row % w, row / w);
+        taps.clear();
+        for tap in 0..kw * kt {
+            // Zeros outside of the input.
+            let w_in = (at_w + tap % kw).checked_sub(kw / 2).filter(|&i| i < w);
+            let t_in = (at_t + tap / kw).checked_sub(before.addr());
+            if let (Some(i), Some(j)) = (w_in, t_in.filter(|&j| j < t)) {
+                taps.push((&kernel[tap * c..][..c], &x[(j * w + i) * c..][..c]));
+            }
+        }
+        let out = std::slice::from_raw_parts_mut(((*out).data as *mut f32).add(row * c), c);
+        out.fill(0.);
+        let (groups, rest) = taps.as_chunks::<8>();
+        groups.iter().for_each(|taps| add_products(out, taps));
+        rest.iter().for_each(|&tap| add_products(out, &[tap]));
+    }
+}
+
+/// Adds the product of each pair to `out`, all of one length.
+fn add_products<const N: usize>(out: &mut [f32], pairs: &[(&[f32], &[f32]); N]) {
+    let pairs = pairs.map(|(a, b)| (&a[..out.len()], &b[..out.len()]));
+    for (i, out) in out.iter_mut().enumerate() {
+        *out += pairs.iter().map(|(a, b)| a[i] * b[i]).sum::<f32>();
+    }
+}
+
 /// Copies an F32 tensor out of its backend buffer.
 fn read_f32(api: &Api, t: Tensor<'_>) -> Vec<f32> {
     let n = unsafe { (api.ggml_nelements)(t.as_ptr()) } as usize;
@@ -321,6 +428,9 @@ ops! {
     sqr => ggml_sqr(a: Tensor<'o>);
     sqrt => ggml_sqrt(a: Tensor<'o>);
     log => ggml_log(a: Tensor<'o>);
+    div => ggml_div(a: Tensor<'o>, b: Tensor<'o>);
+    mean => ggml_mean(a: Tensor<'o>);
+    cumsum => ggml_cumsum(a: Tensor<'o>);
     clamp => ggml_clamp(a: Tensor<'o>, min: f32, max: f32);
     reshape_2d => ggml_reshape_2d(a: Tensor<'o>, ne0: i64, ne1: i64);
     reshape_3d => ggml_reshape_3d(a: Tensor<'o>, ne0: i64, ne1: i64, ne2: i64);
@@ -339,6 +449,8 @@ ops! {
     pad => ggml_pad(a: Tensor<'o>, p0: c_int, p1: c_int, p2: c_int, p3: c_int);
     pad_ext => ggml_pad_ext(a: Tensor<'o>, lp0: c_int, rp0: c_int, lp1: c_int, rp1: c_int, lp2: c_int, rp2: c_int, lp3: c_int, rp3: c_int);
     conv_1d => ggml_conv_1d(a: Tensor<'o>, b: Tensor<'o>, s0: c_int, p0: c_int, d0: c_int);
+    out_prod => ggml_out_prod(a: Tensor<'o>, b: Tensor<'o>);
+    im2col => ggml_im2col(a: Tensor<'o>, b: Tensor<'o>, s0: c_int, s1: c_int, p0: c_int, p1: c_int, d0: c_int, d1: c_int, is_2d: bool, ty: u32);
     conv_2d => ggml_conv_2d(a: Tensor<'o>, b: Tensor<'o>, s0: c_int, s1: c_int, p0: c_int, p1: c_int, d0: c_int, d1: c_int);
     conv_transpose_1d => ggml_conv_transpose_1d(a: Tensor<'o>, b: Tensor<'o>, s0: c_int, p0: c_int, d0: c_int);
     conv_2d_dw_direct => ggml_conv_2d_dw_direct(a: Tensor<'o>, b: Tensor<'o>, stride0: c_int, stride1: c_int, pad0: c_int, pad1: c_int, dilation0: c_int, dilation1: c_int);
@@ -511,6 +623,35 @@ impl<'o> Graph<'o> {
     pub fn prec_f32(&'o self, t: Tensor<'o>) -> Tensor<'o> {
         unsafe { (self.ctx.api.ggml_prec_set_acc)(t.as_ptr(), ffi::GGML_PREC_F32) };
         t
+    }
+
+    /// `op` over every row of the contiguous F32 tensor `x`, on the CPU.
+    pub fn map_rows<O: RowOp>(&'o self, x: Tensor<'o>, op: &'static O) -> Tensor<'o> {
+        assert!(x.dtype() == ffi::ty::F32);
+        let op = ptr::from_ref(op) as *mut std::ffi::c_void;
+        let f = self.ctx.api.ggml_map_custom1;
+        // SAFETY: `op` is the `O` that `map_rows::<O>` takes, and is static;
+        // a negative number of tasks means all threads.
+        unsafe { Tensor::from_raw(f(self.ctx.raw, x.as_ptr(), map_rows::<O>, -1, op), self) }
+    }
+
+    /// A convolution of each channel of `x`, `[channels, width, time]`, with its
+    /// own `kernel`, `[channels, taps, taps]`. The result has the shape of
+    /// `x`: zeros around the width, and `before` of them ahead of the first
+    /// frame. ggml's own cannot use the channels lying side by side as well.
+    pub fn depthwise(&'o self, x: Tensor<'o>, kernel: Tensor<'o>, before: usize) -> Tensor<'o> {
+        for t in [x, kernel] {
+            let (ne, nb) = (t.shape(), t.strides());
+            let packed = (1..4).all(|i| nb[i] == nb[i - 1] * ne[i - 1] as usize);
+            assert!(t.dtype() == ffi::ty::F32 && packed && ne[3] == 1 && ne[0] == x.shape()[0]);
+        }
+        let (f, before) = (
+            self.ctx.api.ggml_map_custom2,
+            ptr::without_provenance_mut(before),
+        );
+        let (ctx, x, kernel) = (self.ctx.raw, x.as_ptr(), kernel.as_ptr());
+        // SAFETY: `depthwise` takes F32 tensors without gaps, as checked.
+        unsafe { Tensor::from_raw(f(ctx, x, kernel, depthwise, -1, before), self) }
     }
 
     /// `ggml_set_rows` when this release has the symbol, else None:
@@ -866,5 +1007,52 @@ impl<'o> Graph<'o> {
 
     pub fn output_f32(&'o self, t: Tensor<'o>) -> Vec<f32> {
         read_f32(self.ctx.api, t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depthwise_convolves_each_channel_whatever_the_threads() {
+        let value = |i: usize| (i * i % 23) as f32 - 11.;
+        // [channels, width, time], then the taps in width and time.
+        let shapes = [
+            ([5usize, 1, 30], [1usize, 15], 7),
+            ([5, 1, 9], [1, 16], 15),
+            ([3, 6, 4], [7, 7], 3),
+        ];
+        for ([c, w, t], [kw, kt], before) in shapes {
+            let mut x: Vec<f32> = (0..c * w * t).map(value).collect();
+            let mut kernel: Vec<f32> = (0..c * kw * kt).map(|i| value(i + 5)).collect();
+            let mut out = vec![f32::NAN; x.len()];
+            let tensor = |v: &mut Vec<f32>, ne: [usize; 3]| {
+                // SAFETY: the C struct of numbers and pointers may be zero.
+                let mut t: ffi::GgmlTensor = unsafe { std::mem::zeroed() };
+                t.ne = [ne[0] as i64, ne[1] as i64, ne[2] as i64, 1];
+                t.data = v.as_mut_ptr().cast();
+                t
+            };
+            let (a, k) = (tensor(&mut x, [c, w, t]), tensor(&mut kernel, [c, kw, kt]));
+            let mut y = tensor(&mut out, [c, w, t]);
+            for thread in 0..3 {
+                let before = ptr::without_provenance_mut(before);
+                // SAFETY: the shapes are those of the vectors.
+                unsafe { depthwise(&mut y, &a, &k, thread, 3, before) };
+            }
+            for (i, &got) in out.iter().enumerate() {
+                let (at_w, at_t) = (i / c % w, i / c / w);
+                let mut want = 0.;
+                for (n, k) in kernel.iter().enumerate().filter(|(n, _)| n % c == i % c) {
+                    let from = (at_w + n / c % kw).checked_sub(kw / 2).filter(|&v| v < w);
+                    let frame = (at_t + n / c / kw).checked_sub(before).filter(|&v| v < t);
+                    if let (Some(f), Some(t)) = (from, frame) {
+                        want += k * x[(t * w + f) * c + i % c];
+                    }
+                }
+                assert_eq!(got, want, "{i} of {c} x {w} x {t}");
+            }
+        }
     }
 }

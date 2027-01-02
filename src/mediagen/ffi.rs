@@ -279,6 +279,19 @@ pub struct LlamaModelParams {
 pub type EvalCallback =
     unsafe extern "C" fn(t: TensorPtr, ask: bool, user_data: *mut c_void) -> bool;
 
+/// `ggml_custom1_op_t`: the result, the operand, which of how many threads, user data.
+pub type CustomOp = unsafe extern "C" fn(TensorPtr, *const GgmlTensor, c_int, c_int, *mut c_void);
+
+/// `ggml_custom2_op_t`: a [`CustomOp`] of two operands.
+pub type CustomOp2 = unsafe extern "C" fn(
+    TensorPtr,
+    *const GgmlTensor,
+    *const GgmlTensor,
+    c_int,
+    c_int,
+    *mut c_void,
+);
+
 /// `ggml_abort_callback`: polled by the CPU backend after each node; a
 /// `true` return stops the graph with [`GGML_STATUS_ABORTED`].
 pub type AbortCallback = unsafe extern "C" fn(data: *mut c_void) -> bool;
@@ -419,6 +432,12 @@ api! {
     fn ggml_sqr(ctx: *mut GgmlContext, a: TensorPtr) -> TensorPtr;
     fn ggml_sqrt(ctx: *mut GgmlContext, a: TensorPtr) -> TensorPtr;
     fn ggml_log(ctx: *mut GgmlContext, a: TensorPtr) -> TensorPtr;
+    fn ggml_div(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr) -> TensorPtr;
+    fn ggml_mean(ctx: *mut GgmlContext, a: TensorPtr) -> TensorPtr;
+    fn ggml_cumsum(ctx: *mut GgmlContext, a: TensorPtr) -> TensorPtr;
+    fn ggml_map_custom1(ctx: *mut GgmlContext, a: TensorPtr, f: CustomOp, n_tasks: c_int, user_data: *mut c_void) -> TensorPtr;
+    fn ggml_map_custom2(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, f: CustomOp2, n_tasks: c_int, user_data: *mut c_void) -> TensorPtr;
+    fn ggml_out_prod(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr) -> TensorPtr;
     fn ggml_clamp(ctx: *mut GgmlContext, a: TensorPtr, min: f32, max: f32) -> TensorPtr;
     fn ggml_cpy(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr) -> TensorPtr;
     fn ggml_reshape_2d(ctx: *mut GgmlContext, a: TensorPtr, ne0: i64, ne1: i64) -> TensorPtr;
@@ -438,6 +457,7 @@ api! {
     fn ggml_pad(ctx: *mut GgmlContext, a: TensorPtr, p0: c_int, p1: c_int, p2: c_int, p3: c_int) -> TensorPtr;
     fn ggml_pad_ext(ctx: *mut GgmlContext, a: TensorPtr, lp0: c_int, rp0: c_int, lp1: c_int, rp1: c_int, lp2: c_int, rp2: c_int, lp3: c_int, rp3: c_int) -> TensorPtr;
     fn ggml_conv_1d(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, s0: c_int, p0: c_int, d0: c_int) -> TensorPtr;
+    fn ggml_im2col(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, s0: c_int, s1: c_int, p0: c_int, p1: c_int, d0: c_int, d1: c_int, is_2d: bool, type_: u32) -> TensorPtr;
     fn ggml_conv_2d(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, s0: c_int, s1: c_int, p0: c_int, p1: c_int, d0: c_int, d1: c_int) -> TensorPtr;
     fn ggml_conv_transpose_1d(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, s0: c_int, p0: c_int, d0: c_int) -> TensorPtr;
     fn ggml_conv_2d_dw_direct(ctx: *mut GgmlContext, a: TensorPtr, b: TensorPtr, stride0: c_int, stride1: c_int, pad0: c_int, pad1: c_int, dilation0: c_int, dilation1: c_int) -> TensorPtr;

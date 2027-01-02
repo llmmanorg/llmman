@@ -195,8 +195,11 @@ async fn pull_from_scoped(
     let files = api::fetch_files(&api_client, &endpoint, &owner, &repo, &commit, token).await?;
 
     let diffusion = api::is_diffusion_repo(&files);
+    let pack = api::select_pack(&files, &tag).transpose()?;
     let selected = if diffusion {
         api::select_diffusion_gguf(&files, &tag)
+    } else if let Some(pack) = &pack {
+        Ok(vec![pack.clone()])
     } else {
         api::select_gguf(&files, &tag)
     };
@@ -206,7 +209,9 @@ async fn pull_from_scoped(
         }
         Ok(shards) => {
             meta.format = "gguf".to_string();
-            let filepath_annotation = if shards.len() == 1 {
+            let filepath_annotation = if let Some(pack) = api::pack_name(&shards[0].path) {
+                format!("{pack}.gguf")
+            } else if shards.len() == 1 {
                 basename(&shards[0].path)
             } else {
                 String::new()
@@ -307,7 +312,17 @@ async fn pull_from_scoped(
                     .map(|f| Job::new(here, f, Layer::Draft)),
             );
             jobs.extend(licenses.iter().map(|f| Job::new(here, f, Layer::License)));
-            let layers = download_jobs(&fetcher, jobs).await?;
+            let mut layers = download_jobs(&fetcher, jobs).await?;
+            if pack.is_some() {
+                // The .gz blob is left to the store's garbage collection.
+                let gz = oci::read_blob(layout_dir, &layers[0].digest)?;
+                let gguf = tokio::task::spawn_blocking(move || super::tzf::to_gguf(&gz)).await??;
+                layers[0] = oci::write_blob(layout_dir, oci::MEDIA_TYPE_MODEL_WEIGHT_RAW, &gguf)?;
+                layers[0].annotations = Some(BTreeMap::from([(
+                    oci::ANNOTATION_FILEPATH.to_string(),
+                    filepath_annotation.clone(),
+                )]));
+            }
             oci::build_cncf_manifest(
                 layout_dir,
                 &meta,

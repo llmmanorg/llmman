@@ -289,13 +289,9 @@ fn feed_forward<'g>(
 ///
 /// Content scores `ac[k, q]` come from `k` against `q + pos_bias_u`;
 /// position scores `bd[j, q]` from the projected table against
-/// `q + pos_bias_v`. NeMo's `rel_shift` (pad a zero column, view as
-/// `[t, 2t]`, drop the first row, view back, keep `t` columns) selects
-/// `bd[t - 1 - q + k, q]`, the row of relative position `q - k`; that
-/// is one strided view of `bd` with row stride `2t - 2` from offset
-/// `t - 1`, so the zero column is never read and is not built. The
-/// scores are summed, scaled by `1 / sqrt(d_head)` and softmaxed over
-/// the keys; no mask, batch 1 attends to every frame.
+/// `q + pos_bias_v`, through [`rel_shift`]. The scores are summed,
+/// scaled by `1 / sqrt(d_head)` and softmaxed over the keys; no mask,
+/// batch 1 attends to every frame.
 fn attention<'g>(
     g: &'g Graph<'g>,
     b: &EncBlock<'g>,
@@ -311,7 +307,7 @@ fn attention<'g>(
     let heads = |y| g.reshape_3d(y, d_head, n_heads, t);
     let q = heads(g.linear(h, b.attn_q, Some(b.attn_q_b)));
     let k = heads(g.linear(h, b.attn_k, Some(b.attn_k_b)));
-    let v = heads(g.linear(h, b.attn_v, Some(b.attn_v_b)));
+    let v = g.linear(h, b.attn_v, Some(b.attn_v_b));
     // [d_head, t, head]; the `[d_head, head]` biases broadcast over t
     let k = g.permute(k, 0, 2, 1, 3);
     let q_u = g.permute(g.add(q, b.pos_bias_u), 0, 2, 1, 3);
@@ -322,24 +318,45 @@ fn attention<'g>(
     // [t_k, t_q, head] and [2t - 1, t_q, head]
     let ac = g.prec_f32(g.mul_mat(k, q_u));
     let bd = g.prec_f32(g.mul_mat(p, q_v));
-    let nb = bd.strides();
-    let shifted = g.view_3d(
+    let scores = g.add(ac, rel_shift(g, bd));
+    let probs = g.soft_max_ext(scores, None, 1.0 / (d_head as f32).sqrt(), 0.0);
+    let o = attend(g, probs, v, n_heads);
+    g.add(x, g.linear(o, b.attn_out, Some(b.attn_out_b)))
+}
+
+/// NeMo's `rel_shift` of `bd`, `[2t - 1, t, heads]` (pad a zero column,
+/// view as `[t, 2t]`, drop the first row, view back, keep `t` columns):
+/// it selects `bd[t - 1 - q + k, q]`, the row of relative position
+/// `q - k`. That is one strided view with row stride `2t - 2` from offset
+/// `t - 1`, so the zero column is never read and is not built.
+pub(super) fn rel_shift<'g>(g: &'g Graph<'g>, bd: Tensor<'g>) -> Tensor<'g> {
+    let ([_, t, heads, _], nb) = (bd.shape(), bd.strides());
+    let t_us = t as usize;
+    g.cont(g.view_3d(
         bd,
         t,
         t,
-        n_heads,
-        (n_pos - 1) as usize * nb[0],
+        heads,
+        (2 * t_us - 2) * nb[0],
         nb[2],
-        (t - 1) as usize * nb[0],
-    );
-    let scores = g.add(ac, g.cont(shifted));
-    let probs = g.soft_max_ext(scores, None, 1.0 / (d_head as f32).sqrt(), 0.0);
+        (t_us - 1) * nb[0],
+    ))
+}
+
+/// The values `v`, `[n, t]`, weighted by `probs`, `[t_k, t_q, heads]`; the
+/// heads split and merge as NeMo's do.
+pub(super) fn attend<'g>(
+    g: &'g Graph<'g>,
+    probs: Tensor<'g>,
+    v: Tensor<'g>,
+    heads: i64,
+) -> Tensor<'g> {
+    let [n, t, _, _] = v.shape();
     // [t_k, d_head, head] so that probs . v gives [t_q, d_head, head]
-    let v = g.cont(g.permute(v, 1, 2, 0, 3));
-    let o = g.prec_f32(g.mul_mat(probs, v));
-    // [d_head, head, t_q] flattened head-major, as NeMo's merge
-    let o = g.cont_2d(g.permute(o, 2, 0, 1, 3), d_model, t);
-    g.add(x, g.linear(o, b.attn_out, Some(b.attn_out_b)))
+    let v = g.permute(g.reshape_3d(v, n / heads, heads, t), 1, 2, 0, 3);
+    let o = g.prec_f32(g.mul_mat(probs, g.cont(v)));
+    // [d_head, head, t_q] flattened head-major
+    g.cont_2d(g.permute(o, 2, 0, 1, 3), n, t)
 }
 
 /// NeMo `ConformerConvolution` with its residual, after `parakeet.cpp`

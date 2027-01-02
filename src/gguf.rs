@@ -204,7 +204,8 @@ impl Info {
     /// Whether a native speech worker runs this GGUF. Listings, `/api/show`
     /// and daemon refusals share this answer.
     pub fn is_speech(&self) -> bool {
-        matches!(self.architecture(), Some("canary" | "whisper")) || self.is_streaming_asr()
+        matches!(self.architecture(), Some("canary" | "whisper" | "tinyasr"))
+            || self.is_streaming_asr()
     }
 
     /// Whether this is a Nemotron streaming ASR model in NeMo-Speech.cpp's layout: `asr`

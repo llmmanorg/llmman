@@ -565,6 +565,37 @@ pub(crate) fn can_fall_back_to_weights(tag: &str, err: &anyhow::Error) -> bool {
     (tag.is_empty() || tag == "latest") && err.is::<NoGgufFiles>()
 }
 
+/// The TinyASR pack (`models/<tag>.tzf.gz`) that `tag` names, `None` in a
+/// repository without packs. Each pack is another language, so there is no
+/// default.
+pub(crate) fn select_pack(files: &[HfFile], tag: &str) -> Option<Result<HfFile>> {
+    let packs = || {
+        files
+            .iter()
+            .filter(|f| f.kind == "file")
+            .filter_map(|f| Some((pack_name(&f.path)?, f)))
+    };
+    packs().next()?;
+    Some(
+        match packs().find(|(name, _)| name.eq_ignore_ascii_case(tag)) {
+            Some((_, file)) => Ok(file.clone()),
+            None => {
+                let list: String = packs().map(|(name, _)| format!("  {name}\n")).collect();
+                let what = match tag {
+                    "" | "latest" => "name a TinyASR pack as the tag".to_owned(),
+                    _ => format!("no TinyASR pack {tag:?}"),
+                };
+                Err(anyhow::anyhow!("{what}; available:\n{list}"))
+            }
+        },
+    )
+}
+
+/// The name of the TinyASR pack at `path`.
+pub(crate) fn pack_name(path: &str) -> Option<&str> {
+    basename(path).strip_suffix(".tzf.gz")
+}
+
 // Check for paired audio encoders before discarding shards. Even a split
 // decoder that cannot be selected still identifies its encoder as a sidecar.
 fn primary_ggufs(files: &[HfFile]) -> Vec<&HfFile> {
@@ -1396,6 +1427,31 @@ mod tests {
             lfs: None,
             xet_hash: None,
         }
+    }
+
+    #[test]
+    fn a_tinyasr_pack_is_chosen_by_its_tag() {
+        let files = [
+            file("README.md", 1),
+            file("models/en-ru-uk.tzf.gz", 30),
+            file("models/silero_vad.onnx.gz", 1),
+            file("models/ja.tzf.gz", 20),
+        ];
+        let pick = |tag| select_pack(&files, tag).unwrap().map(|f| f.path);
+        assert_eq!(pick("ja").unwrap(), "models/ja.tzf.gz");
+        assert_eq!(pick("EN-ru-UK").unwrap(), "models/en-ru-uk.tzf.gz");
+        for (tag, says) in [
+            ("", "as the tag"),
+            ("latest", "as the tag"),
+            ("en", "no TinyASR pack \"en\""),
+        ] {
+            let error = pick(tag).unwrap_err().to_string();
+            assert!(
+                error.contains(says) && error.contains("  en-ru-uk\n  ja\n"),
+                "{error}"
+            );
+        }
+        assert!(select_pack(&[file("model.Q4_K_M.gguf", 1)], "latest").is_none());
     }
 
     /// A Hub that answers every request with `status`; its endpoint.

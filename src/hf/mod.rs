@@ -35,6 +35,7 @@ pub mod progress;
 pub mod pull;
 pub(crate) mod ranged;
 pub mod transfer;
+pub(crate) mod tzf;
 
 use std::path::PathBuf;
 use std::time::Duration;

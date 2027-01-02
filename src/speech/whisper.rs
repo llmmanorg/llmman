@@ -3,29 +3,20 @@ mod graph;
 mod model;
 
 use anyhow::{Context, Result};
-use axum::{
-    body::Body,
-    extract::{DefaultBodyLimit, State},
-    http::HeaderMap,
-    response::Response,
-    routing::post,
-    Router,
-};
 use std::{
     path::Path,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc},
 };
 use tokenizers::{decoders::byte_level::ByteLevel, Decoder};
-use tokio::sync::Semaphore;
 
 use super::{
+    batch::{self, Recognizer},
     loop_guard::LoopGuard,
     server::{self, Clip, Error},
 };
 use crate::mediagen::{
     backend::Backend,
     ffi::Api,
-    http,
     weights::{self, LoadOpts, Weights},
 };
 use model::{Config, TEXT_CTX};
@@ -67,6 +58,19 @@ impl Worker {
             be,
         })
     }
+}
+
+impl Recognizer for Worker {
+    const FAMILY: &'static str = "whisper";
+    type Config = Config;
+
+    fn config(&self) -> Arc<Config> {
+        self.cfg.clone()
+    }
+
+    fn language(cfg: &Config, language: Option<&str>) -> Result<Option<usize>, Error> {
+        cfg.language(language)
+    }
 
     fn transcribe(
         &mut self,
@@ -74,23 +78,14 @@ impl Worker {
         language: Option<usize>,
         gone: Arc<AtomicBool>,
     ) -> Result<(Vec<Clip>, String), Error> {
-        if samples.is_empty() {
-            return Err(Error::Invalid("the audio is empty".into()));
-        }
         self.be.set_abort_flag(gone);
         self.cfg.clips(samples, language, |pcm| {
-            if self.be.cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if server::is_silent(pcm) {
-                return Ok(None);
-            }
-            let failure = |e| server::compute_error(e, self.be.cancelled());
-            let Some(mel) = self.features(pcm).map_err(failure)? else {
-                return Ok(None);
-            };
-            let encoded = self.encode(&mel).map_err(failure)?;
-            self.decode(&encoded, language).map(Some).map_err(failure)
+            batch::decode_clip(&self.be, pcm, || {
+                let Some(mel) = self.features(pcm)? else {
+                    return Ok(None);
+                };
+                self.decode(&self.encode(&mel)?, language).map(Some)
+            })
         })
     }
 }
@@ -98,29 +93,20 @@ impl Worker {
 impl Config {
     fn clips(
         &self,
-        mut samples: &[i16],
+        samples: &[i16],
         language: Option<usize>,
         mut decode: impl FnMut(&[i16]) -> Result<Option<(String, usize)>, Error>,
     ) -> Result<(Vec<Clip>, String), Error> {
-        let mut clips = Vec::new();
-        let len = samples.len();
         let mut detected = language;
-        while !samples.is_empty() {
-            let (pcm, tail) = samples.split_at(clip_len(samples));
-            samples = tail;
-            let mut clip = Clip {
-                text: String::new(),
-                end: len - tail.len(),
-            };
-            if let Some((text, id)) = decode(pcm)? {
+        let clips = batch::clips(samples, clip_len, |pcm| {
+            Ok(decode(pcm)?.map_or_else(String::new, |(text, id)| {
                 // Report the first speech language, but keep detecting per clip.
                 if !text.is_empty() {
                     detected.get_or_insert(id);
                 }
-                clip.text = text;
-            }
-            clips.push(clip);
-        }
+                text
+            }))
+        })?;
         let code = self
             .languages
             .iter()
@@ -354,53 +340,8 @@ impl Config {
     }
 }
 
-struct Server {
-    // Validate the language before waiting for another transcription.
-    cfg: Arc<Config>,
-    worker: Mutex<Worker>,
-    inflight: Arc<Semaphore>,
-    limits: server::Limits,
-}
-
-async fn transcriptions(
-    State(s): State<Arc<Server>>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, Error> {
-    let (permit, body, content_type) =
-        server::read_transcription_with(&s.inflight, &headers, body, &s.limits, true).await?;
-    let (form, format) = server::clip_form(&body, &content_type, &s.limits).await?;
-    drop(body);
-    let language = s.cfg.language(form.language.as_deref())?;
-    let samples = server::decode_wav(&form.file, &s.limits)?;
-    drop(form.file);
-    super::salm_server::check_max_length(samples.len())?;
-    server::transcription_task(permit, format, move |gone| {
-        let mut worker = s.worker.lock().unwrap_or_else(|e| e.into_inner());
-        worker.transcribe(&samples, language, gone)
-    })
-    .await
-}
-
-/// Batch transcription and discovery, with no realtime route.
-pub fn router(worker: Worker, model_name: String, model_path: String) -> Router {
-    let limits = super::salm_server::limits();
-    let s = Arc::new(Server {
-        cfg: worker.cfg.clone(),
-        worker: Mutex::new(worker),
-        inflight: Arc::new(Semaphore::new(limits.max_inflight)),
-        limits,
-    });
-    Router::new()
-        .route(
-            "/v1/audio/transcriptions",
-            post(transcriptions).layer(DefaultBodyLimit::disable()),
-        )
-        .with_state(s)
-        .merge(http::discovery_routes(server::discovery(
-            "whisper", model_name, model_path,
-        )))
-        .merge(http::text_routes_refused(server::NOT_SUPPORTED))
+pub fn router(worker: Worker, model_name: String, model_path: String) -> axum::Router {
+    batch::router(worker, model_name, model_path)
 }
 
 #[cfg(test)]
