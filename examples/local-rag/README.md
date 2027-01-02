@@ -69,6 +69,8 @@ You can override them using:
 - `LLMMAN_MODEL`: chat model
 By default, both models use `http://127.0.0.1:17434/v1`. Override it with `LLMMAN_BASE_URL`.
 
+For any non-local server, use an `https://` endpoint. Over plain `http://`, document chunks, questions, and the API key (if configured) are transmitted without encryption.
+
 The embedding and chat models are used during the same run, so both may need to remain loaded in memory. Choose model sizes that fit your available RAM.
 
 ## Implementation Notes
