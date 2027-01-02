@@ -16,7 +16,7 @@ pub(super) const FFT: usize = 400;
 pub(super) const BINS: usize = FFT / 2 + 1;
 pub(super) const HOP: usize = 160;
 
-pub(super) struct Config {
+pub(in crate::speech) struct Config {
     pub dim: usize,
     pub mels: usize,
     pub enc: usize,

@@ -329,7 +329,7 @@ unsafe extern "C" fn abort_requested(data: *mut c_void) -> bool {
 /// libllama's log callback: warnings and errors only. The load and graph traces
 /// are thousands of lines, some not UTF-8, which the daemon's output relay cannot
 /// read; a worker still writing after the relay gave up dies on the broken pipe.
-unsafe extern "C" fn log_warnings(level: c_int, text: *const c_char, _: *mut c_void) {
+pub(super) unsafe extern "C" fn log_warnings(level: c_int, text: *const c_char, _: *mut c_void) {
     const GGML_LOG_LEVEL_WARN: c_int = 3;
     const GGML_LOG_LEVEL_CONT: c_int = 5;
     static LAST: AtomicI32 = AtomicI32::new(0);

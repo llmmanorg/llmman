@@ -78,9 +78,9 @@ impl Default for MelConfig {
 
 /// One complex sample of the FFT buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Complex {
-    re: f64,
-    im: f64,
+pub(super) struct Complex {
+    pub(super) re: f64,
+    pub(super) im: f64,
 }
 
 /// The twiddle factors `fft` reads for a length-`n` transform, stage by
@@ -90,7 +90,7 @@ struct Complex {
 /// independent of the stage count; building the table once per
 /// `features` call and reusing it across frames gives the same bits as
 /// evaluating it inside every frame. `n` must be a power of two.
-fn twiddles(n: usize) -> Vec<Complex> {
+pub(super) fn twiddles(n: usize) -> Vec<Complex> {
     assert!(n.is_power_of_two(), "fft length {n} is not a power of two");
     let mut table = Vec::with_capacity(n.saturating_sub(1));
     let mut len = 2;
@@ -107,7 +107,7 @@ fn twiddles(n: usize) -> Vec<Complex> {
 /// In-place iterative radix-2 forward DFT, `X[k] = sum x[n] e^{-2 pi i kn/N}`
 /// (no scaling), over the table `twiddles(buf.len())` returns.
 /// `buf.len()` must be a power of two.
-fn fft(buf: &mut [Complex], twiddles: &[Complex]) {
+pub(super) fn fft(buf: &mut [Complex], twiddles: &[Complex]) {
     let n = buf.len();
     assert!(n.is_power_of_two(), "fft length {n} is not a power of two");
     if n < 2 {

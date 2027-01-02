@@ -11864,6 +11864,10 @@ fn is_speech_model_keys_off_the_canary_architecture() {
     };
     let canary = info(&[("general.architecture", "canary")]);
     assert!(is_speech_model(&canary));
+    assert!(is_speech_model(&info(&[(
+        "general.architecture",
+        "tinyasr"
+    )])));
     assert!(!is_speech_model(&info(&[])));
     // a CTC file of the same architecture is not streaming ASR
     let mut asr = info(&[("general.architecture", "asr")]);

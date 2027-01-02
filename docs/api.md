@@ -470,7 +470,7 @@ llama-server's `timings` need no asking.
 audio support (an `--mmproj` projector, supplied when the model image
 carries one). Bodies up to 200 MiB are accepted. A llama-server is given
 a transcription `prompt` if the request has none (not for LFM2 models,
-which have their own). Canary, Whisper, the Nemotron streaming ASR models and
+which have their own). Canary, Whisper, TinyASR, the Nemotron streaming ASR models and
 Nemotron 3.5 Transcribe are answered by llmman's own worker instead. Canary takes
 `file`, `model`, `language`, `response_format`, `temperature`, `prompt` and `stream`:
 `temperature` and `prompt` are ignored, since Canary takes no text prompt; `stream` must be
@@ -492,11 +492,25 @@ probability of the decoded tokens is at most -1.
 Whisper supports batch transcription only. Eight requests are held at once (a ninth
 gets a `429`).
 
-For both Canary and Whisper, `response_format=text` returns the transcript as plain
+[TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) is a set of packs of about
+40 MB, each for one or a few languages. The tag names the pack; without one, `pull` lists them:
+
+```bash
+llmman pull hf.co/TelegramMessenger/TinyASR:en-ru-uk
+curl http://localhost:17434/v1/audio/transcriptions -F file=@speech.wav \
+  -F model=hf.co/TelegramMessenger/TinyASR:en-ru-uk -F language=uk
+```
+
+The audio, the limits and the fields are those of Whisper, but a pack with several
+languages cannot detect which one is spoken: there, `language` is required and must be one
+of the pack's codes (a `400` lists them). The `en` pack is not supported, as it writes its
+punctuation with a second model; `en-ru-uk` and the other `en-` packs do English too.
+
+For Canary, Whisper and TinyASR, `response_format=text` returns the transcript as plain
 text. `verbose_json` returns `task`, `language`, `duration`, `text` and `segments`,
 one per clip with text. Each segment has `id`, `seek` (0), `start`, `end` and `text`.
 Times in seconds mark clip boundaries.
-Neither model supplies word times. Under `auto`, Whisper reports the language of
+None of them supplies word times. Under `auto`, Whisper reports the language of
 the first nonempty clip, or `und` if there is none.
 
 Nemotron Transcribe takes more (16 kHz mono PCM16 WAV, up to an hour and 112 MiB, sent whole):

@@ -2772,7 +2772,7 @@ impl Task {
     }
 }
 
-/// Canary and Whisper use the CPU runtime. Speech-LM and streaming ASR
+/// Canary, Whisper and TinyASR use the CPU runtime. Speech-LM and streaming ASR
 /// workers use the GPU when there is one.
 fn speech_workload(gpu: bool) -> Workload {
     if gpu {
@@ -3413,7 +3413,7 @@ async fn resolve_target(
                     }
                     // A speech GGUF runs in this binary's worker,
                     // spawned the way the media backend is but from the
-                    // CPU image for Canary and Whisper. Not OOM-retryable
+                    // CPU image for Canary, Whisper and TinyASR. Not OOM-retryable
                     // either. The worker re-resolves its reference, so it
                     // gets `load_ref`, the manifest verified above.
                     (GgufArm::Speech { container: true }, Some(ociman)) => {
@@ -5771,10 +5771,10 @@ async fn model_backend(model_ref: &str, port: u16, args: &ServeArgs) -> anyhow::
             let info = crate::gguf::read_info(&path)?;
             if !is_speech_model(&info) {
                 anyhow::bail!(
-                    "{model_ref} is a GGUF for llama-server, not a Canary, Whisper, Nemotron streaming \
-                     ASR or Nemotron Transcribe GGUF; `llmman serve MODEL --port PORT` runs \
-                     only a diffusion model, a Canary, Whisper or streaming ASR GGUF or a speech-LM \
-                     decoder with its audio encoder"
+                    "{model_ref} is a GGUF for llama-server, not a Canary, Whisper, TinyASR, Nemotron \
+                     streaming ASR or Nemotron Transcribe GGUF; `llmman serve MODEL --port PORT` \
+                     runs only a diffusion model, a Canary, Whisper, TinyASR or streaming ASR GGUF \
+                     or a speech-LM decoder with its audio encoder"
                 );
             }
             if info.is_streaming_asr() {
@@ -5892,7 +5892,7 @@ async fn mediagen_backend(
     crate::mediagen::http::serve("mediagen", router, (args.host, port).into()).await
 }
 
-/// The speech worker of a Canary or Whisper GGUF at `path` ([`Engine::Speech`]):
+/// The speech worker of a Canary, Whisper or TinyASR GGUF at `path` ([`Engine::Speech`]):
 /// the model loads once onto the CPU backend, then
 /// the worker answers `/v1/audio/transcriptions` on `port`.
 async fn speech_backend(
@@ -5913,6 +5913,10 @@ async fn speech_backend(
         if info.architecture() == Some("whisper") {
             let worker = crate::speech::whisper::Worker::load(&model_path, api, n_threads)?;
             return Ok::<_, anyhow::Error>(crate::speech::whisper::router(worker, name, display));
+        }
+        if info.architecture() == Some("tinyasr") {
+            let worker = crate::speech::tinyasr::Worker::load(&model_path, api, n_threads)?;
+            return Ok(crate::speech::tinyasr::router(worker, name, display));
         }
         let hp = crate::speech::model::CanaryHParams::from_info(&info)?;
         let max_nodes = crate::speech::graph_nodes(hp.enc_n_layers.max(hp.dec_n_layers) as usize);
@@ -6360,7 +6364,7 @@ async fn local_host_only(req: Request, next: Next) -> Response {
 /// for a local llama.cpp, whatever the model is; for a container engine,
 /// `classify` the model (its error, such as a model not yet in the store,
 /// surfaces here and nowhere earlier) and then pull that engine's image,
-/// or run the CPU-only resolution for Canary or Whisper, which pulls the CPU
+/// or run the CPU-only resolution for Canary, Whisper or TinyASR, which pulls the CPU
 /// image. The matrix of runtimes and stored or unstored models is tested
 /// on this function.
 #[derive(Debug, PartialEq, Eq)]
@@ -6419,7 +6423,7 @@ fn pull_only_engine(model: Option<&str>) -> anyhow::Result<crate::container::Con
         }
         crate::modelpack::ModelFormat::SafeTensors => crate::container::ContainerEngine::Vllm,
         crate::modelpack::ModelFormat::Omni => crate::container::ContainerEngine::VllmOmni,
-        // Canary and Whisper use the speech worker's CPU image, whatever
+        // Canary, Whisper and TinyASR use the speech worker's CPU image, whatever
         // the host's GPU; every other GGUF in llama-server's.
         crate::modelpack::ModelFormat::Gguf => {
             let speech = match resolve_model(&store_path, &crate::default_cache()?, &model_ref)? {

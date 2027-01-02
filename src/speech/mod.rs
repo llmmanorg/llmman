@@ -14,6 +14,8 @@
 //!
 //! `whisper` uses the same CPU backend, attention and HTTP helpers with
 //! Whisper's own frontend, Transformer blocks and byte-level vocabulary.
+//! `tinyasr` adds Telegram's TinyASR on them: two Zipformer encoders and a
+//! transducer with a beam search. `batch` is the HTTP side of both.
 //!
 //! NVIDIA's Nemotron 3.5 Transcribe is a speech-LM and shares the front
 //! end and the HTTP side: `pee` is its audio encoder (two RoPE
@@ -27,6 +29,7 @@ pub mod asr_encoder;
 pub mod asr_realtime;
 pub mod asr_server;
 pub mod asr_stream;
+mod batch;
 pub mod bpe;
 pub mod ctc;
 pub mod decoder;
@@ -43,6 +46,7 @@ pub mod salm_realtime;
 pub mod salm_server;
 pub mod server;
 pub mod spec;
+pub mod tinyasr;
 pub mod transcript;
 pub mod wav;
 pub mod whisper;
