@@ -139,13 +139,20 @@ pub fn gemini_content(parts: &[serde_json::Value]) -> Result<serde_json::Value, 
             let mime_type = data
                 .get("mimeType")
                 .and_then(serde_json::Value::as_str)
-                .filter(|mime| {
-                    matches!(
-                        *mime,
-                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                    )
-                })
-                .ok_or_else(|| "unsupported Gemini inlineData MIME type".to_string())?;
+                .unwrap_or_default();
+            // `None` for a picture, else the audio format.
+            let audio = match mime_type {
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif" => None,
+                "audio/wav" | "audio/x-wav" => Some("wav"),
+                "audio/mpeg" | "audio/mp3" => Some("mp3"),
+                "audio/flac" | "audio/x-flac" => Some("flac"),
+                other => {
+                    return Err(format!(
+                        "unsupported attachment type {other:?}: use a PNG, JPEG, WebP or GIF \
+                         picture, or WAV, MP3 or FLAC audio"
+                    ))
+                }
+            };
             let bytes = data
                 .get("data")
                 .and_then(serde_json::Value::as_str)
@@ -153,10 +160,16 @@ pub fn gemini_content(parts: &[serde_json::Value]) -> Result<serde_json::Value, 
             base64::engine::general_purpose::STANDARD
                 .decode(bytes)
                 .map_err(|_| "Gemini inlineData must be valid base64".to_string())?;
-            content.push(serde_json::json!({
-                "type": "image_url",
-                "image_url": {"url": format!("data:{mime_type};base64,{bytes}")}
-            }));
+            content.push(match audio {
+                Some(format) => serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": bytes, "format": format}
+                }),
+                None => serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime_type};base64,{bytes}")}
+                }),
+            });
         } else if part.get("functionCall").is_none() && part.get("functionResponse").is_none() {
             return Err("unsupported Gemini content part".to_string());
         }
@@ -968,6 +981,43 @@ mod tests {
                 "type": "image_url",
                 "image_url": {"url": "data:image/png;base64,aGVsbG8="}
             }])
+        );
+    }
+
+    #[test]
+    fn gemini_inline_audio_becomes_an_openai_audio_part() {
+        for (mime, format) in [
+            ("audio/wav", "wav"),
+            ("audio/x-wav", "wav"),
+            ("audio/mpeg", "mp3"),
+            ("audio/mp3", "mp3"),
+            ("audio/flac", "flac"),
+            ("audio/x-flac", "flac"),
+        ] {
+            let content = gemini_content(&[serde_json::json!({
+                "inlineData": {"mimeType": mime, "data": "aGVsbG8="}
+            })]);
+            assert_eq!(
+                content,
+                Ok(serde_json::json!([{
+                    "type": "input_audio",
+                    "input_audio": {"data": "aGVsbG8=", "format": format}
+                }])),
+                "{mime}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsupported_gemini_attachment_is_named() {
+        let error = gemini_content(&[serde_json::json!({
+            "inlineData": {"mimeType": "application/pdf", "data": "aGVsbG8="}
+        })])
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "unsupported attachment type \"application/pdf\": use a PNG, JPEG, WebP or GIF \
+             picture, or WAV, MP3 or FLAC audio"
         );
     }
 
