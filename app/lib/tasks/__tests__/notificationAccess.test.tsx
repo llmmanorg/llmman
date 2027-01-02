@@ -93,3 +93,16 @@ test("the app schedules every task when it returns with the permission newly gra
   await comeBack();
   expect(scheduled()).toEqual(["one", "two"]);
 });
+
+test("a check that starts before the first one answered still sees the permission change", async () => {
+  const answers: ((access: string) => void)[] = [];
+  mockAccess.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+  await renderHook(() => useTaskLifecycle(true));
+  await comeBack();
+  mockSchedule.mockClear();
+
+  await act(async () => answers[0]?.("denied"));
+  expect(scheduled()).toEqual([]);
+  await act(async () => answers[1]?.("granted"));
+  expect(scheduled()).toEqual(["one", "two"]);
+});

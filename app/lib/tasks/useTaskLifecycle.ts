@@ -52,9 +52,10 @@ export function useTaskLifecycle(ready: boolean) {
     if (!ready || !notificationsAvailable) return;
     let granted: boolean | undefined;
     const check = async () => {
-      const before = granted;
-      granted = (await notificationAccess()) === "granted";
-      if (granted && before === false) scheduleNotifications(getTasks());
+      const access = await notificationAccess();
+      // Compared after the wait: another check may have answered meanwhile.
+      if (access === "granted" && granted === false) scheduleNotifications(getTasks());
+      granted = access === "granted";
     };
     void check().catch(() => {});
     const sub = AppState.addEventListener("change", (state) => {
