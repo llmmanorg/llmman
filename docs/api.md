@@ -8,9 +8,10 @@ own.
 | API | Endpoints |
 |-----|-----------|
 | Ollama | `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/show`, `/api/pull`, `/api/push`, `/api/copy`, `/api/create`, `/api/blobs/{digest}`, `/api/ps`, `/api/delete`, `/api/version`, `/api/web_search`, `/api/web_fetch` ([web-search.md](web-search.md)) |
-| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
+| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/models`, `/v1/models/{model}`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/audio/transcriptions` (also `/audio/transcriptions`), `/v1/audio/translations` (also `/audio/translations`), `/v1/audio/speech`, `/tts` (llama-server's own text to speech), `/v1/images/generations`, `/v1/videos`, `/v1/videos/{id}`, `/v1/videos/{id}/content`, `/v1/realtime` (WebSocket), `/v1/systemone` (llama-server's own API for decision models) |
 | Anthropic | `/v1/messages`, `/v1/messages/count_tokens` |
 | Gemini | `/v1beta/models/{model}:generateContent`, `/v1beta/models/{model}:streamGenerateContent`, `/v1beta/models/{model}:countTokens` |
+| Gemini, pinned model | `/gemini/{encoded-model}/v1beta/models/{name}:generateContent`, `/gemini/{encoded-model}/v1beta/models/{name}:streamGenerateContent`, `/gemini/{encoded-model}/v1beta/models/{name}:countTokens`; `{encoded-model}` is the model name in base64url, and `llmman launch gemini` sets this base URL up for you |
 | llmman | `/llmman/providers`, `/llmman/providers/{id}`, `/llmman/providers/{id}/key`, `/llmman/providers/{id}/login`, `/llmman/logins/{flow}`, `/llmman/models`, `/llmman/sessions`, `/llmman/node`, `/llmman/connect`, `/llmman/pair`, `/llmman/pair/codes`, `/llmman/pair/codes/{code}`, `/llmman/devices`, `/llmman/devices/{id}`, `/llmman/search`, `/llmman/search/model`, `/llmman/search/popular`, `/llmman/search/avatar`, `/llmman/shell`, `/llmman/web-search` |
 | Web UI | `/`, `/ui/*` and, for a browser, any other path outside the prefixes above (`/models`, `/c/<id>`) — see [webui.md](webui.md) |
 | llama.cpp | `/props`, `/infill` (code completion for editors) |
@@ -154,6 +155,37 @@ print(response.text)
 `streamGenerateContent` answers with server-sent events when the URL ends in
 `?alt=sse`, as `google-genai` asks, and otherwise with one JSON array whose
 elements arrive as they are generated.
+
+## Images and video
+
+A diffusion model served by `llmman serve` answers `POST /v1/images/generations`
+and `POST /v1/videos`. The fields and which models work are in
+[backends.md](backends.md#vllm-omni-diffusers-pipelines).
+
+Make a picture and save it:
+
+```sh
+curl -s http://127.0.0.1:17434/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "unsloth/LTX-2.3-GGUF", "prompt": "A cat reading a book"}' \
+  | jq -r '.data[0].b64_json' | base64 -d > cat.png
+```
+
+Start a video, check on its job, and download the mp4:
+
+```sh
+curl -s http://127.0.0.1:17434/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "unsloth/LTX-2.3-GGUF", "prompt": "waves on a beach", "seconds": 2}' \
+  > video.json
+id=$(jq -r .id video.json)
+curl -s "http://127.0.0.1:17434/v1/videos/$id"
+curl -s -o beach.mp4 "http://127.0.0.1:17434/v1/videos/$id/content"
+```
+
+`POST /v1/videos` answers with the finished job, and its `content_url` is
+`/v1/videos/{id}/content` when the mp4 can be made. `GET /v1/videos/{id}` reads
+the job again.
 
 ## Model lifecycle
 
