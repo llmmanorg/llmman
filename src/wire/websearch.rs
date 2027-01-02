@@ -9,7 +9,10 @@
 
 use anyhow::ensure;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+use super::history::{self, Message};
+use super::Dialect;
 
 /// One search result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,9 +149,8 @@ pub fn offer_messages(req: &Value) -> anyhow::Result<Option<Offer>> {
     if request["tool_choice"]["type"] == "tool" && request["tool_choice"]["name"] == tool["name"] {
         request["tool_choice"]["name"] = json!(name);
     }
-    let mut used = 0;
+    let used = req.as_object().map_or(0, searches_this_turn);
     if let Some(messages) = request["messages"].as_array_mut() {
-        used = searches_this_turn(messages);
         *messages = messages
             .drain(..)
             .flat_map(|message| replay_searches(message, &name))
@@ -168,24 +170,31 @@ pub fn offer_messages(req: &Value) -> anyhow::Result<Option<Offer>> {
 /// Searches already run in the turn this request goes on with: those since
 /// the last user message that says something, as the Messages API counts
 /// `max_uses`.
-fn searches_this_turn(messages: &[Value]) -> u64 {
-    let blocks = |m: &Value, kind: &str| {
-        m["content"]
-            .as_array()
-            .map_or(0, |c| c.iter().filter(|b| b["type"] == kind).count())
+fn searches_this_turn(req: &Map<String, Value>) -> u64 {
+    let assistant = |m: &Message| m.role() == Some("assistant");
+    // An empty list says nothing either: the converter drops it.
+    let silent = |m: &Message| {
+        m.content()
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.iter().all(|b| b["type"] == "tool_result"))
     };
-    messages
-        .iter()
+    // `history::messages` passes over a non-object; here it ends the turn.
+    let listed = req.get("messages").and_then(Value::as_array);
+    let objects = listed
+        .into_iter()
+        .flatten()
         .rev()
-        .take_while(|m| {
-            m["role"] == "assistant"
-                || m["content"]
-                    .as_array()
-                    .is_some_and(|c| c.len() == blocks(m, "tool_result"))
-        })
-        .filter(|m| m["role"] == "assistant")
-        .map(|m| blocks(m, "web_search_tool_result") as u64)
-        .sum()
+        .take_while(|m| m.is_object())
+        .count();
+    history::messages(req, Dialect::Anthropic)
+        .rev()
+        .take(objects)
+        .take_while(|m| assistant(m) || silent(m))
+        .filter(assistant)
+        .filter_map(|m| m.content()?.as_array())
+        .flatten()
+        .filter(|block| block["type"] == "web_search_tool_result")
+        .count() as u64
 }
 
 /// `message` with the searches in it as calls to the function `name`: an
@@ -783,6 +792,50 @@ mod tests {
                 .max_uses,
             2
         );
+    }
+
+    #[test]
+    fn a_message_that_says_nothing_does_not_renew_the_searches() {
+        let left = |last: &Value| {
+            let req = json!({
+                "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 1 }],
+                "messages": [
+                    { "role": "user", "content": "q" },
+                    { "role": "assistant", "content": [
+                        { "type": "server_tool_use", "id": "s", "name": "web_search", "input": {} },
+                        { "type": "web_search_tool_result", "tool_use_id": "s", "content": [] },
+                    ] },
+                    last,
+                ]
+            });
+            offer_messages(&req).unwrap().unwrap().terms.max_uses
+        };
+        let result = json!({ "type": "tool_result", "tool_use_id": "t", "content": "x" });
+        for (last, want) in [
+            (json!({ "role": "user", "content": [] }), 0),
+            (json!({ "role": "user", "content": [result] }), 0),
+            (json!({ "role": "system", "content": [] }), 0),
+            (json!({ "role": "system", "content": [result] }), 0),
+            (json!({ "role": "user", "content": "go on" }), 1),
+            (
+                json!({ "role": "user", "content": [{ "type": "text", "text": "go on" }] }),
+                1,
+            ),
+            (
+                json!({ "role": "user", "content": [result, { "type": "text", "text": "go on" }] }),
+                1,
+            ),
+            (json!({ "role": "user", "content": "" }), 1),
+            (json!({ "role": "user", "content": null }), 1),
+            (json!({ "role": "user" }), 1),
+            (json!({ "role": "user", "content": [{ "type": "new" }] }), 1),
+            (json!({ "role": "user", "content": [null] }), 1),
+            (json!(null), 1),
+            (json!("go on"), 1),
+            (json!([]), 1),
+        ] {
+            assert_eq!(left(&last), want, "{last}");
+        }
     }
 
     #[test]

@@ -18,8 +18,8 @@
 //! chat-completions stream, [`milestones`] times the first
 //! generated token of a reply read by a client, [`relabel`] puts the client's
 //! model name into a provider's reply, [`fields`] reads the `model` and
-//! `stream` of a native request and [`agents`] says which coding agent sent
-//! it.
+//! `stream` of a native request, [`history`] its conversation and [`agents`]
+//! says which coding agent sent it.
 //!
 //! ```
 //! use llmman::providers::Wire;
@@ -52,6 +52,7 @@ pub mod agents;
 pub mod anthropic;
 pub mod fields;
 pub mod gemini;
+pub mod history;
 pub mod ids;
 pub mod messages;
 pub mod milestones;

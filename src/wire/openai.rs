@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use super::anthropic::sampling_compat;
+use super::history::is_instruction;
 use super::messages::content_text;
 use super::types::{OAIChatRequest, OAIMessage};
 use crate::providers::Wire;
@@ -21,7 +22,7 @@ pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
         message.get("role").and_then(|v| v.as_str()).unwrap_or("")
     }
     fn leads(message: &serde_json::Value) -> bool {
-        matches!(role(message), "system" | "developer")
+        is_instruction(role(message))
     }
 
     let Some(messages) = req.get_mut("messages").and_then(|v| v.as_array_mut()) else {
@@ -295,10 +296,7 @@ pub(crate) fn ask_for_json(req: &mut OAIChatRequest) {
     if !json_mode || req.messages.iter().any(mentioned) {
         return;
     }
-    let system = req
-        .messages
-        .iter_mut()
-        .find(|m| matches!(m.role.as_str(), "system" | "developer"));
+    let system = req.messages.iter_mut().find(|m| is_instruction(&m.role));
     match system.map(|m| &mut m.content) {
         Some(Value::Array(parts)) => {
             parts.push(serde_json::json!({ "type": "text", "text": JSON_INSTRUCTION }));

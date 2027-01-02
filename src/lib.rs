@@ -29,6 +29,8 @@
 //!   provider's reply, [`wire::fields`] reads the `model` and `stream` of a
 //!   native request and [`wire::agents`] names the coding agent that sent it
 //!   and its conversation.
+//!   [`wire::history`] reads the conversation in one: its opening and last
+//!   user message, tool results, and whether tools are offered.
 //! - [`reasoning`]: a thinking request to the parameters a provider and model
 //!   take, from [`reasoning::Facts`] (a caller adds its own with [`reasoning::Overrides`]).
 //! - [`providers`]: the catalog of providers (base URL, wire, auth scheme) and
