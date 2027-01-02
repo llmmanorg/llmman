@@ -598,6 +598,11 @@ pub struct ProgressSnapshot {
     pub status: String,
     pub total: i64,
     pub completed: i64,
+    /// The part of `completed` that did not come over the network: cached
+    /// layers, resumed part files, blobs another pull fetched. Zero from an
+    /// older shim, which did not report it.
+    #[serde(default)]
+    pub skipped: i64,
 }
 
 /// Polls the Go shim's pull/push progress snapshot for `key` (the same

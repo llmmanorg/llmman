@@ -40,6 +40,12 @@ type progressEntry struct {
 	status    string
 	total     int64
 	completed int64
+	// Bytes already counted in completed that did not move over this
+	// pull/push's own connection: a cached layer, a resumed part file,
+	// or a blob fetched by a concurrent pull. The bar still fills for
+	// them; reporting them apart lets the client keep its speed and
+	// time-left estimate to bytes that actually moved.
+	skipped int64
 }
 
 var progressState struct {
@@ -119,9 +125,25 @@ func progressAddCompleted(key string, delta int64) {
 	entryLocked(key).completed += delta
 }
 
+// progressAddSkipped marks delta bytes of key's completed count as reused
+// rather than transferred over this pull/push's connection — a layer that
+// was already in the local store, a resumed .part file, or a blob a
+// concurrent pull fetched. Callers still credit the same delta through
+// progressAddCompleted; this only lets the client exclude the jump from
+// its speed and time-left estimate.
+func progressAddSkipped(key string, delta int64) {
+	if key == "" || delta <= 0 {
+		return
+	}
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	entryLocked(key).skipped += delta
+}
+
 // progressRollback undoes what a failed blob attempt credited to key (completed
-// bytes and total size) so the retry counts the blob once.
-func progressRollback(key string, completed, total int64) {
+// bytes and total size, plus any of them marked skipped) so the retry counts
+// the blob once.
+func progressRollback(key string, completed, total, skipped int64) {
 	if key == "" {
 		return
 	}
@@ -130,6 +152,7 @@ func progressRollback(key string, completed, total int64) {
 	e := entryLocked(key)
 	e.completed = max(e.completed-completed, 0)
 	e.total = max(e.total-total, 0)
+	e.skipped = max(e.skipped-skipped, 0)
 }
 
 // progressDone removes key's entry once its pull/push has finished
@@ -152,6 +175,25 @@ type progressSnapshot struct {
 	Status    string `json:"status"`
 	Total     int64  `json:"total"`
 	Completed int64  `json:"completed"`
+	// The part of Completed that did not come from the network (see
+	// progressEntry.skipped). The client still shows it as done, but
+	// leaves it out of its speed and time-left estimate.
+	Skipped int64 `json:"skipped"`
+}
+
+// currentProgress returns key's snapshot, or a zero one when untracked.
+func currentProgress(key string) progressSnapshot {
+	progressState.mu.Lock()
+	defer progressState.mu.Unlock()
+	if e, ok := progressState.entries[key]; ok {
+		return progressSnapshot{
+			Status:    e.status,
+			Total:     e.total,
+			Completed: e.completed,
+			Skipped:   e.skipped,
+		}
+	}
+	return progressSnapshot{}
 }
 
 // llmman_progress returns key's current pull/push byte-level progress
@@ -166,12 +208,6 @@ type progressSnapshot struct {
 //export llmman_progress
 func llmman_progress(cKey *C.char) *C.char {
 	key := C.GoString(cKey)
-	progressState.mu.Lock()
-	var snap progressSnapshot
-	if e, ok := progressState.entries[key]; ok {
-		snap = progressSnapshot{Status: e.status, Total: e.total, Completed: e.completed}
-	}
-	progressState.mu.Unlock()
-	data, _ := json.Marshal(snap)
+	data, _ := json.Marshal(currentProgress(key))
 	return okResp(string(data))
 }

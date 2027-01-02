@@ -1529,6 +1529,11 @@ struct ProgressLine {
     total: Option<u64>,
     #[serde(default)]
     completed: Option<u64>,
+    /// Bytes in `completed` that did not come over this connection (a
+    /// cached layer, a resumed part file, a blob another pull fetched).
+    /// They fill the bar, but must not read as transfer speed.
+    #[serde(default)]
+    skipped: Option<u64>,
 }
 
 /// What a pull did about a model that was stored already.
@@ -1566,19 +1571,47 @@ pub struct StreamEnd {
 /// `wide_bar` fills whatever width the terminal has left (a fixed 32-cell
 /// bar made the line 90 columns, which wrapped at 80), and the label is
 /// truncated (`!`) so a long reference can't push the line past the edge.
-fn progress_bar_style() -> ProgressStyle {
-    ProgressStyle::with_template(
-        "{msg:<20!} [{wide_bar:.cyan/blue}] {bytes:>10}/{total_bytes:<10} {bytes_per_sec:>12}",
-    )
+/// The time left comes last, from [`ETA_COLUMNS`] on: at 60 columns the
+/// fixed parts already use 58. It is blank, not `0s`, before any bytes arrive.
+fn progress_bar_style(columns: u16) -> ProgressStyle {
+    ProgressStyle::with_template(if columns >= ETA_COLUMNS {
+        "{msg:<20!} [{wide_bar:.cyan/blue}] {bytes:>10}/{total_bytes:<10} {bytes_per_sec:>12} {eta:>4}"
+    } else {
+        "{msg:<20!} [{wide_bar:.cyan/blue}] {bytes:>10}/{total_bytes:<10} {bytes_per_sec:>12}"
+    })
     .unwrap_or_else(|_| ProgressStyle::default_bar())
+    .with_key(
+        "eta",
+        |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+            if state.per_sec() > 0.0 {
+                let _ = write!(w, "{:#}", indicatif::HumanDuration(state.eta()));
+            }
+        },
+    )
     .progress_chars("=> ")
 }
 
-fn new_pull_bar(total: u64, reference: &str, target: ProgressDrawTarget) -> ProgressBar {
+/// The narrowest terminal whose pull bar shows the time left.
+const ETA_COLUMNS: u16 = 80;
+
+fn new_pull_bar(
+    total: u64,
+    reference: &str,
+    target: ProgressDrawTarget,
+    columns: u16,
+) -> ProgressBar {
     let pb = ProgressBar::with_draw_target(Some(total), target);
-    pb.set_style(progress_bar_style());
+    pb.set_style(progress_bar_style(columns));
     pb.set_message(reference.to_string());
     pb
+}
+
+/// The width of stderr in columns, or 0 when it is not a terminal or the
+/// width cannot be read: 0 keeps the narrow layout without a time left.
+fn terminal_columns() -> u16 {
+    console::Term::stderr()
+        .size_checked()
+        .map_or(0, |(_, columns)| columns)
 }
 
 /// POSTs `{"model": reference}` to `path` (e.g. "/api/pull" or "/api/push")
@@ -1724,7 +1757,14 @@ fn memory_warning(size: u64, memory: u64) -> Option<String> {
 /// lines, apart from the HTTP so it can be fed fake streams.
 struct PullProgress<'a> {
     reference: &'a str,
-    draw_target: fn() -> ProgressDrawTarget,
+    draw_target: Box<dyn Fn() -> ProgressDrawTarget + 'a>,
+    // Read again on every byte line so a terminal resized mid-transfer
+    // switches between the wide (with time left) and narrow layouts.
+    term_columns: Box<dyn Fn() -> u16 + 'a>,
+    // The width the bar's current style was built for.
+    bar_columns: Option<u16>,
+    // The cumulative skipped bytes already seen on the stream.
+    skipped_seen: u64,
     stderr_is_tty: bool,
     last_plain_bucket: Option<u64>,
     last_plain_total: Option<u64>,
@@ -1760,7 +1800,10 @@ impl<'a> PullProgress<'a> {
     ) -> Self {
         Self {
             reference,
-            draw_target,
+            draw_target: Box::new(draw_target),
+            term_columns: Box::new(terminal_columns),
+            bar_columns: None,
+            skipped_seen: 0,
             stderr_is_tty,
             last_plain_bucket: None,
             last_plain_total: None,
@@ -1953,12 +1996,37 @@ impl<'a> PullProgress<'a> {
             // printing a new line for every update.
             self.instant_total = None;
             self.had_bar = true;
-            let (reference, draw_target) = (self.reference, self.draw_target);
-            let pb = self
-                .bar
-                .get_or_insert_with(|| new_pull_bar(total, reference, draw_target()));
+            let skipped = msg.skipped.unwrap_or(0);
+            let columns = (self.term_columns)();
+            let created = self.bar.is_none();
+            let resized = !created && self.bar_columns != Some(columns);
+            let (reference, draw_target) = (self.reference, &self.draw_target);
+            let pb = self.bar.get_or_insert_with(|| {
+                let pb = new_pull_bar(total, reference, draw_target(), columns);
+                // Bytes stored before count at once: not a speed to go by.
+                pb.set_position(completed);
+                pb.reset_eta();
+                pb
+            });
+            if resized {
+                // indicatif only shrinks wide_bar by itself; the fixed
+                // fields around it, including the time left, come from
+                // the template, so rebuild it for the new width.
+                pb.set_style(progress_bar_style(columns));
+            }
+            self.bar_columns = Some(columns);
             pb.set_length(total);
             pb.set_position(completed);
+            if !created && skipped > self.skipped_seen {
+                // Bytes credited at once (a cached layer, a resumed part
+                // file) jump `completed`. Make that the estimator's new
+                // starting point so the jump is not taken for this
+                // connection's speed and the time left does not collapse.
+                pb.tick();
+                pb.reset_eta();
+                pb.tick();
+            }
+            self.skipped_seen = skipped;
             self.maybe_print_plain_progress(completed, total, std::time::Instant::now(), err);
             return Ok(());
         }
@@ -3955,15 +4023,16 @@ mod tests {
     }
 
     /// A fixed-width terminal that records what indicatif writes to it.
+    /// Its width is shared so a test can resize it mid-transfer.
     #[derive(Debug)]
     struct FixedWidthTerm {
-        width: u16,
+        width: std::sync::Arc<std::sync::atomic::AtomicU16>,
         written: std::sync::Arc<std::sync::Mutex<String>>,
     }
 
     impl indicatif::TermLike for FixedWidthTerm {
         fn width(&self) -> u16 {
-            self.width
+            self.width.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn move_cursor_up(&self, _: usize) -> std::io::Result<()> {
             Ok(())
@@ -3981,7 +4050,11 @@ mod tests {
             self.write_str(&format!("{s}\n"))
         }
         fn write_str(&self, s: &str) -> std::io::Result<()> {
-            self.written.lock().unwrap().push_str(s);
+            // Each chunk is one whole frame; a newline keeps them apart in
+            // the record so a test can pick the latest one.
+            let mut written = self.written.lock().unwrap();
+            written.push_str(s);
+            written.push('\n');
             Ok(())
         }
         fn clear_line(&self) -> std::io::Result<()> {
@@ -3990,6 +4063,54 @@ mod tests {
         fn flush(&self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A [`PullProgress`] drawing to a resizable fixed-width terminal whose
+    /// width is also what [`terminal_columns`] would report for stderr.
+    fn resizable_progress<'a>(
+        reference: &'a str,
+        width: std::sync::Arc<std::sync::atomic::AtomicU16>,
+        written: std::sync::Arc<std::sync::Mutex<String>>,
+    ) -> PullProgress<'a> {
+        let mut progress = PullProgress::new(reference, ProgressDrawTarget::hidden, true);
+        let (term_width, column_width) = (width.clone(), width);
+        progress.draw_target = Box::new(move || {
+            ProgressDrawTarget::term_like(Box::new(FixedWidthTerm {
+                width: term_width.clone(),
+                written: written.clone(),
+            }))
+        });
+        progress.term_columns =
+            Box::new(move || column_width.load(std::sync::atomic::Ordering::SeqCst));
+        progress
+    }
+
+    /// The last complete frame written, without ANSI codes.
+    fn last_frame(written: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
+        let raw = std::mem::take(&mut *written.lock().unwrap());
+        let raw = console::strip_ansi_codes(&raw);
+        raw.lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .trim_end()
+            .to_string()
+    }
+
+    fn last_word(line: &str) -> &str {
+        line.rsplit(' ').next().unwrap_or_default()
+    }
+
+    /// A time left of at least `seconds`, or minutes; a busy machine only
+    /// slows the transfer down and makes the time left longer.
+    fn time_left_at_least(word: &str, seconds: u32) -> bool {
+        word.strip_suffix('m')
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some()
+            || word
+                .strip_suffix('s')
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|s| s >= seconds)
     }
 
     /// The pull bar must fill, and never exceed, the terminal width.
@@ -4003,13 +4124,14 @@ mod tests {
             for width in [60u16, 80, 100, 120, 200] {
                 let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
                 let term = FixedWidthTerm {
-                    width,
+                    width: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(width)),
                     written: written.clone(),
                 };
                 let pb = new_pull_bar(
                     703 * MIB,
                     reference,
                     ProgressDrawTarget::term_like(Box::new(term)),
+                    width,
                 );
                 written.lock().unwrap().clear();
                 pb.set_position(16 * MIB);
@@ -4023,8 +4145,147 @@ mod tests {
                     usize::from(width),
                     "{reference} at {width}: {line:?}"
                 );
+                let last_word = line.rsplit(' ').next().unwrap_or_default();
+                assert_eq!(
+                    last_word.ends_with("/s"),
+                    width < ETA_COLUMNS,
+                    "{reference} at {width}: {line:?}"
+                );
             }
         }
+    }
+
+    /// With 400 of 1000 MiB stored before and 10 MiB/s since, a minute is left.
+    #[test]
+    fn a_wide_pull_bar_shows_the_time_left() {
+        const MIB: u64 = 1024 * 1024;
+        let last_word = |width: u16| {
+            let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let term = FixedWidthTerm {
+                width: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(width)),
+                written: written.clone(),
+            };
+            let target = ProgressDrawTarget::term_like(Box::new(term));
+            let pb = new_pull_bar(1000 * MIB, "qwen3.5:0.8b", target, width);
+            pb.set_position(400 * MIB);
+            pb.reset_eta();
+            let frame = || {
+                let frame = std::mem::take(&mut *written.lock().unwrap());
+                let frame = console::strip_ansi_codes(&frame).trim_end().to_string();
+                frame.rsplit(' ').next().unwrap_or_default().to_string()
+            };
+            frame();
+            pb.tick();
+            let no_bytes_yet = frame();
+            assert!(no_bytes_yet.ends_with("/s"), "{width}: {no_bytes_yet:?}");
+            // A stalled pull with gigabytes left stays blank, never `0s`.
+            std::thread::sleep(Duration::from_millis(200));
+            pb.tick();
+            let stalled = frame();
+            assert!(stalled.ends_with("/s"), "{width}: {stalled:?}");
+            assert_ne!(stalled, "0s", "{width}: {stalled:?}");
+            pb.set_position(402 * MIB);
+            frame()
+        };
+        assert!(last_word(60).ends_with("/s"));
+        for width in [80, 100] {
+            let eta = last_word(width);
+            // Slower on a busy machine, never as fast as the stored bytes.
+            assert!(time_left_at_least(&eta, 50), "{width}: {eta:?}");
+        }
+    }
+
+    /// Resizing the terminal refreshes the bar's template: the time left
+    /// leaves the line when the terminal narrows below [`ETA_COLUMNS`] and
+    /// comes back when it widens, and no frame spills past the edge.
+    #[test]
+    fn a_pull_bar_refreshes_its_layout_when_the_terminal_is_resized() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const MIB: u64 = 1024 * 1024;
+        let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let width = std::sync::Arc::new(AtomicU16::new(80));
+        let mut progress = resizable_progress("qwen3.5:0.8b", width.clone(), written.clone());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut feed = |progress: &mut PullProgress, completed: u64| {
+            let line = format!(
+                r#"{{"status":"pulling","total":{},"completed":{completed}}}"#,
+                1000 * MIB
+            );
+            progress.line(&line, &mut out, &mut err).unwrap();
+            last_frame(&written)
+        };
+
+        feed(&mut progress, 0); // The bar is created at 80 columns.
+        std::thread::sleep(Duration::from_millis(200));
+        let wide = feed(&mut progress, 2 * MIB);
+        assert_eq!(console::measure_text_width(&wide), 80, "{wide:?}");
+        assert!(!last_word(&wide).ends_with("/s"), "{wide:?}");
+
+        // Narrow past the point where the fixed fields leave room for the
+        // bar itself: the time-left column must go rather than wrap.
+        width.store(60, Ordering::SeqCst);
+        let narrow = feed(&mut progress, 2 * MIB);
+        assert_eq!(console::measure_text_width(&narrow), 60, "{narrow:?}");
+        assert!(last_word(&narrow).ends_with("/s"), "{narrow:?}");
+
+        // Widening again brings the time left back.
+        width.store(120, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        let wide_again = feed(&mut progress, 4 * MIB);
+        assert_eq!(
+            console::measure_text_width(&wide_again),
+            120,
+            "{wide_again:?}"
+        );
+        assert!(
+            time_left_at_least(last_word(&wide_again), 20),
+            "{wide_again:?}"
+        );
+    }
+
+    /// A cached layer credited mid-transfer fills the bar at once, but its
+    /// jump is not taken for the connection's speed: the time left restarts
+    /// from the real transfer instead of collapsing to zero.
+    #[test]
+    fn skipped_bytes_do_not_collapse_the_time_left() {
+        use std::sync::atomic::AtomicU16;
+        const MIB: u64 = 1024 * 1024;
+        let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let width = std::sync::Arc::new(AtomicU16::new(120));
+        let mut progress = resizable_progress("qwen3.5:0.8b", width, written.clone());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut feed = |progress: &mut PullProgress, total: u64, completed: u64, skipped: u64| {
+            let line = if skipped > 0 {
+                format!(
+                    r#"{{"status":"pulling","total":{total},"completed":{completed},"skipped":{skipped}}}"#
+                )
+            } else {
+                format!(r#"{{"status":"pulling","total":{total},"completed":{completed}}}"#)
+            };
+            progress.line(&line, &mut out, &mut err).unwrap();
+            last_frame(&written)
+        };
+
+        feed(&mut progress, 400 * MIB, 0, 0); // The bar is created.
+        std::thread::sleep(Duration::from_millis(200));
+        let before = feed(&mut progress, 400 * MIB, 2 * MIB, 0);
+        assert!(time_left_at_least(last_word(&before), 20), "{before:?}");
+
+        // 4600 MiB already on disk arrives as a single mid-transfer jump.
+        let jump = feed(&mut progress, 5000 * MIB, 4602 * MIB, 4600 * MIB);
+        let bar = progress.bar.as_ref().unwrap();
+        assert_eq!(bar.position(), 4602 * MIB);
+        assert_eq!(bar.length(), Some(5000 * MIB));
+        // No speed has been measured since the reset: blank, not `0s`.
+        assert!(last_word(&jump).ends_with("/s"), "{jump:?}");
+        assert_ne!(last_word(&jump), "0s", "{jump:?}");
+
+        // The real transfer goes on at the same pace, so the time left is
+        // the same order as before, not the seconds the jump would give.
+        std::thread::sleep(Duration::from_millis(200));
+        let after = feed(&mut progress, 5000 * MIB, 4604 * MIB, 4600 * MIB);
+        assert!(time_left_at_least(last_word(&after), 20), "{after:?}");
+        assert_ne!(last_word(&after), "0s", "{after:?}");
     }
 
     fn identity_from(body: &str) -> anyhow::Result<DaemonIdentity> {

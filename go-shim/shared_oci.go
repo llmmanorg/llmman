@@ -497,6 +497,8 @@ func dedupBlobFetch(dedupKey, progressKey string, size int64, fetch func() (ocis
 	}
 	if !streamed {
 		progressAddCompleted(progressKey, size)
+		// Another pull moved these bytes, not this one.
+		progressAddSkipped(progressKey, size)
 	}
 	return v.(ocispec.Descriptor), nil
 }

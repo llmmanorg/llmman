@@ -1134,17 +1134,26 @@ impl StreamedOutcome for PushOutcome {
 fn progress_line(
     verb: &str,
     model: &str,
-    snap: (String, i64, i64),
+    snap: (String, i64, i64, i64),
     saw_bytes: &mut bool,
 ) -> Option<serde_json::Value> {
-    let (status, total, completed) = snap;
+    let (status, total, completed, skipped) = snap;
     if total > 0 {
         *saw_bytes = true;
-        return Some(serde_json::json!({
+        let completed = completed.clamp(0, total);
+        let mut line = serde_json::json!({
             "status": if status.is_empty() { format!("{verb}ing {model}") } else { status },
             "total": total,
-            "completed": completed.clamp(0, total),
-        }));
+            "completed": completed,
+        });
+        // Bytes already present (a cached layer, a resumed part file)
+        // still fill the bar, but the client leaves them out of its speed
+        // and time-left estimate. Omitted when zero so the old shape stays.
+        let skipped = skipped.clamp(0, completed);
+        if skipped > 0 {
+            line["skipped"] = skipped.into();
+        }
+        return Some(line);
     }
     if !status.is_empty() {
         return Some(serde_json::json!({"status": status}));
@@ -1246,16 +1255,16 @@ fn stream_ffi_progress<T: StreamedOutcome + Send + 'static>(
                         // given task.
                         let rust_snap = crate::hf::progress::poll(&model);
                         let go_snap = (rust_snap.total == 0).then(|| crate::ffi::progress(&model).ok()).flatten();
-                        let (status, total, completed) = if rust_snap.total > 0 {
-                            (rust_snap.status, rust_snap.total, rust_snap.completed)
+                        let (status, total, completed, skipped) = if rust_snap.total > 0 {
+                            (rust_snap.status, rust_snap.total, rust_snap.completed, rust_snap.skipped)
                         } else if !rust_snap.status.is_empty() {
-                            (rust_snap.status, 0, 0)
+                            (rust_snap.status, 0, 0, 0)
                         } else if let Some(p) = &go_snap {
-                            (p.status.clone(), p.total, p.completed)
+                            (p.status.clone(), p.total, p.completed, p.skipped)
                         } else {
-                            (String::new(), 0, 0)
+                            (String::new(), 0, 0, 0)
                         };
-                        let line = progress_line(verb, &model, (status, total, completed), &mut saw_bytes);
+                        let line = progress_line(verb, &model, (status, total, completed, skipped), &mut saw_bytes);
                         let out = poll_output(crate::hf::progress::take_notices(&model), line);
                         Some((Bytes::from(out), (Some(task), saw_bytes)))
                     }
@@ -2769,36 +2778,50 @@ mod tests {
         let mut saw_bytes = false;
         // Nothing known yet: the heartbeat is all there is to send.
         assert_eq!(
-            progress_line("pull", "m", (String::new(), 0, 0), &mut saw_bytes),
+            progress_line("pull", "m", (String::new(), 0, 0, 0), &mut saw_bytes),
             Some(serde_json::json!({"status": "pulling m"}))
         );
         assert!(!saw_bytes);
         // Real counts latch the flag and drive the bar.
         assert_eq!(
-            progress_line("pull", "m", ("pulling".into(), 100, 40), &mut saw_bytes),
+            progress_line("pull", "m", ("pulling".into(), 100, 40, 0), &mut saw_bytes),
             Some(serde_json::json!({"status": "pulling", "total": 100, "completed": 40}))
         );
         assert!(saw_bytes);
         // Entry dropped, task still finishing: say nothing.
         assert_eq!(
-            progress_line("pull", "m", (String::new(), 0, 0), &mut saw_bytes),
+            progress_line("pull", "m", (String::new(), 0, 0, 0), &mut saw_bytes),
             None
         );
     }
 
     /// A status-only snapshot still reports; a blank status names the
-    /// model, and `completed` never exceeds `total`.
+    /// model, `completed` never exceeds `total`, and skipped bytes are
+    /// relayed apart from the bytes that moved.
     #[test]
     fn progress_line_reports_status_only_snapshots_and_clamps_completed() {
         let mut saw_bytes = false;
         assert_eq!(
-            progress_line("pull", "m", ("verifying".into(), 0, 0), &mut saw_bytes),
+            progress_line("pull", "m", ("verifying".into(), 0, 0, 0), &mut saw_bytes),
             Some(serde_json::json!({"status": "verifying"}))
         );
         assert!(!saw_bytes);
         assert_eq!(
-            progress_line("push", "m", (String::new(), 100, 999), &mut saw_bytes),
+            progress_line("push", "m", (String::new(), 100, 999, 0), &mut saw_bytes),
             Some(serde_json::json!({"status": "pushing m", "total": 100, "completed": 100}))
+        );
+        assert_eq!(
+            progress_line("pull", "m", ("pulling".into(), 100, 80, 30), &mut saw_bytes),
+            Some(serde_json::json!({
+                "status": "pulling", "total": 100, "completed": 80, "skipped": 30
+            }))
+        );
+        // Skipped can never exceed what is complete.
+        assert_eq!(
+            progress_line("pull", "m", ("pulling".into(), 100, 80, 90), &mut saw_bytes),
+            Some(serde_json::json!({
+                "status": "pulling", "total": 100, "completed": 80, "skipped": 80
+            }))
         );
     }
 

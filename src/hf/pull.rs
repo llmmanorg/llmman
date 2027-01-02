@@ -676,6 +676,7 @@ async fn download_layer(fetcher: &Fetcher<'_>, at: Place<'_>, file: &HfFile) -> 
     if let Some(want) = &meta.digest {
         if oci::touch_stored_blob(layout_dir, want, size) {
             progress::add_completed(progress_key, size);
+            progress::add_skipped(progress_key, size);
             return Ok(Descriptor {
                 media_type: oci::MEDIA_TYPE_MODEL_WEIGHT_RAW.to_string(),
                 digest: format!("sha256:{want}"),
