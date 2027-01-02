@@ -1856,12 +1856,12 @@ async fn ollama_chat_to(
         return forward_ollama(state, &target, "/api/chat", headers, req, &model, guard).await;
     }
     if req.messages.is_empty() {
-        refresh_activity(guard, resolve_keep_alive(&req.keep_alive)).await;
+        refresh_request_activity(guard, request_keep_alive(&req.keep_alive)).await;
         return Ok(Json(empty_chat_chunk(req.model.clone(), "load")).into_response());
     }
 
-    let keep_alive = resolve_keep_alive(&req.keep_alive);
-    let activity = begin_activity(guard, Some(keep_alive)).await;
+    let keep_alive = request_keep_alive(&req.keep_alive);
+    let activity = begin_activity(guard, keep_alive).await;
     // See backend_wire_model's own doc comment — usually just `model`
     // itself, but a different value for an Engine::Mlx backend or a
     // remote provider. Only this one outgoing request field, never the
@@ -2038,7 +2038,7 @@ async fn ollama_generate_to(
     // — including "preload with a custom keep_alive", so refresh it here
     // even though no generation is happening.
     if req.prompt.is_empty() {
-        refresh_activity(guard, resolve_keep_alive(&req.keep_alive)).await;
+        refresh_request_activity(guard, request_keep_alive(&req.keep_alive)).await;
         return Ok(Json(OllamaGenerateChunk {
             model: req.model.clone(),
             created_at: now_rfc3339(),
@@ -2052,8 +2052,8 @@ async fn ollama_generate_to(
         .into_response());
     }
 
-    let keep_alive = resolve_keep_alive(&req.keep_alive);
-    let activity = begin_activity(guard, Some(keep_alive)).await;
+    let keep_alive = request_keep_alive(&req.keep_alive);
+    let activity = begin_activity(guard, keep_alive).await;
     // See backend_wire_model's own doc comment.
     let wire_model = backend_wire_model(state, &target, &model).await;
     let think = resolve_think(&req.think, thinking_for(state, &target).await.as_ref());
@@ -2214,9 +2214,9 @@ async fn embed_via_backend(
         loaded,
         ..
     } = backend;
-    let keep_alive = resolve_keep_alive(keep_alive);
+    let keep_alive = request_keep_alive(keep_alive);
     if inputs.is_empty() {
-        refresh_activity(guard, keep_alive).await;
+        refresh_request_activity(guard, keep_alive).await;
         return Ok(EmbedResult {
             embeddings: Vec::new(),
             tokens: None,
@@ -2224,7 +2224,7 @@ async fn embed_via_backend(
             incomplete_usage: false,
         });
     }
-    let _activity = begin_activity(guard, Some(keep_alive)).await;
+    let _activity = begin_activity(guard, keep_alive).await;
     let wire_model = backend_wire_model(state, &target, &model).await;
 
     // One call per input (llama-server fails a whole batch if any member

@@ -45,6 +45,30 @@ pub(super) fn resolve_keep_alive(value: &Option<serde_json::Value>) -> Option<Du
         .unwrap_or_else(default_keep_alive)
 }
 
+/// The `keep_alive` override of an Ollama request. Outer `None` means the
+/// request omitted the field (or sent null), so the loaded model's existing
+/// value is preserved. Invalid present values retain the daemon-default fallback.
+pub(super) fn request_keep_alive(value: &Option<serde_json::Value>) -> Option<Option<Duration>> {
+    match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(resolve_keep_alive(value)),
+    }
+}
+
+/// Refresh a load-only request, preserving the model's `keep_alive` if omitted.
+pub(super) async fn refresh_request_activity(
+    guard: ActivityGuard,
+    keep_alive: Option<Option<Duration>>,
+) {
+    match keep_alive {
+        Some(value) => refresh_activity(guard, value).await,
+        None => {
+            let guard = begin_activity(guard, None).await;
+            drop(guard);
+        }
+    }
+}
+
 /// True only when the request itself spells `keep_alive: 0` — Ollama's
 /// unload sentinel, in any of the zero forms `parse_keep_alive_value`
 /// accepts. Deliberately not [`resolve_keep_alive`], which falls back to
