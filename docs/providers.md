@@ -844,8 +844,8 @@ such as one models.dev does not list yet, takes any effort level.
 thinking on. `kimi`, `openclaw`, `droid`, `gemini`, `agy`, `goose`,
 `goose-desktop`, `docker-agent` and `pool` cannot carry a variant here, so they
 refuse one. For `droid`, `llmman launch` instead writes a default
-`reasoningEffort` to the entry of each model that offers effort levels, and
-keeps one already set there.
+`reasoningEffort` to the entry of each model that offers `low`, `medium`,
+`high` or `thinking`, and keeps one already set there.
 
 ## Wire formats
 
