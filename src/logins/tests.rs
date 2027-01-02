@@ -14,6 +14,47 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(unix))]
+#[test]
+fn hidden_line_backspace_removes_typed_chars() {
+    use console::Key;
+    let keys = [
+        Key::ArrowLeft,
+        Key::Char('s'),
+        Key::Char('k'),
+        Key::Char('-'),
+        Key::Char('x'),
+        Key::Backspace,
+        Key::Char('1'),
+        Key::Char('\x08'),
+        Key::Char('2'),
+        Key::Char('3'),
+        Key::Enter,
+        Key::Char('z'),
+    ];
+    let mut out = Vec::new();
+    let line = hidden_line(keys, &mut out).unwrap();
+    assert_eq!(line, "sk-23");
+    assert_eq!(String::from_utf8(out).unwrap(), "\n");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn hidden_line_ignores_backspace_on_empty_and_pops_chars() {
+    use console::Key;
+    let keys = [
+        Key::Backspace,
+        Key::Char('ş'),
+        Key::Backspace,
+        Key::Char('é'),
+        Key::Enter,
+    ];
+    let mut out = Vec::new();
+    let line = hidden_line(keys, &mut out).unwrap();
+    assert_eq!(line, "é");
+    assert_eq!(String::from_utf8(out).unwrap(), "\n");
+}
+
 // ---------------------------------------------------------------------------
 // A scripted server
 // ---------------------------------------------------------------------------

@@ -1258,6 +1258,9 @@ pub(crate) fn prompt(question: &str, secret: bool) -> anyhow::Result<String> {
         std::io::stdin().lock().read_line(&mut line)?;
         line
     };
+    // On Windows `hidden_line` writes the newline on Enter; on Unix the
+    // echo-off read leaves it unprinted, so print it here.
+    #[cfg(unix)]
     if secret && std::io::stdin().is_terminal() {
         eprintln!();
     }
@@ -1286,7 +1289,49 @@ fn read_hidden() -> anyhow::Result<String> {
 }
 
 #[cfg(not(unix))]
+fn hidden_line<I, W>(keys: I, out: &mut W) -> std::io::Result<String>
+where
+    I: IntoIterator<Item = console::Key>,
+    W: std::io::Write,
+{
+    let mut line = String::new();
+    for key in keys {
+        match key {
+            console::Key::Char('\x08') | console::Key::Backspace => {
+                line.pop();
+            }
+            console::Key::Char(c) => line.push(c),
+            console::Key::Enter => {
+                out.write_all(b"\n")?;
+                out.flush()?;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(line)
+}
+
+#[cfg(not(unix))]
 fn read_hidden() -> anyhow::Result<String> {
+    let term = console::Term::stderr();
+    if term.is_term() {
+        let mut read_error = None;
+        let keys = std::iter::from_fn(|| match term.read_key() {
+            Ok(key) => Some(key),
+            Err(err) => {
+                read_error = Some(err);
+                None
+            }
+        });
+        let line = hidden_line(keys, &mut std::io::stderr())?;
+        if let Some(err) = read_error {
+            return Err(err.into());
+        }
+        return Ok(line);
+    }
+    // Not a terminal, for example with stderr redirected: read the line as
+    // usual so login does not get an empty key.
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(line)
