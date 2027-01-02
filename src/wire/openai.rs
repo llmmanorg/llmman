@@ -12,10 +12,13 @@ use crate::reasoning::{apply_to_chat, Facts, Target};
 /// The OpenAI chat-completions route, appended to a provider's base URL.
 pub const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 
-/// Merges every `system` and `developer` message into one leading `system`
-/// message, joined by a blank line, since strict chat templates refuse one
-/// anywhere but index 0. Callers pass local targets only; a provider gets the
-/// array as written.
+/// Merges `system` and `developer` messages before the first `assistant` turn
+/// into one leading `system` message, joined by a blank line, since strict
+/// chat templates refuse one anywhere but index 0. Any `system` or `developer`
+/// message after the first `assistant` turn stays in place with role `"user"`
+/// (dropping empty ones) so late reminders do not invalidate the prompt prefix
+/// cache. Callers pass local targets only; a provider gets the array as
+/// written.
 pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
     fn role(message: &serde_json::Value) -> &str {
         message.get("role").and_then(|v| v.as_str()).unwrap_or("")
@@ -23,34 +26,58 @@ pub fn consolidate_chat_system_messages(req: &mut serde_json::Value) {
     fn leads(message: &serde_json::Value) -> bool {
         matches!(role(message), "system" | "developer")
     }
+    fn has_content(message: &serde_json::Value) -> bool {
+        let mut check = MergedInstructions::default();
+        check.push(message.get("content").unwrap_or(&serde_json::Value::Null));
+        check.finish().is_some()
+    }
 
     let Some(messages) = req.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
     };
-    // One leading system message already: leave it, as rebuilding flattens blocks.
-    let conforming = messages
+    let first_assistant = messages
+        .iter()
+        .position(|m| role(m) == "assistant")
+        .unwrap_or(messages.len());
+    let prefix_conforming = messages[..first_assistant]
         .iter()
         .enumerate()
         .all(|(i, m)| !leads(m) || i == 0)
         && messages.first().map(role) != Some("developer");
-    if conforming {
+    let suffix_conforming = messages[first_assistant..].iter().all(|m| !leads(m));
+    if prefix_conforming && suffix_conforming {
         return;
     }
-    let mut merged = MergedInstructions::default();
-    messages.retain(|message| {
-        if !leads(message) {
-            return true;
+
+    let tail = messages.split_off(first_assistant);
+    if !prefix_conforming {
+        let mut merged = MergedInstructions::default();
+        messages.retain(|message| {
+            if !leads(message) {
+                return true;
+            }
+            merged.push(message.get("content").unwrap_or(&serde_json::Value::Null));
+            false
+        });
+        if let Some(content) = merged.finish() {
+            messages.insert(
+                0,
+                serde_json::json!({ "role": "system", "content": content }),
+            );
         }
-        merged.push(message.get("content").unwrap_or(&serde_json::Value::Null));
-        false
-    });
-    let Some(content) = merged.finish() else {
-        return;
-    };
-    messages.insert(
-        0,
-        serde_json::json!({ "role": "system", "content": content }),
-    );
+    }
+
+    for mut message in tail {
+        if leads(&message) {
+            if !has_content(&message) {
+                continue;
+            }
+            if let Some(obj) = message.as_object_mut() {
+                obj.insert("role".to_string(), serde_json::json!("user"));
+            }
+        }
+        messages.push(message);
+    }
 }
 
 /// Merges each run of adjacent `user` messages, and of `assistant` ones, into
@@ -815,6 +842,44 @@ mod tests {
             serde_json::json!([
                 {"role": "system", "content": "the only real instruction"},
                 {"role": "user", "content": "hi"}
+            ])
+        );
+    }
+
+    /// A system or developer message injected after the first assistant answer
+    /// stays in place as a user turn so the leading system prompt (and KV
+    /// prefix cache) is untouched.
+    #[test]
+    fn consolidate_chat_system_messages_keeps_post_assistant_turns_in_place_as_user() {
+        let mut req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "base prompt"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "developer", "content": "permissions changed"},
+                {"role": "system", "content": ""},
+                {"role": "system", "content": "cwd changed"},
+                {"role": "user", "content": "next"}
+            ]
+        });
+
+        consolidate_chat_system_messages(&mut req);
+
+        assert_eq!(
+            req["messages"],
+            serde_json::json!([
+                {"role": "system", "content": [
+                    {"type": "text", "text": "base prompt"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "permissions changed"},
+                {"role": "user", "content": "cwd changed"},
+                {"role": "user", "content": "next"}
             ])
         );
     }

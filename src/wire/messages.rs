@@ -27,9 +27,10 @@ pub type ToolNames = BTreeMap<String, String>;
 // ---------------------------------------------------------------------------
 
 /// The chat completion for a Messages request, asking `wire_model` by
-/// name, plus the tool names it had to shorten. System-role turns, which
-/// Claude Code injects mid-conversation and llama.cpp's templates reject
-/// anywhere but index 0, merge into one leading system message.
+/// name, plus the tool names it had to shorten. Leading system-role turns
+/// merge into one leading system message so strict templates accept them,
+/// while system turns after the first assistant turn stay in place as
+/// `user` messages so the prompt prefix stays cacheable.
 pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(Value, ToolNames)> {
     let messages = req
         .get("messages")
@@ -61,6 +62,7 @@ pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(V
         push_system_text(&mut system, s);
     }
     let mut out_messages = Vec::new();
+    let mut seen_assistant = false;
     for message in messages {
         let role = message
             .get("role")
@@ -71,9 +73,20 @@ pub fn from_messages_request(req: &Value, wire_model: &str) -> anyhow::Result<(V
             .filter(|c| c.is_string() || c.is_array())
             .ok_or_else(|| anyhow!("parse Anthropic request: {role} message without content"))?;
         match role {
-            "system" => push_system_text(&mut system, content),
+            "system" if !seen_assistant => push_system_text(&mut system, content),
+            "system" => {
+                // Keep late system reminders in place as user turns so strict
+                // templates accept them without invalidating the prefix cache.
+                let text = content_text(content);
+                if !text.is_empty() {
+                    out_messages.push(json!({ "role": "user", "content": text }));
+                }
+            }
             "user" | "assistant" => {
-                convert_message(role, content, &mut names, &mut taken, &mut out_messages)?
+                if role == "assistant" {
+                    seen_assistant = true;
+                }
+                convert_message(role, content, &mut names, &mut taken, &mut out_messages)?;
             }
             other => return Err(anyhow!("parse Anthropic request: unknown role {other:?}")),
         }
@@ -1062,23 +1075,26 @@ mod tests {
     }
 
     #[test]
-    fn system_turns_anywhere_merge_into_one_leading_system_message() {
+    fn leading_system_turns_merge_while_mid_conversation_ones_stay_in_place_as_user() {
         let chat = request(json!({
             "model": "qwen",
             "system": [{"type": "text", "text": "leading system prompt"}],
             "messages": [
+                {"role": "system", "content": "pre-answer instruction"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},
                 {"role": "system", "content": "a mid-conversation reminder"},
+                {"role": "system", "content": ""},
                 {"role": "user", "content": "bye"}
             ]
         }));
         assert_eq!(
             chat["messages"],
             json!([
-                {"role": "system", "content": "leading system prompt\n\na mid-conversation reminder"},
+                {"role": "system", "content": "leading system prompt\n\npre-answer instruction"},
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "a mid-conversation reminder"},
                 {"role": "user", "content": "bye"},
             ])
         );

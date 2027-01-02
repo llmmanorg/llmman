@@ -682,8 +682,10 @@ to 32 MiB are accepted.
 `/v1/messages` implements the Anthropic Messages API (the dialect
 [Claude Code](https://github.com/anthropics/claude-code) requires). For
 a local model or a provider on the `openai` wire the daemon translates
-it to a chat completion and the reply back: system-role turns fold into
-one leading system message, `tool_use`/`tool_result` become
+it to a chat completion and the reply back: leading system-role turns fold
+into one leading system message while mid-conversation ones stay in place
+as `user` turns so strict templates accept them without invalidating the
+prompt prefix cache, `tool_use`/`tool_result` become
 `tool_calls`/`role: "tool"`, a `document` with a `text` source becomes
 text under its title and context (any other document, such as a PDF, is a 400, or a
 note to the model inside a `tool_result`), tools and `tool_choice`
