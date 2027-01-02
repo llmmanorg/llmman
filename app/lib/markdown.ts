@@ -357,8 +357,8 @@ export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
   let i = 0;
   let buf = "";
-  // Where the text starts after the last `<br>`: an address can start there.
-  let lineStart = 0;
+  // After the last `<br>`, or entity for a space or `<`: an address can start there.
+  let addressStart = 0;
   // No `]` past here means no link can start here: skips the quadratic
   // rescans a reply full of stray `[` would otherwise cause.
   const lastClose = text.lastIndexOf("]");
@@ -399,7 +399,7 @@ export function parseInline(text: string): Inline[] {
         flush();
         out.push({ type: "br" });
         i += br.length;
-        lineStart = i;
+        addressStart = i;
         continue;
       }
     }
@@ -408,6 +408,7 @@ export function parseInline(text: string): Inline[] {
       if (entity) {
         buf += ENTITIES[entity];
         i += entity.length;
+        if (/[\s<]/.test(ENTITIES[entity]!)) addressStart = i;
         continue;
       }
     }
@@ -452,7 +453,7 @@ export function parseInline(text: string): Inline[] {
 
     // Autolinks.
     const wrapped = c === "<";
-    if (wrapped || ((c === "h" || c === "H") && (i === lineStart || /[\s(<]/.test(text[i - 1]!)))) {
+    if (wrapped || ((c === "h" || c === "H") && (i === addressStart || /[\s(<]/.test(text[i - 1]!)))) {
       const start = wrapped ? i + 1 : i;
       const written = matchAutolink(text.slice(start), wrapped);
       if (written) {

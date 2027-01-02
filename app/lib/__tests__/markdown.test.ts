@@ -197,6 +197,20 @@ describe("inline", () => {
     ]);
   });
 
+  it("starts an address after an entity for a space or opening bracket", () => {
+    for (const [src, before, after] of [
+      ["a&nbsp;https://e.com", "a\u00a0", ""],
+      ["&lt;https://e.com&gt;", "<", ">"],
+    ] as const) {
+      expect(parseInline(src)).toEqual([
+        { type: "text", text: before },
+        expect.objectContaining({ type: "link", url: "https://e.com" }),
+        ...(after ? [{ type: "text", text: after }] : []),
+      ]);
+    }
+    expect(parseInline("a&amp;https://e.com")).toEqual([{ type: "text", text: "a&https://e.com" }]);
+  });
+
   it("decodes entities in an address, its title and an image's label", () => {
     const url = "https://e.com/?a=1&b=2";
     for (const src of [
