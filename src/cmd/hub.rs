@@ -738,16 +738,16 @@ fn serve(a: &ServeArgs) -> anyhow::Result<()> {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
+        use tokio::signal::unix::SignalKind;
+        if let Ok(mut term) = crate::signals::listen(SignalKind::terminate()) {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = crate::signals::ctrl_c() => {}
                 _ = term.recv() => {}
             }
             return;
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+    let _ = crate::signals::ctrl_c().await;
 }
 
 #[cfg(test)]

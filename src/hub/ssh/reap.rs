@@ -32,9 +32,7 @@ mod imp {
         INSTALL.call_once(|| {
             for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 // SAFETY: installs a handler that only calls async-signal-safe functions.
-                unsafe {
-                    libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as usize);
-                }
+                unsafe { crate::signals::handle(sig, on_signal) };
             }
         });
         for slot in &PIDS {

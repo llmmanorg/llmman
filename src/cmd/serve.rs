@@ -7055,10 +7055,11 @@ pub(crate) fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 's
     // than shutting down immediately for no reason.
     #[cfg(unix)]
     let (mut ctrl_c, mut terminate) = {
-        use tokio::signal::unix::{signal, SignalKind};
+        use crate::signals::listen;
+        use tokio::signal::unix::SignalKind;
         (
-            signal(SignalKind::interrupt()).ok(),
-            signal(SignalKind::terminate()).ok(),
+            listen(SignalKind::interrupt()).ok(),
+            listen(SignalKind::terminate()).ok(),
         )
     };
     #[cfg(unix)]

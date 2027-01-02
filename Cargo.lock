@@ -3265,6 +3265,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "signal-hook-registry",
  "tar",
  "tempfile",
  "tokenizers",

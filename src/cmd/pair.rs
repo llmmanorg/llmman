@@ -50,7 +50,7 @@ fn catch_interrupt() {
         INTERRUPTED.store(true, Ordering::SeqCst);
     }
     // SAFETY: the handler only stores to an atomic.
-    unsafe { libc::signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t) };
+    unsafe { crate::signals::handle(libc::SIGINT, interrupted) };
 }
 
 /// Windows: a live tokio listener makes its console handler swallow Ctrl+C.

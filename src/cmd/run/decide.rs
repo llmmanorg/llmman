@@ -545,7 +545,7 @@ impl Session<'_> {
     /// The response body, or `None` when Ctrl-C ended the request first.
     async fn post(&self, request: &Request<'_>) -> anyhow::Result<Option<String>> {
         let mut spinner = SpinnerGuard(start_spinner());
-        let ctrl_c = tokio::signal::ctrl_c();
+        let ctrl_c = crate::signals::ctrl_c();
         tokio::pin!(ctrl_c);
         let send = async {
             let resp = self

@@ -1067,7 +1067,7 @@ async fn chat_submit_async(
     // SIGINT delivered in the gap between the old one dropping and the
     // new one subscribing could be missed — pinning it once and reusing
     // it via `&mut` closes that gap.
-    let ctrl_c = tokio::signal::ctrl_c();
+    let ctrl_c = crate::signals::ctrl_c();
     tokio::pin!(ctrl_c);
 
     let send = client
