@@ -489,6 +489,8 @@ To stop retyping flags, set them once, e.g. `llmman config set
 launch.opencode.model claude-sonnet-5-5` (also `.provider`, `.variant`);
 flags you type still win. See [launch defaults](docs/configuration.md#launch-defaults).
 
+How to install each integration: [docs/agents.md](docs/agents.md).
+
 `--optimizer tk` (`claude`, `opencode`) compacts the output of the shell commands the agent
 runs (`git status`, `cargo test`, ...) before the agent reads it, preserving
 exit codes and keeping error text; `--optimizer cvmn` (`claude`, `codex`,
@@ -711,6 +713,7 @@ The modules, the extension points and how to add a dialect or a wire are in
 | [docs/air-gapped.md](docs/air-gapped.md) | Running llmman on a machine with no internet |
 | [docs/configuration.md](docs/configuration.md) | `llmman.conf`, `llmman config`, registry mirrors, environment variables, store layout |
 | [docs/server.md](docs/server.md) | The background server: checking its version, stopping, restarting, upgrading and logs |
+| [docs/agents.md](docs/agents.md) | How to install each agent that `llmman launch` supports |
 | [docs/providers.md](docs/providers.md) | Hosted providers, API keys, and which integrations can use them |
 | [docs/editors/vscode.md](docs/editors/vscode.md) | Pointing VS Code's own chat and agent at `llmman serve` |
 | [docs/sandbox.md](docs/sandbox.md) | `launch --sandbox`: what each sandbox shares and how it reaches the daemon |

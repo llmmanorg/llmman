@@ -23,6 +23,7 @@ models share one endpoint and one integration config.
 `llmman launch` checks `PATH` first. For claude, codex, agy, aider, vibe,
 hermes, copilot, droid and muse it also checks `~/.local/bin`. For Kimi Code
 it checks `$KIMI_INSTALL_DIR/bin` or, by default, `~/.kimi-code/bin`.
+How to install each agent: [agents](agents.md).
 
 ## Every model inside the agent
 
