@@ -494,7 +494,7 @@ pub fn is_responses_end(kind: &str) -> bool {
 }
 
 /// Longest stream line parsed (`response.completed` repeats the output).
-const LINE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const LINE_LIMIT: usize = 16 * 1024 * 1024;
 /// Largest whole body parsed.
 pub const BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Longer lines can't be the usage chunk, so `Strip` doesn't hold them.

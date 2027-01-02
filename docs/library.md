@@ -22,6 +22,7 @@ their members were added in too, and `Map::remove` moves the last one up.
 |---|---|---|
 | Translation | `wire`: five client dialects, two upstream wires, stream transcoder | the serve handlers that call it (`cmd::serve`) |
 | Native requests | `wire::fields`: `model_of`, `stream_of`, `first_u64`, `has_part`, the readers of the fields most requests share | |
+| Model names | `wire::relabel`: `relabel_body`, `Relabeler`, the client's name for a model in a provider's reply, whole or streamed | |
 | Timing | `wire::milestones`: `Observer`, the first generated token and first answer token of a client's event stream | |
 | Thinking | `reasoning`: request to upstream parameters, offered levels | |
 | Catalog | `providers`: types, built-in endpoints, models.dev parsing, layers, subscription and cloud providers read from environment variables | the models.dev download and its cache, key lookup from the store, `llmman.conf` |
@@ -138,6 +139,34 @@ let seen = observer.observe(
     b"data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"hm\"}\n\n",
 );
 assert!(seen.milestones.token && !seen.milestones.answer);
+```
+
+## Answering with the client's model name
+
+`wire::relabel` sets the model name in a provider's reply, in the provider's
+own dialect, to the one the client asked for: a string at `model`,
+`message.model` or `response.model` of the top-level object. Only the bytes of
+that string change, and input that is not valid JSON passes through.
+`relabel_body` takes a whole body as `Bytes` and returns the same `Bytes` when
+there is nothing to change. `Relabeler::new(model, max_line_bytes)` takes an
+event stream in chunks cut anywhere:
+
+- `push` and `finish` append to the caller's buffer. A line is written when it
+  is whole; `finish` writes a last line that had no ending.
+- A line over `max_line_bytes` (its ending not counted) is an error. Send what
+  is in the buffer, which is the lines before it, and end the reply: nothing of
+  that line is written and the stream stays failed.
+- Each `data:` line is read on its own, so a name in JSON spread over several
+  `data:` lines of one event passes through.
+
+```rust
+use llmman::wire::relabel::Relabeler;
+
+let mut stream = Relabeler::new("m", 16 << 20);
+let mut out = Vec::new();
+stream.push(b"data: {\"model\":\"vendor/m\"}\n\n", &mut out).unwrap();
+stream.finish(&mut out).unwrap();
+assert_eq!(out, b"data: {\"model\":\"m\"}\n\n");
 ```
 
 ## Reading a native request

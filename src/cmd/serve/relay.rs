@@ -3,9 +3,10 @@
 //! on its way out.
 //!
 //! Three shapes, by how much of the body each has to read. [`relay`]
-//! forwards the bytes untouched; the `*_rewriting_model` family reads
-//! far enough to put the canonical name back in the `"model"` field a
-//! backend addressed by another name echoes (see `backend_wire_model`);
+//! forwards the bytes untouched; the `*_rewriting_model` family puts the
+//! canonical name back in the `"model"` field a backend addressed by
+//! another name echoes (see `backend_wire_model`) with
+//! [`crate::wire::relabel`];
 //! [`convert_upstream`] rebuilds the whole stream through an
 //! [`LineConverter`], so a chat-completions answer can come back on
 //! `/v1/messages` or `/v1/responses`.
@@ -28,6 +29,8 @@ use super::stream::bytes_to_lines;
 use super::{
     AppError, ChatBody, ChatUpstream, Target, CHAT_COMPLETIONS_ROUTE, CHAT_INPUT_TOKENS_ROUTE,
 };
+use crate::usage::LINE_LIMIT;
+use crate::wire::relabel::{relabel_body, Relabeler};
 use crate::wire::LineConverter;
 
 /// POSTs `body` to `route` on `target` with the caller's `content-type`;
@@ -161,71 +164,6 @@ pub(super) fn relay(resp: reqwest::Response, activity: ActivityGuard) -> Respons
 // streaming variant) the SSE framing itself, passes through unchanged.
 // ---------------------------------------------------------------------------
 
-/// Sets `value["model"]` to `canonical_model` if that key is present at
-/// all — shared by both helpers below so a response shape that happens
-/// not to carry one (an error body, a future backend response this
-/// doesn't recognize) is left alone rather than gaining a field it
-/// never had.
-fn set_response_model(value: &mut serde_json::Value, canonical_model: &str) {
-    if value.get("model").is_some() {
-        value["model"] = serde_json::Value::String(canonical_model.to_string());
-    }
-    // A Responses API event nests it: `response.created`'s `response`.
-    // So does a Messages API stream: `message_start`'s `message`.
-    for key in ["response", "message"] {
-        if let Some(nested) = value.get_mut(key) {
-            if nested.get("model").is_some() {
-                nested["model"] = serde_json::Value::String(canonical_model.to_string());
-            }
-        }
-    }
-}
-
-/// [`proxy_rewriting_model`]'s actual rewrite, split out as a pure
-/// `bytes -> bytes` function so it's directly unit-testable without any
-/// networking at all. Parses `raw` as JSON, rewrites its `"model"` field
-/// (see [`set_response_model`]), and re-serializes — or returns `raw`
-/// completely unchanged if it isn't valid JSON at all (an error body's
-/// own shape, or a future backend response this doesn't recognize)
-/// rather than mangling or dropping it.
-fn rewrite_json_response_model(raw: &Bytes, canonical_model: &str) -> Bytes {
-    match serde_json::from_slice::<serde_json::Value>(raw) {
-        Ok(mut value) => {
-            set_response_model(&mut value, canonical_model);
-            serde_json::to_vec(&value)
-                .map(Bytes::from)
-                .unwrap_or_else(|_| raw.clone())
-        }
-        Err(_) => raw.clone(),
-    }
-}
-
-/// [`stream_rewriting_model`]'s actual per-line rewrite, split out as a
-/// pure `&str -> String` function so it's directly unit-testable without
-/// any networking at all. `line` is one already-decoded logical line
-/// from [`bytes_to_lines`] (its own line ending already stripped, not
-/// yet restored here — the caller does that once, uniformly, since
-/// every branch below needs it regardless of which one fires): a
-/// `data: {...}` line whose payload parses as JSON gets its `"model"`
-/// field rewritten (see [`set_response_model`]); `data: [DONE]`, a
-/// blank SSE event-separator line, or a `data: ` line whose payload
-/// *doesn't* parse as JSON all pass through byte-for-byte unchanged.
-fn rewrite_sse_line_model(line: &str, canonical_model: &str) -> String {
-    match line.strip_prefix("data: ") {
-        Some(payload) if payload != "[DONE]" => match serde_json::from_str(payload) {
-            Ok(mut value) => {
-                set_response_model(&mut value, canonical_model);
-                format!(
-                    "data: {}",
-                    serde_json::to_string(&value).unwrap_or_else(|_| payload.to_string())
-                )
-            }
-            Err(_) => line.to_string(),
-        },
-        _ => line.to_string(),
-    }
-}
-
 /// Drops the SSE comment events (llama-server's keep-alive while a long
 /// prompt is processed) for a client whose SSE reader cannot take them: the
 /// official OpenAI Go SDK reads one as an event with empty data and fails
@@ -235,6 +173,10 @@ fn rewrite_sse_line_model(line: &str, canonical_model: &str) -> String {
 struct CommentFilter {
     active: bool,
     event: EventSoFar,
+    /// The last line was relayed.
+    kept: bool,
+    /// The last byte read was a CR: an LF now belongs to that line.
+    after_cr: bool,
 }
 
 #[derive(PartialEq)]
@@ -253,16 +195,39 @@ impl CommentFilter {
         Self {
             active: sdk,
             event: EventSoFar::Empty,
+            kept: true,
+            after_cr: false,
         }
+    }
+
+    /// `lines` without the ones not to relay. A piece ends where a line does,
+    /// though perhaps between its CR and LF, or at the end of the stream.
+    fn filter(&mut self, lines: Vec<u8>) -> Vec<u8> {
+        if !self.active {
+            return lines;
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines.split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
+            let text = line.strip_suffix(b"\n").unwrap_or(line);
+            let text = text.strip_suffix(b"\r").unwrap_or(text);
+            if !(std::mem::take(&mut self.after_cr) && line == b"\n") {
+                self.kept = self.keep(text);
+            }
+            self.after_cr = line.ends_with(b"\r");
+            if self.kept {
+                out.extend_from_slice(line);
+            }
+        }
+        out
     }
 
     /// Whether `line` is relayed: not a comment, nor the blank line that
     /// ends an event made of nothing else.
-    fn keep(&mut self, line: &str) -> bool {
+    fn keep(&mut self, line: &[u8]) -> bool {
         if !self.active {
             return true;
         }
-        if line.starts_with(':') {
+        if line.starts_with(b":") {
             if self.event == EventSoFar::Empty {
                 self.event = EventSoFar::OnlyComments;
             }
@@ -281,11 +246,10 @@ impl CommentFilter {
 /// The non-streaming (`stream: false`, or no `stream` concept at all —
 /// embeddings, the Responses API's token-counting endpoint) case:
 /// buffers the whole response body (unlike `proxy`, which never does)
-/// so its `"model"` field can be parsed, rewritten, and re-serialized
-/// before forwarding it on. Every route that can reach this returns one
-/// complete JSON object either way (never anything token-streamed a
-/// client would notice the added latency of buffering first), so this
-/// costs nothing a real client could observe.
+/// so its `"model"` field can be rewritten before forwarding it on. Every
+/// route that can reach this returns one complete JSON object either way
+/// (never anything token-streamed a client would notice the added latency
+/// of buffering first), so this costs nothing a real client could observe.
 ///
 /// `Content-Length`, if the backend sent one, is dropped rather than
 /// forwarded: the rewritten body is a different size than the original
@@ -328,7 +292,7 @@ pub(super) async fn relay_rewriting_model(
     canonical_model: &str,
 ) -> Result<Response, AppError> {
     relay_buffered(resp, activity, |raw| {
-        Ok(rewrite_json_response_model(raw, canonical_model))
+        Ok(relabel_body(raw.clone(), canonical_model))
     })
     .await
 }
@@ -363,17 +327,9 @@ async fn relay_buffered(
     Ok(builder.body(Body::from(rewritten)).unwrap())
 }
 
-/// The streaming (`stream: true`) case: like `stream_ollama`/
-/// `anthropic_messages_to`, uses `bytes_to_lines` so a `data: {...}` SSE line
-/// split across two TCP reads is never parsed as JSON prematurely — but
-/// unlike those two (which convert into a completely different wire
-/// format, ndjson/Anthropic SSE, and so don't need to preserve the
-/// original SSE framing at all), this must reproduce the exact original
-/// OpenAI SSE shape byte-for-byte except for the one field being
-/// rewritten: every blank line (an SSE event separator) and the
-/// trailing `data: [DONE]` sentinel pass through completely unchanged;
-/// only a `data: {...}` line whose payload actually parses as a JSON
-/// object carrying a `model` field gets rewritten.
+/// The streaming (`stream: true`) case: the backend's event stream byte for
+/// byte, but for the model name (see [`Relabeler`]) and the comments
+/// [`CommentFilter`] drops.
 pub(super) async fn stream_rewriting_model(
     client: &Client,
     target: &Target,
@@ -407,41 +363,67 @@ pub(super) fn relay_stream_rewriting_model(
     resp_headers.remove(reqwest::header::CONTENT_LENGTH);
     resp_headers.remove(reqwest::header::TRANSFER_ENCODING);
 
-    // `bytes_to_lines` reads a transport error as EOF: hold it back and
-    // send it after the last line, so a dying backend aborts the stream.
-    let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let record = failure.clone();
-    let upstream = resp.bytes_stream().map(move |item| {
-        item.or_else(|e| {
-            *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-            Ok(Bytes::new())
-        })
+    let state = Relabeling {
+        upstream: resp.bytes_stream().boxed(),
+        relabeler: Some(Relabeler::new(&canonical_model, LINE_LIMIT)),
+        comments: CommentFilter::for_client(client_headers),
+        failure: None,
+        _activity: activity,
+    };
+    let stream = futures::stream::unfold(state, |mut state| async move {
+        let item = state.next().await?;
+        Some((item, state))
     });
-    let mut comments = CommentFilter::for_client(client_headers);
-    let lines = bytes_to_lines(upstream).filter_map(move |line| {
-        // See `proxy`'s own comment on this same pattern.
-        let _activity = &activity;
-        // bytes_to_lines strips the original line ending; restored here,
-        // uniformly, regardless of which of rewrite_sse_line_model's own
-        // branches actually fired.
-        let out = comments.keep(&line).then(|| {
-            Ok::<_, reqwest::Error>(Bytes::from(
-                rewrite_sse_line_model(&line, &canonical_model) + "\n",
-            ))
-        });
-        async move { out }
-    });
-    let error =
-        futures::stream::once(
-            async move { failure.lock().unwrap_or_else(|e| e.into_inner()).take() },
-        )
-        .filter_map(|e| async move { e.map(Err) });
 
     let mut builder = Response::builder().status(status.as_u16());
     for (k, v) in &resp_headers {
         builder = builder.header(k, v);
     }
-    builder.body(Body::from_stream(lines.chain(error))).unwrap()
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+/// The body of [`relay_stream_rewriting_model`].
+struct Relabeling {
+    upstream: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+    /// `None` once the stream ended or failed.
+    relabeler: Option<Relabeler>,
+    comments: CommentFilter,
+    /// Held back until the last line was sent, then aborts the stream.
+    failure: Option<axum::BoxError>,
+    /// See [`relay`]'s own comment on this same pattern.
+    _activity: ActivityGuard,
+}
+
+impl Relabeling {
+    async fn next(&mut self) -> Option<Result<Bytes, axum::BoxError>> {
+        loop {
+            if let Some(failure) = self.failure.take() {
+                return Some(Err(failure));
+            }
+            let mut relabeler = self.relabeler.take()?;
+            let mut out = Vec::new();
+            let result = match self.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    let result = relabeler.push(&chunk, &mut out);
+                    if result.is_ok() {
+                        self.relabeler = Some(relabeler);
+                    }
+                    result
+                }
+                end => {
+                    self.failure = end.and_then(Result::err).map(Into::into);
+                    relabeler.finish(&mut out)
+                }
+            };
+            if let Err(e) = result {
+                self.failure = Some(e.into());
+            }
+            let out = self.comments.filter(out);
+            if !out.is_empty() {
+                return Some(Ok(out.into()));
+            }
+        }
+    }
 }
 
 /// [`relay`] for a [`ChatUpstream`]: `activity` lives until the whole
@@ -518,68 +500,13 @@ pub(super) fn sse<S: Send + 'static, C: LineConverter>(
 mod tests {
     use super::*;
 
-    /// Regression test guarding against exactly the leak CodeRabbit
-    /// flagged in review: an `Engine::Mlx` backend is addressed by its
-    /// real on-disk directory path (see `backend_wire_model`), and
-    /// `mlx_lm.server` echoes whatever `"model"` value it received
-    /// straight back into its own response — so a plain byte-for-byte
-    /// relay would leak that internal path back to the client instead of
-    /// the name it actually asked for. `set_response_model` is the one
-    /// place both `rewrite_json_response_model` and
-    /// `rewrite_sse_line_model` delegate the actual field substitution
-    /// to.
-    #[test]
-    fn set_response_model_overwrites_an_existing_model_field_and_leaves_a_missing_one_alone() {
-        let mut with_model = serde_json::json!({"model": "/abs/path/to/model", "id": "x"});
-        set_response_model(&mut with_model, "gemma4:latest");
-        assert_eq!(
-            with_model,
-            serde_json::json!({"model": "gemma4:latest", "id": "x"})
-        );
-
-        let mut without_model = serde_json::json!({"id": "x"});
-        set_response_model(&mut without_model, "gemma4:latest");
-        assert_eq!(without_model, serde_json::json!({"id": "x"}));
-
-        // A Responses event carries it nested.
-        let mut event =
-            serde_json::json!({"type": "response.created", "response": {"model": "wire"}});
-        set_response_model(&mut event, "canonical");
-        assert_eq!(event["response"]["model"], "canonical");
-    }
-
-    #[test]
-    fn rewrite_json_response_model_rewrites_a_json_body_and_leaves_every_other_field_alone() {
-        let raw = Bytes::from(
-            serde_json::to_vec(&serde_json::json!({
-                "id": "chatcmpl-1",
-                "model": "/home/user/.local/share/llmman/cache/abcd/model-dir",
-                "choices": [{"message": {"content": "hi"}}]
-            }))
-            .unwrap(),
-        );
-        let rewritten = rewrite_json_response_model(&raw, "gemma4:latest");
-        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
-        assert_eq!(value["model"], "gemma4:latest");
-        assert_eq!(value["id"], "chatcmpl-1");
-        assert_eq!(value["choices"][0]["message"]["content"], "hi");
-    }
-
-    #[test]
-    fn rewrite_json_response_model_passes_non_json_bodies_through_unchanged() {
-        // An error body, or any other shape this doesn't recognize —
-        // must never be mangled or dropped just because it isn't JSON.
-        let raw = Bytes::from_static(b"not json at all");
-        assert_eq!(rewrite_json_response_model(&raw, "gemma4:latest"), raw);
-    }
-
     fn kept(agent: &str, stream: &str) -> String {
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::USER_AGENT, agent.parse().unwrap());
         let mut filter = CommentFilter::for_client(&headers);
         stream
             .lines()
-            .filter(|line| filter.keep(line))
+            .filter(|line| filter.keep(line.as_bytes()))
             .map(|line| format!("{line}\n"))
             .collect()
     }
@@ -606,46 +533,104 @@ mod tests {
             assert_eq!(kept(agent, stream), stream, "{agent}");
         }
         let mut none = CommentFilter::for_client(&HeaderMap::new());
-        assert!(none.keep(":"));
+        assert!(none.keep(b":"));
     }
 
+    /// The comments go with their own line endings, wherever a piece ends.
     #[test]
-    fn rewrite_sse_line_model_rewrites_only_the_model_field_of_a_data_line() {
-        let line = r#"data: {"id":"1","model":"/abs/path","choices":[{"delta":{"content":"h"}}]}"#;
-        let rewritten = rewrite_sse_line_model(line, "gemma4:latest");
-        let payload = rewritten.strip_prefix("data: ").expect("data: prefix");
-        let value: serde_json::Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(value["model"], "gemma4:latest");
-        assert_eq!(value["id"], "1");
-        assert_eq!(value["choices"][0]["delta"]["content"], "h");
+    fn comments_are_dropped_under_every_line_ending() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::USER_AGENT, "OpenAI/Go".parse().unwrap());
+        for ending in ["\n", "\r\n", "\r"] {
+            let of = |text: &str| text.replace('\n', ending).into_bytes();
+            let stream = of(":\n\ndata: 1\n: note\n\n: a\n\ndata: 2\n\ndata: 3");
+            for size in [1, 2, 3, stream.len()] {
+                let mut relabeler = Relabeler::new("m", 64);
+                let mut filter = CommentFilter::for_client(&headers);
+                let mut sent = Vec::new();
+                for chunk in stream.chunks(size) {
+                    let mut out = Vec::new();
+                    relabeler.push(chunk, &mut out).unwrap();
+                    sent.extend(filter.filter(out));
+                }
+                let mut out = Vec::new();
+                relabeler.finish(&mut out).unwrap();
+                sent.extend(filter.filter(out));
+                assert_eq!(sent, of("data: 1\n\ndata: 2\n\ndata: 3"), "{ending:?}");
+            }
+        }
     }
 
-    #[test]
-    fn rewrite_sse_line_model_leaves_the_done_sentinel_and_blank_separators_untouched() {
-        assert_eq!(
-            rewrite_sse_line_model("data: [DONE]", "gemma4:latest"),
-            "data: [DONE]"
+    /// What a client gets of a backend's `chunks`: the bytes, and the error
+    /// that aborted the stream.
+    async fn relayed(chunks: Vec<std::io::Result<Bytes>>) -> (Vec<u8>, Option<String>) {
+        let body = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+        let resp = axum::http::Response::builder()
+            .header("request-id", "r1")
+            .header("content-length", "9")
+            .body(body)
+            .unwrap();
+        let state = super::super::test_support::test_state();
+        let resp = relay_stream_rewriting_model(
+            resp.into(),
+            ActivityGuard::new(&state, "m"),
+            "m".to_string(),
+            &HeaderMap::new(),
         );
-        assert_eq!(rewrite_sse_line_model("", "gemma4:latest"), "");
+        assert_eq!(resp.headers()["request-id"], "r1");
+        assert!(!resp.headers().contains_key("content-length"));
+        let mut stream = resp.into_body().into_data_stream();
+        let mut sent = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(bytes) => sent.extend_from_slice(&bytes),
+                Err(e) => {
+                    assert!(stream.next().await.is_none(), "nothing after the error");
+                    return (sent, Some(format!("{:#}", anyhow::Error::from(e))));
+                }
+            }
+        }
+        (sent, None)
     }
 
-    #[test]
-    fn rewrite_sse_line_model_passes_a_non_json_data_line_through_unchanged() {
+    #[tokio::test]
+    async fn a_relayed_stream_changes_only_in_its_model_name() {
+        let chunks = [
+            "data:{\"model\":\"/abs",
+            "/path\", \"n\":1.0}\r",
+            "\n\r\n: c\n\ndata: [DONE]\n\n",
+        ];
+        let (sent, error) = relayed(chunks.map(|c| Ok(c.into())).into()).await;
         assert_eq!(
-            rewrite_sse_line_model("data: not json", "gemma4:latest"),
-            "data: not json"
+            String::from_utf8(sent).unwrap(),
+            "data:{\"model\":\"m\", \"n\":1.0}\r\n\r\n: c\n\ndata: [DONE]\n\n"
         );
+        assert_eq!(error, None);
     }
 
-    /// `message_start` nests the model one level down.
-    #[test]
-    fn set_response_model_reaches_a_messages_stream_event() {
-        let mut event = serde_json::json!({
-            "type": "message_start",
-            "message": { "id": "msg_1", "model": "claude-x" }
-        });
-        set_response_model(&mut event, "mine");
-        assert_eq!(event["message"]["model"], "mine");
+    #[tokio::test]
+    async fn a_transport_error_aborts_the_stream_after_its_last_line() {
+        let (sent, error) = relayed(vec![
+            Ok("data: 1\n\ndata: {\"model\":\"x\"}".into()),
+            Err(std::io::Error::other("gone")),
+            Ok("never".into()),
+        ])
+        .await;
+        assert_eq!(sent, b"data: 1\n\ndata: {\"model\":\"m\"}");
+        assert!(error.unwrap().contains("gone"));
+    }
+
+    #[tokio::test]
+    async fn a_line_over_the_limit_aborts_the_stream_after_the_lines_before_it() {
+        let long = vec![b'x'; LINE_LIMIT];
+        let (sent, error) = relayed(vec![
+            Ok("data: 1\n\ndata: ".into()),
+            Ok(long.into()),
+            Ok("\n\ndata: 2\n\n".into()),
+        ])
+        .await;
+        assert_eq!(sent, b"data: 1\n\n");
+        assert!(error.unwrap().contains("longer than"));
     }
 
     /// A backend that answers 413 after the headers (and the whole body if `drain`), then
