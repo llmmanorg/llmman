@@ -225,6 +225,9 @@ describe("inline", () => {
     expect(parseInline("https://e.com/?a=1&amp;b=2")).toEqual([
       expect.objectContaining({ children: [{ type: "text", text: url }] }),
     ]);
+    expect(parseInline('[x](https://e.com/\\&amp;q?a=1\\&b=2 "\\&lt;")')).toEqual([
+      expect.objectContaining({ url: "https://e.com/&amp;q?a=1&b=2", title: "&lt;" }),
+    ]);
     expect(parseInline('![R&amp;D](https://e.com "a &quot;b&quot;")')).toEqual([
       expect.objectContaining({ title: 'a "b"', children: [{ type: "text", text: "Image: R&D" }] }),
     ]);

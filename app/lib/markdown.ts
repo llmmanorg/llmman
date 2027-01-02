@@ -546,7 +546,8 @@ function matchLink(text: string, start: number): LinkMatch | null {
   for (; j < urlLimit; j++) {
     const ch = text[j]!;
     if (ch === "\\" && j + 1 < text.length) {
-      url += text[j + 1];
+      // An escaped `&` starts no entity: it is decoded to itself below.
+      url += text[j + 1] === "&" ? "&amp;" : text[j + 1];
       j++;
       continue;
     }
