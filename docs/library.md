@@ -29,6 +29,7 @@ their members were added in too, and `Map::remove` moves the last one up.
 | Credentials | `credentials`: `Secret`, `Resolved`, `RequestSigner`, `Status`; `authscheme`: where a credential goes on a request, its configuration names (`Scheme::from_name`), the header that presents it (`Scheme::credential_header`) | stored keys, OAuth logins, external sources, cloud credential chains |
 | Endpoints | `endpoints`: Bedrock and Vertex base URLs, the `anthropic-beta` values Bedrock accepts | |
 | Signing | `sigv4` (feature `sigv4`): the headers that SigV4-sign a request | |
+| Public addresses | `publicaddr`: whether a server may connect to an IP address for an untrusted caller | the web fetch that asks it on every connection and redirect |
 | Everything else | `thinking`, `harmony`, `chat_template`, `ordered` | CLI, container and process backends, llama.cpp and MLX, web UI, Go shim, S3 source, Xet downloads |
 
 The layer takes no file, environment variable or global state of its own: the
@@ -161,6 +162,22 @@ requests. It refuses an empty credential,
 one that is not visible ASCII without spaces, and a scheme that places the
 credential in the query string, with a `CredentialError` whose message never
 holds the credential.
+
+## Connecting to an address a caller chose
+
+A server that fetches a URL for somebody else must not be led to its own
+network. `publicaddr::is_public` says whether an IP address is public unicast.
+It refuses every block of the IANA special-purpose registries, also those
+listed as reachable, and cloud metadata addresses. It takes an address as it
+is, so an IPv6 address that embeds an IPv4 one is not public.
+`publicaddr::is_public_translated` first takes the IPv4 address out of a mapped
+or `64:ff9b::/96` address: use it when your program connects to what a resolver
+returned and has to work on NAT64/DNS64 networks, as llmman's web fetch does.
+
+Both judge an address, not a name. Resolve a name once, check every address,
+connect to one that was checked, and do it again on every redirect; otherwise
+DNS rebinding gets past the check. An internal service on a public address, or
+a NAT64 prefix of your network's own, is yours to refuse.
 
 ## Extension points
 

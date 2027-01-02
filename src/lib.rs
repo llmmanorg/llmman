@@ -39,6 +39,8 @@
 //!   with, where a credential goes on it and the header that presents it.
 //!   Stored credentials, logins and cloud chains are the daemon's.
 //! - [`endpoints`]: Bedrock and Vertex base URLs from a region or project.
+//! - [`publicaddr`]: whether an IP address is on the public internet, so that
+//!   a server may connect to it for an untrusted caller.
 //!
 //! [`thinking`], [`harmony`], [`chat_template`] and [`ordered`] are helpers
 //! the translators and the daemon share.
@@ -167,6 +169,7 @@ pub(crate) mod pager;
 #[cfg(feature = "daemon")]
 pub mod promptlog;
 pub mod providers;
+pub mod publicaddr;
 pub mod reasoning;
 #[cfg(feature = "daemon")]
 pub mod scan;

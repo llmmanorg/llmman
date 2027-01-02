@@ -5,7 +5,7 @@
 //! where the connection is made so a name cannot resolve to one address for
 //! the check and to another for the connection.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,45 +42,9 @@ fn refused(message: String) -> Failure {
 // Addresses
 // ---------------------------------------------------------------------------
 
-/// Whether `ip` is on the public internet: not loopback, private,
-/// link-local, shared, reserved, multicast or a cloud's metadata service.
-pub(crate) fn is_public(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => is_public_v4(ip),
-        IpAddr::V6(ip) => is_public_v6(ip),
-    }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && (b == 18 || b == 19))
-        // Azure's WireServer, on every VM, in otherwise public space.
-        || ip == Ipv4Addr::new(168, 63, 129, 16))
-}
-
-fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    // NAT64: the IPv4 address it stands for is what is reached.
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let [.., a, b, c, d] = ip.octets();
-        return is_public_v4(Ipv4Addr::new(a, b, c, d));
-    }
-    // Global unicast, less the blocks in it that tunnel to an IPv4 address
-    // (Teredo, 6to4) or are set aside.
-    (s[0] & 0xe000) == 0x2000
-        && !(s[0] == 0x2001 && s[1] < 0x200)
-        && !(s[0] == 0x2001 && s[1] == 0xdb8)
-        && s[0] != 0x2002
-        && !(s[0] == 0x3fff && s[1] < 0x1000)
-}
+/// Whether a page may be fetched from an address. The translated form, so that
+/// a fetch works on NAT64 networks.
+pub(super) use crate::publicaddr::is_public_translated as is_public;
 
 /// An address the fetch may not connect to, as the resolver's error.
 #[derive(Debug)]
