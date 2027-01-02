@@ -412,6 +412,9 @@ that started one is one any web page could send.
 The [Python examples](../examples/python/) show how to stream a reply,
 call a function and find the closest sentence with embeddings.
 
+The [TypeScript examples](../examples/typescript/) use the Vercel AI SDK
+to stream a multi-turn chat and extract a typed object from text.
+
 `/v1/responses` implements the OpenAI Responses API (the dialect
 [OpenAI Codex](https://github.com/openai/codex) requires), including
 streaming SSE and function-tool-call re-mapping. For a local model, and
