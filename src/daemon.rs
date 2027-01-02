@@ -2509,6 +2509,9 @@ pub struct ProviderModel {
     /// daemon that predates the field.
     #[serde(default)]
     pub released: Option<String>,
+    /// See `crate::providers::Model::created`.
+    #[serde(default)]
+    pub created: Option<u64>,
 }
 
 impl ProviderModel {

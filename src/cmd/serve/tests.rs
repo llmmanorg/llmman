@@ -3439,7 +3439,7 @@ async fn a_configured_providers_models_are_asked_of_its_endpoint() {
             captured.lock().await.push(headers);
             Json(serde_json::json!({ "object": "list", "data": [
                 { "id": "qwen3-coder", "object": "model" },
-                { "id": "gemma4", "object": "model", "context_length": 131072,
+                { "id": "gemma4", "object": "model", "created": 1, "context_length": 131072,
                   "architecture": { "input_modalities": ["text", "image"] },
                   "top_provider": { "max_completion_tokens": 8192 } },
                 { "id": "gemma4", "object": "model" }
@@ -3472,6 +3472,7 @@ async fn a_configured_providers_models_are_asked_of_its_endpoint() {
         (Some(131_072), Some(8192))
     );
     assert!(models[0].caps.vision && !models[1].caps.vision);
+    assert_eq!((models[0].created, models[1].created), (Some(1), None));
     let calls = seen.lock().await;
     assert!(
         calls[0].get("authorization").is_none(),
