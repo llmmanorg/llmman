@@ -740,6 +740,45 @@ async fn the_target_label_says_who_generated() {
     }
 }
 
+/// A chat reply read on its way to a translation: thinking that only the
+/// total has is counted as its target says, whatever the provider's id.
+#[tokio::test]
+async fn a_watched_reply_counts_thinking_as_its_target_does() {
+    use super::inference::{note_listed, Meter};
+    use super::usage::{note_target, scoped, Capture};
+    let usage = json!({ "prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 33 });
+    let reply = json!({ "choices": [], "usage": usage });
+    let app = Router::new().fallback(move || async move { Json(reply) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (counts_as, output) in [("google", 22.0), ("mockprov", 4.0)] {
+        let Target::Remote(mut remote) = remote_target(&base) else {
+            unreachable!()
+        };
+        Arc::get_mut(&mut remote).unwrap().counts_as = counts_as.into();
+        let target = Target::Remote(remote);
+        let model = format!("llmman.provider/mockprov/watched-{counts_as}");
+        let capture = Arc::new(StdMutex::new(Capture::default()));
+        let mut meter = Meter::new("/v1/messages", "", &capture).unwrap();
+        scoped(capture, async {
+            note_listed(true);
+            note_target(&model, &target);
+            let request = json!({ "messages": [] });
+            let upstream = send_chat_completion(&Client::new(), &target, &request, "m").await;
+            upstream.unwrap().body.for_each(|_| async {}).await;
+        })
+        .await;
+        meter.answered(StatusCode::OK, false);
+        meter.body_ended(true);
+        // Without the provider's own reply, which is otherwise read first.
+        meter.judge(&Decoder::new(Dialect::Anthropic, None, false), &[]);
+        drop(meter);
+        let counted = value(&model, "hosted", "generated_tokens_total", "");
+        assert_eq!(counted, output, "{counts_as}");
+    }
+}
+
 /// `/metrics` where only this machine reaches it: to a scraper by any
 /// loopback name, not to a page whose own name was pointed here nor to one
 /// of another site.

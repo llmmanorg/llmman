@@ -533,6 +533,7 @@ async fn remote_responses_falls_back_only_on_a_missing_or_broken_route() {
         let base = fake_provider(native).await;
         let target = Target::Remote(Arc::new(RemoteTarget {
             provider: "opencode".into(),
+            counts_as: "opencode".into(),
             base_url: base,
             wire: Wire::OpenAi,
             model: "mock-model".into(),
@@ -1198,6 +1199,7 @@ async fn max_tokens_is_clamped_to_the_catalogs_ceiling_for_an_anthropic_provider
     let (base, seen) = mock_anthropic(MOCK_MESSAGES_STREAM).await;
     let capped = Target::Remote(Arc::new(RemoteTarget {
         provider: "mockprov".into(),
+        counts_as: "mockprov".into(),
         base_url: base.clone(),
         wire: Wire::Anthropic,
         model: "mock-model".into(),
@@ -1246,6 +1248,7 @@ async fn a_thinking_level_reaches_each_claude_in_its_own_form() {
     ] {
         let target = Target::Remote(Arc::new(RemoteTarget {
             provider: "anthropic".into(),
+            counts_as: "anthropic".into(),
             base_url: base.clone(),
             wire: Wire::Anthropic,
             model: model.into(),
@@ -1577,6 +1580,7 @@ fn routes_without_a_messages_equivalent_are_refused_up_front() {
 fn remote(provider: &str, model: &str, wire: Wire) -> RemoteTarget {
     RemoteTarget {
         provider: provider.into(),
+        counts_as: provider.into(),
         base_url: "https://example.invalid/v1".into(),
         wire,
         model: model.into(),
@@ -2757,6 +2761,7 @@ async fn a_local_refusal_is_retried_on_the_hosted_half_unless_pinned() {
             let target = if crate::providers::is_remote_ref(&m) {
                 Target::Remote(Arc::new(RemoteTarget {
                     provider: "mockprov".into(),
+                    counts_as: "mockprov".into(),
                     base_url: "http://provider".into(),
                     wire: Wire::OpenAi,
                     model: "claude".into(),
@@ -3147,6 +3152,7 @@ fn a_keyless_remote_target_sends_no_credential_header() {
     let keyless = |wire: Wire| {
         Target::Remote(Arc::new(RemoteTarget {
             provider: "inferencebox".into(),
+            counts_as: "inferencebox".into(),
             base_url: "http://inferencebox:8000/v1".into(),
             wire,
             model: "m".into(),
@@ -8999,6 +9005,7 @@ async fn the_usage_ledger_prices_a_provider_reply_and_skips_the_rest() {
         };
         let target = Target::Remote(Arc::new(RemoteTarget {
             provider: "openrouter".into(),
+            counts_as: "openrouter".into(),
             base_url: "https://openrouter.invalid/api/v1".into(),
             wire: Wire::OpenAi,
             model: "anthropic/claude-sonnet-4".into(),

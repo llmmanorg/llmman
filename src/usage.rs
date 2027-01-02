@@ -6,6 +6,7 @@
 //! decoder [`Decoder::metered`] and takes [`Evidence`]: the tokens, a
 //! [`Presence`] saying which counters the reply named (zero and unreported
 //! differ), and whether the counts are final or a running tally.
+//! [`Decoder::unexplained`] is what the reply's total has beyond them.
 //!
 //! ```
 //! use llmman::providers::Cost;
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::providers::Cost;
-use crate::wire::openai::billed_output;
+use crate::wire::openai::{billed_output, leaves_thinking_out};
 
 pub const FILE: &str = "usage.jsonl";
 
@@ -541,6 +542,8 @@ struct Counts {
     write_1h: Option<u64>,
     /// US dollars, where the provider says ([`charge_of`]).
     charge: Option<f64>,
+    /// [`Decoder::unexplained`].
+    unexplained: u64,
 }
 
 impl Counts {
@@ -652,8 +655,15 @@ fn count(v: &Value, ptr: &str) -> Option<u64> {
 /// The counts of an OpenAI `usage` object, spelled `prompt_tokens` and
 /// `completion_tokens` (Chat) or `input_tokens` and `output_tokens` (Responses).
 /// `lenient` takes either, Responses first, and one count alone; otherwise the
-/// dialect's own spelling and an input count are required.
-fn openai_counts(u: &Value, dialect: Dialect, lenient: bool) -> Option<Counts> {
+/// dialect's own spelling and an input count are required. `generated` and
+/// `thinking_apart` say how to read the total ([`billed_output`]).
+fn openai_counts(
+    u: &Value,
+    dialect: Dialect,
+    lenient: bool,
+    generated: bool,
+    thinking_apart: bool,
+) -> Option<Counts> {
     let n = |ptr: &str| count(u, ptr);
     let first = |ptrs: &[&str]| ptrs.iter().find_map(|ptr| n(ptr));
     let responses = dialect == Dialect::Responses;
@@ -701,13 +711,24 @@ fn openai_counts(u: &Value, dialect: Dialect, lenient: bool) -> Option<Counts> {
         ),
     };
     let reasoning = first(reasoning);
-    let (billed, reasoning) = billed_output(
+    let total = n("/total_tokens").unwrap_or(0);
+    // Without the input, or in a reply that has no output, the rest of a
+    // total is not thinking.
+    let readable = input.is_some() && generated;
+    let billed = billed_output(
         input.unwrap_or(0),
         output.unwrap_or(0),
         reasoning,
-        // Without the input, the rest of a total is not all output.
-        input.and(n("/total_tokens")).unwrap_or(0),
+        if readable { total } else { 0 },
+        thinking_apart,
     );
+    let unexplained = if readable {
+        billed.unexplained
+    } else {
+        total
+            .saturating_sub(input.unwrap_or(0))
+            .saturating_sub(billed.output)
+    };
     let cache_write = first(write);
     let write_1h = first(&[
         "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
@@ -715,14 +736,25 @@ fn openai_counts(u: &Value, dialect: Dialect, lenient: bool) -> Option<Counts> {
     ]);
     Some(Counts {
         input,
-        output: (output.is_some() || billed > 0).then_some(billed),
+        output: (output.is_some() || billed.output > 0).then_some(billed.output),
         cache_read: first(read),
         cache_write,
         write_5m: write_1h.map(|long| cache_write.unwrap_or(0).saturating_sub(long)),
         write_1h,
-        reasoning,
+        reasoning: billed.reasoning,
         charge: None,
+        unexplained,
     })
+}
+
+/// Whether the OpenAI reply or chunk `v`, whose usage is `u`, is of a
+/// generation. An embeddings or rerank reply is a list with no output.
+fn generated(v: &Value, u: &Value) -> bool {
+    let names_output = ["/completion_tokens", "/output_tokens"]
+        .iter()
+        .any(|ptr| count(u, ptr).is_some());
+    let list = v["data"].is_array() || v["results"].is_array();
+    v["choices"].is_array() || (names_output && !list)
 }
 
 /// Reads token usage off a reply as it streams past, holding only the
@@ -745,6 +777,8 @@ pub struct Decoder {
     /// Set, these replace the tokens in `counts` and their presence.
     passes: Option<Passes>,
     charge: Option<Charge>,
+    /// The provider counts thinking in the total alone.
+    thinking_apart: bool,
     /// How the reply says it was served, a name in [`Cost::modes`].
     mode: Option<String>,
     /// Served in the US only.
@@ -820,6 +854,7 @@ impl Decoder {
             counts: Counts::default(),
             passes: None,
             charge: None,
+            thinking_apart: false,
             mode: None,
             us_only: false,
             // Whatever the content type says: a mislabelled stream still
@@ -861,10 +896,20 @@ impl Decoder {
         self
     }
 
-    /// Reads the reply of `provider` itself, so what it says it charged can
-    /// be taken for the cost ([`Decoder::price`]).
+    /// Reads the reply of `provider` itself (its id in the catalog), so what
+    /// it says it charged can be taken for the cost ([`Decoder::price`]), and
+    /// thinking that Google and xAI count in the total alone for output.
+    /// Without this such thinking is [`Decoder::unexplained`], unless the
+    /// reply itemises exactly as much.
     pub fn provider(mut self, provider: &str) -> Self {
         self.charge = charge_of(provider);
+        self.counts_as(provider)
+    }
+
+    /// Reads the total as [`Decoder::provider`] does for `provider`, and
+    /// leaves whose charge is taken as it is.
+    pub(crate) fn counts_as(mut self, provider: &str) -> Self {
+        self.thinking_apart = leaves_thinking_out(provider);
         self
     }
 
@@ -942,6 +987,22 @@ impl Decoder {
     /// What the reply reported, if anything.
     pub fn tokens(&self) -> Option<Tokens> {
         self.evidence().map(|evidence| evidence.tokens)
+    }
+
+    /// How many tokens the reply's total has that [`Decoder::tokens`] does
+    /// not: neither input, nor output, nor thinking known to be left out of
+    /// the output. Zero for a reply whose total is its parts, or has none. A
+    /// caller that bills should look into a reply where this is not zero.
+    ///
+    /// Google's total also holds the prompts of the tools it runs itself. Its
+    /// native API itemises them, and they are read as input; its
+    /// OpenAI-compatible API does not. So for a request with server tools the
+    /// reply alone cannot tell them from thinking: with
+    /// [`Decoder::provider`] the whole rest is read as thinking
+    /// ([`Tokens::reasoning`]) and this is zero. Read such a reply without
+    /// the provider to have the whole rest here instead.
+    pub fn unexplained(&self) -> u64 {
+        self.counts.unexplained
     }
 
     /// What the reply cost in US dollars, and the rate that explains it: what
@@ -1137,14 +1198,21 @@ impl Decoder {
         }
     }
 
-    /// The counts of an OpenAI `usage` object, and the charge beside them.
-    fn openai(&self, u: &Value) -> Option<Counts> {
+    /// The counts of `u`, the OpenAI `usage` object of the reply or chunk
+    /// `v`, and the charge beside them.
+    fn openai(&self, v: &Value, u: &Value) -> Option<Counts> {
         Some(Counts {
             charge: self
                 .charge
                 .and_then(|charge| charge(u))
                 .filter(|c| *c > 0.0),
-            ..openai_counts(u, self.dialect, self.metered)?
+            ..openai_counts(
+                u,
+                self.dialect,
+                self.metered,
+                generated(v, u),
+                self.thinking_apart,
+            )?
         })
     }
 
@@ -1177,7 +1245,7 @@ impl Decoder {
                         }
                     })
                     || v["stop"] == true;
-                if let Some(counts) = v.get("usage").and_then(|u| self.openai(u)) {
+                if let Some(counts) = v.get("usage").and_then(|u| self.openai(v, u)) {
                     self.counts = counts;
                     self.reported = true;
                     self.complete = terminal;
@@ -1218,7 +1286,7 @@ impl Decoder {
                     [v.get("usage"), v.pointer("/response/usage")]
                 };
                 for u in sources.into_iter().flatten() {
-                    if let Some(counts) = self.openai(u) {
+                    if let Some(counts) = self.openai(v, u) {
                         self.counts = counts;
                         self.complete = end;
                     }
@@ -1287,15 +1355,19 @@ impl Decoder {
                 let tool_prompt = count(m, "/toolUsePromptTokenCount").unwrap_or(0);
                 let candidates = count(m, "/candidatesTokenCount");
                 let thoughts = count(m, "/thoughtsTokenCount");
+                let input = prompt.saturating_add(tool_prompt);
+                let output = candidates
+                    .unwrap_or(0)
+                    .saturating_add(thoughts.unwrap_or(0));
                 self.counts = Counts {
-                    input: Some(prompt.saturating_add(tool_prompt)),
+                    input: Some(input),
                     cache_read: count(m, "/cachedContentTokenCount"),
-                    output: (candidates.is_some() || thoughts.is_some()).then(|| {
-                        candidates
-                            .unwrap_or(0)
-                            .saturating_add(thoughts.unwrap_or(0))
-                    }),
+                    output: (candidates.is_some() || thoughts.is_some()).then_some(output),
                     reasoning: thoughts,
+                    unexplained: count(m, "/totalTokenCount")
+                        .unwrap_or(0)
+                        .saturating_sub(input)
+                        .saturating_sub(output),
                     ..Counts::default()
                 };
                 self.complete = v.pointer("/candidates/0/finishReason").is_some();
@@ -1386,6 +1458,7 @@ mod tests {
     use super::*;
     use crate::providers::Tier;
     use bytes::Bytes;
+    use serde_json::json;
 
     /// Feeds `body` in `size`-byte chunks; returns tokens and output.
     fn decode_in(
@@ -2029,6 +2102,178 @@ mod tests {
         Decoder::document(dialect)
             .metered()
             .read_evidence(body.as_bytes())
+    }
+
+    /// Input, output, thinking and unexplained of the reply `body`, whole and
+    /// as the closing event of a stream, metered and not.
+    fn split(provider: &str, dialect: Dialect, body: &Value) -> [u64; 4] {
+        let event = match dialect {
+            Dialect::Responses => json!({ "type": "response.completed", "response": body }),
+            _ => body.clone(),
+        };
+        let replies = [
+            (false, body.to_string()),
+            (true, format!("data: {event}\n\n")),
+        ];
+        let mut read = Vec::new();
+        for (stream, text) in replies {
+            for metered in [false, true] {
+                let mut decoder = Decoder::of(dialect, stream, false);
+                if metered {
+                    decoder = decoder.metered();
+                }
+                if !provider.is_empty() {
+                    decoder = decoder.provider(provider);
+                }
+                decoder.observe(text.as_bytes());
+                decoder.finish();
+                let evidence = decoder.evidence().unwrap();
+                assert!(evidence.complete, "{text}");
+                let t = evidence.tokens;
+                read.push([t.input, t.output, t.reasoning, decoder.unexplained()]);
+            }
+        }
+        assert!(read.iter().all(|r| *r == read[0]), "{body}: {read:?}");
+        read[0]
+    }
+
+    #[test]
+    fn only_known_thinking_is_read_out_of_a_total() {
+        // The provider; input, output and itemised thinking as reported; the
+        // total; then input, output, thinking and unexplained as read.
+        for (provider, (input, output, thinking), total, want) in [
+            // Not itemised: thinking only where it is known to be left out.
+            ("google", (11, 4, None), Some(33), [11, 22, 18, 0]),
+            ("xai", (11, 4, None), Some(33), [11, 22, 18, 0]),
+            ("openai", (11, 4, None), Some(33), [11, 4, 0, 18]),
+            (
+                "",
+                (1_000, 100, None),
+                Some(11_100),
+                [1_000, 100, 0, 10_000],
+            ),
+            // Itemised, and the rest is as much.
+            ("xai", (32, 9, Some(94)), Some(135), [32, 103, 94, 0]),
+            (
+                "xai-supergrok",
+                (32, 9, Some(94)),
+                Some(135),
+                [32, 103, 94, 0],
+            ),
+            (
+                "google-vertex",
+                (32, 9, Some(94)),
+                Some(135),
+                [32, 103, 94, 0],
+            ),
+            ("", (32, 9, Some(94)), Some(135), [32, 103, 94, 0]),
+            // One short, and one over.
+            ("xai", (32, 99, Some(94)), Some(224), [32, 99, 94, 93]),
+            ("", (32, 99, Some(94)), Some(224), [32, 99, 94, 93]),
+            ("xai", (32, 99, Some(94)), Some(226), [32, 193, 94, 1]),
+            ("", (32, 99, Some(94)), Some(226), [32, 99, 94, 95]),
+            // Room for far more.
+            (
+                "google",
+                (1_000, 1_100, Some(500)),
+                Some(12_100),
+                [1_000, 1_600, 500, 9_500],
+            ),
+            (
+                "openai",
+                (1_000, 1_100, Some(500)),
+                Some(12_100),
+                [1_000, 1_100, 500, 10_000],
+            ),
+            (
+                "",
+                (1_000, 1_100, Some(500)),
+                Some(12_100),
+                [1_000, 1_100, 500, 10_000],
+            ),
+            // No rest, no total, and a total below the parts.
+            ("google", (100, 50, Some(40)), Some(150), [100, 50, 40, 0]),
+            ("google", (100, 50, None), None, [100, 50, 0, 0]),
+            ("xai", (100, 50, Some(40)), None, [100, 50, 40, 0]),
+            ("google", (100, 50, None), Some(90), [100, 50, 0, 0]),
+            ("", (100, 50, Some(40)), Some(90), [100, 50, 40, 0]),
+        ] {
+            let mut chat = json!({ "prompt_tokens": input, "completion_tokens": output });
+            let mut responses = json!({ "input_tokens": input, "output_tokens": output });
+            if let Some(n) = thinking {
+                chat["completion_tokens_details"] = json!({ "reasoning_tokens": n });
+                responses["output_tokens_details"] = json!({ "reasoning_tokens": n });
+            }
+            if let Some(n) = total {
+                chat["total_tokens"] = n.into();
+                responses["total_tokens"] = n.into();
+            }
+            let choice = json!({ "index": 0, "finish_reason": "stop" });
+            for (dialect, body) in [
+                (
+                    Dialect::OpenAi,
+                    json!({ "choices": [choice], "usage": chat }),
+                ),
+                (
+                    Dialect::Responses,
+                    json!({ "object": "response", "usage": responses }),
+                ),
+            ] {
+                let read = split(provider, dialect, &body);
+                assert_eq!(read, want, "{provider} {dialect:?} {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_without_output_gets_none_from_its_total() {
+        for provider in ["", "google", "xai", "openai"] {
+            for usage in [
+                json!({ "prompt_tokens": 8, "total_tokens": 20 }),
+                json!({ "prompt_tokens": 8, "completion_tokens": 0, "total_tokens": 20 }),
+            ] {
+                for list in ["data", "results"] {
+                    let body = json!({ "object": "list", list: [{ "index": 0 }], "usage": usage });
+                    let mut decoder = Decoder::document(Dialect::OpenAi).metered();
+                    if !provider.is_empty() {
+                        decoder = decoder.provider(provider);
+                    }
+                    decoder.observe(body.to_string().as_bytes());
+                    decoder.finish();
+                    assert_eq!(decoder.tokens(), Some(Tokens::new(8, 0, 0, 0)), "{body}");
+                    assert_eq!(decoder.unexplained(), 12, "{provider} {body}");
+                }
+            }
+        }
+        // A chat that stopped in its thinking may leave the output count out.
+        let usage = json!({ "prompt_tokens": 8, "total_tokens": 20 });
+        let cut = json!({ "choices": [{ "finish_reason": "length" }], "usage": usage });
+        assert_eq!(split("google", Dialect::OpenAi, &cut), [8, 12, 12, 0]);
+        // Without an input count the rest could be all of it.
+        let usage = json!({ "completion_tokens": 5, "total_tokens": 20 });
+        let body = json!({ "choices": [], "usage": usage });
+        let mut decoder = Decoder::document(Dialect::OpenAi)
+            .metered()
+            .provider("google");
+        decoder.observe(body.to_string().as_bytes());
+        decoder.finish();
+        assert_eq!(decoder.tokens(), Some(Tokens::new(0, 0, 0, 5)));
+        assert_eq!(decoder.unexplained(), 15);
+    }
+
+    #[test]
+    fn a_native_gemini_total_is_compared_with_every_part() {
+        let mut usage = json!({
+            "promptTokenCount": 1_000, "toolUsePromptTokenCount": 9_000,
+            "candidatesTokenCount": 100, "thoughtsTokenCount": 900, "totalTokenCount": 11_000,
+        });
+        for (total, unexplained) in [(11_000, 0), (11_007, 7), (10_000, 0)] {
+            usage["totalTokenCount"] = total.into();
+            let body =
+                json!({ "candidates": [{ "finishReason": "STOP" }], "usageMetadata": usage });
+            let read = split("google", Dialect::Gemini, &body);
+            assert_eq!(read, [10_000, 1_000, 900, unexplained], "{total}");
+        }
     }
 
     #[test]

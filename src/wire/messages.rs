@@ -529,6 +529,7 @@ pub struct StreamConverter {
     message_id: String,
     model: String,
     names: ToolNames,
+    thinking_apart: bool,
 
     started: bool,
     next_index: usize,
@@ -558,6 +559,7 @@ impl StreamConverter {
             message_id: message_id.to_string(),
             model: model.to_string(),
             names,
+            thinking_apart: false,
             started: false,
             next_index: 0,
             open: None,
@@ -572,6 +574,13 @@ impl StreamConverter {
             searches: 0,
             hits: Vec::new(),
         }
+    }
+
+    /// The provider whose reply this is, if known: some count thinking in
+    /// the total alone ([`super::ReplyContext::provider`]).
+    pub fn provider(mut self, provider: Option<&str>) -> Self {
+        self.thinking_apart = provider.is_some_and(super::openai::leaves_thinking_out);
+        self
     }
 
     /// Translates one upstream SSE line, line ending already stripped.
@@ -592,7 +601,7 @@ impl StreamConverter {
             return out;
         };
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some(usage_of(usage));
+            self.usage = Some(usage_of(usage, self.thinking_apart));
         }
         let Some(choice) = chunk["choices"].as_array().and_then(|c| c.first()) else {
             if let Some(error) = chunk.get("error") {
@@ -753,7 +762,10 @@ impl StreamConverter {
     }
 
     fn usage(&self) -> Value {
-        let mut usage = self.usage.clone().unwrap_or_else(|| usage_of(&Value::Null));
+        let mut usage = self
+            .usage
+            .clone()
+            .unwrap_or_else(|| usage_of(&Value::Null, false));
         if self.searches > 0 {
             usage["server_tool_use"] = json!({ "web_search_requests": self.searches });
         }
@@ -801,7 +813,7 @@ impl StreamConverter {
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": usage_of(&Value::Null),
+                    "usage": usage_of(&Value::Null, false),
                 }
             }),
         )
@@ -999,7 +1011,7 @@ fn tool_input(arguments: &str) -> Option<Value> {
 
 /// `usage` as the Messages API reports it: cache reads and writes beside
 /// `input_tokens`, not in it.
-fn usage_of(usage: &Value) -> Value {
+fn usage_of(usage: &Value, thinking_apart: bool) -> Value {
     let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
     let details = &usage["prompt_tokens_details"];
     let cached = details["cached_tokens"].as_u64().unwrap_or(0).min(prompt);
@@ -1009,7 +1021,7 @@ fn usage_of(usage: &Value) -> Value {
         .min(prompt - cached);
     json!({
         "input_tokens": prompt - cached - written,
-        "output_tokens": super::openai::chat_output(usage).0,
+        "output_tokens": super::openai::chat_output(usage, thinking_apart).output,
         "cache_creation_input_tokens": written,
         "cache_read_input_tokens": cached,
     })
@@ -1648,15 +1660,15 @@ mod tests {
             "prompt_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 30 }
         });
         assert_eq!(
-            usage_of(&usage),
+            usage_of(&usage, false),
             json!({"input_tokens": 10, "output_tokens": 2, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 60})
         );
         let over = json!({
             "prompt_tokens": 10,
             "prompt_tokens_details": { "cached_tokens": 8, "cache_write_tokens": 30 }
         });
-        assert_eq!(usage_of(&over)["input_tokens"], 0);
-        assert_eq!(usage_of(&over)["cache_creation_input_tokens"], 2);
+        assert_eq!(usage_of(&over, false)["input_tokens"], 0);
+        assert_eq!(usage_of(&over, false)["cache_creation_input_tokens"], 2);
     }
 
     #[test]

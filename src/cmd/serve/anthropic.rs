@@ -246,7 +246,8 @@ pub(super) async fn anthropic_messages_to(
     let upstream = send_chat_completion(&state.0.client, &target, &chat_req, &wire_model).await?;
     let body = chat_body(&target, upstream).await?;
 
-    let converter = messages::StreamConverter::new(&client_model, tool_names);
+    let converter =
+        messages::StreamConverter::new(&client_model, tool_names).provider(target.counts_as());
     let Some(searching) = searching else {
         return Ok(convert_upstream(body, activity, converter, streaming).await);
     };

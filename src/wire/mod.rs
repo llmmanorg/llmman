@@ -375,6 +375,10 @@ impl Target {
 pub struct ReplyContext {
     /// The model name the reply echoes.
     pub model: String,
+    /// The upstream provider's id, if known. Google and xAI leave thinking
+    /// out of the output count, and only for them is what the total has
+    /// beyond its parts reported as thinking.
+    pub provider: Option<String>,
     /// The client's request, which a Responses reply echoes into its
     /// `response` objects.
     pub request: Value,
@@ -442,6 +446,7 @@ pub fn translate_request(
         .unwrap_or_else(|| target.model.clone());
     let mut reply = ReplyContext {
         model: client_model,
+        provider: target.provider.clone(),
         ..ReplyContext::default()
     };
     let (mut chat, streaming) = match dialect_in {
@@ -617,25 +622,30 @@ impl Transcoder {
         let pre = (upstream_wire == Wire::Anthropic).then(|| {
             anthropic::StreamConverter::new(&reply.model).json_tool(reply.json_tool.clone())
         });
+        let provider = reply.provider.as_deref();
         let mode = match dialect_out {
             Dialect::OpenAi if pre.is_none() => Mode::Passthrough,
             Dialect::OpenAi => Mode::Chat,
             Dialect::Responses => Mode::Convert(Box::new(
                 responses::StreamConverter::new(&reply.model, &reply.request)
                     .options(reply.responses)
-                    .limits(reply.limits),
+                    .limits(reply.limits)
+                    .provider(provider),
             )),
-            Dialect::Anthropic => Mode::Convert(Box::new(messages::StreamConverter::new(
-                &reply.model,
-                reply.tool_names.clone(),
-            ))),
-            Dialect::Gemini => Mode::Convert(Box::new(gemini::StreamConverter::new())),
+            Dialect::Anthropic => Mode::Convert(Box::new(
+                messages::StreamConverter::new(&reply.model, reply.tool_names.clone())
+                    .provider(provider),
+            )),
+            Dialect::Gemini => {
+                Mode::Convert(Box::new(gemini::StreamConverter::new().provider(provider)))
+            }
             Dialect::Ollama => Mode::Convert(Box::new(
                 ollama::StreamConverter::new(
                     reply.ollama.unwrap_or(ollama::Endpoint::Chat),
                     &reply.model,
                 )
-                .top_logprobs(reply.top_logprobs),
+                .top_logprobs(reply.top_logprobs)
+                .provider(provider),
             )),
         };
         Self {
@@ -1167,6 +1177,57 @@ mod tests {
                     out.contains("Hi") && !failed,
                     "{dialect:?} {streaming}: {out}"
                 );
+            }
+        }
+    }
+
+    /// Thinking that only the total has reaches every client of a provider
+    /// known to count it there, and none as output where it is not known.
+    #[test]
+    fn a_translation_counts_thinking_as_its_provider_does() {
+        let chat = json!({ "model": "m", "messages": [{ "role": "user", "content": "Hi" }] });
+        let usage = json!({ "prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 33 });
+        let completion = json!({
+            "choices": [{ "index": 0, "finish_reason": "stop",
+                          "message": { "role": "assistant", "content": "Hi" } }],
+            "usage": usage,
+        });
+        let stream = completion_as_stream(&completion).unwrap();
+        for (provider, output) in [(None, 4), (Some("openai"), 4), (Some("google"), 22)] {
+            let mut target = Target::new("m");
+            target.provider = provider.map(str::to_string);
+            let reply = translate_request(Dialect::OpenAi, Wire::OpenAi, &chat, &target)
+                .unwrap()
+                .reply;
+            for dialect in [
+                Dialect::Responses,
+                Dialect::Anthropic,
+                Dialect::Gemini,
+                Dialect::Ollama,
+            ] {
+                let streamed =
+                    transcode(dialect, Wire::OpenAi, &reply, true, &[stream.as_bytes()]).0;
+                let whole = translate_response(
+                    dialect,
+                    Wire::OpenAi,
+                    &reply,
+                    completion.to_string().as_bytes(),
+                );
+                for (kind, text) in [
+                    (dialect.content_type(true), streamed),
+                    (dialect.content_type(false), whole.body.to_string()),
+                ] {
+                    let mut told = crate::usage::Decoder::new(dialect, Some(kind), false);
+                    told.observe(text.as_bytes());
+                    told.finish();
+                    let tokens = told.tokens().unwrap();
+                    let label = format!("{provider:?} {dialect:?} {text}");
+                    assert_eq!((tokens.input, tokens.output), (11, output), "{label}");
+                    // These two have a total, which keeps what was not placed.
+                    if matches!(dialect, Dialect::Responses | Dialect::Gemini) {
+                        assert_eq!(told.unexplained(), 22 - output, "{label}");
+                    }
+                }
             }
         }
     }

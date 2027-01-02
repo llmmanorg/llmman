@@ -20,6 +20,7 @@ fn built(target: &Target, url: &str) -> reqwest::Request {
 fn remote_with(wire: Wire, auth: Auth, credential: Option<Resolved>) -> Target {
     Target::Remote(Arc::new(RemoteTarget {
         provider: "p".into(),
+        counts_as: "p".into(),
         base_url: "https://p.example/v1".into(),
         wire,
         model: "m".into(),
@@ -828,6 +829,7 @@ async fn a_sigv4_request_is_signed_over_the_bytes_that_were_sent() {
     let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let target = Target::Remote(Arc::new(RemoteTarget {
         provider: "amazon-bedrock".into(),
+        counts_as: "amazon-bedrock".into(),
         base_url: base.clone(),
         wire: Wire::OpenAi,
         model: "openai.gpt-oss-120b-1:0".into(),

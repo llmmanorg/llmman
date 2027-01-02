@@ -27,7 +27,9 @@ use crate::providers::Cost;
 use crate::usage::{Decoder, Dialect, LedgerEntry, LedgerLine, Rate, Tokens};
 
 use super::spend::Bill;
-use super::{aggregation, inference, now_rfc3339, AppError, AppState, ChatBody, Target};
+use super::{
+    aggregation, inference, now_rfc3339, AppError, AppState, ChatBody, RemoteTarget, Target,
+};
 
 tokio::task_local! {
     static CAPTURE: Arc<Mutex<Capture>>;
@@ -115,6 +117,8 @@ struct Hybrid {
 struct Routed {
     model: String,
     provider: Option<String>,
+    /// [`Target::counts_as`].
+    counts_as: Option<String>,
     cost: Option<Cost>,
 }
 
@@ -143,6 +147,7 @@ pub(super) fn note_target(model: &str, target: &Target) {
         capture.routed = Some(Routed {
             model: model.to_string(),
             provider,
+            counts_as: target.counts_as().map(str::to_string),
             cost,
         });
         capture.upstream.clear();
@@ -170,15 +175,17 @@ impl Scope {
     }
 }
 
-/// `body`, the reply of `provider` in `dialect` with its `headers`, read for
+/// `body`, the reply of `remote` in `dialect` with its `headers`, read for
 /// the ledger as it is relayed, in place of the translation the client gets.
 pub(super) fn read_reply(
-    provider: &str,
+    remote: &RemoteTarget,
     dialect: Dialect,
     headers: &HeaderMap,
     body: ChatBody,
 ) -> ChatBody {
-    let reply = Decoder::new(dialect, content_type(headers), false).provider(provider);
+    let reply = Decoder::new(dialect, content_type(headers), false)
+        .provider(&remote.provider)
+        .counts_as(&remote.counts_as);
     let reply = Arc::new(Mutex::new(reply));
     let noted = CAPTURE.try_with(|capture| lock(capture).upstream.push(reply.clone()));
     if noted.is_err() {
@@ -323,12 +330,13 @@ pub(super) async fn record_usage(
     if let Some(meter) = &mut meter {
         meter.answered(status, crate::usage::is_stream(content_type));
     }
-    let (answered, provider, strip_usage_chunk) = {
+    let (answered, provider, counts_as, strip_usage_chunk) = {
         let capture = lock(&capture);
         let routed = capture.routed.as_ref();
         let answered = success || !capture.upstream.is_empty();
         let provider = routed.map(|r| r.provider.clone());
-        (answered, provider, capture.strip_usage_chunk)
+        let counts_as = routed.and_then(|r| r.counts_as.clone());
+        (answered, provider, counts_as, capture.strip_usage_chunk)
     };
     let recorded = |p: &Option<String>| !(hopped && p.is_none());
     let log = log.filter(|_| provider.as_ref().is_some_and(recorded));
@@ -339,6 +347,9 @@ pub(super) async fn record_usage(
     let mut decoder = Decoder::new(dialect, content_type, strip_usage_chunk);
     if let Some(provider) = provider.flatten() {
         decoder = decoder.provider(&provider);
+    }
+    if let Some(counts_as) = counts_as {
+        decoder = decoder.counts_as(&counts_as);
     }
     let mut pending = Pending {
         log,
@@ -610,6 +621,7 @@ mod tests {
             routed: Some(Routed {
                 model: "m".into(),
                 provider: Some("p".into()),
+                counts_as: None,
                 cost,
             }),
             upstream: upstream

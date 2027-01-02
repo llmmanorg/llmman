@@ -1168,6 +1168,7 @@ pub struct StreamConverter {
     created_at: u64,
     options: Options,
     limits: Option<Limits>,
+    thinking_apart: bool,
 
     // State.
     first_write: bool,
@@ -1238,6 +1239,7 @@ impl StreamConverter {
             created_at,
             options: Options::default(),
             limits: None,
+            thinking_apart: false,
             first_write: true,
             output_index: 0,
             content_started: false,
@@ -1276,6 +1278,13 @@ impl StreamConverter {
     /// [`super::FailureKind::Limit`]. Without them nothing is bounded.
     pub fn limits(mut self, limits: Option<Limits>) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The provider whose reply this is, if known: some count thinking in
+    /// the total alone ([`super::ReplyContext::provider`]).
+    pub fn provider(mut self, provider: Option<&str>) -> Self {
+        self.thinking_apart = provider.is_some_and(super::openai::leaves_thinking_out);
         self
     }
 
@@ -1381,7 +1390,7 @@ impl StreamConverter {
         };
 
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some(usage_of(usage));
+            self.usage = Some(usage_of(usage, self.thinking_apart));
         }
 
         let Some(choice) = chunk
@@ -2106,20 +2115,23 @@ fn part_json(kind: PartKind, text: &str) -> Value {
     }
 }
 
-/// A chat completion's `usage` in the Responses API's spelling.
-fn usage_of(usage: &Value) -> Value {
+/// A chat completion's `usage` in the Responses API's spelling. The total is
+/// the sum, or the upstream's where that holds more.
+fn usage_of(usage: &Value, thinking_apart: bool) -> Value {
     let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
     let input = n(usage.get("prompt_tokens"));
-    let (output, reasoning) = super::openai::chat_output(usage);
+    let billed = super::openai::chat_output(usage, thinking_apart);
     let mut out = json!({
         "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": input + output,
+        "output_tokens": billed.output,
+        "total_tokens": input
+            .saturating_add(billed.output)
+            .saturating_add(billed.unexplained),
         "input_tokens_details": {
             "cached_tokens": n(usage.pointer("/prompt_tokens_details/cached_tokens")),
         },
         "output_tokens_details": {
-            "reasoning_tokens": reasoning,
+            "reasoning_tokens": billed.reasoning.unwrap_or(0),
         },
     });
     // Not OpenAI's field, but cache writes are billed above input.
@@ -2141,10 +2153,10 @@ mod tests {
     fn a_cache_write_survives_the_translation() {
         let usage = json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 3}});
         assert_eq!(
-            usage_of(&usage)["input_tokens_details"],
+            usage_of(&usage, false)["input_tokens_details"],
             json!({"cached_tokens": 4, "cache_write_tokens": 3})
         );
-        let plain = usage_of(&json!({"prompt_tokens": 10}));
+        let plain = usage_of(&json!({"prompt_tokens": 10}), false);
         assert!(plain["input_tokens_details"]
             .get("cache_write_tokens")
             .is_none());
@@ -3124,16 +3136,22 @@ mod tests {
         assert!(response["error"].is_null());
     }
 
-    /// What the upstream's total has beyond the two is thinking.
+    /// What the upstream's total has beyond the two is thinking only where
+    /// the provider is known to count it there, but stays in the total.
     #[test]
-    fn usage_totals_are_the_sum_as_ollamas_are() {
-        let usage =
-            usage_of(&json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 99 }));
-        assert_eq!(usage["output_tokens"], 92);
-        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 87);
-        assert_eq!(usage["total_tokens"], 99);
-        let usage =
-            usage_of(&json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 0 }));
+    fn usage_totals_are_the_sum_and_what_the_upstream_has_beyond_it() {
+        let usage = json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 99 });
+        for (thinking_apart, output, reasoning) in [(false, 5, 0), (true, 92, 87)] {
+            let usage = usage_of(&usage, thinking_apart);
+            assert_eq!(usage["output_tokens"], output);
+            assert_eq!(
+                usage["output_tokens_details"]["reasoning_tokens"],
+                reasoning
+            );
+            assert_eq!(usage["total_tokens"], 99);
+        }
+        let usage = json!({ "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 0 });
+        let usage = usage_of(&usage, false);
         assert_eq!(usage["total_tokens"], 12);
         assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
     }

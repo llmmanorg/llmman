@@ -14,6 +14,7 @@ pub(super) fn remote_target(base_url: &str) -> Target {
 pub(super) fn remote_target_on(base_url: &str, wire: Wire) -> Target {
     Target::Remote(Arc::new(RemoteTarget {
         provider: "mockprov".into(),
+        counts_as: "mockprov".into(),
         base_url: base_url.into(),
         wire,
         model: "mock-model".into(),
