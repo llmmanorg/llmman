@@ -1231,7 +1231,8 @@ pub(crate) fn prompt(question: &str, secret: bool) -> anyhow::Result<String> {
         std::io::stdin().lock().read_line(&mut line)?;
         line
     };
-    // On Windows `Term::read_secure_line` ends the line itself.
+    // On Windows `hidden_line` writes the newline on Enter; on Unix the
+    // echo-off read leaves it unprinted, so print it here.
     #[cfg(unix)]
     if secret && std::io::stdin().is_terminal() {
         eprintln!();
