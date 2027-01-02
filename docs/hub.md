@@ -479,8 +479,14 @@ $ llmman hub copy alpine:3.21 hub.example:5000/team/alpine           # every pla
 $ llmman hub copy --preserve-digests ghcr.io/org/app:v1 hub.example:5000/team/app:v1
 ```
 
-The source is any registry reference written as for `docker pull` (credentials from the
-Docker config file, including credential helpers, or `--source-user`/`--source-password`).
+The source is any registry reference written as for `docker pull`. Source registry
+credentials come from the Docker config file (including credential helpers), or from
+`--source-user` together with `--source-password` / `LLMMAN_COPY_SOURCE_PASSWORD`
+(`--source-user` requires a password via the flag or env var). When the destination hub
+requires authentication, pass a bearer token with `LLMMAN_HUB_TOKEN` or `--token`.
+Prefer the environment variables (`LLMMAN_COPY_SOURCE_PASSWORD` and `LLMMAN_HUB_TOKEN`)
+over `--source-password` and `--token`: a secret passed as a CLI argument is visible in
+`ps` and in shell history, whereas an environment variable is not.
 Every platform of an index is copied. By default a layer is stored as an uncompressed
 tar (the media type `application/vnd.oci.image.layer.v1.tar`) and the manifests are
 rewritten as OCI, so the copy has new digests; the config blob is unchanged, because a
@@ -752,7 +758,8 @@ llmman hub fsck   [--deep] [--fix-sidecar] [--quarantine-corrupt] [--json]
 llmman hub reindex
 llmman hub stats  [--json]
 llmman hub rescan [--all]
-llmman hub push REF / pull REF
+llmman hub push REF / pull REF [--token TOKEN]
+llmman hub copy SRC DST [--token TOKEN] [--source-user USER --source-password PASS]
 ```
 
 * **Data directory.** `--data-dir`, `LLMMAN_HUB_DATA`, else llmman's own store
@@ -805,6 +812,14 @@ llmman hub push REF / pull REF
   same token works as `Authorization: Bearer` on both protocols (Hugging Face
   clients send `hf_...`) and as the password of the Docker token flow. Without a
   file the registry is read-only; `--open` makes it open and says so in its log.
+* **Client authentication.** `hub push`, `hub pull` and `hub copy` (for the
+  destination hub) accept a bearer token via `LLMMAN_HUB_TOKEN` or `--token`.
+  `hub copy` also accepts source registry credentials via `--source-user` with
+  `LLMMAN_COPY_SOURCE_PASSWORD` or `--source-password` (falling back to the
+  Docker config file when omitted). Prefer `LLMMAN_HUB_TOKEN` and
+  `LLMMAN_COPY_SOURCE_PASSWORD` over the CLI flags: a secret passed on the
+  command line is visible in `ps` and in shell history, whereas an environment
+  variable is not.
 * **Metrics and logs.** `GET /metrics` is Prometheus text (requests by protocol,
   route and status, request seconds, bytes ingested and served, whole-blob and
   chunk dedup, bytes cloned and lost to alignment, scans); `GET /healthz`. Logs are

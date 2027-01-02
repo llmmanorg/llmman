@@ -52,7 +52,12 @@ pub struct CopyArgs {
     #[arg(long)]
     pub preserve_digests: bool,
     /// Bearer token for the destination hub
-    #[arg(long, env = "LLMMAN_HUB_TOKEN", value_name = "TOKEN")]
+    #[arg(
+        long,
+        env = "LLMMAN_HUB_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
     pub token: Option<String>,
     /// Source registry user (default: the Docker config file)
     #[arg(long, requires = "source_password")]
@@ -213,7 +218,12 @@ pub struct TransferArgs {
     #[arg(value_name = "REFERENCE")]
     pub reference: String,
     /// Bearer token
-    #[arg(long, env = "LLMMAN_HUB_TOKEN", value_name = "TOKEN")]
+    #[arg(
+        long,
+        env = "LLMMAN_HUB_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
     pub token: Option<String>,
     /// Use http:// for a host that is not loopback
     #[arg(long)]
