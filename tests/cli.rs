@@ -1189,6 +1189,61 @@ fn stop_takes_several_models_and_goes_on_past_an_unknown_one() {
     );
 }
 
+/// Every name is checked before the first download, so a typo at the end of
+/// the list does not cost a transfer.
+#[test]
+fn pull_checks_every_name_before_the_first_download() {
+    let (addr, seen) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let out = llmman_at(&addr, home.path())
+        .args(["pull", "all-minilm:22m", "magnet:?dn=x"])
+        .output()
+        .expect("spawn llmman");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("Error pulling magnet:?dn=x"), "{shown}");
+    assert!(shown.contains("no info hash"), "{shown}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["POST /api/pull {\"model\":\"all-minilm:22m\"}"],
+        "only the usable name reaches the daemon: {shown}"
+    );
+}
+
+/// Each unusable name is named, and none of them asks the daemon for anything.
+#[test]
+fn pull_names_every_reference_it_cannot_pull() {
+    let (addr, seen) = fake_ollama();
+    let home = tempfile::tempdir().unwrap();
+    let out = llmman_at(&addr, home.path())
+        .args(["pull", "magnet:?dn=x", "magnet:?dn=y"])
+        .output()
+        .expect("spawn llmman");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("Error pulling magnet:?dn=x"), "{shown}");
+    assert!(shown.contains("Error pulling magnet:?dn=y"), "{shown}");
+    assert!(seen.lock().unwrap().is_empty(), "{shown}");
+}
+
+/// One model keeps today's output: the error as it was, and no summary.
+#[test]
+fn pull_of_one_model_keeps_its_own_error_text() {
+    let (out, shown, _) = pull_against_fake_daemon("magnet:?dn=x");
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.starts_with("Error: "), "{shown}");
+    assert!(!shown.contains("one or more pulls failed"), "{shown}");
+    assert!(!shown.contains("Error pulling"), "{shown}");
+}
+
 /// Magnet links and `.torrent` URLs carry `&`, `?`, `=` and `%`: `pull` must
 /// send them to the daemon exactly as typed.
 #[test]

@@ -44,10 +44,32 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
         args.as_name.is_none() || args.references.len() == 1,
         "--as names one model: pull the references one at a time"
     );
-    // One failure does not stop the rest, as `rm` does; the exit code says one failed.
+    // One model keeps today's output, error text and exit code — a pull over
+    // ssh has its own exit codes, read off the error itself — so it takes the
+    // same path it always did.
+    let [reference] = args.references.as_slice() else {
+        return pull_each(args);
+    };
+    pull_one(args, reference)
+}
+
+/// `pull a b c`: check every name first, so a typo in the last one shows before
+/// the first model is transferred, then pull the rest one after the other. One
+/// failure does not stop the others, as `rm` does; the exit code says one failed.
+fn pull_each(args: &PullArgs) -> anyhow::Result<()> {
+    let mut checked = Vec::with_capacity(args.references.len());
     let mut any_err = false;
     for reference in &args.references {
-        if let Err(e) = pull_one(args, reference) {
+        match check_reference(args, reference) {
+            Ok(remote) => checked.push((reference, remote)),
+            Err(e) => {
+                eprintln!("Error pulling {reference}: {e}");
+                any_err = true;
+            }
+        }
+    }
+    for (reference, remote) in checked {
+        if let Err(e) = pull_checked(args, reference, remote) {
             eprintln!("Error pulling {reference}: {e}");
             any_err = true;
         }
@@ -56,13 +78,34 @@ pub fn run(args: &PullArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Everything a pull settles before it moves any bytes: where the reference
+/// points, and whether it is a usable one.
+fn check_reference(
+    args: &PullArgs,
+    reference: &str,
+) -> anyhow::Result<Option<crate::hub::ssh::remote::Remote>> {
+    let remote = super::sshxfer::remote_of(reference)?;
+    if remote.is_none() {
+        args.ssh
+            .refuse_for_registry(&args.xfer, args.as_name.as_ref(), false)?;
+        crate::shortnames::validate_reference(reference)?;
+    }
+    Ok(remote)
+}
+
 fn pull_one(args: &PullArgs, reference: &str) -> anyhow::Result<()> {
-    if let Some(remote) = super::sshxfer::remote_of(reference)? {
+    let remote = check_reference(args, reference)?;
+    pull_checked(args, reference, remote)
+}
+
+fn pull_checked(
+    args: &PullArgs,
+    reference: &str,
+    remote: Option<crate::hub::ssh::remote::Remote>,
+) -> anyhow::Result<()> {
+    if let Some(remote) = remote {
         return super::sshxfer::pull(&remote, args.as_name.as_deref(), &args.ssh, &args.xfer);
     }
-    args.ssh
-        .refuse_for_registry(&args.xfer, args.as_name.as_ref(), false)?;
-    crate::shortnames::validate_reference(reference)?;
     crate::daemon::ensure_data_server()?;
     let end = args.hf_token.pull(reference)?;
     let shown = redact(reference);
