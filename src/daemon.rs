@@ -1170,11 +1170,20 @@ fn fetch_message(status: &str) -> String {
 /// check.
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: u32, signal: libc::c_int) -> bool {
-    let Some(pid) = signalable_pid(pid) else {
-        return false;
-    };
+    try_kill_group(pid, signal).is_ok()
+}
+
+/// Like `kill_group`, preserving the error for callers that need to
+/// distinguish an absent group from a failed signal.
+#[cfg(unix)]
+pub(crate) fn try_kill_group(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
+    let pid = signalable_pid(pid).ok_or(std::io::ErrorKind::InvalidInput)?;
     // SAFETY: kill(2) has no memory-safety preconditions.
-    unsafe { libc::kill(-pid, signal) == 0 }
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Best-effort signal to the daemon's whole process group (it is its own

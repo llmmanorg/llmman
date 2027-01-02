@@ -4141,6 +4141,49 @@ async fn eviction_stops_the_evicted_models_container_before_returning() {
     drop(guard);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_worker_group_leaves_nothing_for_drop_to_signal() {
+    for engine in [Engine::Vllm, Engine::VllmOmni, Engine::Sglang] {
+        let child = test_support::spawn_placeholder_process();
+        let pid = child.id().unwrap();
+        // Killing only the leader would leave this worker running.
+        let mut worker = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(pid.try_into().unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut process = ModelProcess::Local(engine, child, Some(pid));
+
+        process.stop_and_wait().await.unwrap();
+
+        assert!(process.exit_status().is_some());
+        tokio::time::timeout(Duration::from_secs(5), worker.wait())
+            .await
+            .expect("worker survived the group stop")
+            .unwrap();
+        assert!(matches!(process, ModelProcess::Local(_, _, None)));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_missing_worker_group_is_a_noop() {
+    // The child inherits our group. Its live PID cannot name another group.
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut group = Some(child.id().unwrap());
+
+    ModelProcess::stop_worker_group(&mut group).unwrap();
+    assert_eq!(group, None);
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().await.unwrap();
+}
+
 /// A model that has left `running` for good keeps its slot taken until its
 /// container is gone.
 #[cfg(unix)]
